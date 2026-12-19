@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "napkin-engine"
+version = "1.0.0"
+description = "NAPKIN: NPU + APU Persistent Kernel INference for AMD Ryzen AI Max (Strix Halo, gfx1151 + XDNA 2)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=1.26",
+    "huggingface_hub>=0.25",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+multimodal = [
+    "pypdf>=4.0",
+    "pypdfium2>=4.30",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+napkin = "napkin.cli:principal"
+
+[tool.setuptools.packages.find]
+include = ["napkin*"]

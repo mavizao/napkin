@@ -1,0 +1,5620 @@
+{
+ "schema": "cores-producao-v1",
+ "descricao": "Registro de cada core de produção por alvo (D-MI300-29): as chaves que o compilacao.json do core gravava (flags, capabilities, domínios, ABI), tiradas do planejamento de produção da árvore de origem (gfx942: main f77454c1; gfx950: integ19-gfx950 b72cf44d). Os fontes native/<alvo> já trazem essa configuração; o compilador grava este registro no compilacao.json e o runtime, o perfil e a trava o leem. gfx1151 (PORTE-395 F2): cópia do core gfx942 de fd897d58 com o alvo trocado, p4_partes do grid de 40 e os patches de ISA CDNA (P4-CERCAS, B-L1, PROF-SALTO bit 4) desligados.",
+ "alvos": {
+  "gfx942": {
+   "core": {
+    "aceitos_assincronos": true,
+    "admissao_linear": true,
+    "alarga_sel": true,
+    "ancora_vetorial": true,
+    "b_ativ": true,
+    "b_corpo": true,
+    "b_gdn": true,
+    "b_l1": 1,
+    "b_leque": true,
+    "bancos_mapeados_requer_readonly": true,
+    "cabeca_layout": true,
+    "cabeca_layout_pref": true,
+    "cabeca_poda": true,
+    "cadeia_producao": true,
+    "calibracao": true,
+    "cfg_kernarg": true,
+    "coalesce_amplo": 3,
+    "config_capturada_bytes": 256,
+    "config_mtp_bytes": 64,
+    "config_runtime_bytes": 112,
+    "controles_unicos": true,
+    "conv_estado_paralelo": true,
+    "copias_lote": true,
+    "dominio_gdn_gating_log_fma": {
+     "coeficiente": "BF16",
+     "alvo": "gfx942"
+    },
+    "dominio_gdn_output_mac": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx942"
+    },
+    "dominio_gdn_pred_tree": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx942"
+    },
+    "dominio_hc_norma_triton_tree": {
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "dtype": "BF16",
+     "eps_bits": "0x358637bd",
+     "alvo": "gfx942"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2": {
+     "tokens": [
+      1,
+      4,
+      8,
+      12,
+      16
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx942"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2_odd": {
+     "tokens": [
+      2,
+      3,
+      5,
+      6,
+      7
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx942",
+     "uso": "replay_privado",
+     "arvore_Original_comprovada": false
+    },
+    "dominio_lm_head_bf16_pack8_m20": {
+     "tokens": [
+      20,
+      24,
+      28,
+      32
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx942",
+     "cadeias": 1
+    },
+    "draft_att": 1,
+    "draft_r81": true,
+    "e_corpos_cond": true,
+    "e_corpos_copia": true,
+    "e_corpos_copia_global": true,
+    "estatisticas_mapeadas_bytes": 32,
+    "f2_anel": 15,
+    "flat_global": true,
+    "fp8_nativo_alvo": "E4M3FNUZ",
+    "gdn_atualizar_rapido": true,
+    "gdn_atualizar_t4_fundido": true,
+    "gdn_composto": true,
+    "gdn_composto_capability": {
+     "schema": "gdn-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_GDN_COMPOSTO",
+     "depende_macros": [
+      "MK_HC_COMPOSTO",
+      "MK_GDN_DENSAS_NORMA",
+      "MK_GDN_RECONSTRUIR_NATIVE",
+      "MK_GDN_OUTPUT_TREE",
+      "MK_GDN_DECAY_EXP2",
+      "MK_GDN_PRED_TREE",
+      "MK_GDN_OUTPUT_MAC",
+      "MK_GDN_GATING_LOG_FMA"
+     ],
+     "corpos": {
+      "COPIAR": [
+       12
+      ],
+      "GEMM": [
+       4
+      ],
+      "CONVOLUCAO": [
+       6
+      ],
+      "GDN_PREPARAR": [
+       7
+      ],
+      "GDN_RECONSTRUIR": [
+       8
+      ],
+      "GDN_ATUALIZAR": [
+       9
+      ],
+      "PUBLICAR_ESTADO": [
+       10
+      ],
+      "GDN_GATE": [
+       11
+      ]
+     },
+     "gemm_formas": {
+      "bf16_densa": [
+       [
+        16480,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ]
+     },
+     "admissao_host": "admitir_composto (admissao_composta.h): despacho unico por faixa de CORPO",
+     "formas": "B1-8 x T1/T4, M<=32, HK16/HV48/DK=DV128, conv K4 C10240 L3/6",
+     "estados": "versoes ordenadas por dependencia direta; pool inteiro por acesso indireto de slot",
+     "t1_tiled": "por_forma: GDN_ATUALIZAR CORPO 9 com 15 acessos (TAMANHO=1, CAP16, checkpoint F32); MACDECAY exige TAMANHO=4",
+     "faixa_corpos": [
+      3,
+      19
+     ],
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "gdn_conv_prep_fundido": true,
+    "gdn_corpo_conv": true,
+    "gdn_corpo_rec": true,
+    "gdn_decay_exp2": true,
+    "gdn_densa_coalesce": 3,
+    "gdn_densa_larga": true,
+    "gdn_densa_rapida": true,
+    "gdn_densas_norma": true,
+    "gdn_enchimento": 2,
+    "gdn_estado_morto": true,
+    "gdn_g2": true,
+    "gdn_gate_triton": true,
+    "gdn_gating_log_fma": true,
+    "gdn_output_mac": true,
+    "gdn_output_tree": true,
+    "gdn_pred_tree": true,
+    "gdn_reconstruir_native": true,
+    "gdn_ssm_a_preexponenciado": true,
+    "gdn_update_fma": true,
+    "gdn_z_tardio": true,
+    "gemm_hc_gsu": true,
+    "gemm_hc_rapido": true,
+    "gguf_acumulacao_f64": false,
+    "handoff_piso": 1,
+    "hc_combine_norma": true,
+    "hc_composto": true,
+    "hc_composto_capability": {
+     "schema": "hc-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_HC_COMPOSTO",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE",
+      "MK_HC_NORMA_COMPOSTA"
+     ],
+     "opcodes": [
+      "NORMA",
+      "GEMM",
+      "HC_ATIVAR",
+      "HC_MISTURAR",
+      "HC_INJETAR"
+     ],
+     "corpos": {
+      "NORMA": 1,
+      "GEMM": 2
+     },
+     "gemm_formas": [
+      [
+       320,
+       10240
+      ],
+      [
+       10240,
+       320
+      ],
+      [
+       4,
+       10240
+      ]
+     ],
+     "gemm_arvore": {
+      "down_320x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU512 GSU6, R40)",
+      "inject_4x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU256 GSU13, R40)",
+      "up_10240x320": "mi350::gemm_bf16_tile_hc_original (candidato 82671/82731, ordem nao fechada)"
+     },
+     "gemm_saida": [
+      "F32",
+      "BF16_RNE"
+     ],
+     "residual_macro_device": "MK_HC_RESIDUAL_BF16_DEVICE",
+     "bindings": "globais_relocaveis",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "writer": "unico_por_buffer_faixa",
+     "dependencias": "RAW_diretas_WAR_recusado",
+     "reuse_arenas": false,
+     "limite_espera_pedido": "PedidoCaptura.limite_espera(0=500000,max=32000000)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_composta": true,
+    "hc_norma_composta_capability": {
+     "schema": "hc-norma-composta-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_HC_NORMA_COMPOSTA",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE"
+     ],
+     "opcode": "NORMA",
+     "bindings": "locais_lista_maior_que3",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "modos": [
+      1,
+      1,
+      2
+     ],
+     "peso_readonly": true,
+     "entrada_mutavel": "produtor_escritor_predecessor_direto_cobre_faixa",
+     "writer": "unico_por_buffer_faixa2560",
+     "reuse_arenas": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_rapida": true,
+    "hc_norma_triton_tree": true,
+    "hc_r72_fusao": true,
+    "hc_residual_rapido": true,
+    "hc_up_misturar": true,
+    "hc_up_misturar_intercalado": true,
+    "head_faixa": true,
+    "indexer_hip_norm_trunc_capability": {
+     "schema": "indexer-hip-norm-trunc-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 7,
+     "flag_norma": 1363365399,
+     "macro": "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+     "heads": 1,
+     "dim": 128,
+     "gemma": 1,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "epsilon_bits": 897988541,
+     "cast": "OPUS_rm2_high16",
+     "Original_HIP_carregado_comprovado": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "indexer_hip_norm_trunc_opt_in": true,
+    "laco_direto": 117,
+    "latch_diferido": true,
+    "lds_uniao_composta": true,
+    "leitura_cuda_lote": true,
+    "leitura_gpu_bytes": 24,
+    "lm_head_bf16_mfma": true,
+    "lm_head_bf16_mfma_lsu2": true,
+    "lm_head_bf16_mfma_lsu2_odd": true,
+    "lm_head_bf16_pack8_m20": true,
+    "memoria_mapeada_hip": true,
+    "moe_agrupar_fundido": true,
+    "moe_ativar_fundido": true,
+    "moe_audb": 5,
+    "moe_b1_ativar": true,
+    "moe_cap": 97,
+    "moe_combinar_parcela_bf16": true,
+    "moe_composto": true,
+    "moe_composto_capability": {
+     "schema": "moe-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_MOE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_HC_COMPOSTO"
+     ],
+     "corpos": {
+      "GEMM": [
+       40,
+       43,
+       45,
+       47,
+       49
+      ],
+      "MOE_ROTEAR": [
+       41
+      ],
+      "COPIAR": [
+       42
+      ],
+      "MLP_ATIVAR": [
+       44,
+       48
+      ],
+      "MOE_REDUZIR": [
+       46,
+       50
+      ]
+     },
+     "faixa_corpos": [
+      40,
+      59
+     ],
+     "opt_ins_producao": [
+      "shared_silu_aiter_literal",
+      "combinar_f32_sem_bf16_expert",
+      "router_pesos_aiter_literal",
+      "silu_trunc_ksplit_aiter",
+      "gemm_fp8_escala_fma_ck"
+     ],
+     "macros_device": [
+      "-DMI300_MOE_SILU_TRUNC_KSPLIT_LOTE_MAX=6",
+      "-DMI300_MOE_COMBINAR_F32_SEM_BF16_EXPERT=1",
+      "-DMI300_ROUTER_PESOS_AITER_LITERAL=1",
+      "-DMI300_SHARED_SILU_AITER_LITERAL=1",
+      "-DMI300_GEMM_FP8_ESCALA_FMA_CK=1"
+     ],
+     "shared_sigmoid_triton": false,
+     "primitivos": [
+      "mi350::gemm_bf16_tile",
+      "mi350::gemm_bf16_tile_router_original",
+      "mi350::gemm_bf16_tile_shared_original",
+      "mi300::gemm_fp8_fn_tile<true>+armazenar_tile",
+      "mi350::quantizar_fp8_grupo<true>",
+      "mi350::rotear_token",
+      "mi350::valor_ativacao_shared_politica",
+      "mi350::valor_combinacao_shared"
+     ],
+     "formas": "M=B*T<=32, H2560/I640/E512/top10, W13/W2 FNUZ shuffle16x16 + escalas F32 blockscale 128",
+     "catalogo": "ConfigRuntime.enderecos_experts: 512 experts contiguos por banco readonly",
+     "tiles_por_tarefa": [
+      2,
+      4,
+      8,
+      10,
+      20,
+      40
+     ],
+     "atomics_numericos": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "moe_fp8_vetorial": true,
+    "moe_nao_finitos_original": true,
+    "moe_r92": true,
+    "moe_rotear_partes": true,
+    "moe_shared_silu_exp_fastmath": true,
+    "moe_transbordo": true,
+    "moe_u5_r78": true,
+    "moe_u5_rapido": true,
+    "moe_vol": true,
+    "norma_hc_bf16": true,
+    "ocup_tid": true,
+    "p1_qsa_anel": 8,
+    "p2_dequeue": true,
+    "p2_montar_direto": true,
+    "p2_radix_reg": true,
+    "p2_radix_scan": true,
+    "p3_executar_inline": true,
+    "p3_limite_bloco": true,
+    "p3_moe_inline": true,
+    "p3_moe_onda": true,
+    "p3_moe_reuso": true,
+    "p3_ordem_filhos": true,
+    "p3_qsa": true,
+    "p3c0_embedding": true,
+    "p3c0_ple": true,
+    "p3c0_ple_cp": true,
+    "p3c0_ple_gemm": true,
+    "p4_cabeca_argmax": true,
+    "p4_cabeca_grade": true,
+    "p4_cercas": 3,
+    "p4_conv_epilogo": true,
+    "p4_partes": 608,
+    "p5_entrada": 44,
+    "p5_epilogo_desc": true,
+    "p5_epilogo_pre": true,
+    "p5_pooling_direto": true,
+    "p5_radix": true,
+    "p5_rotear_radix": true,
+    "p5_validacao": true,
+    "pacote_exato": 7,
+    "par_antecipado": true,
+    "parametros_lds": true,
+    "partida_rapida": true,
+    "passo_graph_bytes": 32,
+    "pedido_captura_bytes": 32,
+    "pesos_pre": true,
+    "plano_vinculo_bytes": 32,
+    "ple_composto": true,
+    "ple_composto_capability": {
+     "schema": "ple-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_PLE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_PLE_HOST_CALLER"
+     ],
+     "corpos": {
+      "COPIAR": [
+       13,
+       16
+      ],
+      "PUBLICAR_ESTADO": [
+       14
+      ],
+      "PLE_HASH": [
+       15
+      ],
+      "PLE_GATHER": [
+       15
+      ],
+      "PLE_GATE": [
+       15
+      ],
+      "SOMAR": [
+       16
+      ],
+      "GEMM": [
+       17
+      ],
+      "NORMA": [
+       18
+      ],
+      "CONVOLUCAO": [
+       19
+      ]
+     },
+     "gemm_formas": {
+      "bf16": [
+       [
+        10240,
+        2560
+       ],
+       [
+        2560,
+        2560
+       ]
+      ]
+     },
+     "estados": "pools ngram I64 e conv BF16: versões ordenadas por dependência direta (snapshot, conv, publisher)",
+     "formas": "B1-8 x q1/q4 (M<=32), layout estático r*q por request",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "ple_host_caller": true,
+    "ple_norma_arvore": true,
+    "ple_serial": true,
+    "poda2": true,
+    "ponteiros": 7,
+    "prof_gdn_fatias": true,
+    "prof_gdn_reconstruir_rapido": true,
+    "prof_gemm_out_anel": 6,
+    "prof_tarefa": 55,
+    "prologo_enxuto": true,
+    "qsa_algo": 1,
+    "qsa_atencao_config_original_capability": {
+     "schema": "qsa-atencao-config-original-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_CONFIG_ORIGINAL",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA"
+     ],
+     "HQ": 24,
+     "HK": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "block": 128,
+     "familias": [
+      [
+       64,
+       64
+      ],
+      [
+       64,
+       32
+      ],
+      [
+       32,
+       32
+      ],
+      [
+       16,
+       32
+      ]
+     ],
+     "parametros": {
+      "QSA_KV_SPLITS": 49,
+      "QSA_BLOCK_N": 50
+     },
+     "offsets_ABI": {
+      "QSA_KV_SPLITS": 272,
+      "QSA_BLOCK_N": 232
+     },
+     "selecao": "funcoes_Original_ATOM_M_fisico_q_antes_crop_CU_Original",
+     "familia_nao_suportada": "fallback_callable_Original",
+     "outros_n": "ramo_Native_anterior",
+     "B_M_guard_GPU": false,
+     "frame_privado_historico": "B1/M1/n75",
+     "paridade_B_aliases": null,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_config_original_opt_in": true,
+    "qsa_atencao_pv_mfma_capability": {
+     "schema": "qsa-atencao-pv-mfma-private-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_PV_MFMA",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_SPLIT64"
+     ],
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "V_primeiro_P_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "QK": "MFMA_inalterado",
+     "PV": "MFMA_K64",
+     "reducer": "split64_inalterado",
+     "LDS_PV_declarado_adicional_bytes": 1152,
+     "LDS_total_privado_declarado_bytes": 19072,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_pv_mfma_opt_in": true,
+    "qsa_atencao_qk_fatia64": true,
+    "qsa_atencao_qk_mfma_capability": {
+     "schema": "qsa-atencao-qk-mfma-private-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_QK_MFMA",
+     "depende_macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "K_primeiro_query_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "PV": "escalar_split64",
+     "reducer": "split64_inalterado",
+     "LDS_QK_declarado_bytes": 16896,
+     "LDS_total_privado_declarado_bytes": 17920,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_qk_mfma_opt_in": true,
+    "qsa_atencao_split64_capability": {
+     "schema": "qsa-atencao-split64-private-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "particoes_ativas": 33,
+     "LDS_declarado_adicional_bytes": 1024,
+     "local_partials_por_thread_bytes": 512,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_split64_opt_in": true,
+    "qsa_atencao_split_rapida": true,
+    "qsa_atencao_split_tarefas": true,
+    "qsa_atencao_vetorizada": true,
+    "qsa_cache_abi_bytes": 96,
+    "qsa_cache_bf16_opt_in": true,
+    "qsa_composto": true,
+    "qsa_composto_capability": {
+     "schema": "qsa-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_QSA_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_QSA_PROJECOES",
+      "MK_QSA_DUAL_RMS_TRITON",
+      "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA",
+      "MK_QSA_ATENCAO_CONFIG_ORIGINAL"
+     ],
+     "corpos": {
+      "GEMM": [
+       20
+      ],
+      "NORMA": [
+       21,
+       22
+      ],
+      "QSA_PREPARAR": [
+       23
+      ],
+      "QSA_CACHE": [
+       24,
+       25
+      ],
+      "QSA_COMPRIMIR": [
+       26
+      ],
+      "QSA_SELECIONAR": [
+       27
+      ],
+      "QSA_ATENDER": [
+       28,
+       29
+      ]
+     },
+     "corpos_reservados": [
+      32,
+      39
+     ],
+     "draft_u4b": {
+      "corpos": {
+       "COPIAR": [
+        30,
+        31
+       ]
+      },
+      "exige_macro": "MK_SAIDA_COMPOSTA",
+      "contrato": "controles QSA do draft entre as passadas MTP na lista (posicoes da passada 0; _draft_decode_metadata das passadas k>=1 lendo mtp.num_bonus do CORPO 64)",
+      "sem_saida_composta": "30/31 recusados como reservados"
+     },
+     "corpo_device": "mesma Entrada ABI e mesmo corpo __device__ das operações QSA (persistente.hip)",
+     "projecoes": {
+      "policy": 0,
+      "formas": [
+       [
+        13312,
+        2560
+       ],
+       [
+        640,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ],
+      "ptpc_policy2": false
+     },
+     "formas": "B1-8 x T1/T4, M<=32, GQA24/2/256, indexer 4x128, pagina16, ratio4, budget2048, n<=2051",
+     "estados": "k_cache/v_cache/raw_key_cache/compressed_key_cache: pool inteiro; versoes por dependencia direta",
+     "admissao_host": "admitir_composto (admissao_composta.h), contrato qsa_composto_host::tarefa",
+     "captura": "estatica (flags=0)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "qsa_corpo_split": 16,
+    "qsa_corpos_vetorizados": true,
+    "qsa_dual_rms_triton_capability": {
+     "schema": "qsa-dual-rms-triton-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 2,
+     "flag_norma": 1363365398,
+     "macro": "MK_QSA_DUAL_RMS_TRITON",
+     "depende_macro": "MK_QSA_PROJECOES",
+     "dim": 256,
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "bloco": 128,
+     "vinculos": [
+      0,
+      1,
+      2
+     ],
+     "vinculos_elementos": 256,
+     "inicio": 0,
+     "reducao": "wave64_4col_ADD_separado_DPP",
+     "rsqrt": "amdgcn_rsqf",
+     "cast": "RNE",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_dual_rms_triton_opt_in": true,
+    "qsa_fusoes": true,
+    "qsa_nr_direto": true,
+    "qsa_operacao_abi_bytes": 288,
+    "qsa_pooling_unico": true,
+    "qsa_projecao_abi_bytes": 96,
+    "qsa_projecao_rapida": true,
+    "qsa_projecoes_opt_in": true,
+    "qsa_rope_abi_bytes": 200,
+    "qsa_score_triton": true,
+    "qsa_seletor_paralelo": true,
+    "qsa_seletor_score_tarefas": true,
+    "qsa_split_direto": 53,
+    "reset_estatico": 2,
+    "residencia_instante": true,
+    "resultado_sessao_bytes": 32,
+    "router_tensile2834_f32": false,
+    "saida_composta": true,
+    "saida_composta_capability": {
+     "schema": "saida-composta-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_SAIDA_COMPOSTA",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_LM_HEAD_BF16_MFMA",
+      "MK_LM_HEAD_BF16_MFMA_LSU2",
+      "MK_LM_HEAD_BF16_MFMA_LSU2_ODD",
+      "MK_LM_HEAD_BF16_PACK8_M20"
+     ],
+     "corpos": {
+      "EMBEDDING": [
+       60
+      ],
+      "GEMM": [
+       61,
+       68
+      ],
+      "ARGMAX_PARCIAL": [
+       62
+      ],
+      "ARGMAX": [
+       63
+      ],
+      "COPIAR": [
+       64,
+       65,
+       67
+      ],
+      "SOMAR": [
+       66
+      ],
+      "NORMA": [
+       69
+      ]
+     },
+     "head": {
+      "n": 248320,
+      "k": 2560,
+      "lsu2": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       12,
+       16
+      ],
+      "pack8": [
+       20,
+       24,
+       28,
+       32
+      ],
+      "publicacao": "BF16 RNE"
+     },
+     "mtp": {
+      "verificacao": "rejection_greedy_sample_kernel (RELAXED_TOP_N=1)",
+      "T": [
+       2,
+       3,
+       4
+      ],
+      "draft": "3 passadas encadeadas"
+     },
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "sentinela_corpos": true,
+    "transporte_bidirecional_cuda": true,
+    "valida_lote": true,
+    "valida_viva": 12,
+    "vinculo_gpu_bytes": 24,
+    "vmem_alt": 6,
+    "waves_equil": 11
+   },
+   "core_b2alt": {
+    "aceitos_assincronos": true,
+    "admissao_linear": true,
+    "alarga_sel": true,
+    "ancora_vetorial": true,
+    "b_corpo": true,
+    "b_gdn": true,
+    "b_l1": 1,
+    "b_leque": true,
+    "bancos_mapeados_requer_readonly": true,
+    "cabeca_layout_folha": true,
+    "cadeia_producao": true,
+    "calibracao": true,
+    "cfg_kernarg": true,
+    "coalesce_amplo": 3,
+    "config_capturada_bytes": 256,
+    "config_mtp_bytes": 64,
+    "config_runtime_bytes": 112,
+    "controles_unicos": true,
+    "conv_estado_paralelo": true,
+    "copias_lote": true,
+    "dominio_gdn_gating_log_fma": {
+     "coeficiente": "BF16",
+     "alvo": "gfx942"
+    },
+    "dominio_gdn_output_mac": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx942"
+    },
+    "dominio_gdn_pred_tree": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx942"
+    },
+    "dominio_hc_norma_triton_tree": {
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "dtype": "BF16",
+     "eps_bits": "0x358637bd",
+     "alvo": "gfx942"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2": {
+     "tokens": [
+      1,
+      4,
+      8,
+      12,
+      16
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx942"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2_odd": {
+     "tokens": [
+      2,
+      3,
+      5,
+      6,
+      7
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx942",
+     "uso": "replay_privado",
+     "arvore_Original_comprovada": false
+    },
+    "dominio_lm_head_bf16_pack8_m20": {
+     "tokens": [
+      20,
+      24,
+      28,
+      32
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx942",
+     "cadeias": 1
+    },
+    "dpp_red": true,
+    "draft_r81": true,
+    "e_corpos_cond": true,
+    "e_corpos_copia": true,
+    "e_corpos_copia_global": true,
+    "estatisticas_mapeadas_bytes": 32,
+    "f2_anel": 15,
+    "flat_global": true,
+    "fp8_nativo_alvo": "E4M3FNUZ",
+    "gdn_atualizar_rapido": true,
+    "gdn_atualizar_t4_fundido": true,
+    "gdn_composto": true,
+    "gdn_composto_capability": {
+     "schema": "gdn-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_GDN_COMPOSTO",
+     "depende_macros": [
+      "MK_HC_COMPOSTO",
+      "MK_GDN_DENSAS_NORMA",
+      "MK_GDN_RECONSTRUIR_NATIVE",
+      "MK_GDN_OUTPUT_TREE",
+      "MK_GDN_DECAY_EXP2",
+      "MK_GDN_PRED_TREE",
+      "MK_GDN_OUTPUT_MAC",
+      "MK_GDN_GATING_LOG_FMA"
+     ],
+     "corpos": {
+      "COPIAR": [
+       12
+      ],
+      "GEMM": [
+       4
+      ],
+      "CONVOLUCAO": [
+       6
+      ],
+      "GDN_PREPARAR": [
+       7
+      ],
+      "GDN_RECONSTRUIR": [
+       8
+      ],
+      "GDN_ATUALIZAR": [
+       9
+      ],
+      "PUBLICAR_ESTADO": [
+       10
+      ],
+      "GDN_GATE": [
+       11
+      ]
+     },
+     "gemm_formas": {
+      "bf16_densa": [
+       [
+        16480,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ]
+     },
+     "admissao_host": "admitir_composto (admissao_composta.h): despacho unico por faixa de CORPO",
+     "formas": "B1-8 x T1/T4, M<=32, HK16/HV48/DK=DV128, conv K4 C10240 L3/6",
+     "estados": "versoes ordenadas por dependencia direta; pool inteiro por acesso indireto de slot",
+     "t1_tiled": "por_forma: GDN_ATUALIZAR CORPO 9 com 15 acessos (TAMANHO=1, CAP16, checkpoint F32); MACDECAY exige TAMANHO=4",
+     "faixa_corpos": [
+      3,
+      19
+     ],
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "gdn_conv_prep_fundido": true,
+    "gdn_corpo_conv": true,
+    "gdn_corpo_rec": true,
+    "gdn_decay_exp2": true,
+    "gdn_densa_coalesce": 11,
+    "gdn_densa_larga": true,
+    "gdn_densa_rapida": true,
+    "gdn_densas_norma": true,
+    "gdn_enchimento": 2,
+    "gdn_estado_morto": true,
+    "gdn_g2": true,
+    "gdn_gate_triton": true,
+    "gdn_gating_log_fma": true,
+    "gdn_output_mac": true,
+    "gdn_output_tree": true,
+    "gdn_pred_tree": true,
+    "gdn_reconstruir_native": true,
+    "gdn_ssm_a_preexponenciado": true,
+    "gdn_update_fma": true,
+    "gdn_z_tardio": true,
+    "gemm_hc_gsu": true,
+    "gemm_hc_rapido": true,
+    "gguf_acumulacao_f64": false,
+    "handoff_piso": 1,
+    "hc_combine_norma": true,
+    "hc_composto": true,
+    "hc_composto_capability": {
+     "schema": "hc-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_HC_COMPOSTO",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE",
+      "MK_HC_NORMA_COMPOSTA"
+     ],
+     "opcodes": [
+      "NORMA",
+      "GEMM",
+      "HC_ATIVAR",
+      "HC_MISTURAR",
+      "HC_INJETAR"
+     ],
+     "corpos": {
+      "NORMA": 1,
+      "GEMM": 2
+     },
+     "gemm_formas": [
+      [
+       320,
+       10240
+      ],
+      [
+       10240,
+       320
+      ],
+      [
+       4,
+       10240
+      ]
+     ],
+     "gemm_arvore": {
+      "down_320x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU512 GSU6, R40)",
+      "inject_4x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU256 GSU13, R40)",
+      "up_10240x320": "mi350::gemm_bf16_tile_hc_original (candidato 82671/82731, ordem nao fechada)"
+     },
+     "gemm_saida": [
+      "F32",
+      "BF16_RNE"
+     ],
+     "residual_macro_device": "MK_HC_RESIDUAL_BF16_DEVICE",
+     "bindings": "globais_relocaveis",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "writer": "unico_por_buffer_faixa",
+     "dependencias": "RAW_diretas_WAR_recusado",
+     "reuse_arenas": false,
+     "limite_espera_pedido": "PedidoCaptura.limite_espera(0=500000,max=32000000)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_composta": true,
+    "hc_norma_composta_capability": {
+     "schema": "hc-norma-composta-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_HC_NORMA_COMPOSTA",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE"
+     ],
+     "opcode": "NORMA",
+     "bindings": "locais_lista_maior_que3",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "modos": [
+      1,
+      1,
+      2
+     ],
+     "peso_readonly": true,
+     "entrada_mutavel": "produtor_escritor_predecessor_direto_cobre_faixa",
+     "writer": "unico_por_buffer_faixa2560",
+     "reuse_arenas": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_rapida": true,
+    "hc_norma_triton_tree": true,
+    "hc_r72_fusao": true,
+    "hc_residual_rapido": true,
+    "hc_up_misturar": true,
+    "hc_up_misturar_intercalado": true,
+    "head_faixa": true,
+    "indexer_hip_norm_trunc_capability": {
+     "schema": "indexer-hip-norm-trunc-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 7,
+     "flag_norma": 1363365399,
+     "macro": "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+     "heads": 1,
+     "dim": 128,
+     "gemma": 1,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "epsilon_bits": 897988541,
+     "cast": "OPUS_rm2_high16",
+     "Original_HIP_carregado_comprovado": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "indexer_hip_norm_trunc_opt_in": true,
+    "laco_direto": 117,
+    "latch_diferido": true,
+    "latch_externo": true,
+    "lds_uniao_composta": true,
+    "leitura_cuda_lote": true,
+    "leitura_gpu_bytes": 24,
+    "lm_head_bf16_mfma": true,
+    "lm_head_bf16_mfma_lsu2": true,
+    "lm_head_bf16_mfma_lsu2_odd": true,
+    "lm_head_bf16_pack8_m20": true,
+    "memoria_mapeada_hip": true,
+    "moe_agrupar_fundido": true,
+    "moe_ativar_fundido": true,
+    "moe_audb": 5,
+    "moe_b1_ativar": true,
+    "moe_cap": 97,
+    "moe_combinar_parcela_bf16": true,
+    "moe_composto": true,
+    "moe_composto_capability": {
+     "schema": "moe-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_MOE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_HC_COMPOSTO"
+     ],
+     "corpos": {
+      "GEMM": [
+       40,
+       43,
+       45,
+       47,
+       49
+      ],
+      "MOE_ROTEAR": [
+       41
+      ],
+      "COPIAR": [
+       42
+      ],
+      "MLP_ATIVAR": [
+       44,
+       48
+      ],
+      "MOE_REDUZIR": [
+       46,
+       50
+      ]
+     },
+     "faixa_corpos": [
+      40,
+      59
+     ],
+     "opt_ins_producao": [
+      "shared_silu_aiter_literal",
+      "combinar_f32_sem_bf16_expert",
+      "router_pesos_aiter_literal",
+      "silu_trunc_ksplit_aiter",
+      "gemm_fp8_escala_fma_ck"
+     ],
+     "macros_device": [
+      "-DMI300_MOE_SILU_TRUNC_KSPLIT_LOTE_MAX=6",
+      "-DMI300_MOE_COMBINAR_F32_SEM_BF16_EXPERT=1",
+      "-DMI300_ROUTER_PESOS_AITER_LITERAL=1",
+      "-DMI300_SHARED_SILU_AITER_LITERAL=1",
+      "-DMI300_GEMM_FP8_ESCALA_FMA_CK=1"
+     ],
+     "shared_sigmoid_triton": false,
+     "primitivos": [
+      "mi350::gemm_bf16_tile",
+      "mi350::gemm_bf16_tile_router_original",
+      "mi350::gemm_bf16_tile_shared_original",
+      "mi300::gemm_fp8_fn_tile<true>+armazenar_tile",
+      "mi350::quantizar_fp8_grupo<true>",
+      "mi350::rotear_token",
+      "mi350::valor_ativacao_shared_politica",
+      "mi350::valor_combinacao_shared"
+     ],
+     "formas": "M=B*T<=32, H2560/I640/E512/top10, W13/W2 FNUZ shuffle16x16 + escalas F32 blockscale 128",
+     "catalogo": "ConfigRuntime.enderecos_experts: 512 experts contiguos por banco readonly",
+     "tiles_por_tarefa": [
+      2,
+      4,
+      8,
+      10,
+      20,
+      40
+     ],
+     "atomics_numericos": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "moe_fp8_vetorial": true,
+    "moe_nao_finitos_original": true,
+    "moe_r92": true,
+    "moe_rotear_partes": true,
+    "moe_shared_silu_exp_fastmath": true,
+    "moe_transbordo": true,
+    "moe_u5_r78": true,
+    "moe_u5_rapido": true,
+    "moe_vol": true,
+    "norma_hc_bf16": true,
+    "ocup_tid": true,
+    "ocup_waves_eu": 2,
+    "p1_qsa_anel": 8,
+    "p2_dequeue": true,
+    "p2_montar_direto": true,
+    "p2_radix_reg": true,
+    "p2_radix_scan": true,
+    "p3_executar_inline": true,
+    "p3_limite_bloco": true,
+    "p3_moe_inline": true,
+    "p3_moe_onda": true,
+    "p3_moe_reuso": true,
+    "p3_ordem_filhos": true,
+    "p3_qsa": true,
+    "p3c0_embedding": true,
+    "p3c0_ple": true,
+    "p3c0_ple_cp": true,
+    "p3c0_ple_gemm": true,
+    "p4_cabeca_argmax": true,
+    "p4_cabeca_grade": true,
+    "p4_cercas": 3,
+    "p4_conv_epilogo": true,
+    "p4_partes": 608,
+    "p5_entrada": 44,
+    "p5_epilogo_desc": true,
+    "p5_epilogo_pre": true,
+    "p5_pooling_direto": true,
+    "p5_radix": true,
+    "p5_rotear_radix": true,
+    "p5_validacao": true,
+    "pacote_exato": 7,
+    "par_antecipado": true,
+    "parametros_lds": true,
+    "partida_rapida": true,
+    "passo_graph_bytes": 32,
+    "pedido_captura_bytes": 32,
+    "pesos_pre": true,
+    "plano_vinculo_bytes": 32,
+    "ple_composto": true,
+    "ple_composto_capability": {
+     "schema": "ple-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_PLE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_PLE_HOST_CALLER"
+     ],
+     "corpos": {
+      "COPIAR": [
+       13,
+       16
+      ],
+      "PUBLICAR_ESTADO": [
+       14
+      ],
+      "PLE_HASH": [
+       15
+      ],
+      "PLE_GATHER": [
+       15
+      ],
+      "PLE_GATE": [
+       15
+      ],
+      "SOMAR": [
+       16
+      ],
+      "GEMM": [
+       17
+      ],
+      "NORMA": [
+       18
+      ],
+      "CONVOLUCAO": [
+       19
+      ]
+     },
+     "gemm_formas": {
+      "bf16": [
+       [
+        10240,
+        2560
+       ],
+       [
+        2560,
+        2560
+       ]
+      ]
+     },
+     "estados": "pools ngram I64 e conv BF16: versões ordenadas por dependência direta (snapshot, conv, publisher)",
+     "formas": "B1-8 x q1/q4 (M<=32), layout estático r*q por request",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "ple_host_caller": true,
+    "ple_norma_arvore": true,
+    "ple_serial": true,
+    "ponteiros": 7,
+    "prof_gdn_fatias": true,
+    "prof_gdn_reconstruir_rapido": true,
+    "prof_gemm_out_anel": 6,
+    "prof_tarefa": 55,
+    "prologo_enxuto": true,
+    "qsa_algo": 1,
+    "qsa_atencao_config_original_capability": {
+     "schema": "qsa-atencao-config-original-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_CONFIG_ORIGINAL",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA"
+     ],
+     "HQ": 24,
+     "HK": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "block": 128,
+     "familias": [
+      [
+       64,
+       64
+      ],
+      [
+       64,
+       32
+      ],
+      [
+       32,
+       32
+      ],
+      [
+       16,
+       32
+      ]
+     ],
+     "parametros": {
+      "QSA_KV_SPLITS": 49,
+      "QSA_BLOCK_N": 50
+     },
+     "offsets_ABI": {
+      "QSA_KV_SPLITS": 272,
+      "QSA_BLOCK_N": 232
+     },
+     "selecao": "funcoes_Original_ATOM_M_fisico_q_antes_crop_CU_Original",
+     "familia_nao_suportada": "fallback_callable_Original",
+     "outros_n": "ramo_Native_anterior",
+     "B_M_guard_GPU": false,
+     "frame_privado_historico": "B1/M1/n75",
+     "paridade_B_aliases": null,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_config_original_opt_in": true,
+    "qsa_atencao_pv_mfma_capability": {
+     "schema": "qsa-atencao-pv-mfma-private-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_PV_MFMA",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_SPLIT64"
+     ],
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "V_primeiro_P_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "QK": "MFMA_inalterado",
+     "PV": "MFMA_K64",
+     "reducer": "split64_inalterado",
+     "LDS_PV_declarado_adicional_bytes": 1152,
+     "LDS_total_privado_declarado_bytes": 19072,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_pv_mfma_opt_in": true,
+    "qsa_atencao_qk_fatia64": true,
+    "qsa_atencao_qk_mfma_capability": {
+     "schema": "qsa-atencao-qk-mfma-private-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_QK_MFMA",
+     "depende_macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "K_primeiro_query_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "PV": "escalar_split64",
+     "reducer": "split64_inalterado",
+     "LDS_QK_declarado_bytes": 16896,
+     "LDS_total_privado_declarado_bytes": 17920,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_qk_mfma_opt_in": true,
+    "qsa_atencao_split64_capability": {
+     "schema": "qsa-atencao-split64-private-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "particoes_ativas": 33,
+     "LDS_declarado_adicional_bytes": 1024,
+     "local_partials_por_thread_bytes": 512,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_split64_opt_in": true,
+    "qsa_atencao_split_rapida": true,
+    "qsa_atencao_split_tarefas": true,
+    "qsa_atencao_vetorizada": true,
+    "qsa_att": 5,
+    "qsa_cache_abi_bytes": 96,
+    "qsa_cache_bf16_opt_in": true,
+    "qsa_composto": true,
+    "qsa_composto_capability": {
+     "schema": "qsa-composto-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_QSA_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_QSA_PROJECOES",
+      "MK_QSA_DUAL_RMS_TRITON",
+      "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA",
+      "MK_QSA_ATENCAO_CONFIG_ORIGINAL"
+     ],
+     "corpos": {
+      "GEMM": [
+       20
+      ],
+      "NORMA": [
+       21,
+       22
+      ],
+      "QSA_PREPARAR": [
+       23
+      ],
+      "QSA_CACHE": [
+       24,
+       25
+      ],
+      "QSA_COMPRIMIR": [
+       26
+      ],
+      "QSA_SELECIONAR": [
+       27
+      ],
+      "QSA_ATENDER": [
+       28,
+       29
+      ]
+     },
+     "corpos_reservados": [
+      32,
+      39
+     ],
+     "draft_u4b": {
+      "corpos": {
+       "COPIAR": [
+        30,
+        31
+       ]
+      },
+      "exige_macro": "MK_SAIDA_COMPOSTA",
+      "contrato": "controles QSA do draft entre as passadas MTP na lista (posicoes da passada 0; _draft_decode_metadata das passadas k>=1 lendo mtp.num_bonus do CORPO 64)",
+      "sem_saida_composta": "30/31 recusados como reservados"
+     },
+     "corpo_device": "mesma Entrada ABI e mesmo corpo __device__ das operações QSA (persistente.hip)",
+     "projecoes": {
+      "policy": 0,
+      "formas": [
+       [
+        13312,
+        2560
+       ],
+       [
+        640,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ],
+      "ptpc_policy2": false
+     },
+     "formas": "B1-8 x T1/T4, M<=32, GQA24/2/256, indexer 4x128, pagina16, ratio4, budget2048, n<=2051",
+     "estados": "k_cache/v_cache/raw_key_cache/compressed_key_cache: pool inteiro; versoes por dependencia direta",
+     "admissao_host": "admitir_composto (admissao_composta.h), contrato qsa_composto_host::tarefa",
+     "captura": "estatica (flags=0)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "qsa_corpo_split": 16,
+    "qsa_corpos_vetorizados": true,
+    "qsa_dual_rms_triton_capability": {
+     "schema": "qsa-dual-rms-triton-capability-v1",
+     "alvo": "gfx942",
+     "abi_bytes": 288,
+     "operacao": 2,
+     "flag_norma": 1363365398,
+     "macro": "MK_QSA_DUAL_RMS_TRITON",
+     "depende_macro": "MK_QSA_PROJECOES",
+     "dim": 256,
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "bloco": 128,
+     "vinculos": [
+      0,
+      1,
+      2
+     ],
+     "vinculos_elementos": 256,
+     "inicio": 0,
+     "reducao": "wave64_4col_ADD_separado_DPP",
+     "rsqrt": "amdgcn_rsqf",
+     "cast": "RNE",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_dual_rms_triton_opt_in": true,
+    "qsa_fusoes": true,
+    "qsa_nr_direto": true,
+    "qsa_operacao_abi_bytes": 288,
+    "qsa_pooling_unico": true,
+    "qsa_projecao_abi_bytes": 96,
+    "qsa_projecao_rapida": true,
+    "qsa_projecoes_opt_in": true,
+    "qsa_rope_abi_bytes": 200,
+    "qsa_score_triton": true,
+    "qsa_seletor_paralelo": true,
+    "qsa_seletor_score_tarefas": true,
+    "qsa_split_direto": 53,
+    "qsa_vol": true,
+    "reset_estatico": 2,
+    "residencia_instante": true,
+    "resultado_sessao_bytes": 32,
+    "router_tensile2834_f32": false,
+    "saida_composta": true,
+    "saida_composta_capability": {
+     "schema": "saida-composta-capability-v1",
+     "alvo": "gfx942",
+     "macro": "MK_SAIDA_COMPOSTA",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_LM_HEAD_BF16_MFMA",
+      "MK_LM_HEAD_BF16_MFMA_LSU2",
+      "MK_LM_HEAD_BF16_MFMA_LSU2_ODD",
+      "MK_LM_HEAD_BF16_PACK8_M20"
+     ],
+     "corpos": {
+      "EMBEDDING": [
+       60
+      ],
+      "GEMM": [
+       61,
+       68
+      ],
+      "ARGMAX_PARCIAL": [
+       62
+      ],
+      "ARGMAX": [
+       63
+      ],
+      "COPIAR": [
+       64,
+       65,
+       67
+      ],
+      "SOMAR": [
+       66
+      ],
+      "NORMA": [
+       69
+      ]
+     },
+     "head": {
+      "n": 248320,
+      "k": 2560,
+      "lsu2": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       12,
+       16
+      ],
+      "pack8": [
+       20,
+       24,
+       28,
+       32
+      ],
+      "publicacao": "BF16 RNE"
+     },
+     "mtp": {
+      "verificacao": "rejection_greedy_sample_kernel (RELAXED_TOP_N=1)",
+      "T": [
+       2,
+       3,
+       4
+      ],
+      "draft": "3 passadas encadeadas"
+     },
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "sentinela_corpos": true,
+    "transporte_bidirecional_cuda": true,
+    "valida_lote": true,
+    "valida_viva": 12,
+    "vinculo_gpu_bytes": 24,
+    "vmem_alt": 2,
+    "waves_equil": 11
+   }
+  },
+  "gfx950": {
+   "core": {
+    "aceitos_assincronos": true,
+    "admissao_linear": true,
+    "alarga_sel": true,
+    "ancora_vetorial": true,
+    "b_ativ": true,
+    "b_corpo": true,
+    "b_gdn": true,
+    "b_l1": 1,
+    "b_leque": true,
+    "bancos_mapeados_requer_readonly": true,
+    "cabeca_layout": true,
+    "cabeca_layout_pref": true,
+    "cabeca_poda": true,
+    "cadeia_producao": true,
+    "calibracao": true,
+    "cfg_kernarg": true,
+    "coalesce_amplo": 2,
+    "config_capturada_bytes": 256,
+    "config_mtp_bytes": 64,
+    "config_runtime_bytes": 112,
+    "controles_unicos": true,
+    "conv_estado_paralelo": true,
+    "copias_lote": true,
+    "descritor_compacto": 1,
+    "dominio_gdn_gating_log_fma": {
+     "coeficiente": "BF16",
+     "alvo": "gfx950"
+    },
+    "dominio_gdn_output_mac": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx950"
+    },
+    "dominio_gdn_pred_tree": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx950"
+    },
+    "dominio_hc_norma_triton_tree": {
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "dtype": "BF16",
+     "eps_bits": "0x358637bd",
+     "alvo": "gfx950"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2": {
+     "tokens": [
+      1,
+      4,
+      8,
+      12,
+      16
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2_odd": {
+     "tokens": [
+      2,
+      3,
+      5,
+      6,
+      7
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950",
+     "uso": "replay_privado",
+     "arvore_Original_comprovada": false
+    },
+    "dominio_lm_head_bf16_pack8_m20": {
+     "tokens": [
+      20,
+      24,
+      28,
+      32
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950",
+     "cadeias": 1
+    },
+    "draft_att": 1,
+    "draft_r81": true,
+    "e_corpos_cond": true,
+    "e_corpos_copia": true,
+    "e_corpos_copia_global": true,
+    "estagios_gdn": true,
+    "estatisticas_mapeadas_bytes": 32,
+    "f2_anel": 15,
+    "flat_global": true,
+    "fp8_nativo_alvo": "E4M3FN_OCP",
+    "gdn_atualizar_rapido": true,
+    "gdn_atualizar_t4_fundido": true,
+    "gdn_composto": true,
+    "gdn_composto_capability": {
+     "schema": "gdn-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_GDN_COMPOSTO",
+     "depende_macros": [
+      "MK_HC_COMPOSTO",
+      "MK_GDN_DENSAS_NORMA",
+      "MK_GDN_RECONSTRUIR_NATIVE",
+      "MK_GDN_OUTPUT_TREE",
+      "MK_GDN_DECAY_EXP2",
+      "MK_GDN_PRED_TREE",
+      "MK_GDN_OUTPUT_MAC",
+      "MK_GDN_GATING_LOG_FMA"
+     ],
+     "corpos": {
+      "COPIAR": [
+       12
+      ],
+      "GEMM": [
+       4
+      ],
+      "CONVOLUCAO": [
+       6
+      ],
+      "GDN_PREPARAR": [
+       7
+      ],
+      "GDN_RECONSTRUIR": [
+       8
+      ],
+      "GDN_ATUALIZAR": [
+       9
+      ],
+      "PUBLICAR_ESTADO": [
+       10
+      ],
+      "GDN_GATE": [
+       11
+      ]
+     },
+     "gemm_formas": {
+      "bf16_densa": [
+       [
+        16480,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ]
+     },
+     "admissao_host": "admitir_composto (admissao_composta.h): despacho unico por faixa de CORPO",
+     "formas": "B1-8 x T1/T4, M<=32, HK16/HV48/DK=DV128, conv K4 C10240 L3/6",
+     "estados": "versoes ordenadas por dependencia direta; pool inteiro por acesso indireto de slot",
+     "t1_tiled": "por_forma: GDN_ATUALIZAR CORPO 9 com 15 acessos (TAMANHO=1, CAP16, checkpoint F32); MACDECAY exige TAMANHO=4",
+     "faixa_corpos": [
+      3,
+      19
+     ],
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "gdn_conv_prep_fundido": true,
+    "gdn_corpo_conv": true,
+    "gdn_corpo_rec": true,
+    "gdn_decay_exp2": true,
+    "gdn_densa_coalesce": 3,
+    "gdn_densa_larga": true,
+    "gdn_densa_rapida": true,
+    "gdn_densas_norma": true,
+    "gdn_enchimento": 2,
+    "gdn_estado_morto": true,
+    "gdn_g2": true,
+    "gdn_gate_triton": true,
+    "gdn_gating_log_fma": true,
+    "gdn_output_mac": true,
+    "gdn_output_tree": true,
+    "gdn_pred_tree": true,
+    "gdn_reconstruir_native": true,
+    "gdn_ssm_a_preexponenciado": true,
+    "gdn_update_fma": true,
+    "gdn_z_tardio": true,
+    "gemm_hc_gsu": true,
+    "gemm_hc_rapido": true,
+    "gguf_acumulacao_f64": false,
+    "handoff_piso": 1,
+    "hc_combine_norma": true,
+    "hc_composto": true,
+    "hc_composto_capability": {
+     "schema": "hc-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_HC_COMPOSTO",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE",
+      "MK_HC_NORMA_COMPOSTA"
+     ],
+     "opcodes": [
+      "NORMA",
+      "GEMM",
+      "HC_ATIVAR",
+      "HC_MISTURAR",
+      "HC_INJETAR"
+     ],
+     "corpos": {
+      "NORMA": 1,
+      "GEMM": 2
+     },
+     "gemm_formas": [
+      [
+       320,
+       10240
+      ],
+      [
+       10240,
+       320
+      ],
+      [
+       4,
+       10240
+      ]
+     ],
+     "gemm_arvore": {
+      "down_320x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU512 GSU6, R40)",
+      "inject_4x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU256 GSU13, R40)",
+      "up_10240x320": "mi350::gemm_bf16_tile_hc_original (candidato 82671/82731, ordem nao fechada)"
+     },
+     "gemm_saida": [
+      "F32",
+      "BF16_RNE"
+     ],
+     "residual_macro_device": "MK_HC_RESIDUAL_BF16_DEVICE",
+     "bindings": "globais_relocaveis",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "writer": "unico_por_buffer_faixa",
+     "dependencias": "RAW_diretas_WAR_recusado",
+     "reuse_arenas": false,
+     "limite_espera_pedido": "PedidoCaptura.limite_espera(0=500000,max=32000000)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_composta": true,
+    "hc_norma_composta_capability": {
+     "schema": "hc-norma-composta-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_HC_NORMA_COMPOSTA",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE"
+     ],
+     "opcode": "NORMA",
+     "bindings": "locais_lista_maior_que3",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "modos": [
+      1,
+      1,
+      2
+     ],
+     "peso_readonly": true,
+     "entrada_mutavel": "produtor_escritor_predecessor_direto_cobre_faixa",
+     "writer": "unico_por_buffer_faixa2560",
+     "reuse_arenas": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_rapida": true,
+    "hc_norma_triton_tree": true,
+    "hc_r72_fusao": true,
+    "hc_residual_rapido": true,
+    "hc_up_misturar": true,
+    "hc_up_misturar_intercalado": true,
+    "head_faixa": true,
+    "indexer_hip_norm_trunc_capability": {
+     "schema": "indexer-hip-norm-trunc-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 7,
+     "flag_norma": 1363365399,
+     "macro": "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+     "heads": 1,
+     "dim": 128,
+     "gemma": 1,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "epsilon_bits": 897988541,
+     "cast": "OPUS_rm2_high16",
+     "Original_HIP_carregado_comprovado": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "indexer_hip_norm_trunc_opt_in": true,
+    "k32_alds_direto": true,
+    "k32_fatias_direto": true,
+    "k32_sem_desvio": true,
+    "laco_direto": 53,
+    "latch_diferido": true,
+    "lds_uniao_composta": true,
+    "leitura_cuda_lote": true,
+    "leitura_gpu_bytes": 24,
+    "lm_head_bf16_mfma": true,
+    "lm_head_bf16_mfma_lsu2": true,
+    "lm_head_bf16_mfma_lsu2_odd": true,
+    "lm_head_bf16_pack8_m20": true,
+    "memoria_mapeada_hip": true,
+    "moe_agrupar_fundido": true,
+    "moe_ativar_fundido": true,
+    "moe_audb": 5,
+    "moe_b1_ativar": true,
+    "moe_cap": 97,
+    "moe_combinar_parcela_bf16": true,
+    "moe_composto": true,
+    "moe_composto_capability": {
+     "schema": "moe-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_MOE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_HC_COMPOSTO"
+     ],
+     "corpos": {
+      "GEMM": [
+       40,
+       43,
+       45,
+       47,
+       49
+      ],
+      "MOE_ROTEAR": [
+       41
+      ],
+      "COPIAR": [
+       42
+      ],
+      "MLP_ATIVAR": [
+       44,
+       48
+      ],
+      "MOE_REDUZIR": [
+       46,
+       50
+      ]
+     },
+     "faixa_corpos": [
+      40,
+      59
+     ],
+     "opt_ins_producao": [
+      "shared_silu_aiter_literal",
+      "combinar_f32_sem_bf16_expert",
+      "router_pesos_aiter_literal",
+      "silu_trunc_ksplit_aiter",
+      "gemm_fp8_escala_fma_ck"
+     ],
+     "macros_device": [
+      "-DMI300_MOE_SILU_TRUNC_KSPLIT_LOTE_MAX=5",
+      "-DMI300_MOE_COMBINAR_F32_SEM_BF16_EXPERT=1",
+      "-DMI300_ROUTER_PESOS_AITER_LITERAL=1",
+      "-DMI300_SHARED_SILU_AITER_LITERAL=1",
+      "-DMI300_GEMM_FP8_ESCALA_FMA_CK=1"
+     ],
+     "shared_sigmoid_triton": false,
+     "primitivos": [
+      "mi350::gemm_bf16_tile",
+      "mi350::gemm_bf16_tile_router_original",
+      "mi350::gemm_bf16_tile_shared_original",
+      "mi300::gemm_fp8_fn_tile<true>+armazenar_tile",
+      "mi350::quantizar_fp8_grupo<true>",
+      "mi350::rotear_token",
+      "mi350::valor_ativacao_shared_politica",
+      "mi350::valor_combinacao_shared"
+     ],
+     "formas": "M=B*T<=32, H2560/I640/E512/top10, W13/W2 FNUZ shuffle16x16 + escalas F32 blockscale 128",
+     "catalogo": "ConfigRuntime.enderecos_experts: 512 experts contiguos por banco readonly",
+     "tiles_por_tarefa": [
+      2,
+      4,
+      8,
+      10,
+      20,
+      40
+     ],
+     "atomics_numericos": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "moe_fp8_vetorial": true,
+    "moe_nao_finitos_original": true,
+    "moe_r92": true,
+    "moe_rotear_partes": true,
+    "moe_shared_silu_exp_fastmath": true,
+    "moe_transbordo": true,
+    "moe_u5_r78": true,
+    "moe_u5_rapido": true,
+    "moe_vol": true,
+    "norma_hc_bf16": true,
+    "ocup_tid": true,
+    "p1_qsa_anel": 8,
+    "p2_dequeue": true,
+    "p2_montar_direto": true,
+    "p2_radix_reg": true,
+    "p2_radix_scan": true,
+    "p3_executar_inline": true,
+    "p3_limite_bloco": true,
+    "p3_moe_inline": true,
+    "p3_moe_onda": true,
+    "p3_moe_reuso": true,
+    "p3_ordem_filhos": true,
+    "p3_qsa": true,
+    "p3c0_embedding": true,
+    "p3c0_ple": true,
+    "p3c0_ple_cp": true,
+    "p3c0_ple_gemm": true,
+    "p4_cabeca_argmax": true,
+    "p4_cabeca_grade": true,
+    "p4_cercas": 3,
+    "p4_conv_epilogo": true,
+    "p4_partes": 512,
+    "p4ld_inproj64": true,
+    "p5_entrada": 44,
+    "p5_epilogo_desc": true,
+    "p5_epilogo_pre": true,
+    "p5_pooling_direto": true,
+    "p5_radix": true,
+    "p5_rotear_radix": true,
+    "p5_validacao": true,
+    "pacote_exato": 7,
+    "par_antecipado": true,
+    "parametros_lds": true,
+    "partida_rapida": true,
+    "passo_graph_bytes": 32,
+    "pedido_captura_bytes": 32,
+    "pesos_pre": true,
+    "plano_vinculo_bytes": 32,
+    "ple_composto": true,
+    "ple_composto_capability": {
+     "schema": "ple-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_PLE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_PLE_HOST_CALLER"
+     ],
+     "corpos": {
+      "COPIAR": [
+       13,
+       16
+      ],
+      "PUBLICAR_ESTADO": [
+       14
+      ],
+      "PLE_HASH": [
+       15
+      ],
+      "PLE_GATHER": [
+       15
+      ],
+      "PLE_GATE": [
+       15
+      ],
+      "SOMAR": [
+       16
+      ],
+      "GEMM": [
+       17
+      ],
+      "NORMA": [
+       18
+      ],
+      "CONVOLUCAO": [
+       19
+      ]
+     },
+     "gemm_formas": {
+      "bf16": [
+       [
+        10240,
+        2560
+       ],
+       [
+        2560,
+        2560
+       ]
+      ]
+     },
+     "estados": "pools ngram I64 e conv BF16: versões ordenadas por dependência direta (snapshot, conv, publisher)",
+     "formas": "B1-8 x q1/q4 (M<=32), layout estático r*q por request",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "ple_host_caller": true,
+    "ple_norma_arvore": true,
+    "ple_serial": true,
+    "poda2": true,
+    "ponteiros": 7,
+    "prof_gdn_fatias": true,
+    "prof_gdn_reconstruir_rapido": true,
+    "prof_gemm_out_anel": 6,
+    "prof_tarefa": 55,
+    "prologo_enxuto": true,
+    "qsa_algo": 1,
+    "qsa_atencao_config_original_capability": {
+     "schema": "qsa-atencao-config-original-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_CONFIG_ORIGINAL",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA"
+     ],
+     "HQ": 24,
+     "HK": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "block": 128,
+     "familias": [
+      [
+       64,
+       64
+      ],
+      [
+       64,
+       32
+      ],
+      [
+       32,
+       32
+      ],
+      [
+       16,
+       32
+      ]
+     ],
+     "parametros": {
+      "QSA_KV_SPLITS": 49,
+      "QSA_BLOCK_N": 50
+     },
+     "offsets_ABI": {
+      "QSA_KV_SPLITS": 272,
+      "QSA_BLOCK_N": 232
+     },
+     "selecao": "funcoes_Original_ATOM_M_fisico_q_antes_crop_CU_Original",
+     "familia_nao_suportada": "fallback_callable_Original",
+     "outros_n": "ramo_Native_anterior",
+     "B_M_guard_GPU": false,
+     "frame_privado_historico": "B1/M1/n75",
+     "paridade_B_aliases": null,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_config_original_opt_in": true,
+    "qsa_atencao_pv_mfma_capability": {
+     "schema": "qsa-atencao-pv-mfma-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_PV_MFMA",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_SPLIT64"
+     ],
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "V_primeiro_P_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "QK": "MFMA_inalterado",
+     "PV": "MFMA_K64",
+     "reducer": "split64_inalterado",
+     "LDS_PV_declarado_adicional_bytes": 1152,
+     "LDS_total_privado_declarado_bytes": 19072,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_pv_mfma_opt_in": true,
+    "qsa_atencao_qk_fatia64": true,
+    "qsa_atencao_qk_mfma_capability": {
+     "schema": "qsa-atencao-qk-mfma-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_QK_MFMA",
+     "depende_macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "K_primeiro_query_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "PV": "escalar_split64",
+     "reducer": "split64_inalterado",
+     "LDS_QK_declarado_bytes": 16896,
+     "LDS_total_privado_declarado_bytes": 17920,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_qk_mfma_opt_in": true,
+    "qsa_atencao_split64_capability": {
+     "schema": "qsa-atencao-split64-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "particoes_ativas": 33,
+     "LDS_declarado_adicional_bytes": 1024,
+     "local_partials_por_thread_bytes": 512,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_split64_opt_in": true,
+    "qsa_atencao_split_rapida": true,
+    "qsa_atencao_split_tarefas": true,
+    "qsa_atencao_vetorizada": true,
+    "qsa_cache_abi_bytes": 96,
+    "qsa_cache_bf16_opt_in": true,
+    "qsa_composto": true,
+    "qsa_composto_capability": {
+     "schema": "qsa-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_QSA_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_QSA_PROJECOES",
+      "MK_QSA_DUAL_RMS_TRITON",
+      "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA",
+      "MK_QSA_ATENCAO_CONFIG_ORIGINAL"
+     ],
+     "corpos": {
+      "GEMM": [
+       20
+      ],
+      "NORMA": [
+       21,
+       22
+      ],
+      "QSA_PREPARAR": [
+       23
+      ],
+      "QSA_CACHE": [
+       24,
+       25
+      ],
+      "QSA_COMPRIMIR": [
+       26
+      ],
+      "QSA_SELECIONAR": [
+       27
+      ],
+      "QSA_ATENDER": [
+       28,
+       29
+      ]
+     },
+     "corpos_reservados": [
+      32,
+      39
+     ],
+     "draft_u4b": {
+      "corpos": {
+       "COPIAR": [
+        30,
+        31
+       ]
+      },
+      "exige_macro": "MK_SAIDA_COMPOSTA",
+      "contrato": "controles QSA do draft entre as passadas MTP na lista (posicoes da passada 0; _draft_decode_metadata das passadas k>=1 lendo mtp.num_bonus do CORPO 64)",
+      "sem_saida_composta": "30/31 recusados como reservados"
+     },
+     "corpo_device": "mesma Entrada ABI e mesmo corpo __device__ das operações QSA (persistente.hip)",
+     "projecoes": {
+      "policy": 0,
+      "formas": [
+       [
+        13312,
+        2560
+       ],
+       [
+        640,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ],
+      "ptpc_policy2": false
+     },
+     "formas": "B1-8 x T1/T4, M<=32, GQA24/2/256, indexer 4x128, pagina16, ratio4, budget2048, n<=2051",
+     "estados": "k_cache/v_cache/raw_key_cache/compressed_key_cache: pool inteiro; versoes por dependencia direta",
+     "admissao_host": "admitir_composto (admissao_composta.h), contrato qsa_composto_host::tarefa",
+     "captura": "estatica (flags=0)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "qsa_corpo_split": 16,
+    "qsa_corpos_vetorizados": true,
+    "qsa_dual_rms_triton_capability": {
+     "schema": "qsa-dual-rms-triton-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 2,
+     "flag_norma": 1363365398,
+     "macro": "MK_QSA_DUAL_RMS_TRITON",
+     "depende_macro": "MK_QSA_PROJECOES",
+     "dim": 256,
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "bloco": 128,
+     "vinculos": [
+      0,
+      1,
+      2
+     ],
+     "vinculos_elementos": 256,
+     "inicio": 0,
+     "reducao": "wave64_4col_ADD_separado_DPP",
+     "rsqrt": "amdgcn_rsqf",
+     "cast": "RNE",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_dual_rms_triton_opt_in": true,
+    "qsa_fusoes": true,
+    "qsa_nr_direto": true,
+    "qsa_operacao_abi_bytes": 288,
+    "qsa_pooling_unico": true,
+    "qsa_projecao_abi_bytes": 96,
+    "qsa_projecao_rapida": true,
+    "qsa_projecoes_opt_in": true,
+    "qsa_rope_abi_bytes": 200,
+    "qsa_score_triton": true,
+    "qsa_seletor_paralelo": true,
+    "qsa_seletor_score_tarefas": true,
+    "qsa_split_direto": 53,
+    "reset_estatico": 2,
+    "residencia_instante": true,
+    "resultado_sessao_bytes": 32,
+    "router_tensile2834_f32": false,
+    "saida_composta": true,
+    "saida_composta_capability": {
+     "schema": "saida-composta-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_SAIDA_COMPOSTA",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_LM_HEAD_BF16_MFMA",
+      "MK_LM_HEAD_BF16_MFMA_LSU2",
+      "MK_LM_HEAD_BF16_MFMA_LSU2_ODD",
+      "MK_LM_HEAD_BF16_PACK8_M20"
+     ],
+     "corpos": {
+      "EMBEDDING": [
+       60
+      ],
+      "GEMM": [
+       61,
+       68
+      ],
+      "ARGMAX_PARCIAL": [
+       62
+      ],
+      "ARGMAX": [
+       63
+      ],
+      "COPIAR": [
+       64,
+       65,
+       67
+      ],
+      "SOMAR": [
+       66
+      ],
+      "NORMA": [
+       69
+      ]
+     },
+     "head": {
+      "n": 248320,
+      "k": 2560,
+      "lsu2": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       12,
+       16
+      ],
+      "pack8": [
+       20,
+       24,
+       28,
+       32
+      ],
+      "publicacao": "BF16 RNE"
+     },
+     "mtp": {
+      "verificacao": "rejection_greedy_sample_kernel (RELAXED_TOP_N=1)",
+      "T": [
+       2,
+       3,
+       4
+      ],
+      "draft": "3 passadas encadeadas"
+     },
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "sc1_pesos": true,
+    "sentinela_corpos": true,
+    "transporte_bidirecional_cuda": true,
+    "valida_lote": true,
+    "valida_viva": 12,
+    "vinculo_gpu_bytes": 24,
+    "vmem_alt": 6,
+    "waves_equil": 11
+   },
+   "classe8": {
+    "aceitos_assincronos": true,
+    "admissao_linear": true,
+    "alarga_sel": true,
+    "ancora_vetorial": true,
+    "b_ativ": true,
+    "b_corpo": true,
+    "b_gdn": true,
+    "b_l1": 1,
+    "b_leque": true,
+    "bancos_mapeados_requer_readonly": true,
+    "cabeca_layout": true,
+    "cabeca_layout_pref": true,
+    "cabeca_poda": true,
+    "cadeia_producao": true,
+    "calibracao": true,
+    "cfg_kernarg": true,
+    "classe_forma": 8,
+    "coalesce_amplo": 2,
+    "config_capturada_bytes": 256,
+    "config_mtp_bytes": 64,
+    "config_runtime_bytes": 112,
+    "controles_unicos": true,
+    "conv_estado_paralelo": true,
+    "copias_lote": true,
+    "descritor_compacto": 1,
+    "dominio_gdn_gating_log_fma": {
+     "coeficiente": "BF16",
+     "alvo": "gfx950"
+    },
+    "dominio_gdn_output_mac": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx950"
+    },
+    "dominio_gdn_pred_tree": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx950"
+    },
+    "dominio_hc_norma_triton_tree": {
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "dtype": "BF16",
+     "eps_bits": "0x358637bd",
+     "alvo": "gfx950"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2": {
+     "tokens": [
+      1,
+      4,
+      8,
+      12,
+      16
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2_odd": {
+     "tokens": [
+      2,
+      3,
+      5,
+      6,
+      7
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950",
+     "uso": "replay_privado",
+     "arvore_Original_comprovada": false
+    },
+    "dominio_lm_head_bf16_pack8_m20": {
+     "tokens": [
+      20,
+      24,
+      28,
+      32
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950",
+     "cadeias": 1
+    },
+    "draft_att": 1,
+    "draft_r81": true,
+    "e_corpos_cond": true,
+    "e_corpos_copia": true,
+    "e_corpos_copia_global": true,
+    "estagios_gdn": true,
+    "estatisticas_mapeadas_bytes": 32,
+    "f2_anel": 15,
+    "flat_global": true,
+    "fp8_nativo_alvo": "E4M3FN_OCP",
+    "gdn_atualizar_rapido": true,
+    "gdn_atualizar_t4_fundido": true,
+    "gdn_composto": true,
+    "gdn_composto_capability": {
+     "schema": "gdn-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_GDN_COMPOSTO",
+     "depende_macros": [
+      "MK_HC_COMPOSTO",
+      "MK_GDN_DENSAS_NORMA",
+      "MK_GDN_RECONSTRUIR_NATIVE",
+      "MK_GDN_OUTPUT_TREE",
+      "MK_GDN_DECAY_EXP2",
+      "MK_GDN_PRED_TREE",
+      "MK_GDN_OUTPUT_MAC",
+      "MK_GDN_GATING_LOG_FMA"
+     ],
+     "corpos": {
+      "COPIAR": [
+       12
+      ],
+      "GEMM": [
+       4
+      ],
+      "CONVOLUCAO": [
+       6
+      ],
+      "GDN_PREPARAR": [
+       7
+      ],
+      "GDN_RECONSTRUIR": [
+       8
+      ],
+      "GDN_ATUALIZAR": [
+       9
+      ],
+      "PUBLICAR_ESTADO": [
+       10
+      ],
+      "GDN_GATE": [
+       11
+      ]
+     },
+     "gemm_formas": {
+      "bf16_densa": [
+       [
+        16480,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ]
+     },
+     "admissao_host": "admitir_composto (admissao_composta.h): despacho unico por faixa de CORPO",
+     "formas": "B1-8 x T1/T4, M<=32, HK16/HV48/DK=DV128, conv K4 C10240 L3/6",
+     "estados": "versoes ordenadas por dependencia direta; pool inteiro por acesso indireto de slot",
+     "t1_tiled": "por_forma: GDN_ATUALIZAR CORPO 9 com 15 acessos (TAMANHO=1, CAP16, checkpoint F32); MACDECAY exige TAMANHO=4",
+     "faixa_corpos": [
+      3,
+      19
+     ],
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "gdn_conv_prep_fundido": true,
+    "gdn_corpo_conv": true,
+    "gdn_corpo_rec": true,
+    "gdn_decay_exp2": true,
+    "gdn_densa_coalesce": 3,
+    "gdn_densa_larga": true,
+    "gdn_densa_rapida": true,
+    "gdn_densas_norma": true,
+    "gdn_enchimento": 2,
+    "gdn_estado_morto": true,
+    "gdn_g2": true,
+    "gdn_gate_triton": true,
+    "gdn_gating_log_fma": true,
+    "gdn_output_mac": true,
+    "gdn_output_tree": true,
+    "gdn_pred_tree": true,
+    "gdn_reconstruir_native": true,
+    "gdn_ssm_a_preexponenciado": true,
+    "gdn_update_fma": true,
+    "gdn_z_tardio": true,
+    "gemm_hc_gsu": true,
+    "gemm_hc_rapido": true,
+    "gguf_acumulacao_f64": false,
+    "handoff_piso": 1,
+    "hc_combine_norma": true,
+    "hc_composto": true,
+    "hc_composto_capability": {
+     "schema": "hc-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_HC_COMPOSTO",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE",
+      "MK_HC_NORMA_COMPOSTA"
+     ],
+     "opcodes": [
+      "NORMA",
+      "GEMM",
+      "HC_ATIVAR",
+      "HC_MISTURAR",
+      "HC_INJETAR"
+     ],
+     "corpos": {
+      "NORMA": 1,
+      "GEMM": 2
+     },
+     "gemm_formas": [
+      [
+       320,
+       10240
+      ],
+      [
+       10240,
+       320
+      ],
+      [
+       4,
+       10240
+      ]
+     ],
+     "gemm_arvore": {
+      "down_320x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU512 GSU6, R40)",
+      "inject_4x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU256 GSU13, R40)",
+      "up_10240x320": "mi350::gemm_bf16_tile_hc_original (candidato 82671/82731, ordem nao fechada)"
+     },
+     "gemm_saida": [
+      "F32",
+      "BF16_RNE"
+     ],
+     "residual_macro_device": "MK_HC_RESIDUAL_BF16_DEVICE",
+     "bindings": "globais_relocaveis",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "writer": "unico_por_buffer_faixa",
+     "dependencias": "RAW_diretas_WAR_recusado",
+     "reuse_arenas": false,
+     "limite_espera_pedido": "PedidoCaptura.limite_espera(0=500000,max=32000000)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_composta": true,
+    "hc_norma_composta_capability": {
+     "schema": "hc-norma-composta-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_HC_NORMA_COMPOSTA",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE"
+     ],
+     "opcode": "NORMA",
+     "bindings": "locais_lista_maior_que3",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "modos": [
+      1,
+      1,
+      2
+     ],
+     "peso_readonly": true,
+     "entrada_mutavel": "produtor_escritor_predecessor_direto_cobre_faixa",
+     "writer": "unico_por_buffer_faixa2560",
+     "reuse_arenas": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_rapida": true,
+    "hc_norma_triton_tree": true,
+    "hc_r72_fusao": true,
+    "hc_residual_rapido": true,
+    "hc_up_misturar": true,
+    "hc_up_misturar_intercalado": true,
+    "head_faixa": true,
+    "indexer_hip_norm_trunc_capability": {
+     "schema": "indexer-hip-norm-trunc-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 7,
+     "flag_norma": 1363365399,
+     "macro": "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+     "heads": 1,
+     "dim": 128,
+     "gemma": 1,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "epsilon_bits": 897988541,
+     "cast": "OPUS_rm2_high16",
+     "Original_HIP_carregado_comprovado": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "indexer_hip_norm_trunc_opt_in": true,
+    "k32_alds_direto": true,
+    "k32_fatias_direto": true,
+    "k32_sem_desvio": true,
+    "laco_direto": 53,
+    "latch_diferido": true,
+    "latch_externo": true,
+    "lds_uniao_composta": true,
+    "leitura_cuda_lote": true,
+    "leitura_gpu_bytes": 24,
+    "lm_head_bf16_mfma": true,
+    "lm_head_bf16_mfma_lsu2": true,
+    "lm_head_bf16_mfma_lsu2_odd": true,
+    "lm_head_bf16_pack8_m20": true,
+    "memoria_mapeada_hip": true,
+    "moe_agrupar_fundido": true,
+    "moe_ativar_fundido": true,
+    "moe_audb": 5,
+    "moe_b1_ativar": true,
+    "moe_cap": 97,
+    "moe_combinar_parcela_bf16": true,
+    "moe_composto": true,
+    "moe_composto_capability": {
+     "schema": "moe-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_MOE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_HC_COMPOSTO"
+     ],
+     "corpos": {
+      "GEMM": [
+       40,
+       43,
+       45,
+       47,
+       49
+      ],
+      "MOE_ROTEAR": [
+       41
+      ],
+      "COPIAR": [
+       42
+      ],
+      "MLP_ATIVAR": [
+       44,
+       48
+      ],
+      "MOE_REDUZIR": [
+       46,
+       50
+      ]
+     },
+     "faixa_corpos": [
+      40,
+      59
+     ],
+     "opt_ins_producao": [
+      "shared_silu_aiter_literal",
+      "combinar_f32_sem_bf16_expert",
+      "router_pesos_aiter_literal",
+      "silu_trunc_ksplit_aiter",
+      "gemm_fp8_escala_fma_ck"
+     ],
+     "macros_device": [
+      "-DMI300_MOE_SILU_TRUNC_KSPLIT_LOTE_MAX=5",
+      "-DMI300_MOE_COMBINAR_F32_SEM_BF16_EXPERT=1",
+      "-DMI300_ROUTER_PESOS_AITER_LITERAL=1",
+      "-DMI300_SHARED_SILU_AITER_LITERAL=1",
+      "-DMI300_GEMM_FP8_ESCALA_FMA_CK=1"
+     ],
+     "shared_sigmoid_triton": false,
+     "primitivos": [
+      "mi350::gemm_bf16_tile",
+      "mi350::gemm_bf16_tile_router_original",
+      "mi350::gemm_bf16_tile_shared_original",
+      "mi300::gemm_fp8_fn_tile<true>+armazenar_tile",
+      "mi350::quantizar_fp8_grupo<true>",
+      "mi350::rotear_token",
+      "mi350::valor_ativacao_shared_politica",
+      "mi350::valor_combinacao_shared"
+     ],
+     "formas": "M=B*T<=32, H2560/I640/E512/top10, W13/W2 FNUZ shuffle16x16 + escalas F32 blockscale 128",
+     "catalogo": "ConfigRuntime.enderecos_experts: 512 experts contiguos por banco readonly",
+     "tiles_por_tarefa": [
+      2,
+      4,
+      8,
+      10,
+      20,
+      40
+     ],
+     "atomics_numericos": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "moe_fp8_vetorial": true,
+    "moe_nao_finitos_original": true,
+    "moe_r92": true,
+    "moe_rotear_partes": true,
+    "moe_shared_silu_exp_fastmath": true,
+    "moe_transbordo": true,
+    "moe_u5_r78": true,
+    "moe_u5_rapido": true,
+    "moe_vol": true,
+    "norma_hc_bf16": true,
+    "ocup_tid": true,
+    "p1_qsa_anel": 8,
+    "p2_dequeue": true,
+    "p2_montar_direto": true,
+    "p2_radix_reg": true,
+    "p2_radix_scan": true,
+    "p3_executar_inline": true,
+    "p3_limite_bloco": true,
+    "p3_moe_inline": true,
+    "p3_moe_onda": true,
+    "p3_moe_reuso": true,
+    "p3_ordem_filhos": true,
+    "p3_qsa": true,
+    "p3c0_embedding": true,
+    "p3c0_ple": true,
+    "p3c0_ple_cp": true,
+    "p3c0_ple_gemm": true,
+    "p4_cabeca_argmax": true,
+    "p4_cabeca_grade": true,
+    "p4_cercas": 3,
+    "p4_conv_epilogo": true,
+    "p4_partes": 512,
+    "p4ld_inproj64": true,
+    "p5_entrada": 44,
+    "p5_epilogo_desc": true,
+    "p5_epilogo_pre": true,
+    "p5_pooling_direto": true,
+    "p5_radix": true,
+    "p5_rotear_radix": true,
+    "p5_validacao": true,
+    "pacote_exato": 7,
+    "par_antecipado": true,
+    "parametros_lds": true,
+    "partida_rapida": true,
+    "passo_graph_bytes": 32,
+    "pedido_captura_bytes": 32,
+    "pesos_pre": true,
+    "plano_vinculo_bytes": 32,
+    "ple_composto": true,
+    "ple_composto_capability": {
+     "schema": "ple-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_PLE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_PLE_HOST_CALLER"
+     ],
+     "corpos": {
+      "COPIAR": [
+       13,
+       16
+      ],
+      "PUBLICAR_ESTADO": [
+       14
+      ],
+      "PLE_HASH": [
+       15
+      ],
+      "PLE_GATHER": [
+       15
+      ],
+      "PLE_GATE": [
+       15
+      ],
+      "SOMAR": [
+       16
+      ],
+      "GEMM": [
+       17
+      ],
+      "NORMA": [
+       18
+      ],
+      "CONVOLUCAO": [
+       19
+      ]
+     },
+     "gemm_formas": {
+      "bf16": [
+       [
+        10240,
+        2560
+       ],
+       [
+        2560,
+        2560
+       ]
+      ]
+     },
+     "estados": "pools ngram I64 e conv BF16: versões ordenadas por dependência direta (snapshot, conv, publisher)",
+     "formas": "B1-8 x q1/q4 (M<=32), layout estático r*q por request",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "ple_host_caller": true,
+    "ple_norma_arvore": true,
+    "ple_serial": true,
+    "poda2": true,
+    "ponteiros": 7,
+    "prof_gdn_fatias": true,
+    "prof_gdn_reconstruir_rapido": true,
+    "prof_gemm_out_anel": 6,
+    "prof_tarefa": 55,
+    "prologo_enxuto": true,
+    "qsa_algo": 1,
+    "qsa_atencao_config_original_capability": {
+     "schema": "qsa-atencao-config-original-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_CONFIG_ORIGINAL",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA"
+     ],
+     "HQ": 24,
+     "HK": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "block": 128,
+     "familias": [
+      [
+       64,
+       64
+      ],
+      [
+       64,
+       32
+      ],
+      [
+       32,
+       32
+      ],
+      [
+       16,
+       32
+      ]
+     ],
+     "parametros": {
+      "QSA_KV_SPLITS": 49,
+      "QSA_BLOCK_N": 50
+     },
+     "offsets_ABI": {
+      "QSA_KV_SPLITS": 272,
+      "QSA_BLOCK_N": 232
+     },
+     "selecao": "funcoes_Original_ATOM_M_fisico_q_antes_crop_CU_Original",
+     "familia_nao_suportada": "fallback_callable_Original",
+     "outros_n": "ramo_Native_anterior",
+     "B_M_guard_GPU": false,
+     "frame_privado_historico": "B1/M1/n75",
+     "paridade_B_aliases": null,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_config_original_opt_in": true,
+    "qsa_atencao_pv_mfma_capability": {
+     "schema": "qsa-atencao-pv-mfma-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_PV_MFMA",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_SPLIT64"
+     ],
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "V_primeiro_P_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "QK": "MFMA_inalterado",
+     "PV": "MFMA_K64",
+     "reducer": "split64_inalterado",
+     "LDS_PV_declarado_adicional_bytes": 1152,
+     "LDS_total_privado_declarado_bytes": 19072,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_pv_mfma_opt_in": true,
+    "qsa_atencao_qk_fatia64": true,
+    "qsa_atencao_qk_mfma_capability": {
+     "schema": "qsa-atencao-qk-mfma-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_QK_MFMA",
+     "depende_macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "K_primeiro_query_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "PV": "escalar_split64",
+     "reducer": "split64_inalterado",
+     "LDS_QK_declarado_bytes": 16896,
+     "LDS_total_privado_declarado_bytes": 17920,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_qk_mfma_opt_in": true,
+    "qsa_atencao_split64_capability": {
+     "schema": "qsa-atencao-split64-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "particoes_ativas": 33,
+     "LDS_declarado_adicional_bytes": 1024,
+     "local_partials_por_thread_bytes": 512,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_split64_opt_in": true,
+    "qsa_atencao_split_rapida": true,
+    "qsa_atencao_split_tarefas": true,
+    "qsa_atencao_vetorizada": true,
+    "qsa_cache_abi_bytes": 96,
+    "qsa_cache_bf16_opt_in": true,
+    "qsa_composto": true,
+    "qsa_composto_capability": {
+     "schema": "qsa-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_QSA_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_QSA_PROJECOES",
+      "MK_QSA_DUAL_RMS_TRITON",
+      "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA",
+      "MK_QSA_ATENCAO_CONFIG_ORIGINAL"
+     ],
+     "corpos": {
+      "GEMM": [
+       20
+      ],
+      "NORMA": [
+       21,
+       22
+      ],
+      "QSA_PREPARAR": [
+       23
+      ],
+      "QSA_CACHE": [
+       24,
+       25
+      ],
+      "QSA_COMPRIMIR": [
+       26
+      ],
+      "QSA_SELECIONAR": [
+       27
+      ],
+      "QSA_ATENDER": [
+       28,
+       29
+      ]
+     },
+     "corpos_reservados": [
+      32,
+      39
+     ],
+     "draft_u4b": {
+      "corpos": {
+       "COPIAR": [
+        30,
+        31
+       ]
+      },
+      "exige_macro": "MK_SAIDA_COMPOSTA",
+      "contrato": "controles QSA do draft entre as passadas MTP na lista (posicoes da passada 0; _draft_decode_metadata das passadas k>=1 lendo mtp.num_bonus do CORPO 64)",
+      "sem_saida_composta": "30/31 recusados como reservados"
+     },
+     "corpo_device": "mesma Entrada ABI e mesmo corpo __device__ das operações QSA (persistente.hip)",
+     "projecoes": {
+      "policy": 0,
+      "formas": [
+       [
+        13312,
+        2560
+       ],
+       [
+        640,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ],
+      "ptpc_policy2": false
+     },
+     "formas": "B1-8 x T1/T4, M<=32, GQA24/2/256, indexer 4x128, pagina16, ratio4, budget2048, n<=2051",
+     "estados": "k_cache/v_cache/raw_key_cache/compressed_key_cache: pool inteiro; versoes por dependencia direta",
+     "admissao_host": "admitir_composto (admissao_composta.h), contrato qsa_composto_host::tarefa",
+     "captura": "estatica (flags=0)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "qsa_corpo_split": 16,
+    "qsa_corpos_vetorizados": true,
+    "qsa_dual_rms_triton_capability": {
+     "schema": "qsa-dual-rms-triton-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 2,
+     "flag_norma": 1363365398,
+     "macro": "MK_QSA_DUAL_RMS_TRITON",
+     "depende_macro": "MK_QSA_PROJECOES",
+     "dim": 256,
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "bloco": 128,
+     "vinculos": [
+      0,
+      1,
+      2
+     ],
+     "vinculos_elementos": 256,
+     "inicio": 0,
+     "reducao": "wave64_4col_ADD_separado_DPP",
+     "rsqrt": "amdgcn_rsqf",
+     "cast": "RNE",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_dual_rms_triton_opt_in": true,
+    "qsa_fusoes": true,
+    "qsa_nr_direto": true,
+    "qsa_operacao_abi_bytes": 288,
+    "qsa_pooling_unico": true,
+    "qsa_projecao_abi_bytes": 96,
+    "qsa_projecao_rapida": true,
+    "qsa_projecoes_opt_in": true,
+    "qsa_rope_abi_bytes": 200,
+    "qsa_score_triton": true,
+    "qsa_seletor_paralelo": true,
+    "qsa_seletor_score_tarefas": true,
+    "qsa_split_direto": 53,
+    "reset_estatico": 2,
+    "residencia_instante": true,
+    "resultado_sessao_bytes": 32,
+    "router_tensile2834_f32": false,
+    "saida_composta": true,
+    "saida_composta_capability": {
+     "schema": "saida-composta-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_SAIDA_COMPOSTA",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_LM_HEAD_BF16_MFMA",
+      "MK_LM_HEAD_BF16_MFMA_LSU2",
+      "MK_LM_HEAD_BF16_MFMA_LSU2_ODD",
+      "MK_LM_HEAD_BF16_PACK8_M20"
+     ],
+     "corpos": {
+      "EMBEDDING": [
+       60
+      ],
+      "GEMM": [
+       61,
+       68
+      ],
+      "ARGMAX_PARCIAL": [
+       62
+      ],
+      "ARGMAX": [
+       63
+      ],
+      "COPIAR": [
+       64,
+       65,
+       67
+      ],
+      "SOMAR": [
+       66
+      ],
+      "NORMA": [
+       69
+      ]
+     },
+     "head": {
+      "n": 248320,
+      "k": 2560,
+      "lsu2": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       12,
+       16
+      ],
+      "pack8": [
+       20,
+       24,
+       28,
+       32
+      ],
+      "publicacao": "BF16 RNE"
+     },
+     "mtp": {
+      "verificacao": "rejection_greedy_sample_kernel (RELAXED_TOP_N=1)",
+      "T": [
+       2,
+       3,
+       4
+      ],
+      "draft": "3 passadas encadeadas"
+     },
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "sc1_pesos": true,
+    "sentinela_corpos": true,
+    "transporte_bidirecional_cuda": true,
+    "valida_lote": true,
+    "valida_viva": 12,
+    "vinculo_gpu_bytes": 24,
+    "vmem_alt": 6,
+    "waves_equil": 11
+   },
+   "classe16": {
+    "aceitos_assincronos": true,
+    "admissao_linear": true,
+    "alarga_sel": true,
+    "ancora_vetorial": true,
+    "b_ativ": true,
+    "b_corpo": true,
+    "b_gdn": true,
+    "b_l1": 1,
+    "b_leque": true,
+    "bancos_mapeados_requer_readonly": true,
+    "cabeca_layout": true,
+    "cabeca_layout_pref": true,
+    "cabeca_poda": true,
+    "cadeia_producao": true,
+    "calibracao": true,
+    "cfg_kernarg": true,
+    "classe_forma": 16,
+    "coalesce_amplo": 2,
+    "config_capturada_bytes": 256,
+    "config_mtp_bytes": 64,
+    "config_runtime_bytes": 112,
+    "controles_unicos": true,
+    "conv_estado_paralelo": true,
+    "copias_lote": true,
+    "descritor_compacto": 1,
+    "dominio_gdn_gating_log_fma": {
+     "coeficiente": "BF16",
+     "alvo": "gfx950"
+    },
+    "dominio_gdn_output_mac": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx950"
+    },
+    "dominio_gdn_pred_tree": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx950"
+    },
+    "dominio_hc_norma_triton_tree": {
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "dtype": "BF16",
+     "eps_bits": "0x358637bd",
+     "alvo": "gfx950"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2": {
+     "tokens": [
+      1,
+      4,
+      8,
+      12,
+      16
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2_odd": {
+     "tokens": [
+      2,
+      3,
+      5,
+      6,
+      7
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950",
+     "uso": "replay_privado",
+     "arvore_Original_comprovada": false
+    },
+    "dominio_lm_head_bf16_pack8_m20": {
+     "tokens": [
+      20,
+      24,
+      28,
+      32
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx950",
+     "cadeias": 1
+    },
+    "draft_att": 1,
+    "draft_r81": true,
+    "e_corpos_cond": true,
+    "e_corpos_copia": true,
+    "e_corpos_copia_global": true,
+    "estagios_gdn": true,
+    "estatisticas_mapeadas_bytes": 32,
+    "f2_anel": 15,
+    "flat_global": true,
+    "fp8_nativo_alvo": "E4M3FN_OCP",
+    "gdn_atualizar_rapido": true,
+    "gdn_atualizar_t4_fundido": true,
+    "gdn_composto": true,
+    "gdn_composto_capability": {
+     "schema": "gdn-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_GDN_COMPOSTO",
+     "depende_macros": [
+      "MK_HC_COMPOSTO",
+      "MK_GDN_DENSAS_NORMA",
+      "MK_GDN_RECONSTRUIR_NATIVE",
+      "MK_GDN_OUTPUT_TREE",
+      "MK_GDN_DECAY_EXP2",
+      "MK_GDN_PRED_TREE",
+      "MK_GDN_OUTPUT_MAC",
+      "MK_GDN_GATING_LOG_FMA"
+     ],
+     "corpos": {
+      "COPIAR": [
+       12
+      ],
+      "GEMM": [
+       4
+      ],
+      "CONVOLUCAO": [
+       6
+      ],
+      "GDN_PREPARAR": [
+       7
+      ],
+      "GDN_RECONSTRUIR": [
+       8
+      ],
+      "GDN_ATUALIZAR": [
+       9
+      ],
+      "PUBLICAR_ESTADO": [
+       10
+      ],
+      "GDN_GATE": [
+       11
+      ]
+     },
+     "gemm_formas": {
+      "bf16_densa": [
+       [
+        16480,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ]
+     },
+     "admissao_host": "admitir_composto (admissao_composta.h): despacho unico por faixa de CORPO",
+     "formas": "B1-8 x T1/T4, M<=32, HK16/HV48/DK=DV128, conv K4 C10240 L3/6",
+     "estados": "versoes ordenadas por dependencia direta; pool inteiro por acesso indireto de slot",
+     "t1_tiled": "por_forma: GDN_ATUALIZAR CORPO 9 com 15 acessos (TAMANHO=1, CAP16, checkpoint F32); MACDECAY exige TAMANHO=4",
+     "faixa_corpos": [
+      3,
+      19
+     ],
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "gdn_conv_prep_fundido": true,
+    "gdn_corpo_conv": true,
+    "gdn_corpo_rec": true,
+    "gdn_decay_exp2": true,
+    "gdn_densa_coalesce": 3,
+    "gdn_densa_larga": true,
+    "gdn_densa_rapida": true,
+    "gdn_densas_norma": true,
+    "gdn_enchimento": 2,
+    "gdn_estado_morto": true,
+    "gdn_g2": true,
+    "gdn_gate_triton": true,
+    "gdn_gating_log_fma": true,
+    "gdn_output_mac": true,
+    "gdn_output_tree": true,
+    "gdn_pred_tree": true,
+    "gdn_reconstruir_native": true,
+    "gdn_ssm_a_preexponenciado": true,
+    "gdn_update_fma": true,
+    "gdn_z_tardio": true,
+    "gemm_hc_gsu": true,
+    "gemm_hc_rapido": true,
+    "gguf_acumulacao_f64": false,
+    "handoff_piso": 1,
+    "hc_combine_norma": true,
+    "hc_composto": true,
+    "hc_composto_capability": {
+     "schema": "hc-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_HC_COMPOSTO",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE",
+      "MK_HC_NORMA_COMPOSTA"
+     ],
+     "opcodes": [
+      "NORMA",
+      "GEMM",
+      "HC_ATIVAR",
+      "HC_MISTURAR",
+      "HC_INJETAR"
+     ],
+     "corpos": {
+      "NORMA": 1,
+      "GEMM": 2
+     },
+     "gemm_formas": [
+      [
+       320,
+       10240
+      ],
+      [
+       10240,
+       320
+      ],
+      [
+       4,
+       10240
+      ]
+     ],
+     "gemm_arvore": {
+      "down_320x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU512 GSU6, R40)",
+      "inject_4x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU256 GSU13, R40)",
+      "up_10240x320": "mi350::gemm_bf16_tile_hc_original (candidato 82671/82731, ordem nao fechada)"
+     },
+     "gemm_saida": [
+      "F32",
+      "BF16_RNE"
+     ],
+     "residual_macro_device": "MK_HC_RESIDUAL_BF16_DEVICE",
+     "bindings": "globais_relocaveis",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "writer": "unico_por_buffer_faixa",
+     "dependencias": "RAW_diretas_WAR_recusado",
+     "reuse_arenas": false,
+     "limite_espera_pedido": "PedidoCaptura.limite_espera(0=500000,max=32000000)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_composta": true,
+    "hc_norma_composta_capability": {
+     "schema": "hc-norma-composta-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_HC_NORMA_COMPOSTA",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE"
+     ],
+     "opcode": "NORMA",
+     "bindings": "locais_lista_maior_que3",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "modos": [
+      1,
+      1,
+      2
+     ],
+     "peso_readonly": true,
+     "entrada_mutavel": "produtor_escritor_predecessor_direto_cobre_faixa",
+     "writer": "unico_por_buffer_faixa2560",
+     "reuse_arenas": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_rapida": true,
+    "hc_norma_triton_tree": true,
+    "hc_r72_fusao": true,
+    "hc_residual_rapido": true,
+    "hc_up_misturar": true,
+    "hc_up_misturar_intercalado": true,
+    "head_faixa": true,
+    "indexer_hip_norm_trunc_capability": {
+     "schema": "indexer-hip-norm-trunc-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 7,
+     "flag_norma": 1363365399,
+     "macro": "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+     "heads": 1,
+     "dim": 128,
+     "gemma": 1,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "epsilon_bits": 897988541,
+     "cast": "OPUS_rm2_high16",
+     "Original_HIP_carregado_comprovado": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "indexer_hip_norm_trunc_opt_in": true,
+    "k32_alds_direto": true,
+    "k32_fatias_direto": true,
+    "k32_sem_desvio": true,
+    "laco_direto": 53,
+    "latch_diferido": true,
+    "latch_externo": true,
+    "lds_uniao_composta": true,
+    "leitura_cuda_lote": true,
+    "leitura_gpu_bytes": 24,
+    "lm_head_bf16_mfma": true,
+    "lm_head_bf16_mfma_lsu2": true,
+    "lm_head_bf16_mfma_lsu2_odd": true,
+    "lm_head_bf16_pack8_m20": true,
+    "memoria_mapeada_hip": true,
+    "moe_agrupar_fundido": true,
+    "moe_ativar_fundido": true,
+    "moe_audb": 5,
+    "moe_b1_ativar": true,
+    "moe_cap": 97,
+    "moe_combinar_parcela_bf16": true,
+    "moe_composto": true,
+    "moe_composto_capability": {
+     "schema": "moe-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_MOE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_HC_COMPOSTO"
+     ],
+     "corpos": {
+      "GEMM": [
+       40,
+       43,
+       45,
+       47,
+       49
+      ],
+      "MOE_ROTEAR": [
+       41
+      ],
+      "COPIAR": [
+       42
+      ],
+      "MLP_ATIVAR": [
+       44,
+       48
+      ],
+      "MOE_REDUZIR": [
+       46,
+       50
+      ]
+     },
+     "faixa_corpos": [
+      40,
+      59
+     ],
+     "opt_ins_producao": [
+      "shared_silu_aiter_literal",
+      "combinar_f32_sem_bf16_expert",
+      "router_pesos_aiter_literal",
+      "silu_trunc_ksplit_aiter",
+      "gemm_fp8_escala_fma_ck"
+     ],
+     "macros_device": [
+      "-DMI300_MOE_SILU_TRUNC_KSPLIT_LOTE_MAX=5",
+      "-DMI300_MOE_COMBINAR_F32_SEM_BF16_EXPERT=1",
+      "-DMI300_ROUTER_PESOS_AITER_LITERAL=1",
+      "-DMI300_SHARED_SILU_AITER_LITERAL=1",
+      "-DMI300_GEMM_FP8_ESCALA_FMA_CK=1"
+     ],
+     "shared_sigmoid_triton": false,
+     "primitivos": [
+      "mi350::gemm_bf16_tile",
+      "mi350::gemm_bf16_tile_router_original",
+      "mi350::gemm_bf16_tile_shared_original",
+      "mi300::gemm_fp8_fn_tile<true>+armazenar_tile",
+      "mi350::quantizar_fp8_grupo<true>",
+      "mi350::rotear_token",
+      "mi350::valor_ativacao_shared_politica",
+      "mi350::valor_combinacao_shared"
+     ],
+     "formas": "M=B*T<=32, H2560/I640/E512/top10, W13/W2 FNUZ shuffle16x16 + escalas F32 blockscale 128",
+     "catalogo": "ConfigRuntime.enderecos_experts: 512 experts contiguos por banco readonly",
+     "tiles_por_tarefa": [
+      2,
+      4,
+      8,
+      10,
+      20,
+      40
+     ],
+     "atomics_numericos": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "moe_fp8_vetorial": true,
+    "moe_nao_finitos_original": true,
+    "moe_r92": true,
+    "moe_rotear_partes": true,
+    "moe_shared_silu_exp_fastmath": true,
+    "moe_transbordo": true,
+    "moe_u5_r78": true,
+    "moe_u5_rapido": true,
+    "moe_vol": true,
+    "norma_hc_bf16": true,
+    "ocup_tid": true,
+    "p1_qsa_anel": 8,
+    "p2_dequeue": true,
+    "p2_montar_direto": true,
+    "p2_radix_reg": true,
+    "p2_radix_scan": true,
+    "p3_executar_inline": true,
+    "p3_limite_bloco": true,
+    "p3_moe_inline": true,
+    "p3_moe_onda": true,
+    "p3_moe_reuso": true,
+    "p3_ordem_filhos": true,
+    "p3_qsa": true,
+    "p3c0_embedding": true,
+    "p3c0_ple": true,
+    "p3c0_ple_cp": true,
+    "p3c0_ple_gemm": true,
+    "p4_cabeca_argmax": true,
+    "p4_cabeca_grade": true,
+    "p4_cercas": 3,
+    "p4_conv_epilogo": true,
+    "p4_partes": 512,
+    "p4ld_inproj64": true,
+    "p5_entrada": 44,
+    "p5_epilogo_desc": true,
+    "p5_epilogo_pre": true,
+    "p5_pooling_direto": true,
+    "p5_radix": true,
+    "p5_rotear_radix": true,
+    "p5_validacao": true,
+    "pacote_exato": 7,
+    "par_antecipado": true,
+    "parametros_lds": true,
+    "partida_rapida": true,
+    "passo_graph_bytes": 32,
+    "pedido_captura_bytes": 32,
+    "pesos_pre": true,
+    "plano_vinculo_bytes": 32,
+    "ple_composto": true,
+    "ple_composto_capability": {
+     "schema": "ple-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_PLE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_PLE_HOST_CALLER"
+     ],
+     "corpos": {
+      "COPIAR": [
+       13,
+       16
+      ],
+      "PUBLICAR_ESTADO": [
+       14
+      ],
+      "PLE_HASH": [
+       15
+      ],
+      "PLE_GATHER": [
+       15
+      ],
+      "PLE_GATE": [
+       15
+      ],
+      "SOMAR": [
+       16
+      ],
+      "GEMM": [
+       17
+      ],
+      "NORMA": [
+       18
+      ],
+      "CONVOLUCAO": [
+       19
+      ]
+     },
+     "gemm_formas": {
+      "bf16": [
+       [
+        10240,
+        2560
+       ],
+       [
+        2560,
+        2560
+       ]
+      ]
+     },
+     "estados": "pools ngram I64 e conv BF16: versões ordenadas por dependência direta (snapshot, conv, publisher)",
+     "formas": "B1-8 x q1/q4 (M<=32), layout estático r*q por request",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "ple_host_caller": true,
+    "ple_norma_arvore": true,
+    "ple_serial": true,
+    "poda2": true,
+    "ponteiros": 7,
+    "prof_gdn_fatias": true,
+    "prof_gdn_reconstruir_rapido": true,
+    "prof_gemm_out_anel": 6,
+    "prof_tarefa": 55,
+    "prologo_enxuto": true,
+    "qsa_algo": 1,
+    "qsa_atencao_config_original_capability": {
+     "schema": "qsa-atencao-config-original-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_CONFIG_ORIGINAL",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA"
+     ],
+     "HQ": 24,
+     "HK": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "block": 128,
+     "familias": [
+      [
+       64,
+       64
+      ],
+      [
+       64,
+       32
+      ],
+      [
+       32,
+       32
+      ],
+      [
+       16,
+       32
+      ]
+     ],
+     "parametros": {
+      "QSA_KV_SPLITS": 49,
+      "QSA_BLOCK_N": 50
+     },
+     "offsets_ABI": {
+      "QSA_KV_SPLITS": 272,
+      "QSA_BLOCK_N": 232
+     },
+     "selecao": "funcoes_Original_ATOM_M_fisico_q_antes_crop_CU_Original",
+     "familia_nao_suportada": "fallback_callable_Original",
+     "outros_n": "ramo_Native_anterior",
+     "B_M_guard_GPU": false,
+     "frame_privado_historico": "B1/M1/n75",
+     "paridade_B_aliases": null,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_config_original_opt_in": true,
+    "qsa_atencao_pv_mfma_capability": {
+     "schema": "qsa-atencao-pv-mfma-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_PV_MFMA",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_SPLIT64"
+     ],
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "V_primeiro_P_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "QK": "MFMA_inalterado",
+     "PV": "MFMA_K64",
+     "reducer": "split64_inalterado",
+     "LDS_PV_declarado_adicional_bytes": 1152,
+     "LDS_total_privado_declarado_bytes": 19072,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_pv_mfma_opt_in": true,
+    "qsa_atencao_qk_fatia64": true,
+    "qsa_atencao_qk_mfma_capability": {
+     "schema": "qsa-atencao-qk-mfma-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_QK_MFMA",
+     "depende_macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "K_primeiro_query_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "PV": "escalar_split64",
+     "reducer": "split64_inalterado",
+     "LDS_QK_declarado_bytes": 16896,
+     "LDS_total_privado_declarado_bytes": 17920,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_qk_mfma_opt_in": true,
+    "qsa_atencao_split64_capability": {
+     "schema": "qsa-atencao-split64-private-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "particoes_ativas": 33,
+     "LDS_declarado_adicional_bytes": 1024,
+     "local_partials_por_thread_bytes": 512,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_split64_opt_in": true,
+    "qsa_atencao_split_rapida": true,
+    "qsa_atencao_split_tarefas": true,
+    "qsa_atencao_vetorizada": true,
+    "qsa_cache_abi_bytes": 96,
+    "qsa_cache_bf16_opt_in": true,
+    "qsa_composto": true,
+    "qsa_composto_capability": {
+     "schema": "qsa-composto-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_QSA_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_QSA_PROJECOES",
+      "MK_QSA_DUAL_RMS_TRITON",
+      "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA",
+      "MK_QSA_ATENCAO_CONFIG_ORIGINAL"
+     ],
+     "corpos": {
+      "GEMM": [
+       20
+      ],
+      "NORMA": [
+       21,
+       22
+      ],
+      "QSA_PREPARAR": [
+       23
+      ],
+      "QSA_CACHE": [
+       24,
+       25
+      ],
+      "QSA_COMPRIMIR": [
+       26
+      ],
+      "QSA_SELECIONAR": [
+       27
+      ],
+      "QSA_ATENDER": [
+       28,
+       29
+      ]
+     },
+     "corpos_reservados": [
+      32,
+      39
+     ],
+     "draft_u4b": {
+      "corpos": {
+       "COPIAR": [
+        30,
+        31
+       ]
+      },
+      "exige_macro": "MK_SAIDA_COMPOSTA",
+      "contrato": "controles QSA do draft entre as passadas MTP na lista (posicoes da passada 0; _draft_decode_metadata das passadas k>=1 lendo mtp.num_bonus do CORPO 64)",
+      "sem_saida_composta": "30/31 recusados como reservados"
+     },
+     "corpo_device": "mesma Entrada ABI e mesmo corpo __device__ das operações QSA (persistente.hip)",
+     "projecoes": {
+      "policy": 0,
+      "formas": [
+       [
+        13312,
+        2560
+       ],
+       [
+        640,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ],
+      "ptpc_policy2": false
+     },
+     "formas": "B1-8 x T1/T4, M<=32, GQA24/2/256, indexer 4x128, pagina16, ratio4, budget2048, n<=2051",
+     "estados": "k_cache/v_cache/raw_key_cache/compressed_key_cache: pool inteiro; versoes por dependencia direta",
+     "admissao_host": "admitir_composto (admissao_composta.h), contrato qsa_composto_host::tarefa",
+     "captura": "estatica (flags=0)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "qsa_corpo_split": 16,
+    "qsa_corpos_vetorizados": true,
+    "qsa_dual_rms_triton_capability": {
+     "schema": "qsa-dual-rms-triton-capability-v1",
+     "alvo": "gfx950",
+     "abi_bytes": 288,
+     "operacao": 2,
+     "flag_norma": 1363365398,
+     "macro": "MK_QSA_DUAL_RMS_TRITON",
+     "depende_macro": "MK_QSA_PROJECOES",
+     "dim": 256,
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "bloco": 128,
+     "vinculos": [
+      0,
+      1,
+      2
+     ],
+     "vinculos_elementos": 256,
+     "inicio": 0,
+     "reducao": "wave64_4col_ADD_separado_DPP",
+     "rsqrt": "amdgcn_rsqf",
+     "cast": "RNE",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_dual_rms_triton_opt_in": true,
+    "qsa_fusoes": true,
+    "qsa_nr_direto": true,
+    "qsa_operacao_abi_bytes": 288,
+    "qsa_pooling_unico": true,
+    "qsa_projecao_abi_bytes": 96,
+    "qsa_projecao_rapida": true,
+    "qsa_projecoes_opt_in": true,
+    "qsa_rope_abi_bytes": 200,
+    "qsa_score_triton": true,
+    "qsa_seletor_paralelo": true,
+    "qsa_seletor_score_tarefas": true,
+    "qsa_split_direto": 53,
+    "reset_estatico": 2,
+    "residencia_instante": true,
+    "resultado_sessao_bytes": 32,
+    "router_tensile2834_f32": false,
+    "saida_composta": true,
+    "saida_composta_capability": {
+     "schema": "saida-composta-capability-v1",
+     "alvo": "gfx950",
+     "macro": "MK_SAIDA_COMPOSTA",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_LM_HEAD_BF16_MFMA",
+      "MK_LM_HEAD_BF16_MFMA_LSU2",
+      "MK_LM_HEAD_BF16_MFMA_LSU2_ODD",
+      "MK_LM_HEAD_BF16_PACK8_M20"
+     ],
+     "corpos": {
+      "EMBEDDING": [
+       60
+      ],
+      "GEMM": [
+       61,
+       68
+      ],
+      "ARGMAX_PARCIAL": [
+       62
+      ],
+      "ARGMAX": [
+       63
+      ],
+      "COPIAR": [
+       64,
+       65,
+       67
+      ],
+      "SOMAR": [
+       66
+      ],
+      "NORMA": [
+       69
+      ]
+     },
+     "head": {
+      "n": 248320,
+      "k": 2560,
+      "lsu2": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       12,
+       16
+      ],
+      "pack8": [
+       20,
+       24,
+       28,
+       32
+      ],
+      "publicacao": "BF16 RNE"
+     },
+     "mtp": {
+      "verificacao": "rejection_greedy_sample_kernel (RELAXED_TOP_N=1)",
+      "T": [
+       2,
+       3,
+       4
+      ],
+      "draft": "3 passadas encadeadas"
+     },
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "sc1_pesos": true,
+    "sentinela_corpos": true,
+    "transporte_bidirecional_cuda": true,
+    "valida_lote": true,
+    "valida_viva": 12,
+    "vinculo_gpu_bytes": 24,
+    "vmem_alt": 6,
+    "waves_equil": 11
+   }
+  },
+  "gfx1151": {
+   "core": {
+    "aceitos_assincronos": true,
+    "admissao_linear": true,
+    "alarga_sel": true,
+    "ancora_vetorial": true,
+    "b_ativ": true,
+    "b_corpo": true,
+    "b_gdn": true,
+    "b_l1": null,
+    "b_leque": true,
+    "bancos_mapeados_requer_readonly": true,
+    "cabeca_layout": true,
+    "cabeca_layout_pref": true,
+    "cabeca_poda": true,
+    "cadeia_producao": true,
+    "calibracao": true,
+    "cfg_kernarg": true,
+    "coalesce_amplo": 3,
+    "config_capturada_bytes": 256,
+    "config_mtp_bytes": 64,
+    "config_runtime_bytes": 112,
+    "controles_unicos": true,
+    "conv_estado_paralelo": true,
+    "copias_lote": true,
+    "dominio_gdn_gating_log_fma": {
+     "coeficiente": "BF16",
+     "alvo": "gfx1151"
+    },
+    "dominio_gdn_output_mac": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx1151"
+    },
+    "dominio_gdn_pred_tree": {
+     "dk": 128,
+     "dv": 128,
+     "alvo": "gfx1151"
+    },
+    "dominio_hc_norma_triton_tree": {
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "dtype": "BF16",
+     "eps_bits": "0x358637bd",
+     "alvo": "gfx1151"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2": {
+     "tokens": [
+      1,
+      4,
+      8,
+      12,
+      16
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx1151"
+    },
+    "dominio_lm_head_bf16_mfma_lsu2_odd": {
+     "tokens": [
+      2,
+      3,
+      5,
+      6,
+      7
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx1151",
+     "uso": "replay_privado",
+     "arvore_Original_comprovada": false
+    },
+    "dominio_lm_head_bf16_pack8_m20": {
+     "tokens": [
+      20,
+      24,
+      28,
+      32
+     ],
+     "n": 248320,
+     "k": 2560,
+     "dtype": "BF16",
+     "alvo": "gfx1151",
+     "cadeias": 1
+    },
+    "draft_att": 1,
+    "draft_r81": true,
+    "e_corpos_cond": true,
+    "e_corpos_copia": true,
+    "e_corpos_copia_global": true,
+    "estatisticas_mapeadas_bytes": 32,
+    "f2_anel": 15,
+    "flat_global": true,
+    "fp8_nativo_alvo": null,
+    "gdn_atualizar_rapido": true,
+    "gdn_atualizar_t4_fundido": true,
+    "gdn_composto": true,
+    "gdn_composto_capability": {
+     "schema": "gdn-composto-capability-v1",
+     "alvo": "gfx1151",
+     "macro": "MK_GDN_COMPOSTO",
+     "depende_macros": [
+      "MK_HC_COMPOSTO",
+      "MK_GDN_DENSAS_NORMA",
+      "MK_GDN_RECONSTRUIR_NATIVE",
+      "MK_GDN_OUTPUT_TREE",
+      "MK_GDN_DECAY_EXP2",
+      "MK_GDN_PRED_TREE",
+      "MK_GDN_OUTPUT_MAC",
+      "MK_GDN_GATING_LOG_FMA"
+     ],
+     "corpos": {
+      "COPIAR": [
+       12
+      ],
+      "GEMM": [
+       4
+      ],
+      "CONVOLUCAO": [
+       6
+      ],
+      "GDN_PREPARAR": [
+       7
+      ],
+      "GDN_RECONSTRUIR": [
+       8
+      ],
+      "GDN_ATUALIZAR": [
+       9
+      ],
+      "PUBLICAR_ESTADO": [
+       10
+      ],
+      "GDN_GATE": [
+       11
+      ]
+     },
+     "gemm_formas": {
+      "bf16_densa": [
+       [
+        16480,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ]
+     },
+     "admissao_host": "admitir_composto (admissao_composta.h): despacho unico por faixa de CORPO",
+     "formas": "B1-8 x T1/T4, M<=32, HK16/HV48/DK=DV128, conv K4 C10240 L3/6",
+     "estados": "versoes ordenadas por dependencia direta; pool inteiro por acesso indireto de slot",
+     "t1_tiled": "por_forma: GDN_ATUALIZAR CORPO 9 com 15 acessos (TAMANHO=1, CAP16, checkpoint F32); MACDECAY exige TAMANHO=4",
+     "faixa_corpos": [
+      3,
+      19
+     ],
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "gdn_conv_prep_fundido": true,
+    "gdn_corpo_conv": true,
+    "gdn_corpo_rec": true,
+    "gdn_decay_exp2": true,
+    "gdn_densa_coalesce": 3,
+    "gdn_densa_larga": true,
+    "gdn_densa_rapida": true,
+    "gdn_densas_norma": true,
+    "gdn_enchimento": 2,
+    "gdn_estado_morto": true,
+    "gdn_g2": true,
+    "gdn_gate_triton": true,
+    "gdn_gating_log_fma": true,
+    "gdn_output_mac": true,
+    "gdn_output_tree": true,
+    "gdn_pred_tree": true,
+    "gdn_reconstruir_native": true,
+    "gdn_ssm_a_preexponenciado": true,
+    "gdn_update_fma": true,
+    "gdn_z_tardio": true,
+    "gemm_hc_gsu": true,
+    "gemm_hc_rapido": true,
+    "gguf_acumulacao_f64": false,
+    "handoff_piso": 1,
+    "hc_combine_norma": true,
+    "hc_composto": true,
+    "hc_composto_capability": {
+     "schema": "hc-composto-capability-v1",
+     "alvo": "gfx1151",
+     "macro": "MK_HC_COMPOSTO",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE",
+      "MK_HC_NORMA_COMPOSTA"
+     ],
+     "opcodes": [
+      "NORMA",
+      "GEMM",
+      "HC_ATIVAR",
+      "HC_MISTURAR",
+      "HC_INJETAR"
+     ],
+     "corpos": {
+      "NORMA": 1,
+      "GEMM": 2
+     },
+     "gemm_formas": [
+      [
+       320,
+       10240
+      ],
+      [
+       10240,
+       320
+      ],
+      [
+       4,
+       10240
+      ]
+     ],
+     "gemm_arvore": {
+      "down_320x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU512 GSU6, R40)",
+      "inject_4x10240": "mi350::gemm_bf16_tile_hc_original (hipBLASLt LSU4 DepthU256 GSU13, R40)",
+      "up_10240x320": "mi350::gemm_bf16_tile_hc_original (candidato 82671/82731, ordem nao fechada)"
+     },
+     "gemm_saida": [
+      "F32",
+      "BF16_RNE"
+     ],
+     "residual_macro_device": "MK_HC_RESIDUAL_BF16_DEVICE",
+     "bindings": "globais_relocaveis",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "writer": "unico_por_buffer_faixa",
+     "dependencias": "RAW_diretas_WAR_recusado",
+     "reuse_arenas": false,
+     "limite_espera_pedido": "PedidoCaptura.limite_espera(0=500000,max=32000000)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_composta": true,
+    "hc_norma_composta_capability": {
+     "schema": "hc-norma-composta-capability-v1",
+     "alvo": "gfx1151",
+     "macro": "MK_HC_NORMA_COMPOSTA",
+     "depende_macros": [
+      "MK_NORMA_HC_BF16",
+      "MK_HC_NORMA_TRITON_TREE"
+     ],
+     "opcode": "NORMA",
+     "bindings": "locais_lista_maior_que3",
+     "tokens": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32
+     ],
+     "largura": 10240,
+     "grupos": 4,
+     "dim_grupo": 2560,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "modos": [
+      1,
+      1,
+      2
+     ],
+     "peso_readonly": true,
+     "entrada_mutavel": "produtor_escritor_predecessor_direto_cobre_faixa",
+     "writer": "unico_por_buffer_faixa2560",
+     "reuse_arenas": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "hc_norma_rapida": true,
+    "hc_norma_triton_tree": true,
+    "hc_r72_fusao": true,
+    "hc_residual_rapido": true,
+    "hc_up_misturar": true,
+    "hc_up_misturar_intercalado": true,
+    "head_faixa": true,
+    "indexer_hip_norm_trunc_capability": {
+     "schema": "indexer-hip-norm-trunc-capability-v1",
+     "alvo": "gfx1151",
+     "abi_bytes": 288,
+     "operacao": 7,
+     "flag_norma": 1363365399,
+     "macro": "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+     "heads": 1,
+     "dim": 128,
+     "gemma": 1,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "epsilon_bits": 897988541,
+     "cast": "OPUS_rm2_high16",
+     "Original_HIP_carregado_comprovado": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "indexer_hip_norm_trunc_opt_in": true,
+    "laco_direto": 117,
+    "latch_diferido": true,
+    "lds_uniao_composta": true,
+    "leitura_cuda_lote": true,
+    "leitura_gpu_bytes": 24,
+    "lm_head_bf16_mfma": true,
+    "lm_head_bf16_mfma_lsu2": true,
+    "lm_head_bf16_mfma_lsu2_odd": true,
+    "lm_head_bf16_pack8_m20": true,
+    "memoria_mapeada_hip": true,
+    "moe_agrupar_fundido": true,
+    "moe_ativar_fundido": true,
+    "moe_audb": 5,
+    "moe_b1_ativar": true,
+    "moe_cap": 97,
+    "moe_combinar_parcela_bf16": true,
+    "moe_composto": true,
+    "moe_composto_capability": {
+     "schema": "moe-composto-capability-v1",
+     "alvo": "gfx1151",
+     "macro": "MK_MOE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_HC_COMPOSTO"
+     ],
+     "corpos": {
+      "GEMM": [
+       40,
+       43,
+       45,
+       47,
+       49
+      ],
+      "MOE_ROTEAR": [
+       41
+      ],
+      "COPIAR": [
+       42
+      ],
+      "MLP_ATIVAR": [
+       44,
+       48
+      ],
+      "MOE_REDUZIR": [
+       46,
+       50
+      ]
+     },
+     "faixa_corpos": [
+      40,
+      59
+     ],
+     "opt_ins_producao": [
+      "shared_silu_aiter_literal",
+      "combinar_f32_sem_bf16_expert",
+      "router_pesos_aiter_literal",
+      "silu_trunc_ksplit_aiter",
+      "gemm_fp8_escala_fma_ck"
+     ],
+     "macros_device": [
+      "-DMI300_MOE_SILU_TRUNC_KSPLIT_LOTE_MAX=6",
+      "-DMI300_MOE_COMBINAR_F32_SEM_BF16_EXPERT=1",
+      "-DMI300_ROUTER_PESOS_AITER_LITERAL=1",
+      "-DMI300_SHARED_SILU_AITER_LITERAL=1",
+      "-DMI300_GEMM_FP8_ESCALA_FMA_CK=1"
+     ],
+     "shared_sigmoid_triton": false,
+     "primitivos": [
+      "mi350::gemm_bf16_tile",
+      "mi350::gemm_bf16_tile_router_original",
+      "mi350::gemm_bf16_tile_shared_original",
+      "mi300::gemm_fp8_fn_tile<true>+armazenar_tile",
+      "mi350::quantizar_fp8_grupo<true>",
+      "mi350::rotear_token",
+      "mi350::valor_ativacao_shared_politica",
+      "mi350::valor_combinacao_shared"
+     ],
+     "formas": "M=B*T<=32, H2560/I640/E512/top10, W13/W2 FNUZ shuffle16x16 + escalas F32 blockscale 128",
+     "catalogo": "ConfigRuntime.enderecos_experts: 512 experts contiguos por banco readonly",
+     "tiles_por_tarefa": [
+      2,
+      4,
+      8,
+      10,
+      20,
+      40
+     ],
+     "atomics_numericos": false,
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "moe_fp8_vetorial": true,
+    "moe_nao_finitos_original": true,
+    "moe_r92": true,
+    "moe_rotear_partes": true,
+    "moe_shared_silu_exp_fastmath": true,
+    "moe_transbordo": true,
+    "moe_u5_r78": true,
+    "moe_u5_rapido": true,
+    "moe_vol": true,
+    "norma_hc_bf16": true,
+    "ocup_tid": true,
+    "p1_qsa_anel": 8,
+    "p2_dequeue": true,
+    "p2_montar_direto": true,
+    "p2_radix_reg": true,
+    "p2_radix_scan": true,
+    "p3_executar_inline": true,
+    "p3_limite_bloco": true,
+    "p3_moe_inline": true,
+    "p3_moe_onda": true,
+    "p3_moe_reuso": true,
+    "p3_ordem_filhos": true,
+    "p3_qsa": true,
+    "p3c0_embedding": true,
+    "p3c0_ple": true,
+    "p3c0_ple_cp": true,
+    "p3c0_ple_gemm": true,
+    "p4_cabeca_argmax": true,
+    "p4_cabeca_grade": true,
+    "p4_cercas": null,
+    "p4_conv_epilogo": true,
+    "p4_partes": 40,
+    "p5_entrada": 44,
+    "p5_epilogo_desc": true,
+    "p5_epilogo_pre": true,
+    "p5_pooling_direto": true,
+    "p5_radix": true,
+    "p5_rotear_radix": true,
+    "p5_validacao": true,
+    "pacote_exato": 7,
+    "par_antecipado": true,
+    "parametros_lds": true,
+    "partida_rapida": true,
+    "passo_graph_bytes": 32,
+    "pedido_captura_bytes": 32,
+    "pesos_pre": true,
+    "plano_vinculo_bytes": 32,
+    "ple_composto": true,
+    "ple_composto_capability": {
+     "schema": "ple-composto-capability-v1",
+     "alvo": "gfx1151",
+     "macro": "MK_PLE_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_PLE_HOST_CALLER"
+     ],
+     "corpos": {
+      "COPIAR": [
+       13,
+       16
+      ],
+      "PUBLICAR_ESTADO": [
+       14
+      ],
+      "PLE_HASH": [
+       15
+      ],
+      "PLE_GATHER": [
+       15
+      ],
+      "PLE_GATE": [
+       15
+      ],
+      "SOMAR": [
+       16
+      ],
+      "GEMM": [
+       17
+      ],
+      "NORMA": [
+       18
+      ],
+      "CONVOLUCAO": [
+       19
+      ]
+     },
+     "gemm_formas": {
+      "bf16": [
+       [
+        10240,
+        2560
+       ],
+       [
+        2560,
+        2560
+       ]
+      ]
+     },
+     "estados": "pools ngram I64 e conv BF16: versões ordenadas por dependência direta (snapshot, conv, publisher)",
+     "formas": "B1-8 x q1/q4 (M<=32), layout estático r*q por request",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "ple_host_caller": true,
+    "ple_norma_arvore": true,
+    "ple_serial": true,
+    "poda2": true,
+    "ponteiros": 7,
+    "prof_gdn_fatias": true,
+    "prof_gdn_reconstruir_rapido": true,
+    "prof_gemm_out_anel": 6,
+    "prof_tarefa": 55,
+    "prologo_enxuto": true,
+    "qsa_algo": 1,
+    "qsa_atencao_config_original_capability": {
+     "schema": "qsa-atencao-config-original-capability-v1",
+     "alvo": "gfx1151",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_CONFIG_ORIGINAL",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA"
+     ],
+     "HQ": 24,
+     "HK": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "block": 128,
+     "familias": [
+      [
+       64,
+       64
+      ],
+      [
+       64,
+       32
+      ],
+      [
+       32,
+       32
+      ],
+      [
+       16,
+       32
+      ]
+     ],
+     "parametros": {
+      "QSA_KV_SPLITS": 49,
+      "QSA_BLOCK_N": 50
+     },
+     "offsets_ABI": {
+      "QSA_KV_SPLITS": 272,
+      "QSA_BLOCK_N": 232
+     },
+     "selecao": "funcoes_Original_ATOM_M_fisico_q_antes_crop_CU_Original",
+     "familia_nao_suportada": "fallback_callable_Original",
+     "outros_n": "ramo_Native_anterior",
+     "B_M_guard_GPU": false,
+     "frame_privado_historico": "B1/M1/n75",
+     "paridade_B_aliases": null,
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_config_original_opt_in": true,
+    "qsa_atencao_pv_mfma_capability": {
+     "schema": "qsa-atencao-pv-mfma-private-capability-v1",
+     "alvo": "gfx1151",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_PV_MFMA",
+     "depende_macros": [
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_SPLIT64"
+     ],
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "V_primeiro_P_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "QK": "MFMA_inalterado",
+     "PV": "MFMA_K64",
+     "reducer": "split64_inalterado",
+     "LDS_PV_declarado_adicional_bytes": 1152,
+     "LDS_total_privado_declarado_bytes": 19072,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_pv_mfma_opt_in": true,
+    "qsa_atencao_qk_fatia64": true,
+    "qsa_atencao_qk_mfma_capability": {
+     "schema": "qsa-atencao-qk-mfma-private-capability-v1",
+     "alvo": "gfx1151",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_QK_MFMA",
+     "depende_macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "primitiva": "mi350::gemm_bf16_tile",
+     "operandos": "K_primeiro_query_segundo",
+     "K_step": 16,
+     "acumulacao": "F32",
+     "PV": "escalar_split64",
+     "reducer": "split64_inalterado",
+     "LDS_QK_declarado_bytes": 16896,
+     "LDS_total_privado_declarado_bytes": 17920,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_qk_mfma_opt_in": true,
+    "qsa_atencao_split64_capability": {
+     "schema": "qsa-atencao-split64-private-capability-v1",
+     "alvo": "gfx1151",
+     "abi_bytes": 288,
+     "operacao": 3,
+     "flag_atencao": 1363362070,
+     "macro": "MK_QSA_ATENCAO_SPLIT64",
+     "B": 1,
+     "M": 1,
+     "Q": 24,
+     "KV": 2,
+     "D": 256,
+     "TOPK": 2051,
+     "PAGE": 16,
+     "scale_bits": 1031798784,
+     "KV_SPLITS": 64,
+     "BLOCK_N": 64,
+     "block": 128,
+     "particoes_ativas": 33,
+     "LDS_declarado_adicional_bytes": 1024,
+     "local_partials_por_thread_bytes": 512,
+     "spill_compilado_bytes": null,
+     "B_M_guard_GPU_comprovado": false,
+     "recorte": "frame_privado",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_atencao_split64_opt_in": true,
+    "qsa_atencao_split_rapida": true,
+    "qsa_atencao_split_tarefas": true,
+    "qsa_atencao_vetorizada": true,
+    "qsa_cache_abi_bytes": 96,
+    "qsa_cache_bf16_opt_in": true,
+    "qsa_composto": true,
+    "qsa_composto_capability": {
+     "schema": "qsa-composto-capability-v1",
+     "alvo": "gfx1151",
+     "macro": "MK_QSA_COMPOSTO",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_QSA_PROJECOES",
+      "MK_QSA_DUAL_RMS_TRITON",
+      "MK_QSA_HIP_INDEXER_NORM_TRUNC",
+      "MK_QSA_ATENCAO_SPLIT64",
+      "MK_QSA_ATENCAO_QK_MFMA",
+      "MK_QSA_ATENCAO_PV_MFMA",
+      "MK_QSA_ATENCAO_CONFIG_ORIGINAL"
+     ],
+     "corpos": {
+      "GEMM": [
+       20
+      ],
+      "NORMA": [
+       21,
+       22
+      ],
+      "QSA_PREPARAR": [
+       23
+      ],
+      "QSA_CACHE": [
+       24,
+       25
+      ],
+      "QSA_COMPRIMIR": [
+       26
+      ],
+      "QSA_SELECIONAR": [
+       27
+      ],
+      "QSA_ATENDER": [
+       28,
+       29
+      ]
+     },
+     "corpos_reservados": [
+      32,
+      39
+     ],
+     "draft_u4b": {
+      "corpos": {
+       "COPIAR": [
+        30,
+        31
+       ]
+      },
+      "exige_macro": "MK_SAIDA_COMPOSTA",
+      "contrato": "controles QSA do draft entre as passadas MTP na lista (posicoes da passada 0; _draft_decode_metadata das passadas k>=1 lendo mtp.num_bonus do CORPO 64)",
+      "sem_saida_composta": "30/31 recusados como reservados"
+     },
+     "corpo_device": "mesma Entrada ABI e mesmo corpo __device__ das operacoes qsa_*_corpo (persistente.hip)",
+     "projecoes": {
+      "policy": 0,
+      "formas": [
+       [
+        13312,
+        2560
+       ],
+       [
+        640,
+        2560
+       ],
+       [
+        2560,
+        6144
+       ]
+      ],
+      "ptpc_policy2": false
+     },
+     "formas": "B1-8 x T1/T4, M<=32, GQA24/2/256, indexer 4x128, pagina16, ratio4, budget2048, n<=2051",
+     "estados": "k_cache/v_cache/raw_key_cache/compressed_key_cache: pool inteiro; versoes por dependencia direta",
+     "admissao_host": "admitir_composto (admissao_composta.h), contrato qsa_composto_host::tarefa",
+     "captura": "estatica (flags=0)",
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "qsa_corpo_split": 16,
+    "qsa_corpos_vetorizados": true,
+    "qsa_dual_rms_triton_capability": {
+     "schema": "qsa-dual-rms-triton-capability-v1",
+     "alvo": "gfx1151",
+     "abi_bytes": 288,
+     "operacao": 2,
+     "flag_norma": 1363365398,
+     "macro": "MK_QSA_DUAL_RMS_TRITON",
+     "depende_macro": "MK_QSA_PROJECOES",
+     "dim": 256,
+     "gemma": 1,
+     "epsilon_bits": 897988541,
+     "entrada": "BF16",
+     "peso": "BF16",
+     "saida": "BF16",
+     "bloco": 128,
+     "vinculos": [
+      0,
+      1,
+      2
+     ],
+     "vinculos_elementos": 256,
+     "inicio": 0,
+     "reducao": "wave64_4col_ADD_separado_DPP",
+     "rsqrt": "amdgcn_rsqf",
+     "cast": "RNE",
+     "numerica_comprovada": false,
+     "producao_comprovada": false
+    },
+    "qsa_dual_rms_triton_opt_in": true,
+    "qsa_fusoes": true,
+    "qsa_nr_direto": true,
+    "qsa_operacao_abi_bytes": 288,
+    "qsa_pooling_unico": true,
+    "qsa_projecao_abi_bytes": 96,
+    "qsa_projecao_rapida": true,
+    "qsa_projecoes_opt_in": true,
+    "qsa_rope_abi_bytes": 200,
+    "qsa_score_triton": true,
+    "qsa_seletor_paralelo": true,
+    "qsa_seletor_score_tarefas": true,
+    "qsa_split_direto": 53,
+    "reset_estatico": 2,
+    "residencia_instante": true,
+    "resultado_sessao_bytes": 32,
+    "router_tensile2834_f32": false,
+    "saida_composta": true,
+    "saida_composta_capability": {
+     "schema": "saida-composta-capability-v1",
+     "alvo": "gfx1151",
+     "macro": "MK_SAIDA_COMPOSTA",
+     "depende_macros": [
+      "MK_GDN_COMPOSTO",
+      "MK_LM_HEAD_BF16_MFMA",
+      "MK_LM_HEAD_BF16_MFMA_LSU2",
+      "MK_LM_HEAD_BF16_MFMA_LSU2_ODD",
+      "MK_LM_HEAD_BF16_PACK8_M20"
+     ],
+     "corpos": {
+      "EMBEDDING": [
+       60
+      ],
+      "GEMM": [
+       61,
+       68
+      ],
+      "ARGMAX_PARCIAL": [
+       62
+      ],
+      "ARGMAX": [
+       63
+      ],
+      "COPIAR": [
+       64,
+       65,
+       67
+      ],
+      "SOMAR": [
+       66
+      ],
+      "NORMA": [
+       69
+      ]
+     },
+     "head": {
+      "n": 248320,
+      "k": 2560,
+      "lsu2": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       12,
+       16
+      ],
+      "pack8": [
+       20,
+       24,
+       28,
+       32
+      ],
+      "publicacao": "BF16 RNE"
+     },
+     "mtp": {
+      "verificacao": "rejection_greedy_sample_kernel (RELAXED_TOP_N=1)",
+      "T": [
+       2,
+       3,
+       4
+      ],
+      "draft": "3 passadas encadeadas"
+     },
+     "numerica_comprovada": false,
+     "producao_comprovada": false,
+     "forward48_comprovado": false
+    },
+    "sentinela_corpos": true,
+    "transporte_bidirecional_cuda": true,
+    "valida_lote": true,
+    "valida_viva": 12,
+    "vinculo_gpu_bytes": 24,
+    "vmem_alt": 6,
+    "waves_equil": 11,
+    "porte_gfx1151": {
+     "origem": "native/gfx942 de fd897d58 (scripts/separacao, origem_alvo)",
+     "isa_cdna_desligada": [
+      "p4_cercas (SC1 nas stores)",
+      "b_l1 (sc0/sc1 nas loads)",
+      "prof_salto bit 4 (buffer_wbl2 sc1)"
+     ],
+     "corpos_cdna": "docs/PORTE-GFX1151-INVENTARIO.md (F3/F4)"
+    }
+   }
+  }
+ }
+}

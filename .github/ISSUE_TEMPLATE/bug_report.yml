@@ -1,0 +1,79 @@
+name: Bug report
+description: Something broke, produced wrong output or ran slower than documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Security issues must not be filed here: use **Security → Report a vulnerability** instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: What you expected and what you got instead.
+    validations:
+      required: true
+  - type: input
+    id: apu
+    attributes:
+      label: APU and memory split
+      description: e.g. `Ryzen AI Max+ 395, 128 GB, 64 GB assigned to iGPU`. Include the power limit (e.g. `85 W`) when reporting performance.
+    validations:
+      required: true
+  - type: input
+    id: drivers
+    attributes:
+      label: Graphics and NPU driver versions
+      description: AMD Adrenalin graphics driver and AMD NPU (XRT) driver versions. `napkin doctor` prints both.
+    validations:
+      required: true
+  - type: input
+    id: rocm
+    attributes:
+      label: ROCm SDK for Windows version
+      description: Version of the ROCm SDK used to build the `gfx1151` binaries.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and mode
+      description: e.g. `Qwen4-35B-A3B`, normal or `--fast`, and whether NPU prefill and MTP were enabled.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: NAPKIN commit
+      description: Output of `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Commands and request
+      description: The exact `napkin resident` and `napkin serve` commands and the request that triggers the problem (slots, context length, temperature, attachments).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `napkin doctor` and of the server and resident around the failure. Remove anything private before pasting.
+      render: text
+  - type: input
+    id: host
+    attributes:
+      label: Windows build
+      description: Output of `winver`, plus the page file size.
