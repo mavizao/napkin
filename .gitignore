@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+
+# Compiled binaries & static programs
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.so
+*.o
+*.a
+*.hsaco
+*.bundle
+*.co
+*.fatbin
+*.mkg1
+*.xclbin
+build/
+dist/
+
+# Model weights & local runtime state
+weights/
+*.safetensors
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.dpapi
+*.log
+*.tmp
+.DS_Store

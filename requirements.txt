@@ -1,0 +1,5 @@
+numpy>=1.26
+huggingface_hub>=0.25
+Pillow>=10.0
+pypdf>=4.0
+pypdfium2>=4.30

@@ -1,0 +1,50 @@
+{
+  "versao": 3,
+  "modelos": [
+    {
+      "id": "qwen3.8-flash-next",
+      "api_id": "Qwen3.8-Flash-Next",
+      "fast_api_id": "Qwen3.8-Flash-Next-fast",
+      "fast_mode": 6,
+      "name": "Qwen3.8-Flash-Next (AMD Quark MXFP4)",
+      "huggingface": "amd/Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8",
+      "model_type": "qwen4_exp",
+      "architecture": "Qwen4ExpForConditionalGeneration",
+      "status": "production",
+      "memory": {
+        "gpu_dedicated_gb": 64,
+        "physical_ram_gb": 128,
+        "measured": true
+      },
+      "disk_gb": 123,
+      "context_max": 262144,
+      "context_per_slot_batch4": 65536,
+      "notes": "Default model. AMD's Quark checkpoint is already in the engine format: it is loaded as downloaded, with no conversion. Both modes apply lossless Delta-E8M0 SMEM compression to the 144 MoE scale banks (-2.88 GiB VRAM, delta = 0). Normal mode requantizes dense BF16 matrices to INT8 at load time (64.39-64.46 GiB resident GPU weights); --fast (gdn_mxfp4=6) requantizes GDN sem_ab (layers 1-47 in_proj + layers 0-47 out_proj), QSA, and MTP dense projections to MXFP4 W4A16 while keeping MoE experts, GDN b|a gates, layer-0 in_proj (NPU path), lm_head, and mtp.moe.* untouched (63.24 GiB resident GPU weights, 76.18-76.99 GiB total DXCore run footprint across B=1..4 on 128 GB unified memory). context_max is the single-slot profile (one request at a time); the default 4-slot batch gives each slot context_per_slot_batch4. disk_gb is the measured size of the weights folder."
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "api_id": "Qwen4-35B-A3B",
+      "fast_api_id": "Qwen4-35B-A3B-fast",
+      "fast_mode": 3,
+      "name": "Qwen4-35B-A3B (AMD Quark MXFP4)",
+      "huggingface": "amd/Qwen4-35B-A3B-Quark-MXFP4",
+      "model_type": "qwen4_moe",
+      "status": "experimental",
+      "memory": {
+        "gpu_dedicated_gb": null,
+        "physical_ram_gb": null,
+        "measured": false,
+        "pending": "Peak memory with 4 slots and the maximum context has not been measured yet. Loading the weights alone takes 19.7 GiB of dedicated GPU memory, measured on a Ryzen AI Max+ 395 with 128 GB."
+      },
+      "converter": {
+        "type": "qwen4_mxfp4_plefp8",
+        "revision": "3a6923b99623cdad0d42ad68935a7fbc7d85cce5",
+        "summary": "Streams AMD's Quark checkpoint over HTTP Range and converts the shared expert (BF16 -> MXFP4) and n-gram table (BF16 -> FP8 via 64 KiB LUT) on the fly using NumPy only (no PyTorch)."
+      },
+      "disk_gb": 42,
+      "context_max": 262144,
+      "context_per_slot_batch4": 131072,
+      "notes": "Experimental port. Normal mode requantizes dense BF16 matrices to INT8 at load time; --fast (gdn_mxfp4=3) requantizes only GDN out_proj (layers 0-39) to MXFP4 W4A16 while keeping GDN in_proj in INT8 to preserve draft acceptance and quality. context_max is the single-slot profile (one request at a time); the default 4-slot batch gives each slot context_per_slot_batch4. disk_gb is the measured size of the converted weights folder."
+    }
+  ]
+}
