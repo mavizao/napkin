@@ -1,0 +1,365 @@
+/**
+ * Partição do prompt e plano de arena do executor de prefill M8B (MoE de N linhas, passos de até 2048 linhas).
+ *
+ * Responsabilidades:
+ * - partir o prefixo do prefill grande em sub-blocos de 2048 linhas mais a cauda, como a produção parte em blocos;
+ * - dimensionar os bancos persistentes de N linhas, os bancos do passo (um sub-bloco por vez, coloridos por fases como
+ *   o plano por fases da produção) e a área do MoE de N linhas com a capacidade de faixas da CSR por segmentos;
+ * - provar, pela mesma conferência de vidas do plano por fases, que nenhum par simultâneo sobrepõe bytes;
+ * - devolver o maior plano para a reserva da arena do host.
+ *
+ * @package megakernel.prefill_grande
+ * @llmdoc Só capacidades e metadados HOST (C++ puro): não aloca, não lança e não estima tempo. Contrato em execucoes/PORTE-395/EXECUTOR-M8B-20261125/CONTRATO.md (seções 2 e 5).
+ *   Bancos persistentes (vivos em todas as fases): RESIDUO_A e RESIDUO_B F32 [N][10240] (o ping-pong da produção, um
+ *   par de fatias por sub-bloco), SAIDA_MOE F32 [N][2560], HC_INJECAO F32 [N][4], ENTRADA_MOE BF16 [N][2560], TOKENS,
+ *   COMPRIMENTOS, ENGRAM_IDS, ENGRAM_SLOTS e ERRO_MOE. Bancos do passo com as fases da produção, menos as que passaram
+ *   aos persistentes: ENTRADA_DENSA deixa de viver em MISTURADOR_MOE e MOE (o HC do MoE grava ENTRADA_MOE). A parte da
+ *   frente da área do MoE (roteador, CSR e intermediário) vive em MOE e COMBINAR_MOE, porque a combinação fundida
+ *   confere o mapa de linhas contra o que ela grava (NORMADO e TEMP_HC); as parcelas (acumulador F32 [N][2560] no
+ *   começo) e o trabalho do roteador vivem em todas as fases, porque a combinação do sub-bloco k só roda no passo k da
+ *   camada seguinte, depois do corpo dos passos anteriores.
+ */
+#pragma once
+#include <algorithm>
+#include <array>
+#include <initializer_list>
+#include <numeric>
+#include <vector>
+#include "memoria_por_fases.h"
+#include "../dimensoes_modelo.h"
+
+namespace megakernel::prefill_grande {
+
+/** @llmdoc Linhas de um sub-bloco cheio do executor M8B (o bloco da produção). */
+constexpr uint32_t LINHAS_SUBBLOCO_M8B = 2048;
+/** @llmdoc Maior cauda que fica fora do executor M8B e roda depois dele como bloco pequeno da rota legada. */
+constexpr uint32_t RESTO_MAXIMO_M8B = 64;
+
+/** @llmdoc Partição de um prefixo do prefill grande; tokens = 0 quando o prefixo não passa de 2048 (sem M8B). */
+struct ParticaoPrefillM8B {
+    uint32_t tokens = 0;        ///< N efetivo do executor M8B (múltiplo de 2048 mais a cauda grande), 0 sem M8B
+    uint32_t subblocos = 0;     ///< K = ceil(tokens / 2048)
+    uint32_t linhasUltimo = 0;  ///< linhas do último sub-bloco: 2048 ou a cauda de 65 a 2047
+    uint32_t resto = 0;         ///< linhas que ficam fora do M8B, depois dele: 0 ou a cauda de 1 a 64
+};
+
+/**
+ * Parte o prefixo do prefill grande da requisição entre o executor M8B e a cauda pequena.
+ * @param prefixo tokens do prefill grande da requisição, de 1 a 32768
+ * @return ParticaoPrefillM8B; tokens = 0 quando prefixo <= 2048 (tudo como hoje, um bloco do executor de hoje)
+ * @throws std::runtime_error prefixo fora de 1..32768
+ * @llmdoc Cauda c = prefixo mod 2048: c = 0 dá K sub-blocos cheios; c de 1 a 64 fica fora (resto = c, rota legada
+ *   de bloco pequeno, a mesma que a produção usa para uma cauda dessas); c > 64 vira o último sub-bloco. De 2049 a
+ *   2112 tokens a partição dá tokens = 2048, que o executor M8B delega ao executor de hoje.
+ */
+inline ParticaoPrefillM8B particionar_prefill_M8B(uint32_t prefixo) {
+    conferir_quantidade_prefill(prefixo);
+    if (prefixo <= LINHAS_SUBBLOCO_M8B) return {};
+    const uint32_t cauda = prefixo % LINHAS_SUBBLOCO_M8B;
+    if (cauda == 0) return {prefixo, prefixo / LINHAS_SUBBLOCO_M8B, LINHAS_SUBBLOCO_M8B, 0};
+    if (cauda <= RESTO_MAXIMO_M8B) {
+        const uint32_t tokens = prefixo - cauda;
+        return {tokens, tokens / LINHAS_SUBBLOCO_M8B, LINHAS_SUBBLOCO_M8B, cauda};
+    }
+    return {prefixo, prefixo / LINHAS_SUBBLOCO_M8B + 1, cauda, 0};
+}
+
+/**
+ * Exige uma partição com M8B de verdade (mais de 2048 tokens) e coerente consigo mesma.
+ * @param particao partição devolvida por particionar_prefill_M8B
+ * @return void
+ * @throws std::invalid_argument tokens até 2048, K, linhas do último sub-bloco ou resto incoerentes
+ * @llmdoc tokens = 2048·(K − 1) + linhasUltimo, linhasUltimo em 65..2048 e resto em 0..64.
+ */
+inline void conferir_particao_M8B(const ParticaoPrefillM8B& particao) {
+    if (particao.tokens <= LINHAS_SUBBLOCO_M8B || particao.tokens > 32768 || particao.subblocos < 2 ||
+        particao.linhasUltimo <= RESTO_MAXIMO_M8B || particao.linhasUltimo > LINHAS_SUBBLOCO_M8B ||
+        particao.resto > RESTO_MAXIMO_M8B ||
+        uint64_t(particao.subblocos - 1) * LINHAS_SUBBLOCO_M8B + particao.linhasUltimo != particao.tokens)
+        throw std::invalid_argument("partição M8B incoerente ou sem mais de 2048 tokens");
+}
+
+/**
+ * Linhas do sub-bloco k.
+ * @param particao partição conferida
+ * @param k índice do sub-bloco, de 0 a K − 1
+ * @return uint32_t 2048, ou linhasUltimo no último sub-bloco
+ * @throws std::invalid_argument k fora de 0..K − 1
+ * @llmdoc A primeira linha do sub-bloco k é 2048·k em todos os bancos persistentes.
+ */
+inline uint32_t linhas_subbloco_M8B(const ParticaoPrefillM8B& particao, uint32_t k) {
+    if (k >= particao.subblocos) throw std::invalid_argument("sub-bloco M8B fora da partição");
+    return k + 1 == particao.subblocos ? particao.linhasUltimo : LINHAS_SUBBLOCO_M8B;
+}
+
+/** @llmdoc Bancos do plano M8B: persistentes de N linhas, do passo (até 2048 linhas) e as duas partes da área MoE. */
+enum class BancoM8B : uint32_t {
+    RESIDUO_A, RESIDUO_B, SAIDA_MOE, HC_INJECAO, ENTRADA_MOE, TOKENS, COMPRIMENTOS, ENGRAM_IDS, ENGRAM_SLOTS, ERRO_MOE,
+    NORMADO, ENTRADA_DENSA, HC_BAIXO, PROJECAO, ATENCAO,
+    TEMP_HC, TEMP_RECORRENCIAS, TEMP_PLE, TEMP_SAIDA,
+    MOE_FRENTE, MOE_PARCELAS, TOTAL
+};
+/** @llmdoc Primeiro banco do passo (os anteriores são os persistentes). */
+constexpr uint32_t PRIMEIRO_BANCO_PASSO_M8B = uint32_t(BancoM8B::NORMADO);
+/** @llmdoc Primeiro banco da área MoE (os anteriores, a partir de NORMADO, são os do passo). */
+constexpr uint32_t PRIMEIRO_BANCO_MOE_M8B = uint32_t(BancoM8B::MOE_FRENTE);
+
+/** @llmdoc Plano M8B admitido: faixas por banco, capacidade de faixas da CSR, total e vidas para a conferência. */
+struct PlanoMemoriaM8B {
+    ParticaoPrefillM8B particao{};
+    std::array<FaixaPrefill, uint32_t(BancoM8B::TOTAL)> bancos{};
+    uint32_t capacidadeFaixas = 0;  ///< capacidade_faixas_segmentos(N, 2048)
+    uint64_t bytes = 0;             ///< extensão da arena exigida
+    std::vector<BancoVivoPrefill> vidas;  ///< um por banco, na ordem de BancoM8B
+};
+
+/**
+ * Orçamento do MoE de N linhas com a lista de faixas da CSR por segmentos de 2048 tokens.
+ * @param tokens N, de 1 a 32768
+ * @return moe_grande::Orcamento de orcar(N) com faixas = capacidade_faixas_segmentos(N, 2048) faixas (total ajustado)
+ * @throws std::invalid_argument tokens fora do contrato do MoE
+ * @llmdoc Única fonte das capacidades da área MoE do plano e do ligar_MoE_segmentos do executor M8B.
+ */
+inline moe_grande::Orcamento orcar_MoE_M8B(uint32_t tokens) {
+    auto o = moe_grande::orcar(tokens);
+    const size_t faixas = size_t(moe_grande::capacidade_faixas_segmentos(tokens, LINHAS_SUBBLOCO_M8B)) *
+        sizeof(moe_grande::FaixaEspecialista);
+    o.total = o.total - o.faixas + faixas;
+    o.faixas = faixas;
+    return o;
+}
+
+/**
+ * Bytes da frente da área MoE: do roteador ao intermediário, na ordem das reservas do ligar_MoE.
+ * @param o orçamento de orcar_MoE_M8B
+ * @return uint64_t soma alinhada a 256 por banco
+ * @throws std::runtime_error overflow de capacidade
+ * @llmdoc indices, pesos, compartilhado, contagens, prefixos, totais, deslocamentos, tokens, coeficientes, linhas,
+ *   faixas, numero_faixas e intermediario; as parcelas começam logo depois.
+ */
+inline uint64_t bytes_frente_MoE_M8B(const moe_grande::Orcamento& o) {
+    return somar_bancos({o.indices, o.pesos, o.compartilhado, o.contagens, o.prefixos, o.totais, o.deslocamentos,
+        o.tokens, o.coeficientes, o.linhas, o.faixas, o.numero_faixas, o.intermediario});
+}
+
+/**
+ * Bytes das parcelas e do trabalho do roteador, a parte da área MoE que vive em todas as fases.
+ * @param o orçamento de orcar_MoE_M8B
+ * @return uint64_t soma alinhada a 256 por banco
+ * @throws std::runtime_error overflow de capacidade
+ * @llmdoc O trabalho do roteador fica logo depois das parcelas (cópia FP16 da entrada da porta).
+ */
+inline uint64_t bytes_parcelas_MoE_M8B(const moe_grande::Orcamento& o) {
+    return somar_bancos({o.parcelas, o.trabalho_roteador});
+}
+
+/**
+ * Monta o plano de arena do executor M8B para uma partição.
+ * @param particao partição com mais de 2048 tokens (particionar_prefill_M8B)
+ * @param capacidadeTokens contexto físico reservado
+ * @param janela janela QSA da configuração do executor
+ * @param partes partes da atenção da configuração do executor
+ * @param tilesPorParte tiles por parte da configuração do executor
+ * @param blocosCabeca grade explícita da cabeça
+ * @return PlanoMemoriaM8B com as vidas conferidas
+ * @throws std::invalid_argument partição incoerente ou forma inválida nos planejadores dos operadores
+ * @throws std::runtime_error overflow, sub-bloco maior que o contexto ou conflito de vidas
+ * @llmdoc Persistentes em sequência a partir de 0. Bancos do passo com 2048 linhas (há sempre um sub-bloco cheio) e
+ *   temporários pelo máximo por classe entre 2048 e a cauda, cada um com o contrato da última posição possível
+ *   (posição = contexto − m), como planejar_memoria_executor; colocados pelo mesmo primeiro encaixe por fases do
+ *   plano por fases, em ordem decrescente de bytes, a partir do fim dos persistentes. Área MoE: começa no maior entre
+ *   o fim dos persistentes e o fim dos bancos do passo menos a frente (as parcelas ficam depois de todo banco do
+ *   passo) e é empurrada para depois de NORMADO e TEMP_HC enquanto a frente os sobrepuser.
+ */
+inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, uint32_t capacidadeTokens,
+    uint32_t janela, uint32_t partes, uint32_t tilesPorParte, uint32_t blocosCabeca) {
+    conferir_particao_M8B(particao);
+    using F = FaseMemoriaPrefill;
+    const auto fases = [](std::initializer_list<F> lista) {
+        uint32_t bits = 0; for (auto fase : lista) bits |= bit_fase(fase); return bits;
+    };
+    const uint32_t todas = (1u << uint32_t(F::TOTAL)) - 1;
+    const auto temporarios = [&](uint32_t m) {
+        if (m > capacidadeTokens) throw std::runtime_error("sub-bloco M8B maior que o contexto reservado");
+        return planejar_temporarios(prefill_recorrencias::montar_contrato_bloco(m, capacidadeTokens - m,
+            capacidadeTokens, janela, partes, tilesPorParte), blocosCabeca);
+    };
+    const TemporariosPrefill cheio = temporarios(LINHAS_SUBBLOCO_M8B);
+    const TemporariosPrefill ultimo = particao.linhasUltimo == LINHAS_SUBBLOCO_M8B ? cheio :
+        temporarios(particao.linhasUltimo);
+    const uint64_t n = particao.tokens;
+    const uint64_t m = LINHAS_SUBBLOCO_M8B;
+    const auto o = orcar_MoE_M8B(particao.tokens);
+    PlanoMemoriaM8B plano;
+    plano.particao = particao;
+    plano.capacidadeFaixas = moe_grande::capacidade_faixas_segmentos(particao.tokens, LINHAS_SUBBLOCO_M8B);
+    const auto registrar = [&](BancoM8B banco, const char* nome, uint64_t bytes, uint32_t vivos) {
+        if (plano.vidas.size() != uint32_t(banco) || !bytes || !vivos)
+            throw std::runtime_error(std::string("banco M8B vazio ou fora de ordem: ") + nome);
+        plano.vidas.push_back({nome, bytes, 0, vivos, false});
+    };
+    registrar(BancoM8B::RESIDUO_A, "RESIDUO_A_N", multiplicar_bytes(n, dimensoes_modelo::HC_LARGURA * 4), todas);
+    registrar(BancoM8B::RESIDUO_B, "RESIDUO_B_N", multiplicar_bytes(n, dimensoes_modelo::HC_LARGURA * 4), todas);
+    registrar(BancoM8B::SAIDA_MOE, "SAIDA_MOE_N", multiplicar_bytes(n, dimensoes_modelo::OCULTO * 4), todas);
+    registrar(BancoM8B::HC_INJECAO, "HC_INJECAO_N", multiplicar_bytes(n, dimensoes_modelo::HC_RAMOS * 4), todas);
+    registrar(BancoM8B::ENTRADA_MOE, "ENTRADA_MOE_N", multiplicar_bytes(n, dimensoes_modelo::OCULTO * 2), todas);
+    registrar(BancoM8B::TOKENS, "TOKENS_N", multiplicar_bytes(n, 8), todas);
+    registrar(BancoM8B::COMPRIMENTOS, "COMPRIMENTOS_N", multiplicar_bytes(n, 4), todas);
+    registrar(BancoM8B::ENGRAM_IDS, "ENGRAM_IDS_N", multiplicar_bytes(n, 16 * 8), todas);
+    registrar(BancoM8B::ENGRAM_SLOTS, "ENGRAM_SLOTS_N", multiplicar_bytes(n, 16 * 4), todas);
+    registrar(BancoM8B::ERRO_MOE, "ERRO_MOE", 4, todas);
+    registrar(BancoM8B::NORMADO, "NORMADO", multiplicar_bytes(m, dimensoes_modelo::HC_LARGURA * 2),
+        fases({F::NORMA_ATENCAO, F::MISTURADOR_ATENCAO, F::ATUALIZAR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE,
+               F::NORMA_FINAL, F::MISTURADOR_FINAL}));
+    // A segunda metade da entrada GDN lê ENTRADA_DENSA na recorrência.
+    registrar(BancoM8B::ENTRADA_DENSA, "ENTRADA_DENSA", multiplicar_bytes(m, dimensoes_modelo::OCULTO * 2),
+        fases({F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::RECORRENCIA, F::MISTURADOR_FINAL, F::CABECA}));
+    registrar(BancoM8B::HC_BAIXO, "HC_BAIXO", multiplicar_bytes(m, dimensoes_modelo::HC_POSTO * 2),
+        fases({F::MISTURADOR_ATENCAO, F::MISTURADOR_MOE, F::MISTURADOR_FINAL}));
+    registrar(BancoM8B::PROJECAO, "PROJECAO", multiplicar_bytes(m, dimensoes_modelo::PROJECAO_ENTRADA_LINHAS * 4),
+        fases({F::DENSA_ENTRADA, F::RECORRENCIA}));
+    registrar(BancoM8B::ATENCAO, "ATENCAO", multiplicar_bytes(m, dimensoes_modelo::SAIDA_MISTURADOR * 2),
+        fases({F::RECORRENCIA, F::DENSA_SAIDA}));
+    registrar(BancoM8B::TEMP_HC, "TEMP_HC", std::max(cheio.HC, ultimo.HC),
+        fases({F::MISTURADOR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE, F::MISTURADOR_FINAL}));
+    registrar(BancoM8B::TEMP_RECORRENCIAS, "TEMP_RECORRENCIAS", std::max(cheio.recorrencias, ultimo.recorrencias),
+        bit_fase(F::RECORRENCIA));
+    registrar(BancoM8B::TEMP_PLE, "TEMP_PLE", std::max(cheio.PLE, ultimo.PLE), bit_fase(F::PLE));
+    registrar(BancoM8B::TEMP_SAIDA, "TEMP_SAIDA", std::max(cheio.saida, ultimo.saida), bit_fase(F::CABECA));
+    registrar(BancoM8B::MOE_FRENTE, "MOE_FRENTE", bytes_frente_MoE_M8B(o), fases({F::MOE, F::COMBINAR_MOE}));
+    registrar(BancoM8B::MOE_PARCELAS, "MOE_PARCELAS", bytes_parcelas_MoE_M8B(o), todas);
+    uint64_t fimPersistentes = 0;
+    for (uint32_t id = 0; id < PRIMEIRO_BANCO_PASSO_M8B; ++id) {
+        plano.vidas[id].deslocamento = fimPersistentes;
+        fimPersistentes = alinhar_bytes(somar_bytes(fimPersistentes, plano.vidas[id].bytes));
+    }
+    const auto sobrepoe = [](uint64_t inicio, uint64_t bytes, const BancoVivoPrefill& outro) {
+        return inicio < somar_bytes(outro.deslocamento, outro.bytes) && outro.deslocamento < somar_bytes(inicio, bytes);
+    };
+    std::vector<uint32_t> ordem(PRIMEIRO_BANCO_MOE_M8B - PRIMEIRO_BANCO_PASSO_M8B);
+    std::iota(ordem.begin(), ordem.end(), PRIMEIRO_BANCO_PASSO_M8B);
+    std::stable_sort(ordem.begin(), ordem.end(), [&](uint32_t a, uint32_t b) {
+        return plano.vidas[a].bytes > plano.vidas[b].bytes;
+    });
+    std::vector<uint32_t> colocados;
+    uint64_t fimPasso = fimPersistentes;
+    for (auto id : ordem) {
+        auto& banco = plano.vidas[id];
+        uint64_t inicio = fimPersistentes;
+        for (;;) {
+            uint64_t proximo = inicio;
+            for (auto anterior : colocados) {
+                const auto& outro = plano.vidas[anterior];
+                if ((banco.fases & outro.fases) && sobrepoe(inicio, banco.bytes, outro))
+                    proximo = std::max(proximo, alinhar_bytes(somar_bytes(outro.deslocamento, outro.bytes)));
+            }
+            if (proximo == inicio) break;
+            inicio = proximo;
+        }
+        banco.deslocamento = inicio;
+        colocados.push_back(id);
+        fimPasso = std::max(fimPasso, alinhar_bytes(somar_bytes(inicio, banco.bytes)));
+    }
+    auto& frente = plano.vidas[uint32_t(BancoM8B::MOE_FRENTE)];
+    auto& parcelas = plano.vidas[uint32_t(BancoM8B::MOE_PARCELAS)];
+    uint64_t inicioMoE = alinhar_bytes(std::max(fimPersistentes, fimPasso > frente.bytes ? fimPasso - frente.bytes : 0));
+    for (bool mudou = true; mudou;) {
+        mudou = false;
+        for (const BancoM8B vivo : {BancoM8B::NORMADO, BancoM8B::TEMP_HC}) {
+            const auto& outro = plano.vidas[uint32_t(vivo)];
+            if (sobrepoe(inicioMoE, frente.bytes, outro)) {
+                inicioMoE = alinhar_bytes(somar_bytes(outro.deslocamento, outro.bytes));
+                mudou = true;
+            }
+        }
+    }
+    frente.deslocamento = inicioMoE;
+    parcelas.deslocamento = alinhar_bytes(somar_bytes(inicioMoE, frente.bytes));
+    if (parcelas.deslocamento != somar_bytes(inicioMoE, frente.bytes) || parcelas.deslocamento < fimPasso)
+        throw std::runtime_error("plano M8B: parcelas do MoE fora do fim da frente ou sobre bancos do passo");
+    for (uint32_t id = 0; id < plano.vidas.size(); ++id) {
+        const auto& banco = plano.vidas[id];
+        plano.bancos[id] = {banco.deslocamento, banco.bytes};
+        plano.bytes = std::max(plano.bytes, alinhar_bytes(somar_bytes(banco.deslocamento, banco.bytes)));
+    }
+    PlanoMemoriaPorFases conferencia;
+    conferencia.comum.tokens = particao.tokens;
+    conferencia.comum.bytes = plano.bytes;
+    conferencia.vidas = plano.vidas;
+    conferir_vidas_prefill(conferencia);
+    return plano;
+}
+
+/**
+ * Admite a arena física já reservada para o plano M8B.
+ * @param plano plano de planejar_memoria_M8B
+ * @param endereco endereço real da arena, sem desreferenciar
+ * @param capacidade bytes efetivamente reservados
+ * @return void
+ * @throws std::runtime_error arena nula, desalinhada ou curta, ou vidas inválidas
+ * @llmdoc Mesmas recusas de conferir_arena_por_fases, sobre as vidas do plano M8B.
+ */
+inline void conferir_arena_M8B(const PlanoMemoriaM8B& plano, uint64_t endereco, uint64_t capacidade) {
+    if (!endereco || endereco % 256 || capacidade < plano.bytes || plano.vidas.size() != uint32_t(BancoM8B::TOTAL))
+        throw std::runtime_error("arena M8B ausente, desalinhada ou curta");
+    (void)somar_bytes(endereco, plano.bytes);
+    PlanoMemoriaPorFases conferencia;
+    conferencia.comum.tokens = plano.particao.tokens;
+    conferencia.comum.bytes = plano.bytes;
+    conferencia.vidas = plano.vidas;
+    conferir_vidas_prefill(conferencia);
+}
+
+/**
+ * Resolve o endereço de um banco do plano M8B depois da admissão da arena.
+ * @param plano plano admitido
+ * @param endereco endereço da arena
+ * @param banco banco desejado
+ * @return uint64_t endereço numérico, sem leitura de memória
+ * @throws std::runtime_error banco inválido ou overflow de endereço
+ * @llmdoc Igual a endereco_banco do plano comum.
+ */
+inline uint64_t endereco_M8B(const PlanoMemoriaM8B& plano, uint64_t endereco, BancoM8B banco) {
+    const auto indice = uint32_t(banco);
+    if (indice >= plano.bancos.size()) throw std::runtime_error("banco M8B inválido");
+    return somar_bytes(endereco, plano.bancos[indice].deslocamento);
+}
+
+/**
+ * Maior plano M8B para os prefixos de 2049 a maximo, para a reserva da arena do host.
+ * @param maximo maior prefixo do prefill grande aceito pelo host
+ * @param contexto capacidade física do cache
+ * @param blocosCabeca grade explícita da cabeça
+ * @return uint64_t bytes do maior plano, ou 0 quando maximo <= 2048 (sem M8B)
+ * @throws std::runtime_error maximo fora de 1..32768, maior que o contexto, ou overflow
+ * @llmdoc Enumera todas as partições (sem supor monotonicidade do encaixe) e memoiza a conta por receita na mesma
+ *   thread, como bytes_arena_prefill_grande. Usa a configuração de configurar_bloco_prefill_grande para M > 32
+ *   (janela JANELA_QSA_PRODUCAO, 16 tiles por parte, ceil(129/16) partes), a mesma do executor para N e para cada
+ *   sub-bloco; se a configuração do executor pedir mais, conferir_arena_M8B recusa a arena curta.
+ *   A reserva do host é o maior entre este valor e bytes_arena_prefill_grande(min(maximo, 2048), ...).
+ */
+inline uint64_t bytes_arena_prefill_M8B(uint32_t maximo, uint32_t contexto, uint32_t blocosCabeca) {
+    conferir_quantidade_prefill(maximo);
+    if (maximo > contexto) throw std::runtime_error("prefill M8B maior que o contexto reservado");
+    if (maximo <= LINHAS_SUBBLOCO_M8B) return 0;
+    struct ContaAnterior { uint32_t maximo, contexto, grade; uint64_t bytes; bool pronta; };
+    static thread_local ContaAnterior anterior{};
+    if (anterior.pronta && anterior.maximo == maximo && anterior.contexto == contexto && anterior.grade == blocosCabeca)
+        return anterior.bytes;
+    constexpr uint32_t TILES = 16;
+    constexpr uint32_t PARTES = (129 + TILES - 1) / TILES;
+    uint64_t maior = 0;
+    uint32_t tokensAnterior = 0;
+    for (uint32_t prefixo = LINHAS_SUBBLOCO_M8B + 1; prefixo <= maximo; ++prefixo) {
+        const auto particao = particionar_prefill_M8B(prefixo);
+        if (particao.tokens <= LINHAS_SUBBLOCO_M8B || particao.tokens == tokensAnterior) continue;
+        tokensAnterior = particao.tokens;
+        const auto plano = planejar_memoria_M8B(particao, contexto, prefill_recorrencias::JANELA_QSA_PRODUCAO, PARTES,
+            TILES, blocosCabeca);
+        maior = std::max(maior, plano.bytes);
+    }
+    anterior = {maximo, contexto, blocosCabeca, maior, true};
+    return maior;
+}
+
+}  // namespace megakernel::prefill_grande
