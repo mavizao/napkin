@@ -236,14 +236,16 @@ TRADUCOES_SERVIDOR = (
     Traducao("--model", "modelo_servido", (), "model id: serve the real engine on the running resident (napkin "
              "resident), with the engine package in kernels\\<model id>; the mode (normal or fast) comes from the "
              "resident. Default: the model of the running resident; with no resident, a menu of the downloaded "
-             "models, which then loads the chosen one", texto_nao_vazio, metavar="ID", grupo="motor"),
+             "models and the mode, which then loads the chosen one; the menu also asks the slots (only those that "
+             "fit) and the KV cache unless --slots, --context or --kv-cache is given", texto_nao_vazio,
+             metavar="ID", grupo="motor"),
     Traducao("--engine-config", "motor_configuracao", ("--motor", "real", "--motor-configuracao", "{}"),
              "engine config JSON (resident registry, engine DLL, slot profiles): serve the real engine; a relative "
              "path is resolved from the current folder", caminho_absoluto, metavar="FILE", grupo="motor"),
     Traducao("--simulated", "motor_simulado", ("--motor", "simulado"), "serve the simulated engine (no GPU), for "
              "client tests", grupo="motor"),
     Traducao("--slots", "vagas", ("--vagas", "{}"), "concurrent request slots: 1, 2 or 4 (default: from the engine "
-             "config; with --model, the model's default)", int, escolhas=(1, 2, 4), metavar="{1,2,4}"),
+             "config; with --model, the model's default; with no --model, the menu asks)", int, escolhas=(1, 2, 4), metavar="{1,2,4}"),
     Traducao("--metrics-db", "banco", ("--banco", "{}"), "SQLite file for the metrics; a relative path is resolved "
              "from the current folder (default: inside the server folder of the package)", caminho_absoluto,
              metavar="FILE"),
@@ -838,6 +840,62 @@ def escolher_modelo_servido(ensaio: bool) -> str:
     return modelo["id"]
 
 
+USO_VAGAS = {1: "one client at a time (e.g. Claude Code): fastest decode per request",
+             2: "two clients at the same time",
+             4: "several clients: highest total throughput, each request is slower"}
+"""Frase de uso de cada número de vagas no menu do `serve` sem `--model`."""
+
+
+def perguntar_vagas(modelo_id: str) -> int:
+    """Pergunta as vagas do `serve` sem `--model`, oferecendo só as que cabem na memória livre.
+
+    @param modelo_id Id do modelo já carregado no residente vivo.
+    @return int Vagas escolhidas (Enter = 1, ou a menor que cabe).
+    @throws SystemExit Nenhuma quantidade de vagas cabe; resposta fora da lista.
+    @llmdoc "Cabe" é o mesmo critério do `serve` (`pacote.escolher_combinacao` com o maior contexto daquelas vagas,
+            a GPU livre do registro do residente e a RAM livre agora), medido com o KV em `bf16`. O contexto segue
+            automático: o maior que cabe com as vagas escolhidas.
+    """
+    from . import pacote
+    from . import residente as modulo_residente
+    molde = pacote.carregar_molde(modelo_id)
+    dados = json.loads((PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO).read_text(encoding="utf-8"))
+    livre_gpu = ((dados.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
+    if not isinstance(livre_gpu, int):
+        raise SystemExit("the resident registry has no free GPU memory (estado.pronto.livre_GPU): restart the "
+                         "resident with this version")
+    livre_host = pacote.memoria_host_livre()
+    cabem = []
+    for vagas in sorted({v for v, _ in pacote.combinacoes_medidas(molde)}):
+        try:
+            pacote.escolher_combinacao(molde, vagas, None, livre_gpu, livre_host)
+        except SystemExit:
+            continue
+        cabem.append(vagas)
+    if not cabem:
+        raise SystemExit(f"no slot count of {modelo_id} fits the free memory of this machine now")
+    print("Slots:")
+    for numero, vagas in enumerate(cabem, start=1):
+        print(f"  {numero}. {vagas} - {USO_VAGAS.get(vagas, '')}")
+    resposta = input("Slots [1]: ").strip() or "1"
+    if not resposta.isdigit() or not 1 <= int(resposta) <= len(cabem):
+        raise SystemExit(f"'{resposta}' is not in the list: run again and type a number from 1 to {len(cabem)}")
+    return cabem[int(resposta) - 1]
+
+
+def perguntar_kv_cache() -> str:
+    """Pergunta o formato do KV cache do `serve` sem `--model`.
+
+    @return str "bf16" (Enter) ou "fp8".
+    @throws SystemExit Resposta fora da lista.
+    """
+    print("KV cache:\n  1. bf16 - bit-exact (default)\n  2. fp8 - less KV memory, speed not measured")
+    resposta = input("KV cache [1]: ").strip() or "1"
+    if resposta not in ("1", "2"):
+        raise SystemExit(f"'{resposta}' is not in the list: run again and type 1 or 2")
+    return "bf16" if resposta == "1" else "fp8"
+
+
 def serve(argumentos: argparse.Namespace) -> int:
     """Sobe o servidor HTTP com as opções traduzidas.
 
@@ -846,10 +904,17 @@ def serve(argumentos: argparse.Namespace) -> int:
     @throws SystemExit Sem o módulo do servidor no pacote, ou pelas conferências de `configuracao_do_modelo`.
     @llmdoc Fica em primeiro plano até Ctrl+C. Com `--model`, a configuração gerada vira o `--engine-config` (também no
             `--dry-run`, que grava os arquivos de `dados/motor` e mostra a linha de comando). Sem `--model`,
-            `--engine-config` nem `--simulated`, o modelo vem de `escolher_modelo_servido` e segue como `--model`.
+            `--engine-config` nem `--simulated`, o modelo vem de `escolher_modelo_servido` e segue como `--model`;
+            num terminal interativo e fora do `--dry-run`, o menu pergunta ainda as vagas (sem `--slots` nem
+            `--context`) e o KV cache (sem `--kv-cache`). Sem terminal, ficam os padrões.
     """
     if argumentos.modelo_servido is None and argumentos.motor_configuracao is None and not argumentos.motor_simulado:
         argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run)
+        if sys.stdin.isatty() and not argumentos.dry_run:
+            if argumentos.vagas is None and argumentos.contexto is None:
+                argumentos.vagas = perguntar_vagas(argumentos.modelo_servido)
+            if argumentos.kv_cache is None:
+                argumentos.kv_cache = perguntar_kv_cache()
     if argumentos.modelo_servido is None and (argumentos.contexto is not None or argumentos.no_memory_check
                                               or argumentos.kv_cache is not None):
         raise SystemExit("--context, --kv-cache and --no-memory-check need --model")
@@ -1598,7 +1663,7 @@ def montar_argumentos() -> argparse.ArgumentParser:
                         "offer for --slots that fits this machine's free GPU memory and RAM)")
     servir.add_argument("--kv-cache", dest="kv_cache", action=OpcaoUnica, choices=("bf16", "fp8"), default=None,
                         help="with --model: QSA KV cache format: bf16 (default, bit-exact) or fp8 (opt-in OCP FP8 "
-                        "E4M3FN, ~50%% KV memory savings)")
+                        "E4M3FN, ~50%% KV memory savings); with no --model, the menu asks")
     servir.add_argument("--no-memory-check", dest="no_memory_check", action="store_true",
                         help="with --model, package authors: serve a slots x context the template has not measured "
                         "yet (the engine fails at start if it does not fit)")

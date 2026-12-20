@@ -185,8 +185,10 @@ cd C:\NAPKIN
 .\napkin pull qwen4-35b-a3b           # one model by id (Qwen4 is streamed & converted in NumPy)
 
 # 3. Load the weights on the GPU (they stay there in the background) and start the OpenAI/Anthropic HTTP server
-# Shortest path: .\napkin serve alone asks which downloaded model to run and its mode, loads it and starts the server
-# (with a resident already running, it serves that model). Without --model, resident also asks when several are downloaded.
+# Shortest path: .\napkin serve alone asks which downloaded model to run and its mode, loads it, then asks the slots
+# (only those that fit the free memory; Enter = 1) and the KV cache (Enter = bf16), and starts the server with the
+# largest context that fits (with a resident already running, it serves that model and asks only slots and KV cache).
+# --slots, --context or --kv-cache skip their question. Without --model, resident also asks when several are downloaded.
 .\napkin resident --fast --model qwen3.8-flash-next   # ~40 s; unload later with .\napkin resident --stop
 .\napkin serve --model qwen3.8-flash-next             # http://127.0.0.1:8080; Ctrl+C stops the server, the weights stay loaded
 .\napkin serve --model qwen3.8-flash-next --slots 2 --context 131072   # pick slots x context yourself
