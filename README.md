@@ -200,6 +200,16 @@ cd C:\NAPKIN
 .\napkin serve --model qwen4-35b-a3b --slots 4 --context 262144 --kv-cache fp8
 ```
 
+### Updating
+
+```powershell
+.\napkin resident --stop   # the engine binaries cannot be replaced while the resident uses them
+git pull
+.\napkin pull all          # installs the engine packages of the new release; weights are not downloaded again
+```
+
+A clone made before the final 1.0 commit (December 20, 2026) answers `git pull` with "refusing to merge unrelated histories". Update it once with `git fetch origin` and `git reset --hard origin/main`; from then on `git pull` works.
+
 ### Using Claude Code with NAPKIN (`claude.ps1`)
 
 NAPKIN natively implements the Anthropic Messages API (`POST /v1/messages` with streaming SSE, tool calls, system prompts, and shared Radix Prefix Cache across turns). Use [claude.ps1](claude.ps1) on Windows 11 to launch the official **Claude Code CLI** (`@anthropic-ai/claude-code`) directly against your local NAPKIN server:
