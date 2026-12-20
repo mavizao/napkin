@@ -237,7 +237,8 @@ TRADUCOES_SERVIDOR = (
              "resident), with the engine package in kernels\\<model id>; the mode (normal or fast) comes from the "
              "resident. Default: the model of the running resident; with no resident, a menu of the downloaded "
              "models and the mode, which then loads the chosen one; the menu also asks the slots (only those that "
-             "fit) and the KV cache unless --slots, --context or --kv-cache is given", texto_nao_vazio,
+             "fit) and the KV cache unless --slots, --context or --kv-cache is given. The web chat can then switch "
+             "model, mode and profile live (the server restarts in this console)", texto_nao_vazio,
              metavar="ID", grupo="motor"),
     Traducao("--engine-config", "motor_configuracao", ("--motor", "real", "--motor-configuracao", "{}"),
              "engine config JSON (resident registry, engine DLL, slot profiles): serve the real engine; a relative "
@@ -579,7 +580,7 @@ def argv_servidor(argumentos: argparse.Namespace) -> list[str]:
 
 
 def executar_ou_mostrar(argv: list[str], exigido: Path, ausente: str, diretorio: Path | None,
-                        mostrar: bool) -> int:
+                        mostrar: bool, ambiente: dict[str, str] | None = None) -> int:
     """Mostra o argv interno ou executa o processo.
 
     @param argv argv interno.
@@ -587,6 +588,7 @@ def executar_ou_mostrar(argv: list[str], exigido: Path, ausente: str, diretorio:
     @param ausente Mensagem quando `exigido` falta.
     @param diretorio Diretório de trabalho do processo, ou None para o atual.
     @param mostrar Verdadeiro com `--dry-run`: imprime a linha de comando do Windows e não executa nada.
+    @param ambiente Ambiente do processo, ou None para herdar o desta CLI.
     @return int 0 no `--dry-run`; senão o código de saída do processo.
     @throws SystemExit Se `exigido` não existir (só fora do `--dry-run`).
     @llmdoc A linha impressa usa as regras de aspas do Windows (`subprocess.list2cmdline`). A espera é a de
@@ -597,7 +599,7 @@ def executar_ou_mostrar(argv: list[str], exigido: Path, ausente: str, diretorio:
         return 0
     if not exigido.is_file():
         raise SystemExit(f"{exigido} not found: {ausente}")
-    return esperar_processo(subprocess.Popen(argv, cwd=diretorio))
+    return esperar_processo(subprocess.Popen(argv, cwd=diretorio, env=ambiente))
 
 
 def esperar_processo(processo: subprocess.Popen) -> int:
@@ -906,7 +908,10 @@ def serve(argumentos: argparse.Namespace) -> int:
             `--dry-run`, que grava os arquivos de `dados/motor` e mostra a linha de comando). Sem `--model`,
             `--engine-config` nem `--simulated`, o modelo vem de `escolher_modelo_servido` e segue como `--model`;
             num terminal interativo e fora do `--dry-run`, o menu pergunta ainda as vagas (sem `--slots` nem
-            `--context`) e o KV cache (sem `--kv-cache`). Sem terminal, ficam os padrões.
+            `--context`) e o KV cache (sem `--kv-cache`). Sem terminal, ficam os padrões. Com o modelo do residente
+            (`--model` ou o menu), o servidor roda sob este processo com o catálogo da troca (`napkin.troca`): quando
+            o `/chat` pede outro modelo, modo ou perfil, o servidor sai com `CODIGO_SAIDA_TROCA`, a troca é feita aqui
+            (`executar_troca`) e o servidor sobe de novo no mesmo console, com o mesmo KV cache.
     """
     if argumentos.modelo_servido is None and argumentos.motor_configuracao is None and not argumentos.motor_simulado:
         argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run)
@@ -922,9 +927,21 @@ def serve(argumentos: argparse.Namespace) -> int:
         argumentos.motor_configuracao, argumentos.vagas = configuracao_do_modelo(
             argumentos.modelo_servido, argumentos.vagas, argumentos.contexto, not argumentos.no_memory_check,
             kv_cache=argumentos.kv_cache or "bf16")
-    return executar_ou_mostrar(argv_servidor(argumentos),
-                               PASTA_SERVIDOR.joinpath(*MODULO_SERVIDOR.split("."), "__main__.py"),
-                               "the HTTP server is not in this package yet", PASTA_SERVIDOR, argumentos.dry_run)
+    principal_servidor = PASTA_SERVIDOR.joinpath(*MODULO_SERVIDOR.split("."), "__main__.py")
+    ausente = "the HTTP server is not in this package yet"
+    if argumentos.modelo_servido is None or argumentos.dry_run:
+        return executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR,
+                                   argumentos.dry_run)
+    from . import troca as modulo_troca
+    ambiente = dict(os.environ, **{modulo_troca.VARIAVEL_CATALOGO: str(modulo_troca.CAMINHO_CATALOGO),
+                                   modulo_troca.VARIAVEL_LANCADOR: "1"})
+    while True:
+        modulo_troca.escrever_catalogo(argumentos.vagas)
+        codigo = executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR, False,
+                                     ambiente=ambiente)
+        if codigo != modulo_troca.CODIGO_SAIDA_TROCA:
+            return codigo
+        modulo_troca.executar_troca(argumentos)
 
 
 def build(argumentos: argparse.Namespace) -> int:

@@ -5,6 +5,7 @@ Responsabilidades:
 - Montar motor, registro de métricas e coletor de sistema, registrar as rotas dos tradutores Anthropic e OpenAI
   e as do núcleo, abrir a sessão do motor real antes de atender e servir até Ctrl+C (ou Ctrl+Break), fechando a
   troca do motor real com o residente, parando o coletor, fechando o socket e descarregando o registro na saída.
+- Sob o `napkin serve`, sair pelo mesmo caminho com o código da troca de modelo pedida pelo `/chat`.
 
 Uso: `python -m napkin.server --porta 8080 --motor simulado`.
 
@@ -18,12 +19,14 @@ import argparse
 import os
 import signal
 import sys
+import threading
 import time
 
 from .metricas.registro import Registro
 from .metricas.sistema import ColetorSistema
 from .motor import criar_motor
-from .nucleo import rotas
+from ..troca import CODIGO_SAIDA_TROCA, VARIAVEL_LANCADOR
+from .nucleo import catalogo_modelos, rotas
 from .nucleo.servidor import criar_servidor
 from .tradutores import anthropic, openai
 
@@ -89,7 +92,8 @@ def principal(argumentos: list[str] | None = None) -> int:
     """Monta as peças e serve até Ctrl+C.
 
     @param argumentos Lista de argumentos (None usa `sys.argv`).
-    @return Código de saída do processo.
+    @return Código de saída do processo: 0, ou `CODIGO_SAIDA_TROCA` (`napkin.troca`) quando o servidor saiu para a
+            troca de modelo pedida pelo `/chat` (só sob o `napkin serve`, VARIAVEL_LANCADOR).
     @throws OSError Se a porta estiver ocupada; ErroResidente se a troca terminar fora do contrato na saída.
     @llmdoc Os tradutores registram na tabela padrão de `nucleo.rotas`, a mesma que o servidor resolve. Ctrl+C e
             Ctrl+Break (o que chega a um grupo de processo) param o servidor; na saída, o motor que tem `desligar`
@@ -111,6 +115,15 @@ def principal(argumentos: list[str] | None = None) -> int:
     coletor.iniciar()
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    troca_pedida = threading.Event()
+    if os.environ.get(VARIAVEL_LANCADOR) == "1":
+        def encerrar_para_troca() -> None:
+            """Marca a saída da troca e para o `serve_forever` (chamado fora da thread dele)."""
+            troca_pedida.set()
+            print("napkin.server: model switch requested; handing over to napkin serve ...", flush=True)
+            servidor.shutdown()
+
+        catalogo_modelos.registrar_encerramento_para_troca(encerrar_para_troca)
     try:
         if opcoes.motor == "real":
             abrir_sessao_motor(motor)
@@ -126,10 +139,11 @@ def principal(argumentos: list[str] | None = None) -> int:
                 print("napkin.server: closing the engine session (the resident keeps the weights) ...", flush=True)
                 desligar()
         finally:
+            catalogo_modelos.registrar_encerramento_para_troca(None)
             coletor.parar()
             servidor.server_close()
             registro.fechar()
-    return 0
+    return CODIGO_SAIDA_TROCA if troca_pedida.is_set() else 0
 
 
 if __name__ == "__main__":

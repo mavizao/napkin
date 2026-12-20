@@ -25,7 +25,7 @@
     { fase: 'iniciando', rotulo: 'Request accepted' },
     { fase: 'preparando', rotulo: 'Preparing the switch' },
     { fase: 'pausando_atual', rotulo: 'Pausing the current engine' },
-    { fase: 'instalando_destino', rotulo: 'Installing the new production' },
+    { fase: 'instalando_destino', rotulo: 'Loading the new model' },
     { fase: 'subindo_destino', rotulo: 'Starting the new engine and restarting the HTTP server' },
     { fase: 'concluido', rotulo: 'Done' },
   ];

@@ -134,6 +134,7 @@ NAPKIN/
 │   ├── pacote.py          # Engine package install and the engine config of `napkin serve --model`
 │   ├── release.py         # GitHub Releases parts of the engine package and their download in `napkin pull`
 │   ├── residente.py       # GPU weight resident: load, registry, background run and stop
+│   ├── troca.py           # Live model/profile switch from the chat, run by `napkin serve` (catalog and steps)
 │   ├── server/            # OpenAI + Anthropic HTTP server, live dashboard & chat UI, vision & metrics
 │   └── converters/        # Zero-PyTorch streaming converters (Qwen4 & Flash-Next Vision Tower)
 ├── models/catalog.json    # Supported Strix Halo model catalog (AMD Quark MXFP4)
@@ -201,6 +202,8 @@ cd C:\NAPKIN
 ```powershell
 .\napkin serve --model qwen4-35b-a3b --slots 4 --context 262144 --kv-cache fp8
 ```
+
+The model and profile selectors at the top of the web chat (`http://127.0.0.1:8080/chat`) switch live, without leaving the browser. They offer every downloaded model with its engine installed, in normal and fast mode, with the slots x context combinations measured in its template; for the loaded model, only the combinations that fit the free memory. After you confirm, the server stops, and `napkin serve`, still in the same console, unloads the weights and loads the new ones when the model or mode changes, builds the new engine configuration, and starts the server again with the same KV cache. The dialog shows each step. Loading another model takes about as long as `napkin resident`. The memory of a model that is not loaded is checked only after it loads; if the chosen combination does not fit, the switch fails with the numbers, and `napkin serve` loads the previous model and profile again. A generation in progress blocks the switch. The switch needs a server started by `napkin serve`.
 
 ### Updating
 

@@ -1,0 +1,222 @@
+"""Troca de modelo pública do `napkin serve`: o catálogo que o servidor oferece e a troca pedida pelo `/chat`.
+
+Responsabilidades:
+- Gravar o catálogo da troca (`dados\\motor\\catalogo-troca.json`): os modelos baixados com o motor instalado, cada
+  um nos modos do catálogo dos modelos, com as combinações medidas no molde; no modelo carregado, só as que cabem na
+  memória livre ficam trocáveis.
+- Fazer a troca quando o servidor sai com CODIGO_SAIDA_TROCA: ler o destino do arquivo de estado, parar e subir o
+  residente quando o modelo ou o modo mudam, montar a configuração do perfil e devolver ao `napkin serve` o que ele
+  precisa para subir o servidor de novo, gravando as fases no mesmo arquivo que o modal do `/chat` acompanha.
+- Voltar à origem, com o erro gravado, quando a troca falha (por exemplo um perfil que não cabe depois da carga).
+
+100% Windows: nada de WSL nem roteiro; é o próprio processo do `napkin serve`, no console de quem o abriu.
+
+@package napkin.troca
+@llmdoc As constantes do protocolo entre a CLI e o servidor (código de saída, variável do lançador, formato do
+        catálogo e arquivos) moram aqui, num módulo sem dependências pesadas, e o servidor as importa daqui.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+RAIZ = Path(__file__).resolve().parent.parent
+CODIGO_SAIDA_TROCA = 75
+"""Código de saída do servidor que pede ao `napkin serve` a troca gravada no arquivo de estado."""
+VARIAVEL_LANCADOR = "NAPKIN_SWITCH_LAUNCHER"
+"""Variável de ambiente que o `napkin serve` põe em 1 para o servidor: ele roda sob o `napkin serve`."""
+VARIAVEL_CATALOGO = "NAPKIN_CATALOG_PATH"
+"""Variável de ambiente com o caminho do catálogo da troca, lida pelo servidor (`catalogo_modelos`)."""
+FORMATO_CATALOGO_PUBLICO = "napkin-troca-publica-1"
+"""Valor de `formato` do catálogo da troca pública."""
+CAMINHO_CATALOGO = RAIZ / "dados" / "motor" / "catalogo-troca.json"
+"""Catálogo da troca, regravado a cada subida do servidor pelo `napkin serve`."""
+CAMINHO_ESTADO = RAIZ / "dados" / "troca-modelo-estado.json"
+"""Estado da troca: o servidor grava o pedido, o `napkin serve` grava as fases; o mesmo padrão do servidor."""
+
+
+def codigo_producao(modelo_id: str, modo: str, vagas: int, contexto: int) -> str:
+    """Código de uma combinação no catálogo da troca.
+
+    @param modelo_id Id do catálogo dos modelos. @param modo `normal` ou `fast`.
+    @param vagas Vagas. @param contexto Tokens por vaga.
+    @return str `<id>:<modo>:<vagas>x<contexto>`.
+    """
+    return f"{modelo_id}:{modo}:{vagas}x{contexto}"
+
+
+def ler_codigo_producao(codigo: Any) -> tuple[str, str, int, int]:
+    """Lê um código de `codigo_producao`.
+
+    @param codigo Código gravado no arquivo de estado.
+    @return tuple `(modelo_id, modo, vagas, contexto)`.
+    @throws SystemExit Código fora da forma.
+    """
+    partes = str(codigo).split(":")
+    perfil = partes[2].split("x") if len(partes) == 3 else []
+    if len(perfil) != 2 or partes[1] not in ("normal", "fast") or not all(p.isdigit() for p in perfil):
+        raise SystemExit(f"the switch state has an unknown target {codigo!r}")
+    return partes[0], partes[1], int(perfil[0]), int(perfil[1])
+
+
+def modelo_carregado() -> tuple[str, str] | None:
+    """Modelo e modo do residente vivo.
+
+    @return tuple `(modelo_id, modo)` ou None sem residente vivo.
+    @throws SystemExit Registro sem `gdn_mxfp4_modo` (residente de outra versão).
+    """
+    from . import cli
+    from . import residente as modulo_residente
+    registro = cli.PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+    if modulo_residente.residente_registrado_vivo(registro) is None:
+        return None
+    dados = json.loads(registro.read_text(encoding="utf-8"))
+    estado = dados.get("estado") or {}
+    if "gdn_mxfp4_modo" not in estado:
+        raise SystemExit(f"the registry {registro} has no gdn_mxfp4_modo: restart the resident with this version")
+    return dados["modelo"], ("normal" if estado["gdn_mxfp4_modo"] == 0 else "fast")
+
+
+def escrever_catalogo(vagas_atuais: int) -> Path:
+    """Grava o catálogo da troca para o servidor que vai subir.
+
+    @param vagas_atuais Vagas do servidor que vai subir: o perfil padrão de cada modelo é o de mesmas vagas com o maior
+           contexto (sem ele, o de mais vagas que houver, com o maior contexto).
+    @return Path CAMINHO_CATALOGO.
+    @throws SystemExit Sem residente vivo, ou registro sem a memória livre da GPU.
+    @llmdoc Entra cada modelo com os pesos em `weights\\<id>`, o molde e o motor instalado completo
+            (`pacote.conferir_pacote`), nos modos `normal` e, com `fast_mode` no catálogo, `fast`. No modelo e modo
+            carregados, cada combinação medida leva `cabe` pelo mesmo critério do `serve` (`pacote.escolher_combinacao`
+            com a GPU livre do registro e a RAM livre agora) e, sem caber, o motivo; nos outros, `cabe` fica None: a
+            memória deles só se sabe depois da carga, e a troca confere de novo (`configuracao_do_modelo`).
+    """
+    from . import cli, pacote
+    from . import residente as modulo_residente
+    carregado = modelo_carregado()
+    if carregado is None:
+        raise SystemExit("no resident is running: the switch catalog needs the loaded model")
+    registro = json.loads((cli.PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO).read_text(encoding="utf-8"))
+    livre_gpu = ((registro.get("estado") or {}).get("pronto") or {}).get("livre_GPU")
+    if not isinstance(livre_gpu, int):
+        raise SystemExit("the resident registry has no free GPU memory (estado.pronto.livre_GPU): restart the "
+                         "resident with this version")
+    livre_host = pacote.memoria_host_livre()
+    producoes: dict[str, dict[str, Any]] = {}
+    padroes: dict[str, str] = {}
+    for modelo in cli.carregar_catalogo():
+        modelo_id = modelo["id"]
+        if not (cli.PASTA_PESOS_PADRAO / modelo_id).is_dir() or not pacote.caminho_molde(modelo_id).is_file():
+            continue
+        molde = pacote.carregar_molde(modelo_id)
+        pasta_pacote = cli.PASTA_KERNELS_PADRAO / modelo_id
+        if pacote.conferir_pacote(molde, pasta_pacote):
+            continue
+        for modo in ("normal", "fast") if modelo.get("fast_mode") is not None else ("normal",):
+            oferecidas = []
+            for vagas, contexto in pacote.combinacoes_medidas(molde):
+                cabe, motivo = None, None
+                if carregado == (modelo_id, modo):
+                    try:
+                        pacote.escolher_combinacao(molde, vagas, contexto, livre_gpu, livre_host)
+                        cabe = True
+                    except SystemExit as erro:
+                        cabe, motivo = False, str(erro)
+                codigo = codigo_producao(modelo_id, modo, vagas, contexto)
+                producoes[codigo] = {"familia": modelo_id, "modo": modo, "vagas": vagas, "contexto": contexto,
+                                     "motor_dll": str(pasta_pacote / pacote.NOME_DLL_MOTOR), "cabe": cabe,
+                                     "motivo": motivo}
+                if cabe is not False:
+                    oferecidas.append((vagas, contexto, codigo))
+            if oferecidas:
+                mesmas = [o for o in oferecidas if o[0] == vagas_atuais]
+                padroes[f"{modelo_id}:{modo}"] = max(mesmas or oferecidas, key=lambda o: (o[1], o[0]))[2]
+    pacote.gravar_json(CAMINHO_CATALOGO, {"formato": FORMATO_CATALOGO_PUBLICO, "producoes": producoes,
+                                          "padroes": padroes})
+    return CAMINHO_CATALOGO
+
+
+def _gravar_fase(estado: dict[str, Any] | None, fase: str, **campos: Any) -> None:
+    """Grava uma fase da troca no arquivo de estado, que o modal do `/chat` acompanha.
+
+    @param estado Registro da troca lido do arquivo (alterado aqui), ou None na volta à origem (nada é gravado).
+    @param fase Fase (`preparando`, `pausando_atual`, `instalando_destino`, `subindo_destino`, `erro`).
+    @param campos Outros campos a regravar (`em_andamento`, `erro`).
+    @return None
+    @llmdoc `atualizado_em` renova a cada fase: a expiração do servidor (600 s) conta da última.
+    """
+    if estado is None:
+        return
+    from . import pacote
+    estado.update(campos, fase=fase, atualizado_em=datetime.now(timezone.utc).isoformat())
+    pacote.gravar_json(CAMINHO_ESTADO, estado)
+
+
+def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: int | None, contexto: int | None,
+              argumentos: argparse.Namespace) -> None:
+    """Põe no ar o modelo, o modo e o perfil pedidos e atualiza as opções do `napkin serve`.
+
+    @param estado Registro da troca (as fases são gravadas nele) ou None na volta à origem.
+    @param modelo_id Id do catálogo dos modelos. @param modo `normal` ou `fast`.
+    @param vagas Vagas (None = as do molde). @param contexto Tokens por vaga (None = o maior que cabe).
+    @param argumentos Opções do `napkin serve`: `modelo_servido`, `motor_configuracao`, `vagas` e `contexto` saem
+           atualizados; `kv_cache` e `no_memory_check` são mantidos.
+    @return None
+    @throws SystemExit Falha ao parar ou subir o residente, ou combinação que não cabe (`configuracao_do_modelo`).
+    @llmdoc O residente só é parado e subido quando o modelo ou o modo mudam; a troca de perfil do mesmo modelo só
+            monta a configuração nova.
+    """
+    from . import cli
+    from . import residente as modulo_residente
+    if modelo_carregado() != (modelo_id, modo):
+        _gravar_fase(estado, "pausando_atual")
+        if modulo_residente.parar_residente(cli.PASTA_DADOS_RESIDENTE) != 0:
+            raise SystemExit("the resident did not stop")
+        _gravar_fase(estado, "instalando_destino")
+        opcoes = ["resident", "--model", modelo_id] + (["--fast"] if modo == "fast" else [])
+        codigo = cli.resident(cli.montar_argumentos().parse_args(opcoes))
+        if codigo != 0:
+            raise SystemExit(f"the resident of {modelo_id} did not start (code {codigo})")
+    _gravar_fase(estado, "subindo_destino")
+    configuracao, vagas_servidas = cli.configuracao_do_modelo(
+        modelo_id, vagas, contexto, not argumentos.no_memory_check, kv_cache=argumentos.kv_cache or "bf16")
+    argumentos.modelo_servido = modelo_id
+    argumentos.motor_configuracao = configuracao
+    argumentos.vagas = vagas_servidas
+    argumentos.contexto = contexto
+
+
+def executar_troca(argumentos: argparse.Namespace) -> None:
+    """Faz a troca pedida pelo `/chat` depois que o servidor saiu com CODIGO_SAIDA_TROCA.
+
+    @param argumentos Opções do `napkin serve`, atualizadas para subir o servidor de novo (destino, ou a origem
+           quando a troca falha).
+    @return None
+    @throws SystemExit Arquivo de estado sem troca em andamento; troca e volta à origem que falham as duas.
+    @llmdoc A troca que falha grava `fase="erro"` com o motivo e sem `em_andamento` (o modal mostra o erro quando o
+            servidor volta) e põe de volta o modelo, o modo e o perfil de origem; só a volta que também falha encerra o
+            `napkin serve`. O servidor de destino dá a troca por concluída quando o motor vivo é o destino
+            (`ControladorTrocaModelo.estado_troca_vivo`).
+    """
+    if not CAMINHO_ESTADO.is_file():
+        raise SystemExit(f"the server stopped for a model switch, but {CAMINHO_ESTADO} does not exist")
+    estado = json.loads(CAMINHO_ESTADO.read_text(encoding="utf-8"))
+    if not isinstance(estado, dict) or not estado.get("em_andamento"):
+        raise SystemExit(f"the server stopped for a model switch, but {CAMINHO_ESTADO} has none in progress")
+    modelo_id, modo, vagas, contexto = ler_codigo_producao(estado.get("producao"))
+    carregado = modelo_carregado()
+    origem = (argumentos.modelo_servido, carregado[1] if carregado else "normal", argumentos.vagas,
+              argumentos.contexto)
+    print(f"Switching to {modelo_id} ({modo} mode, {vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens), "
+          "requested from the chat ...", flush=True)
+    try:
+        _gravar_fase(estado, "preparando")
+        _carregar(estado, modelo_id, modo, vagas, contexto, argumentos)
+    except (SystemExit, Exception) as erro:
+        motivo = str(erro) or type(erro).__name__
+        _gravar_fase(estado, "erro", em_andamento=False, erro=motivo)
+        print(f"The switch failed: {motivo}\nGoing back to {origem[0]} ({origem[1]} mode) ...", flush=True)
+        _carregar(None, origem[0], origem[1], origem[2], origem[3], argumentos)

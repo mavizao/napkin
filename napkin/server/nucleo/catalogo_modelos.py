@@ -6,7 +6,10 @@ Responsabilidades:
   `/v1/models`, `/api/estado`, `/api/modelos` e respostas da API.
 - Recusar o id antigo `mk395` quando um cliente o pede em `model` (`recusa_modelo_legado`): os tradutores devolvem
   404 com a lista dos ids válidos, em inglês, sem mapeamento silencioso para o modelo ativo.
-- Sem catálogo de produções configurado (a rota pública do `napkin serve --model`), tratar o servidor como de modelo
+- Sob o `napkin serve`, ler o catálogo público que ele grava (FORMATO_CATALOGO_PUBLICO: modelos baixados com o motor
+  instalado, modos e combinações medidas no molde, só as que cabem na memória livre no modelo carregado) e trocar
+  encerrando o servidor com CODIGO_SAIDA_TROCA para o `napkin serve` trocar residente e configuração, 100% Windows.
+- Sem catálogo nenhum (o servidor subido direto, sem o `napkin serve`), tratar o servidor como de modelo
   único: listar só o modelo ativo e recusar com 404 o pedido de outro modelo (`recusa_modelo_nao_servido`).
 - Consultar `PRODUCAO-UNIFICADA-20261202/producoes.json` quando acessível para saber a produção padrão de cada modelo
   (chave `producao_padrao_por_modelo`, a única fonte: promover uma produção é editar essa chave, sem mudar código) e
@@ -54,6 +57,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ...troca import FORMATO_CATALOGO_PUBLICO, VARIAVEL_CATALOGO, VARIAVEL_LANCADOR
 from ..motor.base import MODELO_PADRAO, id_no_modo_gdn, interpretar_modo_gdn_mxfp4
 from ..motor.real import (CONTEXTO_MAXIMO_VARIAS_VAGAS, CONTEXTOS_PERFIL_LOTE, ContextoForaDaRegra,
                           LimiteDosPesosIlegivel, argv_de_manifesto, conferir_contexto_do_perfil,
@@ -61,7 +65,7 @@ from ..motor.real import (CONTEXTO_MAXIMO_VARIAS_VAGAS, CONTEXTOS_PERFIL_LOTE, C
 
 CAMINHO_UNIFICADA_LINUX = os.environ.get("NAPKIN_UNIFICADA_DIR", "")
 CAMINHO_CATALOGO_LINUX = os.environ.get(
-    "NAPKIN_CATALOG_PATH",
+    VARIAVEL_CATALOGO,
     f"{CAMINHO_UNIFICADA_LINUX}/producoes.json" if CAMINHO_UNIFICADA_LINUX else "",
 )
 CAMINHO_ROTEIRO_TROCA_LINUX = os.environ.get(
@@ -99,6 +103,16 @@ CHAVE_PRODUCAO_PADRAO = "producao_padrao_por_modelo"
 """Chave de topo do `producoes.json` com a produção padrão de cada modelo: `{"<id do modelo>": "<produção>"}`. É a
 única fonte da produção de cada modelo (promover é editar esta chave); um modelo de MODELOS_CATALOGO sem entrada aqui,
 ou com uma produção que não está em `producoes`, sai em `perfis_indisponiveis` com o motivo e não pode ser trocado."""
+
+LADO_PUBLICO = "publico"
+"""Lado dos perfis do catálogo público (FORMATO_CATALOGO_PUBLICO, gravado pelo `napkin serve` em
+`dados\\motor\\catalogo-troca.json` e passado por `NAPKIN_CATALOG_PATH`): trocáveis pelo HTTP, pelo `napkin serve`
+(`_disparar_troca_publica`), sem `producoes.json` nem roteiro."""
+ATRASO_ENCERRAMENTO_TROCA_S = 0.5
+"""Espera entre aceitar a troca pública e encerrar o servidor, para a resposta 202 sair antes."""
+_encerrar_para_troca: Callable[[], None] | None = None
+"""Encerramento do servidor registrado pelo `__main__` quando ele roda sob o `napkin serve`
+(`registrar_encerramento_para_troca`); None fora dele."""
 
 MODELOS_CATALOGO: tuple[dict[str, Any], ...] = (
     {
@@ -807,10 +821,129 @@ def _disparar_troca_wsl(entrada: dict[str, Any], rotulo: str, pasta_exec_linux: 
         raise ErroTrocaModelo(500, f"Failed to start the model switch script: {erro}") from erro
 
 
+def registrar_encerramento_para_troca(funcao: Callable[[], None] | None) -> None:
+    """Registra como o servidor encerra para o `napkin serve` fazer a troca pública.
+
+    @param funcao Encerra o `serve_forever` e marca a saída com CODIGO_SAIDA_TROCA; None desfaz o registro.
+    @return None
+    @llmdoc Chamado pelo `__main__` só quando ele roda sob o `napkin serve` (`NAPKIN_SWITCH_LAUNCHER=1`), o processo
+            que espera a saída do servidor e faz a troca.
+    """
+    global _encerrar_para_troca
+    _encerrar_para_troca = funcao
+
+
+def _disparar_troca_publica(entrada: dict[str, Any], rotulo: str, pasta_exec: str, caminho_estado: Path) -> None:
+    """Dispara a troca pública: encerra o servidor para o `napkin serve` trocar residente e configuração.
+
+    @param entrada Entrada validada do catálogo (`producao`, `id`). @param rotulo Nome da troca.
+    @param pasta_exec Não usado (a troca pública registra no console do `napkin serve`).
+    @param caminho_estado Arquivo de estado já gravado pelo `solicitar_troca` com o destino.
+    @return None
+    @throws ErroTrocaModelo 501 servidor que não roda sob o `napkin serve` (nenhum encerramento registrado).
+    @llmdoc 100% Windows, sem WSL nem roteiro: o `napkin serve` (o processo da CLI no console de quem o abriu) lê o
+            destino do arquivo de estado, para e sobe o residente quando o modelo ou o modo mudam, monta a configuração
+            do perfil e sobe o servidor de novo no mesmo console, gravando as fases no mesmo arquivo. O encerramento
+            espera ATRASO_ENCERRAMENTO_TROCA_S para a resposta 202 sair, e sai pelo mesmo `finally` do Ctrl+C, que
+            fecha a sessão com o residente.
+    """
+    if _encerrar_para_troca is None:
+        raise ErroTrocaModelo(501, "This server was not started by 'napkin serve', so it cannot switch models; "
+                                   "start it with 'napkin serve'.")
+    temporizador = threading.Timer(ATRASO_ENCERRAMENTO_TROCA_S, _encerrar_para_troca)
+    temporizador.daemon = True
+    temporizador.start()
+
+
+def _id_publico(familia: str, modo: str) -> str | None:
+    """Id de MODELOS_CATALOGO de um modelo do catálogo dos modelos num modo.
+
+    @param familia Id do catálogo dos modelos (`qwen4-35b-a3b`), a `familia` de MODELOS_CATALOGO.
+    @param modo `normal` ou `fast`.
+    @return str | None Id público (`Qwen4-35B-A3B-fast`), ou None sem entrada.
+    """
+    rapido = modo == "fast"
+    return next((m["id"] for m in MODELOS_CATALOGO
+                 if m["familia"] == familia and (m["gdn_mxfp4_modo"] != 0) == rapido), None)
+
+
+def _unificada_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, Any]:
+    """Converte o catálogo público do `napkin serve` na forma do `producoes.json` que o controlador lê.
+
+    @param dados Conteúdo do catálogo público (`formato` FORMATO_CATALOGO_PUBLICO): `producoes` com `familia`, `modo`,
+           `vagas`, `contexto`, `motor_dll`, `cabe` e `motivo` de cada código, e `padroes` (`<familia>:<modo>` →
+           código).
+    @return dict `{formato, producoes, producao_padrao_por_modelo}`; cada produção ganha `modelo` (id público) e
+            `lado` LADO_PUBLICO.
+    @throws ValueError produção com campo obrigatório ausente ou de tipo errado: o catálogo é gerado pela CLI, e um
+            arquivo fora da forma é erro, não lista vazia.
+    @llmdoc Produção de família ou modo sem entrada em MODELOS_CATALOGO fica de fora, com o motivo no stderr.
+    """
+    producoes: dict[str, dict[str, Any]] = {}
+    for codigo, cfg in (dados.get("producoes") or {}).items():
+        if (not isinstance(cfg, dict) or not isinstance(cfg.get("vagas"), int)
+                or not isinstance(cfg.get("contexto"), int) or not isinstance(cfg.get("motor_dll"), str)
+                or cfg.get("cabe") not in (True, False, None)):
+            raise ValueError(f"public switch catalog: production {codigo!r} is malformed: {cfg!r}")
+        modelo = _id_publico(str(cfg.get("familia")), str(cfg.get("modo")))
+        if modelo is None:
+            print(f"catalogo_modelos: produção pública {codigo} sem modelo no catálogo", file=sys.stderr)
+            continue
+        producoes[codigo] = dict(cfg, modelo=modelo, lado=LADO_PUBLICO)
+    padroes = {}
+    for chave, codigo in (dados.get("padroes") or {}).items():
+        familia, _, modo = str(chave).partition(":")
+        modelo = _id_publico(familia, modo)
+        if modelo is not None and codigo in producoes:
+            padroes[modelo] = codigo
+    return {"formato": FORMATO_CATALOGO_PUBLICO, "producoes": producoes, CHAVE_PRODUCAO_PADRAO: padroes}
+
+
+def _perfis_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Perfis de cada modelo pelo catálogo público, na forma de `ControladorTrocaModelo._perfis_catalogo`.
+
+    @param dados Saída de `_unificada_do_catalogo_publico`.
+    @return dict `{id_modelo: {perfis, indisponiveis, producao_padrao, dll_por_producao}}`.
+    @llmdoc O perfil que não cabe na memória livre (`cabe` falso, só calculado para o modelo carregado) vai a
+            `indisponiveis` com o motivo da CLI; o de modelo não carregado (`cabe` None) é oferecido, e a conferência
+            de memória acontece depois da carga, no `napkin serve`, que volta à origem se ele não couber. Modelo sem
+            nenhuma produção (não baixado, ou sem o motor instalado) fica indisponível com o comando que resolve.
+    """
+    producoes = dados["producoes"]
+    padroes = dados[CHAVE_PRODUCAO_PADRAO]
+    resultado: dict[str, dict[str, Any]] = {}
+    for base in MODELOS_CATALOGO:
+        padrao = padroes.get(base["id"])
+        perfis: list[dict[str, Any]] = []
+        indisponiveis: list[dict[str, Any]] = []
+        dlls: dict[str, tuple[str, str] | None] = {}
+        for codigo in sorted(c for c, cfg in producoes.items() if cfg["modelo"] == base["id"]):
+            cfg = producoes[codigo]
+            dlls[codigo] = chave_dll(cfg["motor_dll"])
+            if cfg["cabe"] is False:
+                indisponiveis.append({"producao": codigo, "motivo": cfg.get("motivo") or "does not fit the free "
+                                                                                          "memory"})
+                continue
+            perfis.append({"id": id_perfil(cfg["vagas"], cfg["contexto"]), "vagas": cfg["vagas"],
+                           "contexto": cfg["contexto"], "rotulo": rotulo_perfil(cfg["vagas"], cfg["contexto"]),
+                           "producao": codigo, "lado": LADO_PUBLICO, "trocavel": True, "em_prova": False,
+                           "padrao": codigo == padrao})
+        if not perfis and not indisponiveis:
+            indisponiveis.append({"producao": None, "motivo": f"not downloaded, or its engine is not installed: run "
+                                                              f"'napkin pull {base['familia']}'"})
+        perfis.sort(key=lambda p: (p["contexto"], p["vagas"]))
+        if padrao is not None and not any(p["producao"] == padrao for p in perfis):
+            padrao = None
+        resultado[base["id"]] = {"perfis": perfis, "indisponiveis": indisponiveis, "producao_padrao": padrao,
+                                 "dll_por_producao": dlls}
+    return resultado
+
+
 class ControladorTrocaModelo:
     """Expõe o catálogo real de modelos Qwen e coordena o chaveamento autenticado no HTTP 8080.
 
-    @llmdoc Em produção usa `producoes.json` e `_disparar_troca_wsl`; em testes em CPU recebe catálogo,
+    @llmdoc Sob o `napkin serve`, usa o catálogo público (FORMATO_CATALOGO_PUBLICO) e `_disparar_troca_publica`, 100%
+            Windows; na bancada de desenvolvimento, `producoes.json` e `_disparar_troca_wsl`; em testes em CPU recebe catálogo,
             arquivo de estado e executor falsos sem tocar GPU nem processos do sistema.
     """
 
@@ -826,7 +959,8 @@ class ControladorTrocaModelo:
         @param caminho_catalogo Caminho para `producoes.json` (None usa o padrão da `PRODUCAO-UNIFICADA`).
         @param caminho_estado Caminho para `troca-modelo-estado.json` (None usa o padrão da campanha).
         @param executor Callback `(entrada, rotulo, pasta_exec_linux, caminho_estado) -> None` para lançar a troca.
-        @param habilitar_troca Força habilitar/desabilitar a troca; None habilita no Windows ou quando há executor.
+        @param habilitar_troca Força habilitar/desabilitar a troca; None habilita no Windows, quando há executor ou sob
+               o `napkin serve` (VARIAVEL_LANCADOR).
         @return None
         @llmdoc Protegido por `threading.RLock` contra pedidos concorrentes de troca e leituras durante a reserva.
                 `_conclusao_vista` guarda a troca (`producao`, `rotulo`) que este processo já deu como concluída, para
@@ -836,7 +970,7 @@ class ControladorTrocaModelo:
         self._caminho_estado = Path(caminho_estado) if caminho_estado is not None else _caminho_estado_padrao()
         self._executor = executor
         if habilitar_troca is None:
-            self._habilitado = executor is not None or os.name == "nt"
+            self._habilitado = executor is not None or os.name == "nt" or os.environ.get(VARIAVEL_LANCADOR) == "1"
         else:
             self._habilitado = bool(habilitar_troca)
         self._trava = threading.RLock()
@@ -891,6 +1025,11 @@ class ControladorTrocaModelo:
         if cache is not None and cache[0] == marca and agora - cache[1] < VALIDADE_PERFIS_S:
             return cache[2]
         dados_catalogo = self._ler_unificada()
+        if dados_catalogo.get("formato") == FORMATO_CATALOGO_PUBLICO:
+            resultado_publico = _perfis_do_catalogo_publico(dados_catalogo)
+            self._cache_perfis = (marca, agora, resultado_publico)
+            self._leitura_vazia = None
+            return resultado_publico
         producoes = dados_catalogo.get("producoes") or {}
         if not producoes and cache is not None:
             return cache[2]
@@ -1181,7 +1320,11 @@ class ControladorTrocaModelo:
             return guardado[1], guardado[2], guardado[3]
         modelo = dll = perfil = None
         cfg = self._ler_producoes_unificada().get(producao)
-        if isinstance(cfg, dict) and cfg.get("configuracao"):
+        if isinstance(cfg, dict) and cfg.get("lado") == LADO_PUBLICO:
+            modelo, dll = cfg["modelo"], chave_dll(cfg["motor_dll"])
+            perfil = {"id": id_perfil(cfg["vagas"], cfg["contexto"]),
+                      "rotulo": rotulo_perfil(cfg["vagas"], cfg["contexto"])}
+        elif isinstance(cfg, dict) and cfg.get("configuracao"):
             try:
                 modelo = modelo_da_configuracao(cfg["configuracao"])
             except (OSError, ValueError, KeyError, TypeError) as erro:
@@ -1240,11 +1383,15 @@ class ControladorTrocaModelo:
 
         @return Dicionário do catálogo, com `producoes` sempre objeto, ou `{}` se o arquivo não existir ou não ler.
         @llmdoc Leitura somente-consulta; falha de leitura não derruba `/v1/models` nem `/api/modelos`. Uma leitura
-                só dá as produções e a produção padrão de cada modelo (CHAVE_PRODUCAO_PADRAO) do mesmo instante.
+                só dá as produções e a produção padrão de cada modelo (CHAVE_PRODUCAO_PADRAO) do mesmo instante. O
+                catálogo público do `napkin serve` (FORMATO_CATALOGO_PUBLICO) sai convertido para a mesma forma
+                (`_unificada_do_catalogo_publico`), com `formato` preservado.
         """
         try:
             if self._caminho_catalogo.is_file():
                 dados = json.loads(self._caminho_catalogo.read_text(encoding="utf-8"))
+                if isinstance(dados, dict) and dados.get("formato") == FORMATO_CATALOGO_PUBLICO:
+                    return _unificada_do_catalogo_publico(dados)
                 if isinstance(dados, dict) and isinstance(dados.get("producoes"), dict):
                     return dados
         except (OSError, ValueError, TypeError):
@@ -1581,7 +1728,7 @@ class ControladorTrocaModelo:
         }
 
     def solicitar_troca(self, corpo: Any, motor_ou_estado: Any) -> tuple[int, dict[str, Any]]:
-        """Valida e dispara a troca do modelo ativo via `trocar_lote_producao.sh`.
+        """Valida e dispara a troca do modelo ativo (pelo `napkin serve` no catálogo público, ou pelo roteiro da bancada).
 
         @param corpo JSON `{modelo?: str, producao?: str, perfil?: str, vagas?: int, contexto?: int}` enviado por
                `POST /api/modelo/trocar`; `perfil` é o ID do perfil (`4x131072`), alternativa a `vagas` e/ou
@@ -1733,7 +1880,12 @@ class ControladorTrocaModelo:
                 raise ErroTrocaModelo(500, f"Failed to write the model switch state: {erro}") from erro
             self._troca_pedida = {"producao": producao_destino, "perfil": perfil_id, "perfil_rotulo": perfil_rotulo}
 
-            executor = self._executor if self._executor is not None else _disparar_troca_wsl
+            if self._executor is not None:
+                executor = self._executor
+            elif self._ler_unificada().get("formato") == FORMATO_CATALOGO_PUBLICO:
+                executor = _disparar_troca_publica
+            else:
+                executor = _disparar_troca_wsl
 
         try:
             executor(destino, rotulo, pasta_exec, self._caminho_estado)
