@@ -1137,8 +1137,8 @@
    * Atualiza os seletores customizados de modelo (`#topo-modelo`) e de perfil (`#topo-perfil`) no cabeçalho do painel.
    * @returns {void}
    * @llmdoc Quando desconectado do SSE, mostra estado offline e trava ambos. Com catálogo carregado, lista todos os
-   *         modelos em `#topo-modelo` e agrupa os perfis por modelo (`<modelo>|<perfil>`) em `#topo-perfil`, permitindo
-   *         trocar modelo, perfil ou ambos num passo só.
+   *         modelos em `#topo-modelo` e só os perfis do modelo carregado (`<modelo>|<perfil>`, sem título de grupo nem
+   *         código da produção) em `#topo-perfil`: trocar de modelo é no seletor de modelo.
    */
   function renderizarSeletoresTopo() {
     const selModelo = painel.seletorModelo;
@@ -1208,31 +1208,30 @@
     const valorVivo = idModeloBase && vivo && vivo.id ? `${idModeloBase}${SEPARADOR_MODELO_PERFIL}${vivo.id}` : '';
     let destinosPerfil = 0;
 
-    const gruposPerfil = modelos.map((m) => {
-      const ehModeloVivo = m.id === idModeloBase || (!idModeloBase && m.ativo);
+    const gruposPerfil = modelos.filter((m) => m.id === idModeloBase || (!idModeloBase && m.ativo)).map((m) => {
       const perfis = Array.isArray(m.perfis) ? m.perfis : [];
       const opcoes = perfis.map((p) => {
         const valor = `${m.id}${SEPARADOR_MODELO_PERFIL}${p.id}`;
-        const desligada = (!p.trocavel || (m.disponivel === false && !ehModeloVivo)) && valor !== valorVivo;
+        const desligada = !p.trocavel && valor !== valorVivo;
         if (!desligada && valor !== valorVivo) destinosPerfil += 1;
         return {
           valor,
           texto: (p.rotulo || p.id) + (p.trocavel ? '' : p.em_prova ? ' (in validation)' : ' (not switchable)'),
-          detalhe: p.producao || '',
-          dica: `${m.id} · production ${p.producao} · ${p.vagas} concurrent requests, ${formatar(p.contexto, 0)} tokens each`,
+          detalhe: '',
+          dica: `${p.vagas} concurrent requests, ${formatar(p.contexto, 0)} tokens each`,
           desligada,
         };
       });
-      if (ehModeloVivo && valorVivo && !opcoes.some((o) => o.valor === valorVivo)) {
+      if (valorVivo && !opcoes.some((o) => o.valor === valorVivo)) {
         opcoes.push({
           valor: valorVivo,
           texto: rotuloVivo + (catalogado ? '' : ' (not in catalog)'),
-          detalhe: vivo && vivo.producao ? vivo.producao : '',
+          detalhe: '',
           dica: '',
           desligada: false,
         });
       }
-      return { rotulo: m.nome + (ehModeloVivo ? ' (active)' : ''), opcoes };
+      return { rotulo: '', opcoes };
     }).filter((g) => g.opcoes.length > 0);
 
     if (!gruposPerfil.length) {
@@ -1259,7 +1258,8 @@
       ? 'Disconnected from the engine stream'
       : rotuloVivo
         ? `Active profile: ${rotuloVivo} per slot${catalogado ? '' : ' (not declared by any production of this model)'}` +
-          (destinosPerfil ? '\nSelect a profile of this model or of another model to switch.' : '\nNo other switchable profile is registered.')
+          (destinosPerfil ? '\nSelect another profile of this model to switch; the model selector switches models.'
+            : '\nNo other switchable profile is registered.')
         : 'Active profile not reported by the engine. Source: perfil_ativo of the state';
     selPerfil.definirEstadoVisual({
       catalogado: !online || catalogado,

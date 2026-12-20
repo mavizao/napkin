@@ -1782,19 +1782,16 @@
   }
 
   /**
-   * Preenche e trava o seletor de perfil (vagas × contexto) com os perfis de todos os modelos, agrupados por modelo,
-   * e o perfil vivo marcado.
+   * Preenche e trava o seletor de perfil (vagas × contexto) com os perfis do modelo carregado e o perfil vivo marcado.
    *
    * @return {void}
-   * @llmdoc As opções são os `perfis` de cada modelo em `/api/modelos`, num grupo por modelo (o ativo primeiro,
-   *         na ordem do servidor), com o valor `<modelo>|<perfil>`: escolher um perfil de outro modelo troca modelo e
-   *         perfil numa troca só. O perfil vivo vem de `perfil_ativo` do `/api/estado` (a verdade do motor), e o "fora
+   * @llmdoc As opções são só os `perfis` do modelo ativo em `/api/modelos`, sem título de grupo nem código da
+   *         produção, com o valor `<modelo>|<perfil>`; trocar de modelo é no seletor de modelo. O perfil vivo vem de `perfil_ativo` do `/api/estado` (a verdade do motor), e o "fora
    *         do catálogo" é o `catalogado` dado pelo servidor, não a comparação com o catálogo do navegador, que pode
    *         estar atrasado logo depois de uma troca. Perfil vivo que nenhuma produção declara aparece como opção extra
-   *         "(not in catalog)" no grupo do modelo ativo e o selo fica em aviso, para nunca esconder um perfil que subiu
+   *         "(not in catalog)" e o selo fica em aviso, para nunca esconder um perfil que subiu
    *         sem escolha. Perfil que o servidor não troca (`trocavel=false`; "(in validation)" quando `em_prova`, o perfil
-   *         cadastrado que ainda espera a prova física) e perfil de modelo indisponível aparecem
-   *         desabilitados; o seletor só destrava com pelo menos um destino trocável diferente do vivo. As opções só são
+   *         cadastrado que ainda espera a prova física) aparece desabilitado; o seletor só destrava com pelo menos um destino trocável diferente do vivo. As opções só são
    *         refeitas quando mudam, para a consulta periódica não fechar a lista aberta.
    */
   function atualizarSeletorPerfil() {
@@ -1807,17 +1804,15 @@
     const rotuloVivo = (vivo && (vivo.rotulo || vivo.id)) || '';
     const valorVivo = modeloAtivo && vivo && vivo.id ? modeloAtivo.id + SEPARADOR_MODELO_PERFIL + vivo.id : '';
     let destinos = 0;
-    const grupos = estado.modelosCatalogo.map(function (modelo) {
-      const ehModeloAtivo = modeloAtivo ? modelo.id === modeloAtivo.id : Boolean(modelo.ativo);
+    const grupos = estado.modelosCatalogo.filter(function (modelo) {
+      return modeloAtivo ? modelo.id === modeloAtivo.id : Boolean(modelo.ativo);
+    }).map(function (modelo) {
       const perfis = Array.isArray(modelo.perfis) ? modelo.perfis : [];
       const opcoes = perfis.map(function (perfil) {
         const valor = modelo.id + SEPARADOR_MODELO_PERFIL + perfil.id;
-        const desligada = (!perfil.trocavel || (modelo.disponivel === false && !ehModeloAtivo)) && valor !== valorVivo;
+        const desligada = !perfil.trocavel && valor !== valorVivo;
         if (!desligada && valor !== valorVivo) destinos += 1;
-        const partesDica = [modelo.id];
-        if (perfil.producao) {
-          partesDica.push('production ' + perfil.producao);
-        }
+        const partesDica = [];
         const vagasNum = Number(perfil.vagas);
         const ctxNum = Number(perfil.contexto);
         if (perfil.vagas !== undefined && perfil.vagas !== null && Number.isFinite(vagasNum) &&
@@ -1829,15 +1824,15 @@
         return {
           valor: valor,
           texto: (perfil.rotulo || perfil.id) + (perfil.trocavel ? '' : perfil.em_prova ? ' (in validation)' : ' (not switchable)'),
-          detalhe: perfil.producao || '',
+          detalhe: '',
           dica: partesDica.join(' · '),
           desligada: desligada
         };
       });
-      if (ehModeloAtivo && valorVivo && !opcoes.some(function (o) { return o.valor === valorVivo; })) {
+      if (valorVivo && !opcoes.some(function (o) { return o.valor === valorVivo; })) {
         opcoes.push({ valor: valorVivo, texto: rotuloVivo + (catalogado ? '' : ' (not in catalog)'), detalhe: '', dica: '', desligada: false });
       }
-      return { rotulo: modelo.nome + (ehModeloAtivo ? ' (active)' : ''), opcoes: opcoes };
+      return { rotulo: '', opcoes: opcoes };
     }).filter(function (grupo) { return grupo.opcoes.length; });
     if (!grupos.length) {
       grupos.push({ rotulo: '', opcoes: [{ valor: '', texto: rotuloVivo || 'Profile unknown', detalhe: '', dica: '', desligada: false }] });
@@ -1848,7 +1843,7 @@
     seletorPerfilUI.definirValor(desejado, rotuloVivo || 'Profile unknown');
     const tituloPerfil = rotuloVivo
       ? 'Active profile: ' + rotuloVivo + ' per slot' + (catalogado ? '' : ' (not declared by any production of this model)') +
-        (destinos ? '\nSelect a profile of this model or of another model to switch (one switch).'
+        (destinos ? '\nSelect another profile of this model to switch; the model selector switches models.'
           : '\nNo other switchable profile is registered.')
       : 'Active profile not reported by the engine';
     seletorPerfilUI.definirEstadoVisual({
