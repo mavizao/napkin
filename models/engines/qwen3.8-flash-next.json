@@ -170,5 +170,20 @@
     "bytes_por_token_bf16": 27456,
     "bytes_por_token_fp8": 14352,
     "pool_padrao_tokens_fp8": 786432
+  },
+  "release": {
+    "tag": "engine-qwen3.8-flash-next-v2",
+    "partes": [
+      {
+        "nome": "napkin-qwen3.8-flash-next-engine.tar.001",
+        "bytes": 1221048320,
+        "sha256": "a9770f583f317186b19a86615fef6553a2875b40c47bfb23a474d11479f4218a"
+      }
+    ],
+    "binarios": {
+      "napkin-engine.dll": "66ab53b6c54397a32ee062b49f96bcddf41e5ca986a8d2ae6d48f707357d8b39",
+      "napkin-resident.exe": "764601325cc1d98784fe5739a4016305f3781cdafb177c2592047772a65cd7ed",
+      "build-receipt.tsv": "b9965effaccec755daba613a9e9d54d0a1c066aa2b06a28e7895d0e9f17703c6"
+    }
   }
 }

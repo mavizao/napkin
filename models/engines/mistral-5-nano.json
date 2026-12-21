@@ -34,14 +34,53 @@
     "4": []
   },
   "memoria": {
-    "1x262144": {"gpu_gib": 5.19, "host_gib": 3.13},
-    "1x131072": {"gpu_gib": 4.42, "host_gib": 3.13},
-    "1x65536": {"gpu_gib": 4.45, "host_gib": 3.13},
-    "2x262144": {"gpu_gib": 7.12, "host_gib": 3.15},
-    "2x131072": {"gpu_gib": 5.34, "host_gib": 3.15},
-    "4x262144": {"gpu_gib": 10.29, "host_gib": 3.18},
-    "4x131072": {"gpu_gib": 7.42, "host_gib": 3.18},
-    "4x65536": {"gpu_gib": 5.63, "host_gib": 3.17}
+    "1x262144": {
+      "gpu_gib": 5.19,
+      "host_gib": 3.13
+    },
+    "1x131072": {
+      "gpu_gib": 4.42,
+      "host_gib": 3.13
+    },
+    "1x65536": {
+      "gpu_gib": 4.45,
+      "host_gib": 3.13
+    },
+    "2x262144": {
+      "gpu_gib": 7.12,
+      "host_gib": 3.15
+    },
+    "2x131072": {
+      "gpu_gib": 5.34,
+      "host_gib": 3.15
+    },
+    "4x262144": {
+      "gpu_gib": 10.29,
+      "host_gib": 3.18
+    },
+    "4x131072": {
+      "gpu_gib": 7.42,
+      "host_gib": 3.18
+    },
+    "4x65536": {
+      "gpu_gib": 5.63,
+      "host_gib": 3.17
+    }
   },
-  "artefatos": []
+  "artefatos": [],
+  "release": {
+    "tag": "engine-mistral-5-nano-v2",
+    "partes": [
+      {
+        "nome": "napkin-mistral-5-nano-engine.tar.001",
+        "bytes": 2375680,
+        "sha256": "454ee239e17973ccd1ab85e5949cefeffcd194e75d98d948f49227c98915221a"
+      }
+    ],
+    "binarios": {
+      "napkin-engine.dll": "20879641cc5f4b185003e9b60a816914a92ed57ed7268e6bc4199f7029cd1573",
+      "napkin-resident.exe": "37349ae9e01a1f1a58cdc532eff790d553e95d4aa97c3cf0b8bc27f9b8fe5fb8",
+      "build-receipt.tsv": "4bbf4eb8194c38c8c2d8f7c6e5b404c39044220ab6546ba1aade6064f9ee1069"
+    }
+  }
 }

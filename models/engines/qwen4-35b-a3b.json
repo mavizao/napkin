@@ -232,5 +232,20 @@
     "bytes_por_token_bf16": 23232,
     "bytes_por_token_fp8": 12144,
     "pool_padrao_tokens_fp8": 2097152
+  },
+  "release": {
+    "tag": "engine-qwen4-35b-a3b-v2",
+    "partes": [
+      {
+        "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
+        "bytes": 17039360,
+        "sha256": "680561c3921ab3b37a3af9c8b58758da82d825af5052a0775e38cbaf45dc38f9"
+      }
+    ],
+    "binarios": {
+      "napkin-engine.dll": "a3f6468e6f2e6fe09ba1bf69631d968c3ae0655ae8d7bf4d7f4972e9867ecda5",
+      "napkin-resident.exe": "2c3b6d163c1781435b8b4c40fbacddda96553819c7dba4ac03168f43c8e49957",
+      "build-receipt.tsv": "d2b8bd3bfbfd5cbe4f406871b51f2c4c09601fd655d9d3009586d95289c43cb5"
+    }
   }
 }
