@@ -250,7 +250,7 @@ def _imagem_do_bloco(bloco: dict, onde: str, orcamento: OrcamentoImagens) -> Ima
     @throws ErroAnthropic `invalid_request_error` para `source` ausente, `url` (o servidor não busca imagens pela
             rede), `file`, outro tipo, `media_type` fora dos quatro aceitos, imagem inválida (`ErroImagem`) ou recusa
             do motor pelo orçamento (`visao_ausente`, `imagem_excedida`, `contexto_excedido`, com o mesmo texto da
-            conferência no motor); `api_error` quando o servidor não tem o Pillow ou o torch.
+            conferência no motor); `api_error` quando o servidor não tem o Pillow ou o numpy.
     @llmdoc O pré-processamento é o do processador oficial do checkpoint (`visao.imagem_de_base64`): a imagem já sai
             redimensionada, com a grade e o hash de conteúdo. No `count_tokens` (`orcamento.so_contagem`) só o
             cabeçalho é lido: mesmas recusas e mesmos tokens, sem decodificar os pixels.
@@ -277,7 +277,7 @@ def _imagem_do_bloco(bloco: dict, onde: str, orcamento: OrcamentoImagens) -> Ima
         evento = recusa.evento()
         raise ErroAnthropic(_classe_erro(evento), f"engine: {evento['mensagem']}") from recusa
     except ImportError as erro:
-        raise ErroAnthropic("api_error", f"{onde}: image support needs the Pillow and torch packages on the "
+        raise ErroAnthropic("api_error", f"{onde}: image support needs the Pillow and numpy packages on the "
                                          f"server: {erro}") from erro
 
 

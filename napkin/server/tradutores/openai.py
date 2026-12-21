@@ -227,7 +227,7 @@ def _imagem_da_parte(parte: dict, caminho: str, orcamento: OrcamentoImagens) -> 
     @return ImagemPreparada pronta para o prompt.
     @throws ErroOpenAI 400 para URL ausente, URL http(s) (o servidor não busca imagens pela rede), outro esquema,
         imagem inválida (`ErroImagem`) ou recusa do motor pelo orçamento (`_erro_recusa`, os mesmos códigos da
-        conferência no motor); 500 quando o servidor não tem o Pillow ou o torch.
+        conferência no motor); 500 quando o servidor não tem o Pillow ou o numpy.
     @llmdoc `detail` é aceito e ignorado: a resolução é sempre a do processador oficial do checkpoint
         (`visao.imagem_de_url_dados`).
     """
@@ -251,7 +251,7 @@ def _imagem_da_parte(parte: dict, caminho: str, orcamento: OrcamentoImagens) -> 
     except PedidoInvalido as recusa:
         raise _erro_recusa(recusa.evento()) from recusa
     except ImportError as erro:
-        raise ErroOpenAI(500, f"Image support needs the Pillow and torch packages on the server: {erro}",
+        raise ErroOpenAI(500, f"Image support needs the Pillow and numpy packages on the server: {erro}",
                          tipo="server_error", codigo="engine_error") from erro
 
 
