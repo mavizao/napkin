@@ -74,13 +74,13 @@ public:
         const auto bytes=conferir_fonte(uint32_t(std::min<size_t>(tokens.size(),UINT32_MAX)),fonte);
         adaptador_.executar_com_transporte(tokens,comprimentos,[&](uint32_t buffer,uint64_t quantidade) {
             if(buffer!=ligacoes_.buffer_residuos || quantidade!=bytes)
-                throw std::runtime_error("destino/tamanho HC draft-prefill divergente");
+                throw std::runtime_error("mismatched draft-prefill HC destination/size");
             const void* origem=fonte.dispositivo ? reinterpret_cast<const void*>(fonte.dispositivo) : fonte.hospedeiro;
             const auto erro=hipMemcpy(reinterpret_cast<void*>(ligacoes_.endereco_residuos),origem,size_t(bytes),
                                       fonte.dispositivo ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice);
             if(erro!=hipSuccess) throw std::runtime_error("hipMemcpy(HC draft-prefill): "+std::string(hipGetErrorString(erro)));
             const auto termino=hipStreamSynchronize(nullptr);
-            if(termino!=hipSuccess) throw std::runtime_error("concluir cópia HC draft-prefill: "+std::string(hipGetErrorString(termino)));
+            if(termino!=hipSuccess) throw std::runtime_error("complete draft-prefill HC copy: "+std::string(hipGetErrorString(termino)));
         });
     }
 
@@ -98,13 +98,13 @@ public:
         const auto bytes=conferir_fonte(quantidade,fonte);
         if(fonte.dispositivo) {
             if(adaptador_.buffer_residuos()!=ligacoes_.buffer_residuos)
-                throw std::runtime_error("destino HC draft-prefill divergente");
+                throw std::runtime_error("mismatched draft-prefill HC destination");
             adaptador_.enfileirar_com_copia(tokens,comprimentos,quantidade,fonte.dispositivo);
             return;
         }
         adaptador_.enfileirar_com_transporte(tokens,comprimentos,quantidade,[&](uint32_t buffer,uint64_t transportados) {
             if(buffer!=ligacoes_.buffer_residuos || transportados!=bytes)
-                throw std::runtime_error("destino/tamanho HC draft-prefill divergente");
+                throw std::runtime_error("mismatched draft-prefill HC destination/size");
             const auto erro=hipMemcpyAsync(reinterpret_cast<void*>(ligacoes_.endereco_residuos),fonte.hospedeiro,
                                            size_t(bytes),hipMemcpyHostToDevice,nullptr);
             if(erro!=hipSuccess) throw std::runtime_error("hipMemcpyAsync(HC draft-prefill): "+std::string(hipGetErrorString(erro)));
@@ -123,15 +123,15 @@ private:
      */
     uint64_t conferir_fonte(uint32_t quantidade,const FonteResiduoDraftMTP& fonte) const {
         if(bool(fonte.dispositivo)==bool(fonte.hospedeiro))
-            throw std::runtime_error("draft-prefill exige exatamente uma fonte HC");
+            throw std::runtime_error("draft-prefill requires exactly one HC source");
         if(!forma_draft_prefill_valida(quantidade))
-            throw std::runtime_error("janela draft-prefill fora de 1..8 e das formas largas");
+            throw std::runtime_error("draft-prefill window outside 1..8 and the wide shapes");
         const auto bytes=uint64_t(quantidade)*REDRAFT_LARGURA_HIDDEN*sizeof(float);
         if(fonte.dispositivo) {
             conferir_faixa_draft_prefill(fonte.dispositivo,bytes);
             for(const auto& faixa:ligacoes_.faixas)
                 if(sobrepoe_draft_prefill({fonte.dispositivo,bytes},faixa))
-                    throw std::runtime_error("HC alvo sobreposto ao prefixo draft-prefill");
+                    throw std::runtime_error("target HC overlaps the draft-prefill prefix");
         }
         return bytes;
     }

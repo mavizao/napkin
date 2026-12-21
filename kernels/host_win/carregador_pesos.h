@@ -24,6 +24,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 #endif
 #include <hip/hip_runtime_api.h>
@@ -82,7 +83,7 @@ public:
 #else
         dados_=static_cast<uint8_t*>(std::aligned_alloc(size_t(ALINHAMENTO_LEITURA),size_t(n)));
 #endif
-        if(!dados_) throw std::runtime_error("buffer alinhado da carga recusado: "+std::to_string(n)+" B");
+        if(!dados_) throw std::runtime_error("aligned load buffer rejected: "+std::to_string(n)+" B");
         capacidade_=n;
         return dados_;
     }
@@ -118,21 +119,24 @@ public:
         arquivo_=CreateFileW(caminho.wstring().c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
                              FILE_ATTRIBUTE_NORMAL|FILE_FLAG_NO_BUFFERING|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
         if(arquivo_==INVALID_HANDLE_VALUE)
-            throw std::runtime_error("shard ilegível: "+caminho.string()+" erro "+std::to_string(GetLastError()));
+            throw std::runtime_error("unreadable shard: "+caminho.string()+" error "+std::to_string(GetLastError()));
 #else
         fd_=open(caminho.c_str(),O_RDONLY);
-        if(fd_<0) throw std::runtime_error("shard ilegível: "+caminho.string());
+        if(fd_<0) throw std::runtime_error("unreadable shard: "+caminho.string());
 #endif
         nome_=caminho.string();
     }
     ShardSemCache(const ShardSemCache&)=delete;
     ShardSemCache& operator=(const ShardSemCache&)=delete;
-    /** @return void @llmdoc Fecha o descritor. */
+    /** @return void @llmdoc Descarta páginas lidas do page cache (POSIX) e fecha o descritor. */
     ~ShardSemCache() {
 #if defined(_WIN32)
         if(arquivo_!=INVALID_HANDLE_VALUE) CloseHandle(arquivo_);
 #else
-        if(fd_>=0) close(fd_);
+        if(fd_>=0) {
+            (void)posix_fadvise(fd_,0,0,POSIX_FADV_DONTNEED);
+            close(fd_);
+        }
 #endif
     }
     /**
@@ -145,10 +149,11 @@ public:
      * @return uint64_t bytes efetivamente lidos (menos que `bytes` só no fim do arquivo)
      * @throws std::runtime_error: falha de leitura do SO
      */
-    uint64_t ler(uint64_t desl,uint64_t bytes,uint8_t* destino,uint64_t& pedidos) {
+    uint64_t ler(uint64_t desl,uint64_t bytes,uint8_t* destino,uint64_t& pedidos,
+                 uint64_t pedido_max=PEDIDO_MAXIMO_LEITURA) {
         uint64_t feitos=0;
         while(feitos<bytes) {
-            const uint64_t n=std::min(PEDIDO_MAXIMO_LEITURA,bytes-feitos);
+            const uint64_t n=std::min(pedido_max,bytes-feitos);
             uint64_t lidos=0;
 #if defined(_WIN32)
             OVERLAPPED ov{};
@@ -157,13 +162,13 @@ public:
             DWORD r=0;
             if(!ReadFile(arquivo_,destino+feitos,DWORD(n),&r,&ov)) {
                 const DWORD e=GetLastError();
-                if(e!=ERROR_HANDLE_EOF) throw std::runtime_error("leitura do shard "+nome_+": erro "+std::to_string(e));
+                if(e!=ERROR_HANDLE_EOF) throw std::runtime_error("read of shard "+nome_+": error "+std::to_string(e));
             }
             lidos=r;
 #else
             const ssize_t r=pread(fd_,destino+feitos,size_t(n),off_t(desl+feitos));
             if(r<0 && errno==EINTR) continue;  // sinal (ex.: pausa SIGSTOP/SIGCONT): repete o mesmo pedido
-            if(r<0) throw std::runtime_error("leitura do shard "+nome_+": errno "+std::to_string(errno));
+            if(r<0) throw std::runtime_error("read of shard "+nome_+": errno "+std::to_string(errno));
             lidos=uint64_t(r);
 #endif
             ++pedidos;
@@ -216,7 +221,21 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
         trabalhos.push_back({caminho,lista});
     }
     r.shards=trabalhos.size();
-    const uint32_t nthreads=uint32_t(std::min<size_t>(LEITORES_CARGA,std::max<size_t>(1,trabalhos.size())));
+    uint32_t max_leitores=LEITORES_CARGA;
+    uint64_t pedido_max_leitura=PEDIDO_MAXIMO_LEITURA;
+#if !defined(_WIN32)
+    {
+        struct statfs stfs{};
+        constexpr unsigned long V9FS_MAGIC_WSL=0x01021997ul;
+        if(::statfs(pasta_pesos.c_str(),&stfs)==0 && static_cast<unsigned long>(stfs.f_type)==V9FS_MAGIC_WSL) {
+            // WSL2 DrvFs (9p): leituras concorrentes de 64 MiB em 8 threads podem derrubar a conexão 9p (EIO/ENODEV).
+            // Em sistemas nativos Linux (ext4/xfs/btrfs/NVMe bare-metal), mantém 8 threads × 64 MiB intactos.
+            max_leitores=4;
+            pedido_max_leitura=2ull<<20;
+        }
+    }
+#endif
+    const uint32_t nthreads=uint32_t(std::min<size_t>(max_leitores,std::max<size_t>(1,trabalhos.size())));
     std::vector<ResumoCarga> parciais(nthreads);
     std::vector<std::exception_ptr> falhas(trabalhos.size());
     std::atomic<size_t> proximo{0};
@@ -227,14 +246,84 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
         BufferAlinhado buffer;
         AreaTransformacao area;
         if(hipSetDevice(0)!=hipSuccess) { parar=true; return; }  // o device da carga é o 0 (sem falha: o join relança abaixo)
+        struct GuardaStagingFixado {
+            uint8_t* ptr=nullptr;
+            size_t cap=0;
+            ~GuardaStagingFixado() { if(ptr) (void)hipHostFree(ptr); }
+        } staging;
+        constexpr size_t STAGING_FIXADO_BYTES=32ull<<20;
+        if(hipHostMalloc(reinterpret_cast<void**>(&staging.ptr),STAGING_FIXADO_BYTES)!=hipSuccess) {
+            staging.ptr=nullptr;
+            staging.cap=0;
+        } else {
+            staging.cap=STAGING_FIXADO_BYTES;
+        }
+        struct FaixaPendente {
+            uint64_t ini=0;
+            std::vector<uint8_t> dados;
+        };
+        std::map<uint32_t,FaixaPendente> pendentes;
+        uint64_t bytes_pendentes=0;
+        constexpr uint64_t TETO_PENDENTES=64ull<<20;
+        auto enviar_hip=[&](uint32_t b,uint64_t desl,const void* dados,uint64_t n) {
+            const auto& bb=p.bancos[b];
+            const auto s0=std::chrono::steady_clock::now();
+            if(staging.ptr && staging.cap) {
+                const auto* src=static_cast<const uint8_t*>(dados);
+                uint64_t off=0;
+                while(off<n) {
+                    const size_t ped=size_t(std::min<uint64_t>(staging.cap,n-off));
+                    std::memcpy(staging.ptr,src+off,ped);
+                    const hipError_t e=hipMemcpy(reinterpret_cast<void*>(bb.endereco+desl+off),staging.ptr,ped,hipMemcpyHostToDevice);
+                    if(e!=hipSuccess) throw std::runtime_error(std::string("load hipMemcpy: ")+hipGetErrorString(e));
+                    off+=ped;
+                }
+            } else {
+                const hipError_t e=hipMemcpy(reinterpret_cast<void*>(bb.endereco+desl),dados,size_t(n),hipMemcpyHostToDevice);
+                if(e!=hipSuccess) throw std::runtime_error(std::string("load hipMemcpy: ")+hipGetErrorString(e));
+            }
+            q.subida_s+=segundos(s0,std::chrono::steady_clock::now());
+            q.bytes_gpu+=n;
+        };
+        auto descarregar_banco=[&](uint32_t b) {
+            auto it=pendentes.find(b);
+            if(it==pendentes.end()) return;
+            if(!it->second.dados.empty()) {
+                const uint64_t tam=it->second.dados.size();
+                enviar_hip(b,it->second.ini,it->second.dados.data(),tam);
+                bytes_pendentes-=tam;
+            }
+            pendentes.erase(it);
+        };
+        auto descarregar_tudo=[&]() {
+            for(auto& [b,fx]:pendentes) {
+                if(!fx.dados.empty()) enviar_hip(b,fx.ini,fx.dados.data(),fx.dados.size());
+            }
+            pendentes.clear();
+            bytes_pendentes=0;
+        };
         auto subir=[&](uint32_t b,uint64_t desl,const void* dados,uint64_t n) {
             const auto& bb=p.bancos[b];
-            if(!bb.endereco || desl+n>bb.bytes) throw std::runtime_error("destino fora do banco: "+bb.nome);
-            const auto s0=std::chrono::steady_clock::now();
-            const hipError_t e=hipMemcpy(reinterpret_cast<void*>(bb.endereco+desl),dados,size_t(n),hipMemcpyHostToDevice);
-            q.subida_s+=segundos(s0,std::chrono::steady_clock::now());
-            if(e!=hipSuccess) throw std::runtime_error(std::string("hipMemcpy da carga: ")+hipGetErrorString(e));
-            q.bytes_gpu+=n;
+            if(!bb.endereco || desl+n>bb.bytes) throw std::runtime_error("destination outside the bank: "+bb.nome);
+            if(n>=(16ull<<20)) {
+                descarregar_banco(b);
+                enviar_hip(b,desl,dados,n);
+                return;
+            }
+            if(bytes_pendentes+n>TETO_PENDENTES) descarregar_tudo();
+            auto it=pendentes.find(b);
+            const auto* ptr=static_cast<const uint8_t*>(dados);
+            if(it!=pendentes.end() && it->second.ini+it->second.dados.size()==desl) {
+                it->second.dados.insert(it->second.dados.end(),ptr,ptr+n);
+                bytes_pendentes+=n;
+                return;
+            }
+            if(it!=pendentes.end()) descarregar_banco(b);
+            FaixaPendente fx;
+            fx.ini=desl;
+            fx.dados.assign(ptr,ptr+n);
+            bytes_pendentes+=n;
+            pendentes.emplace(b,std::move(fx));
         };
         for(size_t i=proximo++;i<trabalhos.size() && !parar;i=proximo++) {
             try {
@@ -254,13 +343,20 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
                     const uint64_t n=(fim-base+ALINHAMENTO_LEITURA-1)/ALINHAMENTO_LEITURA*ALINHAMENTO_LEITURA;
                     uint8_t* dados=buffer.garantir(n);
                     const auto l0=std::chrono::steady_clock::now();
-                    const uint64_t lidos=shard.ler(base,n,dados,q.leituras);
+                    const uint64_t lidos=shard.ler(base,n,dados,q.leituras,pedido_max_leitura);
                     const auto l1=std::chrono::steady_clock::now();
                     q.leitura_s+=segundos(l0,l1);
                     q.bytes_disco+=lidos;
-                    if(lidos<fim-base) throw std::runtime_error("shard truncado em "+lista[z-1]->first.nome);
+                    if(lidos<fim-base) throw std::runtime_error("shard truncated at "+lista[z-1]->first.nome);
                     const double subida_antes=q.subida_s;
-                    for(size_t k=a;k<z;++k) {
+                    std::vector<size_t> ordem(z-a);
+                    for(size_t idx=0;idx<ordem.size();++idx) ordem[idx]=a+idx;
+                    std::sort(ordem.begin(),ordem.end(),[&](size_t ia,size_t ib) {
+                        const auto& da=lista[ia]->second;const auto& db=lista[ib]->second;
+                        if(da.banco!=db.banco) return da.banco<db.banco;
+                        return da.desl<db.desl;
+                    });
+                    for(const size_t k:ordem) {
                         const auto& x=lista[k]->first;const auto& d=lista[k]->second;
                         const bool tem_escala=d.t==Transformacao::INT8_CANAL || d.t==Transformacao::MXFP4_DENSA_BF16;
                         if(!p.bancos[d.banco].endereco || (tem_escala && !p.bancos[d.banco_escala].endereco)) {
@@ -279,7 +375,10 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
                     q.transformacao_s+=segundos(l1,std::chrono::steady_clock::now())-(q.subida_s-subida_antes);
                     a=z;
                 }
+                descarregar_tudo();
             } catch(...) {
+                pendentes.clear();
+                bytes_pendentes=0;
                 falhas[i]=std::current_exception();
                 parar=true;
             }
@@ -289,7 +388,7 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
     for(uint32_t t=0;t<nthreads;++t) threads.emplace_back(leitor,t);
     for(auto& t:threads) t.join();
     for(const auto& f:falhas) if(f) std::rethrow_exception(f);
-    if(parar) throw std::runtime_error("carga: hipSetDevice(0) recusado numa thread leitora");
+    if(parar) throw std::runtime_error("load: hipSetDevice(0) rejected in a reader thread");
     for(const auto& q:parciais) {
         r.tensores+=q.tensores;r.tensores_sem_banco+=q.tensores_sem_banco;r.bytes_lidos+=q.bytes_lidos;r.bytes_gpu+=q.bytes_gpu;
         r.int8+=q.int8;r.mxfp4+=q.mxfp4;r.mxfp4_densa+=q.mxfp4_densa;r.bruto+=q.bruto;r.f32+=q.f32;
@@ -298,14 +397,14 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
     }
     for(const auto& [b,v]:p.calculados) if(p.bancos[b].endereco) {
         const auto& bb=p.bancos[b];
-        if(v.size()*4>bb.bytes) throw std::runtime_error("destino fora do banco: "+bb.nome);
+        if(v.size()*4>bb.bytes) throw std::runtime_error("destination outside the bank: "+bb.nome);
         const hipError_t e=hipMemcpy(reinterpret_cast<void*>(bb.endereco),v.data(),v.size()*4,hipMemcpyHostToDevice);
-        if(e!=hipSuccess) throw std::runtime_error(std::string("hipMemcpy da carga: ")+hipGetErrorString(e));
+        if(e!=hipSuccess) throw std::runtime_error(std::string("load hipMemcpy: ")+hipGetErrorString(e));
         r.bytes_gpu+=v.size()*4;
     }
     r.segundos=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
-    std::printf("carga_paralela leitores=%u sem_cache=%s leituras=%llu bytes_disco=%.3fGB janela=%lluMiB vao=%lluKiB "
-                "leitura_s=%.1f transformacao_s=%.1f subida_s=%.1f (somas por thread) parede_s=%.1f\n",nthreads,
+    std::printf("load_parallel readers=%u without_cache=%s reads=%llu bytes_disk=%.3fGB window=%lluMiB gap=%lluKiB "
+                "read_s=%.1f transform_s=%.1f upload_s=%.1f (sums per thread) wall_s=%.1f\n",nthreads,
 #if defined(_WIN32)
                 "sim",
 #else

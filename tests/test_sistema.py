@@ -257,7 +257,7 @@ class TestLinux(unittest.TestCase):
             Path(raiz, "stat").write_text("cpu 175 0 0 925 0 0 0 0 0 0\n", encoding="ascii")
             self.assertAlmostEqual(leitor.amostrar()["cpu_pct"], 75.0)
 
-    @unittest.skipIf(sys.platform == "win32", "caminho fora do Windows")
+    @unittest.skipIf(sys.platform == "win32", "path outside Windows")
     def test_coletor_fora_do_windows(self):
         """Publica só CPU e RAM; o resto aparece ausente com motivo em fontes().
 
@@ -279,7 +279,7 @@ class TestLinux(unittest.TestCase):
         self.assertTrue(fontes["ram_total_gb"]["disponivel"])
 
 
-@unittest.skipIf(sys.platform == "win32", "o typeperf falso é um script de shell")
+@unittest.skipIf(sys.platform == "win32", "the fake typeperf is a shell script")
 class TestLeitorTypeperfProcessoFalso(unittest.TestCase):
     """Laço do `LeitorTypeperf` com um executável falso que imprime CSV e termina sozinho.
 
@@ -309,7 +309,7 @@ class TestLeitorTypeperfProcessoFalso(unittest.TestCase):
                     time.sleep(0.05)
             finally:
                 leitor.parar()
-        self.assertTrue(leitor.erro, "o término do typeperf falso não foi registrado")
+        self.assertTrue(leitor.erro, "the fake typeperf exit was not recorded")
         return leitor
 
     def test_termino_sozinho_vira_erro_com_as_linhas_aceitas(self):
@@ -336,7 +336,7 @@ class TestLeitorTypeperfProcessoFalso(unittest.TestCase):
         self.assertIn("0 accepted data line(s); 1 rejected", leitor.erro)
 
 
-@unittest.skipUnless(sys.platform == "win32", "integração só no Windows")
+@unittest.skipUnless(sys.platform == "win32", "integration on Windows only")
 class TestIntegracaoWindows(unittest.TestCase):
     """Coletor real no Windows, curto.
 
@@ -362,7 +362,7 @@ class TestIntegracaoWindows(unittest.TestCase):
         fontes = coletor.fontes()
         for nome, info in sorted(fontes.items()):
             print(nome, info, file=sys.stderr)
-        print("ultimos", coletor._ultimos, file=sys.stderr)
+        print("latest", coletor._ultimos, file=sys.stderr)
         for obrigatoria in ("cpu_pct", "ram_total_gb", "ram_usada_gb", "gpu_mem_compartilhada_gb", "gpu_uso_pct"):
             self.assertIn(obrigatoria, nomes)
         if sistema.REGISTRADOR_ADL.exists():

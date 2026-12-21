@@ -244,14 +244,14 @@ class PerfilEtapasPrefill final {
      *   equiparados aos eventos temporizados, sem inferir igualdade de consumo.
      */
     void registrar_observacao_registros(bool observacaoValida) noexcept {
-        if (std::fprintf(stderr, "perfil_prefill modo=%s bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p observacao_valida=%u cerca_HIP_comprovada=%u pendente_HIP=%u etapas_HOST_visitadas=%zu tentativas_registros=%zu sucessos_registros=%zu registros_fronteiras=%zu tentativa_evento_final=%u evento_final_gravado=%u erro_HIP_eventos=%d indice_primeiro_erro=%lld fronteira_primeiro_erro=%s camada_primeiro_erro=%d tempos=nao_coletados cobertura_temporal=ausente%s\n",
+        if (std::fprintf(stderr, "perfil_prefill modo=%s block=%llu request=%llu p=%lld M=%u stream=%p observation_valid=%u fence_HIP_proven=%u pending_HIP=%u stages_HOST_visited=%zu attempts_records=%zu successes_records=%zu records_boundaries=%zu attempt_event_final=%u event_final_recorded=%u error_HIP_events=%d index_first_error=%lld boundary_first_error=%s layer_first_error=%d times=not_collected coverage_temporal=absent%s\n",
             eventosSemTemporizacao_ ? "registros_sem_temporizacao" : "registros",
             (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
             reinterpret_cast<void*>(fluxo_), unsigned(observacaoValida), unsigned(!pendente_), unsigned(pendente_),
             etapasVisitadas_, tentativasRegistros_, sucessosRegistros_, marcas_, unsigned(tentativaFinal_),
             unsigned(fechada_), int(erro_), (long long)indicePrimeiroErro_,
-            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "ausente", primeiraFronteiraErro_.camada,
-            eventosSemTemporizacao_ ? " temporizacao_eventos=desabilitada flags_eventos=hipEventDisableTiming recursos_driver=opacos_nao_equiparados" : "") < 0)
+            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "absent", primeiraFronteiraErro_.camada,
+            eventosSemTemporizacao_ ? " timing_events=disabled flags_events=hipEventDisableTiming resources_driver=opaque_not_matched" : "") < 0)
             falhou_ = true;
         if (std::fflush(stderr)) falhou_ = true;
     }
@@ -264,12 +264,12 @@ class PerfilEtapasPrefill final {
      *   consulta HIP, não declara evento final de cadeia e não interpreta tempos.
      */
     void registrar_observacao_faixa_previa(bool observacaoValida) noexcept {
-        if (std::fprintf(stderr, "perfil_prefill modo=registros_faixa_previa bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p observacao_valida=%u faixa_previa_iniciada=%u tentativas_faixa_previa=%zu sucessos_faixa_previa=%zu etapas_HOST_visitadas=%zu fronteira_final_HOST_visitada=%u registros_intercalados=0 evento_final_cadeia_gravado=0 cerca_HIP_comprovada=%u pendente_HIP=%u erro_HIP_eventos=%d indice_primeiro_erro=%lld fronteira_primeiro_erro=%s camada_primeiro_erro=%d posicionamento=antes_programas_relogio_HOST_e_antecipacao_Engram cerca_Engram=existente_posterior_nao_libera_pendencia conclusao_exigida=recibo_MOE tempos=nao_coletados cobertura_temporal=ausente temporizacao_eventos=desabilitada flags_eventos=hipEventDisableTiming recursos_driver=opacos_nao_equiparados\n",
+        if (std::fprintf(stderr, "perfil_prefill modo=registros_faixa_previa block=%llu request=%llu p=%lld M=%u stream=%p observation_valid=%u range_previous_started=%u attempts_range_previous=%zu successes_range_previous=%zu stages_HOST_visited=%zu boundary_final_HOST_visited=%u records_interleaved=0 event_final_chain_recorded=0 fence_HIP_proven=%u pending_HIP=%u error_HIP_events=%d index_first_error=%lld boundary_first_error=%s layer_first_error=%d placement=before_programs_clock_HOST_and_anticipation_Engram fence_Engram=existing_next_not_releases_pending completion_required=receipt_MOE times=not_collected coverage_temporal=absent timing_events=disabled flags_events=hipEventDisableTiming resources_driver=opaque_not_matched\n",
             (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
             reinterpret_cast<void*>(fluxo_), unsigned(observacaoValida), unsigned(faixaPreviaIniciada_),
             tentativasFaixaPrevia_, sucessosFaixaPrevia_, etapasVisitadas_, unsigned(fronteiraFinalVisitada_),
             unsigned(!pendente_), unsigned(pendente_), int(erro_), (long long)indicePrimeiroErro_,
-            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "ausente", primeiraFronteiraErro_.camada) < 0)
+            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "absent", primeiraFronteiraErro_.camada) < 0)
             falhou_ = true;
         if (std::fflush(stderr)) falhou_ = true;
     }
@@ -319,13 +319,13 @@ class PerfilEtapasPrefill final {
      *   permanecem explícitos; nenhuma das485visitas HOST é apresentada como tempo.
      */
     void registrar_resumo_amostrado(bool valida, size_t intervalosValidos) noexcept {
-        if (std::fprintf(stderr, "perfil_prefill modo=etapas_amostradas resumo_amostrado=1 bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p observacao_valida=%u etapas_HOST_visitadas=%zu tentativas_faixa_previa=%zu sucessos_faixa_previa=%zu tentativas_cadeia=%zu sucessos_cadeia=%zu evento_final_cadeia_gravado=%u intervalos_esperados=52 intervalos_validos=%zu cobertura=recortes_amostrados_52 cerca_HIP_comprovada=%u pendente_HIP=%u erro_HIP_eventos=%d indice_primeiro_erro=%lld fronteira_primeiro_erro=%s camada_primeiro_erro=%d temporizacao_eventos=habilitada recursos_driver=opacos_nao_equiparados numerica_logits=exige_confronto_pertinente\n",
+        if (std::fprintf(stderr, "perfil_prefill modo=etapas_amostradas summary_sampled=1 block=%llu request=%llu p=%lld M=%u stream=%p observation_valid=%u stages_HOST_visited=%zu attempts_range_previous=%zu successes_range_previous=%zu attempts_chain=%zu successes_chain=%zu event_final_chain_recorded=%u intervals_expected=52 intervals_valid=%zu coverage=slices_sampled_52 fence_HIP_proven=%u pending_HIP=%u error_HIP_events=%d index_first_error=%lld boundary_first_error=%s layer_first_error=%d timing_events=enabled resources_driver=opaque_not_matched numeric_logits=requires_comparison_relevant\n",
             (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
             reinterpret_cast<void*>(fluxo_), unsigned(valida), etapasVisitadas_, tentativasFaixaPrevia_,
             sucessosFaixaPrevia_, tentativasAmostradas_, sucessosAmostrados_,
             unsigned(finalAmostrado_ && sucessosAmostrados_ == INTERVALOS_AMOSTRADOS + 1), intervalosValidos,
             unsigned(!pendente_), unsigned(pendente_), int(erro_), (long long)indicePrimeiroErro_,
-            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "ausente", primeiraFronteiraErro_.camada) < 0)
+            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "absent", primeiraFronteiraErro_.camada) < 0)
             falhou_ = true;
         if (std::fflush(stderr)) falhou_ = true;
     }
@@ -366,13 +366,13 @@ class PerfilEtapasPrefill final {
                     primeiraFronteiraErro_ = etapa;
                     indicePrimeiroErro_ = int64_t(EVENTOS_PREVIOS_AMOSTRADOS + indice);
                 }
-                std::fprintf(stderr, "perfil_prefill modo=etapas_amostradas bloco=%llu requisicao=%llu p=%lld M=%u indice_intervalo=%zu intervalos_esperados=52 camada=%d etapa=%s valido=0 erro_HIP=%d intervalo_GPU_ms=ausente cobertura=recortes_amostrados_52\n",
+                std::fprintf(stderr, "perfil_prefill modo=etapas_amostradas block=%llu request=%llu p=%lld M=%u index_interval=%zu intervals_expected=52 layer=%d stage=%s valid=0 error_HIP=%d interval_GPU_ms=absent coverage=slices_sampled_52\n",
                     (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
                     indice, etapa.camada, etapa.nome, int(erro_));
                 continue;
             }
             ++intervalosValidos;
-            if (std::fprintf(stderr, "perfil_prefill modo=etapas_amostradas bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p indice_intervalo=%zu intervalos_esperados=52 camada=%d etapa=%s valido=1 intervalo_GPU_ms=%.6f NPU_no_intervalo=%u transferencia_explicita=%u cobertura=recortes_amostrados_52 escopo=intervalo_stream_com_lacunas_HOST_NPU_transferencias_nao_computacao_ativa\n",
+            if (std::fprintf(stderr, "perfil_prefill modo=etapas_amostradas block=%llu request=%llu p=%lld M=%u stream=%p index_interval=%zu intervals_expected=52 layer=%d stage=%s valid=1 interval_GPU_ms=%.6f NPU_no_interval=%u transfer_explicit=%u coverage=slices_sampled_52 scope=interval_stream_with_gaps_HOST_NPU_transfers_not_computation_active\n",
                 (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
                 reinterpret_cast<void*>(fluxo_), indice, etapa.camada, etapa.nome, double(intervalo),
                 unsigned(etapa.NPU), unsigned(etapa.transferencia)) < 0) falhou_ = true;
@@ -450,13 +450,13 @@ class PerfilEtapasPrefill final {
      * @llmdoc Não aprova numericamente logits nem atribui computação ativa.
      */
     void registrar_resumo_subetapas(bool valida, size_t intervalosValidos) noexcept {
-        if (std::fprintf(stderr, "perfil_prefill modo=subetapas_amostradas_HOST_E3 plano=GDN0_QSA3_53 resumo_amostrado=1 bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p observacao_valida=%u etapas_HOST_visitadas=%zu subfronteiras_HOST_visitadas=%zu tentativas_faixa_previa=%zu sucessos_faixa_previa=%zu tentativas_cadeia=%zu sucessos_cadeia=%zu evento_final_cadeia_gravado=%u intervalos_esperados=52 intervalos_validos=%zu internos_esperados=49 agregados_esperados=3 cobertura=subetapas_GDN0_QSA3_49_internos_3_agregados cerca_HIP_comprovada=%u pendente_HIP=%u erro_HIP_eventos=%d indice_primeiro_erro=%lld fronteira_primeiro_erro=%s camada_primeiro_erro=%d temporizacao_eventos=habilitada numerica_logits=exige_confronto_211 NPU_device_ms=ausente DMA_isolada_ms=ausente\n",
+        if (std::fprintf(stderr, "perfil_prefill modo=subetapas_amostradas_HOST_E3 plan=GDN0_QSA3_53 summary_sampled=1 block=%llu request=%llu p=%lld M=%u stream=%p observation_valid=%u stages_HOST_visited=%zu subboundaries_HOST_visited=%zu attempts_range_previous=%zu successes_range_previous=%zu attempts_chain=%zu successes_chain=%zu event_final_chain_recorded=%u intervals_expected=52 intervals_valid=%zu internal_expected=49 aggregates_expected=3 coverage=substages_GDN0_QSA3_49_internal_3_aggregates fence_HIP_proven=%u pending_HIP=%u error_HIP_events=%d index_first_error=%lld boundary_first_error=%s layer_first_error=%d timing_events=enabled numeric_logits=requires_comparison_211 NPU_device_ms=absent DMA_isolated_ms=absent\n",
             (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
             reinterpret_cast<void*>(fluxo_), unsigned(valida), etapasVisitadas_, subfronteirasVisitadas_,
             tentativasFaixaPrevia_, sucessosFaixaPrevia_, tentativasAmostradas_, sucessosAmostrados_,
             unsigned(finalAmostrado_ && sucessosAmostrados_ == INTERVALOS_AMOSTRADOS + 1), intervalosValidos,
             unsigned(!pendente_), unsigned(pendente_), int(erro_), (long long)indicePrimeiroErro_,
-            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "ausente", primeiraFronteiraErro_.camada) < 0)
+            primeiraFronteiraErro_.nome ? primeiraFronteiraErro_.nome : "absent", primeiraFronteiraErro_.camada) < 0)
             falhou_ = true;
         if (std::fflush(stderr)) falhou_ = true;
     }
@@ -488,7 +488,7 @@ class PerfilEtapasPrefill final {
             const bool intervaloValido = retorno == hipSuccess && std::isfinite(intervalo) && intervalo >= 0.0f;
             const auto& fronteira = FRONTEIRAS_SUBETAPAS_PREFILL[indice];
             const auto& etapa = etapas_[indice];
-            char duracao[64] = "ausente";
+            char duracao[64] = "absent";
             if (intervaloValido) {
                 ++intervalosValidos;
                 std::snprintf(duracao, sizeof duracao, "%.6f", double(intervalo));
@@ -500,7 +500,7 @@ class PerfilEtapasPrefill final {
                     indicePrimeiroErro_ = int64_t(433 + indice);
                 }
             }
-            if (std::fprintf(stderr, "perfil_prefill modo=subetapas_amostradas_HOST_E3 plano=GDN0_QSA3_53 bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p indice_intervalo=%zu evento_inicial=%zu evento_final=%zu handle_inicial=%zu handle_final=%zu intervalos_esperados=52 camada=%d etapa=%s primeira_janela=%d ultima_janela=%d primeira_linha=%d ultima_linha=%d kernels=%d agregado=%u valido=%u erro_HIP=%d intervalo_GPU_ms=%s NPU_no_intervalo=%u transferencia_explicita=%u cobertura=subetapas_GDN0_QSA3_49_internos_3_agregados escopo=intervalo_stream_HIP_nao_computacao_ativa NPU_device_ms=ausente DMA_isolada_ms=ausente\n",
+            if (std::fprintf(stderr, "perfil_prefill modo=subetapas_amostradas_HOST_E3 plan=GDN0_QSA3_53 block=%llu request=%llu p=%lld M=%u stream=%p index_interval=%zu event_initial=%zu event_final=%zu handle_initial=%zu handle_final=%zu intervals_expected=52 layer=%d stage=%s first_window=%d last_window=%d first_row=%d last_row=%d kernels=%d agregado=%u valid=%u error_HIP=%d interval_GPU_ms=%s NPU_no_interval=%u transfer_explicit=%u coverage=substages_GDN0_QSA3_49_internal_3_aggregates scope=interval_stream_HIP_not_computation_active NPU_device_ms=absent DMA_isolated_ms=absent\n",
                 (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
                 reinterpret_cast<void*>(fluxo_), indice, indice, indice + 1, 433 + indice, 434 + indice,
                 etapa.camada, fronteira.etapa, fronteira.primeiraJanela, fronteira.ultimaJanela,
@@ -543,17 +543,17 @@ public:
           etapasAmostradas_(etapasAmostradas), subetapasAmostradas_(subetapasAmostradas),
           donoHOST_(donoHOST), reterDono_(reterDono) {
         if (subetapasAmostradas_ && (etapasAmostradas_ || somenteReserva_ || somenteRegistros_ || eventosSemTemporizacao_ || somenteFaixaPrevia_))
-            throw std::runtime_error("perfil prefill: subetapas amostradas exigem modo exclusivo temporizado");
+            throw std::runtime_error("prefill profile: sampled substages require exclusive timed mode");
         if (etapasAmostradas_ && (somenteReserva_ || somenteRegistros_ || eventosSemTemporizacao_ || somenteFaixaPrevia_))
-            throw std::runtime_error("perfil prefill: etapas amostradas exigem modo exclusivo temporizado");
+            throw std::runtime_error("prefill profile: sampled stages require exclusive timed mode");
         if (somenteFaixaPrevia_ && (somenteReserva_ || somenteRegistros_ || !eventosSemTemporizacao_))
-            throw std::runtime_error("perfil prefill: faixa prévia exige modo exclusivo sem temporização");
+            throw std::runtime_error("prefill profile: prior range requires exclusive untimed mode");
         if (eventosSemTemporizacao_ && !somenteRegistros_ && !somenteFaixaPrevia_)
-            throw std::runtime_error("perfil prefill: eventos sem temporização exigem modo de registros");
+            throw std::runtime_error("prefill profile: events without timing require records mode");
         if (somenteReserva_ && somenteRegistros_)
-            throw std::runtime_error("perfil prefill: reserva e registros são modos exclusivos");
+            throw std::runtime_error("prefill profile: reserve and records are exclusive modes");
         if (!donoHOST_ || !reterDono_)
-            throw std::runtime_error("perfil prefill exige dono HOST forte e fronteira fatal");
+            throw std::runtime_error("prefill profile requires a strong HOST owner and fatal boundary");
         for (auto& evento : eventos_) {
             const auto erro = eventosSemTemporizacao_ ?
                 hipEventCreateWithFlags(&evento, hipEventDisableTiming) : hipEventCreate(&evento);
@@ -581,7 +581,7 @@ public:
         for (auto evento : eventos_) if (evento) {
             const auto erro = hipEventDestroy(evento);
             if (erro != hipSuccess)
-                std::fprintf(stderr, "perfil_prefill liberar_evento_erro=%d\n", int(erro));
+                std::fprintf(stderr, "perfil_prefill release_event_error=%d\n", int(erro));
         }
     }
     PerfilEtapasPrefill(const PerfilEtapasPrefill&) = delete;
@@ -599,9 +599,9 @@ public:
      *   também no modo reserva. O chamador instala a guarda lexical antes de submeter.
      */
     void iniciar(uint64_t requisicao, int64_t posicao, uint32_t linhas, hipStream_t fluxo) {
-        if (pendente_) throw std::runtime_error("perfil prefill ainda pendente; reuso recusado");
+        if (pendente_) throw std::runtime_error("prefill profile still pending; reuse rejected");
         if (subetapasAmostradas_ && (linhas != 2048 || (posicao != 0 && posicao != 2048)))
-            throw std::runtime_error("subetapas prefill exigem os dois blocosM2048 do recorte4k");
+            throw std::runtime_error("prefill substeps require both blocosM2048 of recorte4k");
         subfronteirasVisitadas_ = 0;
         requisicao_ = requisicao; posicao_ = posicao; linhas_ = linhas; fluxo_ = fluxo;
         marcas_ = 0; etapasVisitadas_ = 0; ultimaEtapa_ = {};
@@ -772,8 +772,8 @@ public:
      * a validade da associação é declarada pela linha externa, sem calcular floats.
      */
     void registrar_resumo_norma(const char* fonte, const moe_grande::ResumoNaoFinitosMOE& resumo) noexcept {
-        char elementos[32] = "ausente", quantidade[32] = "ausente";
-        char primeiroIndice[32] = "ausente", primeirosBits[32] = "ausente";
+        char elementos[32] = "absent", quantidade[32] = "absent";
+        char primeiroIndice[32] = "absent", primeirosBits[32] = "absent";
         if (resumo.presente == 1) {
             std::snprintf(elementos,sizeof elementos,"%u",resumo.elementos);
             std::snprintf(quantidade,sizeof quantidade,"%u",resumo.naoFinitos);
@@ -782,7 +782,7 @@ public:
                 std::snprintf(primeirosBits,sizeof primeirosBits,"%08x",resumo.primeirosBits);
             }
         }
-        if (std::fprintf(stderr," %s_presente=%u %s_elementos=%s %s_nao_finitos=%s %s_primeiro_indice=%s %s_primeiros_bits=%s",
+        if (std::fprintf(stderr," %s_present=%u %s_elements=%s %s_not_finite=%s %s_first_index=%s %s_first_bits=%s",
             fonte,resumo.presente,fonte,elementos,fonte,quantidade,fonte,primeiroIndice,fonte,primeirosBits) < 0) falhou_ = true;
     }
 
@@ -794,10 +794,10 @@ public:
      * @llmdoc Não converte bits para float nem infere sigmoid, overflow ou causa. */
     void registrar_classes_fontes_QSA(const char* fonte, const moe_grande::ResumoClassesF32QSAHCMOE& resumo) noexcept {
         if (resumo.presente != 1) {
-            if (std::fprintf(stderr," %s_presente=%u %s_resumo=ausente",fonte,resumo.presente,fonte) < 0) falhou_ = true;
+            if (std::fprintf(stderr," %s_present=%u %s_summary=absent",fonte,resumo.presente,fonte) < 0) falhou_ = true;
             return;
         }
-        if (std::fprintf(stderr," %s_presente=1 %s_elementos=%u %s_NaN=%u %s_inf_positivo=%u %s_inf_negativo=%u %s_primeiro_indice=%u %s_primeiros_bits=%08x",
+        if (std::fprintf(stderr," %s_present=1 %s_elements=%u %s_NaN=%u %s_inf_positive=%u %s_inf_negative=%u %s_first_index=%u %s_first_bits=%08x",
             fonte,fonte,resumo.elementos,fonte,resumo.quantidadeNaN,fonte,resumo.infinitosPositivos,
             fonte,resumo.infinitosNegativos,fonte,resumo.primeiroIndice,fonte,resumo.primeirosBits) < 0) falhou_ = true;
     }
@@ -813,7 +813,7 @@ public:
     void registrar_identidade_produtores_QSA(const char* prefixo, const moe_grande::ReciboConclusaoMOE& recibo,
         bool escopo, bool cercado) noexcept {
         const auto& id=recibo.identidadeHC;
-        if (std::fprintf(stderr,"%s modo=produtores_QSA_HC_camada3 bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u camada=%u contexto_anterior=%lld contexto_ultimo=%lld escopo=%u erros_contrato=%u cerca_HIP_comprovada=%u",
+        if (std::fprintf(stderr,"%s modo=produtores_QSA_HC_camada3 block=%llu call=%llu request=%llu p=%lld M=%u layer=%u context_previous=%lld context_last=%lld scope=%u errors_contract=%u fence_HIP_proven=%u",
             prefixo,(unsigned long long)bloco_,(unsigned long long)id.chamada,(unsigned long long)id.requisicao,
             (long long)id.posicao,id.tokens,id.camada,(long long)id.contextoAnterior,(long long)id.contextoUltimo,
             unsigned(escopo),cercado ? recibo.diagnosticoProdutoresQSA.errosContrato : 0u,unsigned(cercado))<0) falhou_=true;
@@ -826,7 +826,7 @@ public:
      * @llmdoc Presente0 é ausência; primeiroIndice=elementos/bits0 indica finito
      * apenas com presente1. Não converte bits nem recalcula valores. */
     void registrar_BF16_produtores_QSA(const char* fonte, const moe_grande::ResumoNaoFinitosMOE& resumo) noexcept {
-        if (std::fprintf(stderr," %s_presente=%u %s_elementos=%u %s_nao_finitos=%u %s_primeiro_indice=%u %s_primeiros_bits=%08x",
+        if (std::fprintf(stderr," %s_present=%u %s_elements=%u %s_not_finite=%u %s_first_index=%u %s_first_bits=%08x",
             fonte,resumo.presente,fonte,resumo.elementos,fonte,resumo.naoFinitos,fonte,resumo.primeiroIndice,fonte,resumo.primeirosBits)<0) falhou_=true;
     }
     /** Exporta três linhas516 somente com leituraHOST protegida após a cerca.
@@ -847,7 +847,7 @@ public:
             dono->cercaComprovada && !dono->pendenteFonte && dono->estadoD2H==2 && !dono->leitores;
         std::optional<moe_grande::LeituraHCAtencao> leitura;
         if (cercado) leitura.emplace(*dono);
-        char fluxo[32]="ausente";
+        char fluxo[32]="absent";
         if (dono->estado) std::snprintf(fluxo,sizeof fluxo,"%016llx",
             (unsigned long long)reinterpret_cast<uintptr_t>(dono->fluxo));
         /** Imprime identidade atual sem tocar payloadGPU ou inferir stream ausente.
@@ -856,7 +856,7 @@ public:
          * @throws Nenhuma; erro de saída é retido.
          * @llmdoc Certificação de fluxo exige a mesma cerca real do executor. */
         const auto cabecalho=[&](const char* tipo) {
-            if (std::fprintf(stderr,"prefill_HC_atencao modo=HC_atencao_produtores_QSA_camada3 tipo=%s bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u camada=3 contexto_anterior=%lld contexto_ultimo=%lld origem=1 versao=516 escopo=%u fluxo=%s fluxo_conferido=%u cerca_HIP_comprovada=%u estado_D2H=%u retorno_HIP_D2H=%u",
+            if (std::fprintf(stderr,"prefill_HC_attention modo=HC_atencao_produtores_QSA_camada3 type=%s block=%llu call=%llu request=%llu p=%lld M=%u layer=3 context_previous=%lld context_last=%lld origin=1 version=516 scope=%u stream=%s stream_checked=%u fence_HIP_proven=%u state_D2H=%u return_HIP_D2H=%u",
                 tipo,(unsigned long long)bloco_,(unsigned long long)id.chamada,(unsigned long long)id.requisicao,
                 (long long)id.posicao,id.tokens,(long long)id.contextoAnterior,(long long)id.contextoUltimo,
                 unsigned(escopo),fluxo,unsigned(cercado),unsigned(cercado),dono->estadoD2H,dono->retornoHIPD2H)<0) falhou_=true;
@@ -868,7 +868,7 @@ public:
         const auto& pesos=escopo && cercado ? dono->dados.pesosAtencao : pesosAusentes;
         const bool pesosValidos=escopo && cercado && moe_grande::conferir_pesos_HC_atencao(pesos,id);
         cabecalho("compartilhado");
-        if (std::fprintf(stderr," estado=%u valido=%u",pesos.estado,unsigned(pesosValidos))<0) falhou_=true;
+        if (std::fprintf(stderr," state=%u valid=%u",pesos.estado,unsigned(pesosValidos))<0) falhou_=true;
         for (uint32_t ramo=0;ramo<dimensoes_modelo::HC_RAMOS;++ramo) {
             char nome[64]; std::snprintf(nome,sizeof nome,"peso_norma_r%u_F32",ramo);
             registrar_BF16_produtores_QSA(nome,pesos.pesoNormaF32[ramo]);
@@ -892,7 +892,7 @@ public:
                 moe_grande::conferir_token_HC_atencao(token,projecao,rota,id);
             if (escopo && (!pesosValidos || (exigido && !valido))) falhou_=true;
             cabecalho("token");
-            if (std::fprintf(stderr," classe=%s exigido=%u token=%u estado_rota=%u estado_P0=%u identidade_conferida=%u estado=%u valido=%u",
+            if (std::fprintf(stderr," class=%s required=%u token=%u state_route=%u state_P0=%u identity_checked=%u state=%u valid=%u",
                 nomes[classe],unsigned(exigido),rota.token,rota.estado,projecao.estadoP0,unsigned(identidade),token.estado,unsigned(valido))<0) falhou_=true;
             for (uint32_t ramo=0;ramo<dimensoes_modelo::HC_RAMOS;++ramo) {
                 char nome[64]; std::snprintf(nome,sizeof nome,"residuo_r%u_F32",ramo);
@@ -967,10 +967,10 @@ public:
             !registro.mascaraEntrada && !registro.mascaraLadrilhos &&
             !registro.finalizadoresObservados && !registro.contadoresNaoZerados && zeragemAusente);
         if (!valido && !ausenciaConferida) falhou_=true;
-        char fluxo[32]="ausente";
+        char fluxo[32]="absent";
         if (pai.estado) std::snprintf(fluxo,sizeof fluxo,"%016llx",
             (unsigned long long)reinterpret_cast<uintptr_t>(dono->fluxo));
-        if (std::fprintf(stderr,"prefill_HC_baixo_publicacao modo=HC_baixo_publicacao_camada3 bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u camada=%u contexto_anterior=%lld contexto_ultimo=%lld origem=1 versao=535 zeragem_explicita=sim escopo=%u fluxo=%s fluxo_conferido=%u cerca_HIP_comprovada=%u estado_D2H=%u retorno_HIP_D2H=%u estado=%u valido=%u ausencia_conferida=%u token=%u canal=%u bloco_GPU=%u parte_K=%u thread=%u lane=%u endereco=%016llx base_saida=%016llx mascara_tiles=%016llx mascara_entrada=%016llx finalizadores_observados=%u contadores_nao_zerados=%u mascara_apos_zeragem=%016llx mascara_sentinelas=%016llx sentinela_base=%08x acc_F32_bits=%08x escala_F32_bits=%08x antes_SiLU_F32_bits=%08x resultado_F32_bits=%08x publicar_BF16_bits=%04x releitura_estado=%u releitura_BF16_bits=%04x alvo_sentinelas=controle_anteriores\n",
+        if (std::fprintf(stderr,"prefill_HC_low_publication modo=HC_baixo_publicacao_camada3 block=%llu call=%llu request=%llu p=%lld M=%u layer=%u context_previous=%lld context_last=%lld origin=1 version=535 zeroing_explicit=yes scope=%u stream=%s stream_checked=%u fence_HIP_proven=%u state_D2H=%u return_HIP_D2H=%u state=%u valid=%u absence_checked=%u token=%u channel=%u block_GPU=%u part_K=%u thread=%u lane=%u address=%016llx base_output=%016llx mask_tiles=%016llx mask_input=%016llx finalizers_observed=%u counters_not_zeroed=%u mask_after_zeroing=%016llx mask_sentinels=%016llx sentinel_base=%08x acc_F32_bits=%08x scale_F32_bits=%08x before_SiLU_F32_bits=%08x result_F32_bits=%08x publish_BF16_bits=%04x reread_state=%u reread_BF16_bits=%04x target_sentinels=control_previous\n",
             (unsigned long long)bloco_,(unsigned long long)id.chamada,(unsigned long long)id.requisicao,
             (long long)id.posicao,id.tokens,id.camada,(long long)id.contextoAnterior,(long long)id.contextoUltimo,
             unsigned(escopo),fluxo,unsigned(cercado),unsigned(cercado),dono->estadoD2H,dono->retornoHIPD2H,
@@ -987,7 +987,7 @@ public:
         const auto& contadores=escopo && cercado ? registro : ausente;
         for (uint32_t ladrilho=0;ladrilho<64;++ladrilho) {
             const uint32_t primeiraParte=ladrilho*8;
-            if (std::fprintf(stderr,"prefill_HC_baixo_contadores modo=HC_baixo_publicacao_camada3 origem=1 versao=535 bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u camada=%u contexto_anterior=%lld contexto_ultimo=%lld escopo=%u fluxo=%s fluxo_conferido=%u cerca_HIP_comprovada=%u estado_D2H=%u retorno_HIP_D2H=%u tile=%u partes_observadas=%02x contador_final=%08x apos_zeragem=%08x anterior0=%08x anterior1=%08x anterior2=%08x anterior3=%08x anterior4=%08x anterior5=%08x anterior6=%08x anterior7=%08x sinal0=%u sinal1=%u sinal2=%u sinal3=%u sinal4=%u sinal5=%u sinal6=%u sinal7=%u\n",
+            if (std::fprintf(stderr,"prefill_HC_low_counters modo=HC_baixo_publicacao_camada3 origin=1 version=535 block=%llu call=%llu request=%llu p=%lld M=%u layer=%u context_previous=%lld context_last=%lld scope=%u stream=%s stream_checked=%u fence_HIP_proven=%u state_D2H=%u return_HIP_D2H=%u tile=%u parts_observed=%02x counter_final=%08x after_zeroing=%08x previous0=%08x previous1=%08x previous2=%08x previous3=%08x previous4=%08x previous5=%08x previous6=%08x previous7=%08x signal0=%u signal1=%u signal2=%u signal3=%u signal4=%u signal5=%u signal6=%u signal7=%u\n",
                 (unsigned long long)bloco_,(unsigned long long)id.chamada,(unsigned long long)id.requisicao,
                 (long long)id.posicao,id.tokens,id.camada,(long long)id.contextoAnterior,(long long)id.contextoUltimo,
                 unsigned(escopo && cercado),fluxo,unsigned(cercado),unsigned(cercado),dono->estadoD2H,dono->retornoHIPD2H,
@@ -1020,7 +1020,7 @@ public:
         const bool escopo=identidadeAtual && identidade.posicao==0 && identidade.tokens==2048 && identidade.camada==3;
         if (!cercado) {
             registrar_identidade_produtores_QSA("prefill_produtores_QSA",recibo,false,false);
-            if (std::fprintf(stderr," diagnostico=inconclusivo motivo=sem_cerca_HIP estados=ausentes fontes=ausentes\n")<0) falhou_=true;
+            if (std::fprintf(stderr," diagnostic=inconclusive reason=without_fence_HIP states=absent sources=absent\n")<0) falhou_=true;
             if (std::fflush(stderr)) falhou_=true;
             return;
         }
@@ -1028,7 +1028,7 @@ public:
         if (escopo) {
             for (uint32_t vetor=0;vetor<(2*dimensoes_modelo::ATENCAO_CABECAS_Q+2*dimensoes_modelo::ATENCAO_CABECAS_KV);++vetor) {
                 registrar_identidade_produtores_QSA("prefill_produtores_QSA_escala",recibo,true,true);
-                if (std::fprintf(stderr," vetor=%u estado=%u identidade_conferida=%u",vetor,controle.escalas.estado,
+                if (std::fprintf(stderr," vector=%u state=%u identity_checked=%u",vetor,controle.escalas.estado,
                     unsigned(moe_grande::mesma_identidade_HC(controle.escalas.identidade,identidade)))<0) falhou_=true;
                 registrar_classes_fontes_QSA("escala_F32",controle.escalas.vetores[vetor]);
                 if (std::fprintf(stderr,"\n")<0) falhou_=true;
@@ -1037,11 +1037,11 @@ public:
             for (uint32_t posicao=0;posicao<2048;++posicao) {
                 const auto& fonte=controle.KV.fontes[posicao];
                 registrar_identidade_produtores_QSA("prefill_produtores_QSA_KV",recibo,true,true);
-                if (std::fprintf(stderr," posicao=%u estado=%u estado_fontes_KV=%u pagina=%d slot=%llu erro_contrato=%u identidade_conferida=%u",
+                if (std::fprintf(stderr," position=%u state=%u state_sources_KV=%u page=%d slot=%llu error_contract=%u identity_checked=%u",
                     posicao,fonte.estado,controle.KV.estado,fonte.pagina,(unsigned long long)fonte.slot,fonte.erroContrato,
                     unsigned(moe_grande::mesma_identidade_HC(controle.KV.identidade,identidade)))<0) falhou_=true;
                 for (uint32_t vetor=0;vetor<4;++vetor) registrar_BF16_produtores_QSA(nomesKV[vetor],fonte.vetores[vetor]);
-                if (std::fprintf(stderr," fonte=compartilhada_apos_preparacao cargas_originais=nao_certificadas transientes_outros_escritores=nao_excluidos\n")<0) falhou_=true;
+                if (std::fprintf(stderr," source=shared_after_preparation loads_original=not_certified transient_other_writers=not_excluded\n")<0) falhou_=true;
             }
         }
         const uint32_t classes[]{moe_grande::ID_REPETIDO,moe_grande::PESO_INVALIDO};
@@ -1055,7 +1055,7 @@ public:
             const bool exigido=(recibo.erroDados & classes[classe])!=0;
             if (!exigido || rota.estado!=2) {
                 registrar_identidade_produtores_QSA("prefill_produtores_QSA",recibo,escopo,true);
-                if (std::fprintf(stderr," classe=%s exigido=%u registro=ausente estado_rota=%u valido=0 diagnostico=inconclusivo motivo=%s\n",
+                if (std::fprintf(stderr," class=%s required=%u record=absent state_route=%u valid=0 diagnostic=inconclusive reason=%s\n",
                     nomes[classe],unsigned(exigido),rota.estado,exigido ? "testemunho_rota_ausente" : "classe_nao_reproduzida")<0) falhou_=true;
                 continue;
             }
@@ -1068,9 +1068,9 @@ public:
             for (uint32_t cabeca=0;cabeca<dimensoes_modelo::ATENCAO_CABECAS_Q;++cabeca) {
                 const uint32_t grupo=cabeca/dimensoes_modelo::ATENCAO_Q_POR_KV;
                 registrar_identidade_produtores_QSA("prefill_produtores_QSA",recibo,escopo,true);
-                if (std::fprintf(stderr," classe=%s exigido=1 cabeca=%u grupo=%u token=%u janela=%u token_local=%u valido=%u diagnostico=%s motivo=%s estado_P0=%u estado_P1=%u estado_A0_Q=%u estado_A0_IDs=%u estado_A1=%u estado_escala=%u estado_fontes_KV=%u erro_contrato=%u contagem=%d identidade_P0P1_conferida=%u identidade_A0_conferida=%u identidade_A1_conferida=%u",
-                    nomes[classe],cabeca,grupo,rota.token,rota.token/64,rota.token%64,unsigned(valido),valido ? "conferido" : "inconclusivo",
-                    !escopo ? "fora_escopo" : rota.camada!=3 ? "vencedor_fora_camada3" : valido ? "mesmos_CAS_quatro_fronteiras" : "payload_incompleto_ou_invalido",
+                if (std::fprintf(stderr," class=%s required=1 head=%u group=%u token=%u window=%u token_local=%u valid=%u diagnostic=%s reason=%s state_P0=%u state_P1=%u state_A0_Q=%u state_A0_IDs=%u state_A1=%u state_scale=%u state_sources_KV=%u error_contract=%u count=%d identity_P0P1_checked=%u identity_A0_checked=%u identity_A1_checked=%u",
+                    nomes[classe],cabeca,grupo,rota.token,rota.token/64,rota.token%64,unsigned(valido),valido ? "checked" : "inconclusive",
+                    !escopo ? "outside_scope" : rota.camada!=3 ? "winner_outside_layer3" : valido ? "same_CAS_four_boundaries" : "payload_incomplete_or_invalid",
                     produtor.projecao.estadoP0,produtor.projecao.estadoP1,produtor.entrada.estadoQ,produtor.entrada.estadoIDs,produtor.saida.estado,
                     escopo ? controle.escalas.estado : 0u,escopo ? controle.KV.estado : 0u,
                     produtor.projecao.erroContrato | produtor.entrada.erroContrato | produtor.saida.erroContrato,produtor.entrada.contagem,
@@ -1093,14 +1093,14 @@ public:
                         moe_grande::mesma_publicacao_local_QSA(fontes499[classe]->cabecas[cabeca].publicacao,identidade,rota.token,cabeca);
                     const bool concorda=comparavel && parcial.maximoBits==fonte.maximoBits && parcial.denominadorBits==fonte.denominadorBits &&
                         !std::memcmp(&parcial.numeradoresF32,&fonte.numeradoresF32,sizeof(parcial.numeradoresF32));
-                    if (std::fprintf(stderr," parte%u_estado_IDs=%u parte%u_inicio=%u parte%u_fim=%u parte%u_conferidos=%u parte%u_padding=%u parte%u_primeiro_indice=%u parte%u_primeiro_ID=%d parte%u_erro_contrato=%u parte%u_estado_A1=%u parte%u_maximo_bits=%08x parte%u_denominador_bits=%08x parte%u_comparacao_499_presente=%u parte%u_concorda_499=%u",
+                    if (std::fprintf(stderr," part%u_state_IDs=%u part%u_start=%u part%u_end=%u part%u_checked=%u part%u_padding=%u part%u_first_index=%u part%u_first_ID=%d part%u_error_contract=%u part%u_state_A1=%u part%u_max_bits=%08x part%u_denominator_bits=%08x part%u_comparison_499_present=%u part%u_agrees_499=%u",
                         parte,IDs.estado,parte,IDs.inicio,parte,IDs.fim,parte,IDs.conferidos,parte,IDs.padding,parte,IDs.primeiroIndice,
                         parte,IDs.primeiroID,parte,IDs.erroContrato,parte,parcial.estado,parte,parcial.maximoBits,parte,parcial.denominadorBits,
                         parte,unsigned(comparavel),parte,unsigned(concorda))<0) falhou_=true;
                     char nome[64]; std::snprintf(nome,sizeof nome,"parte%u_numeradores_F32",parte);
                     registrar_classes_fontes_QSA(nome,parcial.numeradoresF32);
                 }
-                if (std::fprintf(stderr," operandos_originais=nao_certificados primeira_operacao=nao_identificada neutralidade=nao_declarada custo_temporal=nao_medido\n")<0) falhou_=true;
+                if (std::fprintf(stderr," operands_original=not_certified first_operation=not_identified neutrality=not_declared cost_temporal=not_measured\n")<0) falhou_=true;
             }
         }
         if (std::fflush(stderr)) falhou_=true;
@@ -1120,7 +1120,7 @@ public:
         const bool cercado = recibo.cercaConcluida && recibo.retornoHIP == hipSuccess && recibo.fluxo == fluxo_;
         if (!cercado) {
             falhou_ = true;
-            if (std::fprintf(stderr,"prefill_fontes_combinar_QSA modo=%s diagnostico=inconclusivo motivo=sem_cerca_HIP payload_integral24=0 estados=ausentes fontes=ausentes\n",modo) < 0) falhou_ = true;
+            if (std::fprintf(stderr,"prefill_sources_combine_QSA modo=%s diagnostic=inconclusive reason=without_fence_HIP payload_integral24=0 states=absent sources=absent\n",modo) < 0) falhou_ = true;
             if (std::fflush(stderr)) falhou_ = true;
             return;
         }
@@ -1155,11 +1155,11 @@ public:
                 const auto& registro = fontes[indice]->cabecas[cabeca];
                 const auto& local = registro.publicacao;
                 const auto& id = local.identidade;
-                if (std::fprintf(stderr,"prefill_fontes_combinar_QSA modo=%s classe=%s bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u contexto_anterior=%lld contexto_ultimo=%lld camada_alvo=3 cabeca_esperada=%u valido=%u diagnostico=%s payload_integral24=%u exigido=%u camada_vencedor=%u token_vencedor=%u estado_anterior=%u estado_posterior=%u erro_contrato=%u erros_contrato_chamada=%u contagem=%d contagem_I32_bits=%08x tiles=%u partes_ativas=%u partes=%u tilesPorParte=%u token_global=%u token_local=%u inicio_janela=%u janela=%u linhas_janela=%u cabeca_payload=%u identidade_conferida=%u identidade_chamada=%llu identidade_requisicao=%llu identidade_p=%lld identidade_M=%u identidade_camada=%u identidade_contexto_anterior=%lld identidade_contexto_ultimo=%lld",
+                if (std::fprintf(stderr,"prefill_sources_combine_QSA modo=%s class=%s block=%llu call=%llu request=%llu p=%lld M=%u context_previous=%lld context_last=%lld layer_target=3 head_expected=%u valid=%u diagnostic=%s payload_integral24=%u required=%u layer_winner=%u token_winner=%u state_previous=%u state_next=%u error_contract=%u errors_contract_call=%u count=%d count_I32_bits=%08x tiles=%u parts_active=%u parts=%u tilesPorParte=%u token_global=%u token_local=%u start_window=%u window=%u rows_window=%u head_payload=%u identity_checked=%u identity_call=%llu identity_request=%llu identity_p=%lld identity_M=%u identity_layer=%u identity_context_previous=%lld identity_context_last=%lld",
                     modo,nomes[indice],(unsigned long long)bloco_,(unsigned long long)identidade.chamada,
                     (unsigned long long)identidade.requisicao,(long long)identidade.posicao,identidade.tokens,
                     (long long)identidade.contextoAnterior,(long long)identidade.contextoUltimo,cabeca,unsigned(integral),
-                    integral ? "conferido" : "inconclusivo",unsigned(integral),unsigned(exigido),rota.camada,rota.token,
+                    integral ? "checked" : "inconclusive",unsigned(integral),unsigned(exigido),rota.camada,rota.token,
                     registro.estadoAnterior,registro.estadoPosterior,registro.erroContrato,recibo.diagnosticoFontesCombinarQSA.errosContrato,
                     registro.contagem,uint32_t(registro.contagem),registro.tiles,registro.partesAtivas,registro.partes,registro.tilesPorParte,
                     local.tokenGlobal,local.tokenLocal,local.inicioJanela,local.janela,local.linhasJanela,local.cabeca,
@@ -1170,20 +1170,20 @@ public:
                 if (registro.estadoAnterior == 2 && registro.partesAtivas <= moe_grande::PARTES_FONTES_COMBINAR_QSA_MOE) {
                     for (uint32_t parte = 0; parte < registro.partesAtivas; ++parte) {
                         const auto& fonte = registro.fontes[parte];
-                        if (std::fprintf(stderr," parte%u_maximo_F32_bits=%08x parte%u_classe_maximo=%u parte%u_denominador_F32_bits=%08x parte%u_classe_denominador=%u",
+                        if (std::fprintf(stderr," part%u_max_F32_bits=%08x part%u_class_max=%u part%u_denominator_F32_bits=%08x part%u_class_denominator=%u",
                             parte,fonte.maximoBits,parte,fonte.classeMaximo,parte,fonte.denominadorBits,parte,fonte.classeDenominador) < 0) falhou_ = true;
                         char nome[64]; std::snprintf(nome,sizeof nome,"parte%u_numeradores_F32",parte);
                         registrar_classes_fontes_QSA(nome,fonte.numeradoresF32);
-                        if (registro.estadoPosterior == 2 && std::fprintf(stderr," parte%u_peso_LDS_F32_bits=%08x",parte,fonte.pesoLDSBits) < 0) falhou_ = true;
+                        if (registro.estadoPosterior == 2 && std::fprintf(stderr," part%u_weight_LDS_F32_bits=%08x",parte,fonte.pesoLDSBits) < 0) falhou_ = true;
                     }
-                } else if (std::fprintf(stderr," fontes_ativas=ausentes_ou_incompletas") < 0) falhou_ = true;
+                } else if (std::fprintf(stderr," sources_active=absent_or_incomplete") < 0) falhou_ = true;
                 if (registro.estadoPosterior == 2) {
                     for (uint32_t onda = 0; onda < 8; ++onda)
                         if (std::fprintf(stderr," parcela%u_LDS_F32_bits=%08x",onda,registro.parcelasLDSBits[onda]) < 0) falhou_ = true;
-                } else if (std::fprintf(stderr," pesos_parcelas_LDS=ausentes_ou_incompletos") < 0) falhou_ = true;
+                } else if (std::fprintf(stderr," weights_terms_LDS=absent_or_incomplete") < 0) falhou_ = true;
                 registrar_resumo_norma("publicacao_local_BF16",local.publicacaoBF16);
                 registrar_resumo_norma("leitura_tardia_BF16",projecoes[indice]->token.cabecasBF16[cabeca]);
-                if (std::fprintf(stderr," cerca_HIP_comprovada=1 partes_inativas_lidas=nao denfinal_recalculado=nao classes=0_finita_1_NaN_2_infpositivo_4_infnegativo_8_zero_16_negativafinita gate_infinito_causa_automatica=nao maximo_menos_infinito_ativo=degenerado_nao_sentinela_inativa denzero_negativo_NF=classes_distintas_sem_causa_automatica overflow=nao_excluido operandos_originais=nao_certificados registradores_transientes_outros_escritores=nao_excluidos primeira_operacao=nao_identificada conclusao_global_combinacao=nao_certificada perturbacao_possivel=sim neutralidade=nao_declarada\n") < 0) falhou_ = true;
+                if (std::fprintf(stderr," fence_HIP_proven=1 parts_inactive_read=no denfinal_recomputed=no classes=0_finite_1_NaN_2_infpositive_4_infnegative_8_zero_16_negativefinite gate_infinite_cause_automatic=no max_minus_infinite_active=degenerate_not_sentinel_inactive denzero_negative_NF=classes_distinct_without_cause_automatic overflow=not_excluded operands_original=not_certified registers_transient_other_writers=not_excluded first_operation=not_identified completion_global_combination=not_certified perturbation_possible=yes neutrality=not_declared\n") < 0) falhou_ = true;
             }
         }
         if (std::fflush(stderr)) falhou_ = true;
@@ -1203,7 +1203,7 @@ public:
         const auto& identidade = recibo.identidadeHC;
         if (!recibo.cercaConcluida || recibo.retornoHIP != hipSuccess || recibo.fluxo != fluxo_) {
             falhou_ = true;
-            if (std::fprintf(stderr,"prefill_publicacao_local_QSA modo=%s diagnostico=inconclusivo motivo=sem_cerca_HIP chamada=%llu requisicao=%llu p=%lld M=%u payload_integral24=0 estados=ausentes resumos=ausentes\n",
+            if (std::fprintf(stderr,"prefill_publication_local_QSA modo=%s diagnostic=inconclusive reason=without_fence_HIP call=%llu request=%llu p=%lld M=%u payload_integral24=0 states=absent summaries=absent\n",
                 modo,(unsigned long long)identidade.chamada,(unsigned long long)identidade.requisicao,
                 (long long)identidade.posicao,identidade.tokens) < 0) falhou_ = true;
             if (std::fflush(stderr)) falhou_ = true;
@@ -1238,18 +1238,18 @@ public:
                 const auto& id = local.identidade;
                 const bool cabecaAssociada = moe_grande::mesma_publicacao_local_QSA(local,identidade,rota.token,cabeca) &&
                     moe_grande::conferir_resumo_nao_finitos(local.publicacaoBF16,moe_grande::ELEMENTOS_CABECA_PROJECAO_QSA_MOE,true);
-                if (std::fprintf(stderr,"prefill_publicacao_local_QSA modo=%s classe=%s bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u contexto_anterior=%lld contexto_ultimo=%lld camada_alvo=3 cabeca_esperada=%u valido=%u diagnostico=%s motivo=%s payload_integral24=%u cabeca_associada=%u camada_vencedor=%u token_vencedor=%u estado_local=%u token_global_local=%u token_janela_local=%u inicio_janela=%u janela=%u linhas_janela=%u cabeca_payload=%u identidade_local_conferida=%u identidade_local_chamada=%llu identidade_local_requisicao=%llu identidade_local_p=%lld identidade_local_M=%u identidade_local_camada=%u identidade_local_contexto_anterior=%lld identidade_local_contexto_ultimo=%lld",
+                if (std::fprintf(stderr,"prefill_publication_local_QSA modo=%s class=%s block=%llu call=%llu request=%llu p=%lld M=%u context_previous=%lld context_last=%lld layer_target=3 head_expected=%u valid=%u diagnostic=%s reason=%s payload_integral24=%u head_associated=%u layer_winner=%u token_winner=%u state_local=%u token_global_local=%u token_window_local=%u start_window=%u window=%u rows_window=%u head_payload=%u identity_local_checked=%u identity_local_call=%llu identity_local_request=%llu identity_local_p=%lld identity_local_M=%u identity_local_layer=%u identity_local_context_previous=%lld identity_local_context_last=%lld",
                     modo,nomes[indice],(unsigned long long)bloco_,(unsigned long long)identidade.chamada,
                     (unsigned long long)identidade.requisicao,(long long)identidade.posicao,identidade.tokens,
                     (long long)identidade.contextoAnterior,(long long)identidade.contextoUltimo,cabeca,unsigned(integral),
-                    integral ? "conferido" : "inconclusivo",motivo,unsigned(integral),unsigned(cabecaAssociada),
+                    integral ? "checked" : "inconclusive",motivo,unsigned(integral),unsigned(cabecaAssociada),
                     rota.camada,rota.token,local.estado,local.tokenGlobal,local.tokenLocal,local.inicioJanela,local.janela,
                     local.linhasJanela,local.cabeca,unsigned(moe_grande::mesma_identidade_HC(id,identidade)),
                     (unsigned long long)id.chamada,(unsigned long long)id.requisicao,(long long)id.posicao,
                     id.tokens,id.camada,(long long)id.contextoAnterior,(long long)id.contextoUltimo) < 0) falhou_ = true;
                 registrar_resumo_norma("publicacao_local_BF16",local.publicacaoBF16);
                 registrar_resumo_norma("leitura_tardia_BF16",projecoes[indice]->token.cabecasBF16[cabeca]);
-                if (std::fprintf(stderr," cerca_HIP_comprovada=1 fronteira_local=apos_primitiva_e_barreira_da_propria_CTA fronteira_tardia=apos_toda_QSA3_antes_projecao_saida conclusao_global_combinacao=nao_certificada outras_CTAs_janelas_transientes=nao_excluidos indice=local_cabeca_0a255 classificacao_causal=nao_realizada operandos_originais=nao_certificados perturbacao_possivel=sim\n") < 0) falhou_ = true;
+                if (std::fprintf(stderr," fence_HIP_proven=1 boundary_local=after_primitive_and_barrier_of_own_CTA boundary_late=after_all_QSA3_before_projection_output completion_global_combination=not_certified other_CTAs_windows_transient=not_excluded index=local_head_0a255 classification_causal=not_performed operands_original=not_certified perturbation_possible=yes\n") < 0) falhou_ = true;
             }
         }
         if (std::fflush(stderr)) falhou_ = true;
@@ -1270,7 +1270,7 @@ public:
         const auto& identidade = recibo.identidadeHC;
         if (!recibo.cercaConcluida || recibo.retornoHIP != hipSuccess || recibo.fluxo != fluxo_) {
             falhou_ = true;
-            if (std::fprintf(stderr,"prefill_projecao_QSA modo=%s diagnostico=inconclusivo motivo=sem_cerca_HIP chamada=%llu requisicao=%llu p=%lld M=%u payload_completo=0 estados=ausentes resumos=ausentes\n",
+            if (std::fprintf(stderr,"prefill_projection_QSA modo=%s diagnostic=inconclusive reason=without_fence_HIP call=%llu request=%llu p=%lld M=%u payload_complete=0 states=absent summaries=absent\n",
                 modo,(unsigned long long)identidade.chamada,(unsigned long long)identidade.requisicao,
                 (long long)identidade.posicao,identidade.tokens) < 0) falhou_ = true;
             if (std::fflush(stderr)) falhou_ = true;
@@ -1299,18 +1299,18 @@ public:
                 rota.camada != moe_grande::CAMADA_HC_MOE ? "vencedor_fora_camada3" :
                 !valido ? "payload_incompleto_ou_divergente" : "associado_ao_mesmo_vencedor_norma_HC_rota";
             if (exigido && !valido) falhou_ = true;
-            if (std::fprintf(stderr,"prefill_projecao_QSA modo=%s classe=%s bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u contexto_anterior=%lld contexto_ultimo=%lld camada_alvo=3 valido=%u diagnostico=%s motivo=%s estado_token=%u estado_escala=%u camada_vencedor=%u token_vencedor=%u token_payload=%u",
+            if (std::fprintf(stderr,"prefill_projection_QSA modo=%s class=%s block=%llu call=%llu request=%llu p=%lld M=%u context_previous=%lld context_last=%lld layer_target=3 valid=%u diagnostic=%s reason=%s state_token=%u state_scale=%u layer_winner=%u token_winner=%u token_payload=%u",
                 modo,nomes[indice],(unsigned long long)bloco_,(unsigned long long)identidade.chamada,
                 (unsigned long long)identidade.requisicao,(long long)identidade.posicao,identidade.tokens,
                 (long long)identidade.contextoAnterior,(long long)identidade.contextoUltimo,unsigned(valido),
-                valido ? "conferido" : "inconclusivo",motivo,projecao.token.estado,projecao.escala.estado,
+                valido ? "checked" : "inconclusive",motivo,projecao.token.estado,projecao.escala.estado,
                 rota.camada,rota.token,projecao.token.token) < 0) falhou_ = true;
             const moe_grande::IdentidadeHCMOE* identidades[]{&projecao.token.identidade,&projecao.escala.identidade};
             const char* fontesIdentidade[]{"token","escala"};
             for (uint32_t item = 0; item < 2; ++item) {
                 const auto& id = *identidades[item];
                 const char* fonte = fontesIdentidade[item];
-                if (std::fprintf(stderr," identidade_%s_conferida=%u identidade_%s_chamada=%llu identidade_%s_requisicao=%llu identidade_%s_p=%lld identidade_%s_M=%u identidade_%s_camada=%u identidade_%s_contexto_anterior=%lld identidade_%s_contexto_ultimo=%lld",
+                if (std::fprintf(stderr," identity_%s_checked=%u identity_%s_call=%llu identity_%s_request=%llu identity_%s_p=%lld identity_%s_M=%u identity_%s_layer=%u identity_%s_context_previous=%lld identity_%s_context_last=%lld",
                     fonte,unsigned(moe_grande::mesma_identidade_HC(id,identidade)),fonte,(unsigned long long)id.chamada,
                     fonte,(unsigned long long)id.requisicao,fonte,(long long)id.posicao,fonte,id.tokens,fonte,id.camada,
                     fonte,(long long)id.contextoAnterior,fonte,(long long)id.contextoUltimo) < 0) falhou_ = true;
@@ -1321,7 +1321,7 @@ public:
                 registrar_resumo_norma(fonte,projecao.token.cabecasBF16[cabeca]);
             }
             registrar_resumo_norma("escala_projecao_QSA_compartilhada_F32",projecao.escala.escalaF32);
-            if (std::fprintf(stderr," payload_completo=%u cerca_HIP_comprovada=1 fronteira=apos_toda_QSA3_antes_projecao_saida entrada=BF16_M_24_256_combinada_com_gate escala=F32_2560_uma_observacao_por_chamada saida_posterior=fronteira_norma_preservada peso_INT8_resumo_NF=nao_aplicavel integridade_peso=nao_certificada producao_QSA_versus_sobrescrita_janelas=nao_separados conferencia_metadados=HOST_apos_cerca operandos_originais=nao_certificados corrupcao_transitoria=nao_excluida perturbacao_possivel=sim\n",unsigned(valido)) < 0) falhou_ = true;
+            if (std::fprintf(stderr," payload_complete=%u fence_HIP_proven=1 boundary=after_all_QSA3_before_projection_output input=BF16_M_24_256_combined_with_gate scale=F32_2560_one_observation_per_call output_next=boundary_norm_preserved weight_INT8_summary_NF=not_applicable integrity_weight=not_certified production_QSA_versus_overwrite_windows=not_separate check_metadata=HOST_after_fence operands_original=not_certified corruption_transient=not_excluded perturbation_possible=yes\n",unsigned(valido)) < 0) falhou_ = true;
         }
         if (std::fflush(stderr)) falhou_ = true;
     }
@@ -1342,7 +1342,7 @@ public:
         const auto& identidade = recibo.identidadeHC;
         if (!recibo.cercaConcluida || recibo.retornoHIP != hipSuccess || recibo.fluxo != fluxo_) {
             falhou_ = true;
-            if (std::fprintf(stderr,"prefill_norma modo=%s diagnostico=inconclusivo motivo=sem_cerca_HIP chamada=%llu requisicao=%llu p=%lld M=%u payload_completo=0 estados=ausentes resumos=ausentes\n",
+            if (std::fprintf(stderr,"prefill_norm modo=%s diagnostic=inconclusive reason=without_fence_HIP call=%llu request=%llu p=%lld M=%u payload_complete=0 states=absent summaries=absent\n",
                 modo,(unsigned long long)identidade.chamada,(unsigned long long)identidade.requisicao,
                 (long long)identidade.posicao,identidade.tokens) < 0) falhou_ = true;
             if (std::fflush(stderr)) falhou_ = true;
@@ -1369,18 +1369,18 @@ public:
                 rota.camada != moe_grande::CAMADA_HC_MOE ? "vencedor_fora_camada3" :
                 !valido ? "payload_incompleto_ou_divergente" : "associado_ao_mesmo_vencedor_HC_rota";
             if (exigido && !valido) falhou_ = true;
-            if (std::fprintf(stderr,"prefill_norma modo=%s classe=%s bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u contexto_anterior=%lld contexto_ultimo=%lld camada_alvo=3 valido=%u diagnostico=%s motivo=%s estado_token=%u estado_peso=%u camada_vencedor=%u token_vencedor=%u token_payload=%u",
+            if (std::fprintf(stderr,"prefill_norm modo=%s class=%s block=%llu call=%llu request=%llu p=%lld M=%u context_previous=%lld context_last=%lld layer_target=3 valid=%u diagnostic=%s reason=%s state_token=%u state_weight=%u layer_winner=%u token_winner=%u token_payload=%u",
                 modo,nomes[indice],(unsigned long long)bloco_,(unsigned long long)identidade.chamada,
                 (unsigned long long)identidade.requisicao,(long long)identidade.posicao,identidade.tokens,
                 (long long)identidade.contextoAnterior,(long long)identidade.contextoUltimo,unsigned(valido),
-                valido ? "conferido" : "inconclusivo",motivo,norma.token.estado,norma.peso.estado,
+                valido ? "checked" : "inconclusive",motivo,norma.token.estado,norma.peso.estado,
                 rota.camada,rota.token,norma.token.token) < 0) falhou_ = true;
             const moe_grande::IdentidadeHCMOE* identidades[]{&norma.token.identidade,&norma.peso.identidade};
             const char* fontesIdentidade[]{"token","peso"};
             for (uint32_t item = 0; item < 2; ++item) {
                 const auto& id = *identidades[item];
                 const char* fonte = fontesIdentidade[item];
-                if (std::fprintf(stderr," identidade_%s_conferida=%u identidade_%s_chamada=%llu identidade_%s_requisicao=%llu identidade_%s_p=%lld identidade_%s_M=%u identidade_%s_camada=%u identidade_%s_contexto_anterior=%lld identidade_%s_contexto_ultimo=%lld",
+                if (std::fprintf(stderr," identity_%s_checked=%u identity_%s_call=%llu identity_%s_request=%llu identity_%s_p=%lld identity_%s_M=%u identity_%s_layer=%u identity_%s_context_previous=%lld identity_%s_context_last=%lld",
                     fonte,unsigned(moe_grande::mesma_identidade_HC(id,identidade)),fonte,(unsigned long long)id.chamada,
                     fonte,(unsigned long long)id.requisicao,fonte,(long long)id.posicao,fonte,id.tokens,fonte,id.camada,
                     fonte,(long long)id.contextoAnterior,fonte,(long long)id.contextoUltimo) < 0) falhou_ = true;
@@ -1397,7 +1397,7 @@ public:
                     registrar_resumo_norma(fonte,*resumos[vetor]);
                 }
             }
-            if (std::fprintf(stderr," payload_completo=%u cerca_HIP_comprovada=1 fronteira_antes=antes_norma_fundida_HC_MoE3 fronteira_depois=apos_norma_antes_troca_AB_e_HC_BAIXO saida_QSA=compartilhada_entre_ramos peso_norma=uma_observacao_por_chamada conferencia_metadados=HOST_apos_cerca operandos_originais=nao_certificados corrupcao_transitoria=nao_excluida perturbacao_possivel=sim\n",unsigned(valido)) < 0) falhou_ = true;
+            if (std::fprintf(stderr," payload_complete=%u fence_HIP_proven=1 boundary_before=before_norm_fused_HC_MoE3 boundary_after=after_norm_before_exchange_AB_and_HC_BAIXO output_QSA=shared_between_branches weight_norm=one_observation_per_call check_metadata=HOST_after_fence operands_original=not_certified corruption_transient=not_excluded perturbation_possible=yes\n",unsigned(valido)) < 0) falhou_ = true;
         }
         if (std::fflush(stderr)) falhou_ = true;
     }
@@ -1420,7 +1420,7 @@ public:
         const bool cercado = recibo.cercaConcluida && recibo.retornoHIP == hipSuccess && recibo.fluxo == fluxo_;
         if (!cercado) {
             falhou_ = true;
-            if (std::fprintf(stderr, "prefill_HC modo=%s diagnostico=inconclusivo motivo=sem_cerca_HIP chamada=%llu requisicao=%llu p=%lld M=%u payload_completo=0 estado=ausente resumos=ausentes\n",
+            if (std::fprintf(stderr, "prefill_HC modo=%s diagnostic=inconclusive reason=without_fence_HIP call=%llu request=%llu p=%lld M=%u payload_complete=0 state=absent summaries=absent\n",
                 modo, (unsigned long long)identidade.chamada, (unsigned long long)identidade.requisicao,
                 (long long)identidade.posicao, identidade.tokens) < 0) falhou_ = true;
             if (std::fflush(stderr)) falhou_ = true;
@@ -1446,11 +1446,11 @@ public:
                 !exigido ? "nao_reproducao_classe" : rota.camada != moe_grande::CAMADA_HC_MOE ?
                 "vencedor_fora_camada3" : !valido ? "payload_incompleto_ou_divergente" : "associado_ao_vencedor";
             if (exigido && !valido) falhou_ = true;
-            if (std::fprintf(stderr, "prefill_HC modo=%s classe=%s bloco=%llu chamada=%llu requisicao=%llu p=%lld M=%u contexto_anterior=%lld contexto_ultimo=%lld camada_alvo=3 valido=%u diagnostico=%s motivo=%s estado=%u camada_vencedor=%u token_vencedor=%u token_payload=%u identidade_payload_chamada=%llu identidade_payload_requisicao=%llu identidade_payload_p=%lld identidade_payload_M=%u identidade_payload_camada=%u identidade_payload_contexto_anterior=%lld identidade_payload_contexto_ultimo=%lld",
+            if (std::fprintf(stderr, "prefill_HC modo=%s class=%s block=%llu call=%llu request=%llu p=%lld M=%u context_previous=%lld context_last=%lld layer_target=3 valid=%u diagnostic=%s reason=%s state=%u layer_winner=%u token_winner=%u token_payload=%u identity_payload_call=%llu identity_payload_request=%llu identity_payload_p=%lld identity_payload_M=%u identity_payload_layer=%u identity_payload_context_previous=%lld identity_payload_context_last=%lld",
                 modo, nomes[indice], (unsigned long long)bloco_, (unsigned long long)identidade.chamada,
                 (unsigned long long)identidade.requisicao, (long long)identidade.posicao, identidade.tokens,
                 (long long)identidade.contextoAnterior, (long long)identidade.contextoUltimo, unsigned(valido),
-                valido ? "conferido" : "inconclusivo", motivo, HC.estado,
+                valido ? "checked" : "inconclusive", motivo, HC.estado,
                 rota.camada, rota.token, HC.token,
                 (unsigned long long)HC.identidade.chamada, (unsigned long long)HC.identidade.requisicao,
                 (long long)HC.identidade.posicao, HC.identidade.tokens, HC.identidade.camada,
@@ -1459,8 +1459,8 @@ public:
             const char* vetores[]{"normado_antes_BF16", "baixo_antes_BF16", "X_depois_BF16"};
             for (uint32_t vetor = 0; vetor < 3; ++vetor) {
                 const auto& resumo = *resumos[vetor];
-                char elementos[32] = "ausente", quantidade[32] = "ausente";
-                char primeiroIndice[32] = "ausente", primeirosBits[32] = "ausente";
+                char elementos[32] = "absent", quantidade[32] = "absent";
+                char primeiroIndice[32] = "absent", primeirosBits[32] = "absent";
                 if (cercado && resumo.presente == 1) {
                     std::snprintf(elementos, sizeof elementos, "%u", resumo.elementos);
                     std::snprintf(quantidade, sizeof quantidade, "%u", resumo.naoFinitos);
@@ -1469,11 +1469,11 @@ public:
                         std::snprintf(primeirosBits, sizeof primeirosBits, "%08x", resumo.primeirosBits);
                     }
                 }
-                if (std::fprintf(stderr, " %s_presente=%u %s_elementos=%s %s_nao_finitos=%s %s_primeiro_indice=%s %s_primeiros_bits=%s",
+                if (std::fprintf(stderr, " %s_present=%u %s_elements=%s %s_not_finite=%s %s_first_index=%s %s_first_bits=%s",
                     vetores[vetor], resumo.presente, vetores[vetor], elementos, vetores[vetor], quantidade,
                     vetores[vetor], primeiroIndice, vetores[vetor], primeirosBits) < 0) falhou_ = true;
             }
-            if (std::fprintf(stderr, " payload_completo=%u cerca_HIP_comprovada=%u fronteira_antes=apos_HC_BAIXO_antes_HC_CIMA fronteira_depois=apos_HC_CIMA_antes_roteador operandos_originais=nao_certificados corrupcao_transitoria=nao_excluida perturbacao_possivel=sim\n",
+            if (std::fprintf(stderr, " payload_complete=%u fence_HIP_proven=%u boundary_before=after_HC_BAIXO_before_HC_CIMA boundary_after=after_HC_CIMA_before_router operands_original=not_certified corruption_transient=not_excluded perturbation_possible=yes\n",
                 unsigned(valido), unsigned(cercado)) < 0) falhou_ = true;
         }
         if (std::fflush(stderr)) falhou_ = true;
@@ -1503,14 +1503,14 @@ public:
         if (!recibo.diagnosticoSolicitado) return;
         if (!recibo.cercaConcluida || recibo.retornoHIP != hipSuccess || recibo.fluxo != fluxo_) {
             falhou_ = true;
-            std::fprintf(stderr, "prefill_roteamento diagnostico=inconclusivo motivo=ausente_sem_cerca_HIP_valida bloco=%llu p=%lld M=%u\n",
+            std::fprintf(stderr, "prefill_routing diagnostic=inconclusive reason=absent_without_fence_HIP_valid block=%llu p=%lld M=%u\n",
                 (unsigned long long)bloco_, (long long)posicao_, linhas_);
             if (std::fflush(stderr)) falhou_ = true;
             return;
         }
         const bool completo = recibo.diagnosticoConferido && !recibo.bitsTestemunhosIncompletos;
         if (!completo) falhou_ = true;
-        if (std::fprintf(stderr, "prefill_roteamento diagnostico=%s bloco=%llu requisicao=%llu p=%lld M=%u conferido_apos_cerca_HIP=%u bits_acumulados=%u classes_incompletas=%u testemunhos_independentes=2 menor_token_universal=nao primeiro_produtor_fisico=nao causa_a_montante=nao perturbacao_possivel=sim\n",
+        if (std::fprintf(stderr, "prefill_routing diagnostic=%s block=%llu request=%llu p=%lld M=%u checked_after_fence_HIP=%u bits_accumulated=%u classes_incomplete=%u witnesses_independent=2 smallest_token_universal=no first_producer_physical=no cause_a_upstream=no perturbation_possible=yes\n",
             completo ? "conferido" : "inconclusivo", (unsigned long long)bloco_,
             (unsigned long long)requisicao_, (long long)posicao_, linhas_, unsigned(recibo.diagnosticoConferido),
             recibo.erroDados, recibo.bitsTestemunhosIncompletos) < 0) falhou_ = true;
@@ -1524,30 +1524,30 @@ public:
             const bool valido = recibo.diagnosticoConferido && !(recibo.bitsTestemunhosIncompletos & classes[indice]);
             if (!valido) falhou_ = true;
             if (registro.estado != 2) {
-                if (std::fprintf(stderr, "prefill_roteamento classe=%s bloco=%llu p=%lld M=%u registro=ausente estado=%u exigido=%u bits_acumulados=%u valido=%u diagnostico=%s entrada_BF16_presente=%u logits_F32_presente=%u snapshot_payload_completo=0\n",
+                if (std::fprintf(stderr, "prefill_routing class=%s block=%llu p=%lld M=%u record=absent state=%u required=%u bits_accumulated=%u valid=%u diagnostic=%s input_BF16_present=%u logits_F32_present=%u snapshot_payload_complete=0\n",
                     nomes[indice], (unsigned long long)bloco_, (long long)posicao_, linhas_, registro.estado,
                     unsigned(exigido), recibo.erroDados, unsigned(valido), valido ? "classe_ausente_no_latch" : "inconclusivo",
                     registro.entradaBF16.presente, registro.logitsF32.presente) < 0)
                     falhou_ = true;
                 continue;
             }
-            if (std::fprintf(stderr, "prefill_roteamento classe=%s primeiro_escritor_observado=sim menor_token_universal=nao bloco=%llu requisicao=%llu p=%lld M=%u camada=%u token=%u slot=%u slot_anterior=%u id=%d peso_F32_bits=%08x porta_F32_bits=%08x bits_porta=%u bits_slot=%u bits_token=%u bits_acumulados=%u exigido=%u valido=%u diagnostico=%s ids=",
+            if (std::fprintf(stderr, "prefill_routing class=%s first_writer_observed=yes smallest_token_universal=no block=%llu request=%llu p=%lld M=%u layer=%u token=%u slot=%u slot_previous=%u id=%d weight_F32_bits=%08x gate_F32_bits=%08x bits_gate=%u bits_slot=%u bits_token=%u bits_accumulated=%u required=%u valid=%u diagnostic=%s ids=",
                 nomes[indice], (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
                 registro.camada, registro.token, registro.slot, registro.slotAnterior, registro.id,
                 registro.pesoBits, registro.portaBits, registro.bitsPorta, registro.bitsSlot, registro.bits, recibo.erroDados,
                 unsigned(exigido), unsigned(valido), valido ? "testemunho_conferido" : "inconclusivo") < 0) falhou_ = true;
             for (uint32_t k = 0; k < moe_grande::ESCOLHAS; ++k)
                 if (std::fprintf(stderr, "%s%d", k ? "," : "", registro.ids[k]) < 0) falhou_ = true;
-            if (std::fprintf(stderr, " pesos_F32_bits=") < 0) falhou_ = true;
+            if (std::fprintf(stderr, " weights_F32_bits=") < 0) falhou_ = true;
             for (uint32_t k = 0; k < moe_grande::ESCOLHAS; ++k)
                 if (std::fprintf(stderr, "%s%08x", k ? "," : "", registro.pesosBits[k]) < 0) falhou_ = true;
-            if (std::fprintf(stderr, " validacao_predicados=GPU conferencia_metadados=HOST_apos_cerca") < 0) falhou_ = true;
+            if (std::fprintf(stderr, " validation_predicates=GPU check_metadata=HOST_after_fence") < 0) falhou_ = true;
             const moe_grande::ResumoNaoFinitosMOE* resumos[]{&registro.entradaBF16, &registro.logitsF32};
             const char* vetores[]{"entrada_BF16", "logits_F32"};
             for (uint32_t vetor = 0; vetor < 2; ++vetor) {
                 const auto& resumo = *resumos[vetor];
-                char elementos[32] = "ausente", quantidade[32] = "ausente";
-                char primeiroIndice[32] = "ausente", primeirosBits[32] = "ausente";
+                char elementos[32] = "absent", quantidade[32] = "absent";
+                char primeiroIndice[32] = "absent", primeirosBits[32] = "absent";
                 if (resumo.presente == 1) {
                     std::snprintf(elementos, sizeof elementos, "%u", resumo.elementos);
                     std::snprintf(quantidade, sizeof quantidade, "%u", resumo.naoFinitos);
@@ -1556,11 +1556,11 @@ public:
                         std::snprintf(primeirosBits, sizeof primeirosBits, "%08x", resumo.primeirosBits);
                     }
                 }
-                if (std::fprintf(stderr, " %s_presente=%u %s_elementos=%s %s_nao_finitos=%s %s_primeiro_indice=%s %s_primeiros_bits=%s",
+                if (std::fprintf(stderr, " %s_present=%u %s_elements=%s %s_not_finite=%s %s_first_index=%s %s_first_bits=%s",
                     vetores[vetor], resumo.presente, vetores[vetor], elementos, vetores[vetor], quantidade,
                     vetores[vetor], primeiroIndice, vetores[vetor], primeirosBits) < 0) falhou_ = true;
             }
-            if (std::fprintf(stderr, " snapshot_payload_completo=1 snapshot_fronteira=apos_cauda_em_contar_rotas_antes_reuso operandos_originais=nao_certificados corrupcao_transitoria_anterior=nao_excluida perturbacao_possivel=sim\n") < 0)
+            if (std::fprintf(stderr, " snapshot_payload_complete=1 snapshot_boundary=after_tail_in_count_routes_before_reuse operands_original=not_certified corruption_transient_previous=not_excluded perturbation_possible=yes\n") < 0)
                 falhou_ = true;
         }
         if (std::fflush(stderr)) falhou_ = true;
@@ -1578,25 +1578,25 @@ public:
      */
     void registrar_falha(const std::exception_ptr& erro, const moe_grande::ReciboConclusaoMOE& recibo) noexcept {
         falhou_ = true;
-        char retornoHIP[32] = "ausente", erroDados[32] = "ausente";
+        char retornoHIP[32] = "absent", erroDados[32] = "absent";
         if (recibo.API) std::snprintf(retornoHIP, sizeof retornoHIP, "%d", int(recibo.retornoHIP));
         if (recibo.cercaConcluida) std::snprintf(erroDados, sizeof erroDados, "%u", recibo.erroDados);
-        std::fprintf(stderr, "perfil_prefill falha_original bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p fase=%s camada=%d etapas_visitadas=%zu marcas_gravadas=%zu esperadas=%zu erro_HIP_eventos=%d evento_final_gravado=%u API_conclusao=%s retorno_HIP_conclusao=%s cerca_HIP_comprovada=%u erro_dados_MOE=%s pendente_HIP=%u\n",
+        std::fprintf(stderr, "perfil_prefill failure_original block=%llu request=%llu p=%lld M=%u stream=%p phase=%s layer=%d stages_visited=%zu marks_recorded=%zu expected=%zu error_HIP_events=%d event_final_recorded=%u API_completion=%s return_HIP_completion=%s fence_HIP_proven=%u error_dados_MOE=%s pending_HIP=%u\n",
             (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
-            reinterpret_cast<void*>(fluxo_), ultimaEtapa_.nome ? ultimaEtapa_.nome : "antes_primeira_marca",
+            reinterpret_cast<void*>(fluxo_), ultimaEtapa_.nome ? ultimaEtapa_.nome : "before_first_mark",
             ultimaEtapa_.camada, etapasVisitadas_, marcas_, INTERVALOS, int(erro_), unsigned(fechada_),
-            recibo.API ? recibo.API : "ausente", retornoHIP, unsigned(recibo.cercaConcluida), erroDados, unsigned(pendente_));
+            recibo.API ? recibo.API : "absent", retornoHIP, unsigned(recibo.cercaConcluida), erroDados, unsigned(pendente_));
         if (subetapasAmostradas_) registrar_resumo_subetapas(false, 0);
         else if (etapasAmostradas_) registrar_resumo_amostrado(false, 0);
         else if (somenteFaixaPrevia_) registrar_observacao_faixa_previa(false);
         else if (somenteRegistros_) registrar_observacao_registros(false);
         try {
             if (erro) std::rethrow_exception(erro);
-            std::fprintf(stderr, "perfil_prefill excecao_original=ausente\n");
+            std::fprintf(stderr, "perfil_prefill exception_original=absent\n");
         } catch (const std::exception& causa) {
-            std::fprintf(stderr, "perfil_prefill excecao_original=%s\n", causa.what());
+            std::fprintf(stderr, "perfil_prefill exception_original=%s\n", causa.what());
         } catch (...) {
-            std::fprintf(stderr, "perfil_prefill excecao_original=nao_padrao\n");
+            std::fprintf(stderr, "perfil_prefill exception_original=not_default\n");
         }
         std::fflush(stderr);
     }
@@ -1660,7 +1660,7 @@ public:
                 etapasVisitadas_ == INTERVALOS && blocosConcluidos_ + 1 == bloco_;
             if (observacaoValida) ++blocosConcluidos_;
             else falhou_ = true;
-            if (std::fprintf(stderr, "perfil_prefill modo=reserva bloco=%llu requisicao=%llu p=%lld M=%u observacao_valida=%u pendente_HIP=%u etapas_HOST_visitadas=%zu registros_eventos=%zu evento_final_gravado=%u tempos=nao_coletados cobertura_temporal=ausente\n",
+            if (std::fprintf(stderr, "perfil_prefill modo=reserva block=%llu request=%llu p=%lld M=%u observation_valid=%u pending_HIP=%u stages_HOST_visited=%zu records_events=%zu event_final_recorded=%u times=not_collected coverage_temporal=absent\n",
                 (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
                 unsigned(observacaoValida), unsigned(pendente_), etapasVisitadas_, marcas_, unsigned(fechada_)) < 0)
                 falhou_ = true;
@@ -1672,7 +1672,7 @@ public:
             erro_ = hipEventQuery(eventos_[marcas_]);
         if (erro_ != hipSuccess || pendente_ || !fechada_ || marcas_ != INTERVALOS) {
             falhou_ = true;
-            std::fprintf(stderr, "perfil_prefill bloco=%llu requisicao=%llu p=%lld M=%u valido=0 erro_HIP=%d marcas=%zu esperadas=%zu cobertura=ausente_ou_incompleta intervalo_ms=ausente\n",
+            std::fprintf(stderr, "perfil_prefill block=%llu request=%llu p=%lld M=%u valid=0 error_HIP=%d marks=%zu expected=%zu coverage=absent_or_incomplete interval_ms=absent\n",
                 (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_, int(erro_), marcas_, INTERVALOS);
             return;
         }
@@ -1683,11 +1683,11 @@ public:
             const auto& etapa = etapas_[indice];
             if (erro != hipSuccess || !std::isfinite(intervalo) || intervalo < 0.0f) {
                 falhou_ = true;
-                std::fprintf(stderr, "perfil_prefill bloco=%llu p=%lld M=%u camada=%d etapa=%s valido=0 erro_HIP=%d intervalo_ms=ausente\n",
+                std::fprintf(stderr, "perfil_prefill block=%llu p=%lld M=%u layer=%d stage=%s valid=0 error_HIP=%d interval_ms=absent\n",
                     (unsigned long long)bloco_, (long long)posicao_, linhas_, etapa.camada, etapa.nome, int(erro));
                 continue;
             }
-            if (std::fprintf(stderr, "perfil_prefill bloco=%llu requisicao=%llu p=%lld M=%u fluxo=%p camada=%d etapa=%s valido=1 intervalo_GPU_ms=%.6f NPU_no_intervalo=%u transferencia_explicita=%u escopo=intervalo_stream_com_lacunas_HOST_nao_computacao_ativa\n",
+            if (std::fprintf(stderr, "perfil_prefill block=%llu request=%llu p=%lld M=%u stream=%p layer=%d stage=%s valid=1 interval_GPU_ms=%.6f NPU_no_interval=%u transfer_explicit=%u scope=interval_stream_with_gaps_HOST_not_computation_active\n",
                 (unsigned long long)bloco_, (unsigned long long)requisicao_, (long long)posicao_, linhas_,
                 reinterpret_cast<void*>(fluxo_), etapa.camada, etapa.nome, double(intervalo), unsigned(etapa.NPU), unsigned(etapa.transferencia)) < 0)
                 falhou_ = true;
@@ -1709,7 +1709,7 @@ public:
      */
     void validar() const {
         if (falhou_ || pendente_ || !blocosConcluidos_ || blocosConcluidos_ != bloco_)
-            throw std::runtime_error("perfil prefill inválido ou ausente; cálculo/provas não relaxados");
+            throw std::runtime_error("prefill profile invalid or missing; computation/proofs not relaxed");
     }
     /**
      * Confere a coleta no fechamento de uma troca recusada na primeira linha.
@@ -1720,7 +1720,7 @@ public:
      */
     void validar_sem_bloco() const {
         if (falhou_ || pendente_ || bloco_ || blocosConcluidos_)
-            throw std::runtime_error("perfil prefill de troca recusada com bloco iniciado, pendência ou falha");
+            throw std::runtime_error("swap prefill profile rejected with started block, pending item or failure");
     }
 };
 
@@ -1818,7 +1818,7 @@ public:
      * @llmdoc A fase seguinte pode reutilizar os mesmos bytes somente no mesmo stream.
      */
     CursorTemporarios(uint64_t base, uint64_t capacidade) : base_(base), capacidade_(capacidade) {
-        if (!base || base % 256) throw std::runtime_error("arena temporária ausente ou desalinhada");
+        if (!base || base % 256) throw std::runtime_error("temporary arena missing or misaligned");
         (void)somar_bytes(base, capacidade);
     }
 
@@ -1835,7 +1835,7 @@ public:
         const uint64_t bytes = multiplicar_bytes(elementos, sizeof(T));
         const uint64_t reservados = alinhar_bytes(bytes);
         if (usados_ > capacidade_ || reservados > capacidade_ - usados_)
-            throw std::runtime_error("bancos temporários excedem a arena prefill");
+            throw std::runtime_error("temporary banks exceed the prefill arena");
         auto* ponteiro = reinterpret_cast<T*>(somar_bytes(base_, usados_));
         usados_ = somar_bytes(usados_, reservados);
         return ponteiro;
@@ -1904,10 +1904,10 @@ inline TrabalhoMoE ligar_MoE(uint32_t m, CursorTemporarios& cursor, uint16_t* en
     // parcelas + deslocamento_ativacao_FP16: os dois endereços só coincidem com as parcelas logo antes do trabalho.
     if (reinterpret_cast<unsigned char*>(trabalho.saidas.parcelas) + o.parcelas != static_cast<unsigned char*>(r.trabalho) ||
         moe_grande::deslocamento_ativacao_FP16(m) + moe_grande::bytes_ativacao_FP16(m) != o.parcelas)
-        throw std::runtime_error("MoE: cópia FP16 da entrada exige o trabalho do roteador logo depois das parcelas");
+        throw std::runtime_error("MoE: FP16 copy of the input requires the router work right after the partials");
     if (diagnostico) {
         if (bytesEntrada < o.x || bytesEntrada > SIZE_MAX)
-            throw std::runtime_error("snapshot MoE exige capacidade real da entrada BF16");
+            throw std::runtime_error("MoE snapshot requires real BF16 input capacity");
         a.fronteiraRoteador = {r.x, static_cast<const unsigned char*>(r.trabalho),
             size_t(bytesEntrada), r.bytes_trabalho, m, camada};
     }
@@ -1959,7 +1959,7 @@ inline TemporariosHCBaixo reservar_contadores_HC_baixo(uint32_t m, bool final,
                                                         std::pair<uint64_t, uint64_t> temporariosHC) {
     const auto reserva = reservar_temporarios_HC_baixo(m, final, temporariosHC.first, temporariosHC.second);
     if (!reserva.plano.bytesContadores || reserva.plano.bytesContadores % sizeof(uint32_t))
-        throw std::runtime_error("HC baixo sem contadores split-K inteiros");
+        throw std::runtime_error("HC down without full split-K counters");
     return reserva;
 }
 
@@ -1990,7 +1990,7 @@ inline JanelaMisturadorFinal planejar_janela_misturador_final(uint32_t m, bool u
     if (!ultimoLadrilho) return {0, m};
     const int passo = baixo.linhasLadrilho > cima.linhasLadrilho ? baixo.linhasLadrilho : cima.linhasLadrilho;
     if (baixo.linhasLadrilho < 1 || cima.linhasLadrilho < 1 || passo % baixo.linhasLadrilho || passo % cima.linhasLadrilho)
-        throw std::invalid_argument("ladrilhos de linha do mixer final sem alinhamento comum");
+        throw std::invalid_argument("final mixer row tiles without common alignment");
     const uint32_t inicio = (m - 1) / uint32_t(passo) * uint32_t(passo);
     return {inicio, m - inicio};
 }
@@ -2007,7 +2007,7 @@ inline JanelaMisturadorFinal planejar_janela_misturador_final(uint32_t m, bool u
 inline uint32_t linhas_do_misturador_seguinte(uint32_t m, std::optional<uint32_t> linhasMisturador) {
     if (!linhasMisturador) return m;
     if (!*linhasMisturador || *linhasMisturador > m)
-        throw std::invalid_argument("linhas do mixer seguinte fora de 1..M");
+        throw std::invalid_argument("next mixer rows outside 1..M");
     return *linhasMisturador;
 }
 
@@ -2143,7 +2143,7 @@ inline uint32_t* enfileirar_combinacao_adiada_antes_misturador(const f3_qsahc::P
  */
 inline bool contadores_HC_atencao_sem_reinicio(const uint32_t* contadoresZerados) {
     if (!contadoresZerados)
-        throw std::logic_error("HC baixo da atenção sem contadores zerados pelo produtor (K13a)");
+        throw std::logic_error("Attention HC down without counters zeroed by the producer (K13a)");
     return false;
 }
 
@@ -2204,14 +2204,14 @@ inline void enfileirar_misturador(const PesosHC& pesos, uint32_t m, uint16_t* no
     if (diagnosticoHC) {
         if (!diagnosticoHC->controle || bytesTemporarios > SIZE_MAX ||
             bytesFontesHC[0] > SIZE_MAX || bytesFontesHC[1] > SIZE_MAX || bytesFontesHC[2] > SIZE_MAX)
-            throw std::invalid_argument("bracket HC sem controle ou capacidade representável");
+            throw std::invalid_argument("HC bracket without control or representable capacity");
         moe_grande::conferir_vista_HC(*diagnosticoHC, &diagnosticoHC->controle->rotas, m);
         moe_grande::exigir_ponteiro(normado,16); moe_grande::exigir_ponteiro(baixo,16);
         moe_grande::exigir_ponteiro(entrada,16);
         if (final || bytesFontesHC[0] < uint64_t(m) * dimensoes_modelo::HC_LARGURA * 2 ||
             bytesFontesHC[1] < uint64_t(m) * dimensoes_modelo::HC_POSTO * 2 ||
             bytesFontesHC[2] < uint64_t(m) * dimensoes_modelo::OCULTO * 2)
-            throw std::invalid_argument("bracket HC exige fontes inteiras do mixer não final");
+            throw std::invalid_argument("HC bracket requires whole sources of the non-final mixer");
         moe_grande::conferir_disjuncao_HC(*diagnosticoHC, normado, size_t(bytesFontesHC[0]));
         moe_grande::conferir_disjuncao_HC(*diagnosticoHC, baixo, size_t(bytesFontesHC[1]));
         moe_grande::conferir_disjuncao_HC(*diagnosticoHC, entrada, size_t(bytesFontesHC[2]));
@@ -2221,7 +2221,7 @@ inline void enfileirar_misturador(const PesosHC& pesos, uint32_t m, uint16_t* no
     const auto reserva = reservar_temporarios_HC_baixo(m, final, baseTemporarios, bytesTemporarios);
     const auto& plano = reserva.plano;
     if (contadoresZeradosPelaNorma && contadoresZeradosPelaNorma != reserva.contadores)
-        throw std::invalid_argument("norma zerou contadores diferentes dos do HC baixo deste mixer");
+        throw std::invalid_argument("norm zeroed counters other than those of this mixer's HC low");
     prefill_denso::ParametrosDensos baixoDenso{};
     baixoDenso.peso = pesos.baixo; baixoDenso.escala = pesos.escalaBaixo; baixoDenso.x = normado;
     baixoDenso.m = int(m); baixoDenso.n = n; baixoDenso.k = dimensoes_modelo::HC_LARGURA; baixoDenso.saidaF32 = injecao; baixoDenso.saidaBF16 = baixo;
@@ -2233,14 +2233,14 @@ inline void enfileirar_misturador(const PesosHC& pesos, uint32_t m, uint16_t* no
         if (final || !diagnosticoAtencao->controle || !moe_grande::no_escopo_HC_atencao(*diagnosticoAtencao) || m!=2048 ||
             bytesFontesHC[1]<uint64_t(m)*dimensoes_modelo::HC_POSTO*2 || plano.ladrilhos!=64 || plano.bytesContadores!=256 ||
             bytesTemporarios>SIZE_MAX)
-            throw std::invalid_argument("publicadorHCbaixo535 sem capacidade física do banco admitido");
+            throw std::invalid_argument("publicadorHCbaixo535 without physical capacity of the admitted bank");
         moe_grande::conferir_vista_HC(*diagnosticoAtencao,&diagnosticoAtencao->controle->rotas,m);
         moe_grande::exigir_ponteiro(baixoDenso.contadores,4);
         const uintptr_t baseContadores=reinterpret_cast<uintptr_t>(baixoDenso.contadores);
         if (baseContadores<baseTemporarios || baseContadores-baseTemporarios>bytesTemporarios ||
             plano.bytesContadores>bytesTemporarios-(baseContadores-baseTemporarios) ||
             plano.bytesContadores>UINTPTR_MAX-baseContadores)
-            throw std::invalid_argument("contadoresHCbaixo535 fora do intervalo real do cursor");
+            throw std::invalid_argument("contadoresHCbaixo535 outside the real cursor interval");
         moe_grande::conferir_disjuncao_HC(*diagnosticoAtencao,baixoDenso.contadores,size_t(plano.bytesContadores));
         moe_grande::conferir_disjuncao_HC(*diagnosticoAtencao,reinterpret_cast<const void*>(baseTemporarios),size_t(bytesTemporarios));
         baixoDenso.publicacaoHCAtencao=diagnosticoAtencao->publicacaoHCAtencao;
@@ -2289,11 +2289,11 @@ inline void conferir_externo(const void* ponteiro, uint64_t bytes, uint64_t alin
                              uint64_t arena, uint64_t bytesArena) {
     const uint64_t inicio = reinterpret_cast<uintptr_t>(ponteiro);
     if (!inicio || inicio % alinhamento)
-        throw std::runtime_error("banco externo prefill ausente ou desalinhado");
+        throw std::runtime_error("prefill external bank missing or misaligned");
     const uint64_t fim = somar_bytes(inicio, bytes);
     const uint64_t fimArena = somar_bytes(arena, bytesArena);
     if (inicio < fimArena && arena < fim)
-        throw std::runtime_error("banco externo prefill sobrepõe a arena privada");
+        throw std::runtime_error("prefill external bank overlaps the private arena");
 }
 
 /**
@@ -2313,7 +2313,7 @@ inline void conferir_externo(const void* ponteiro, uint64_t bytes, uint64_t alin
 inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefill& configuracao,
                            uint64_t arena, uint64_t bytesArena) {
     if (configuracao.diagnosticoRota) {
-        if (!configuracao.perfil) throw std::runtime_error("diagnóstico de roteamento exige a guarda do perfil prefill");
+        if (!configuracao.perfil) throw std::runtime_error("routing diagnostic requires the prefill profile guard");
         conferir_externo(configuracao.diagnosticoRota, sizeof(moe_grande::ControleDiagnosticoMOE), 256, arena, bytesArena);
     }
     moe_grande::conferir_vista_HC(configuracao.diagnosticoHC, configuracao.diagnosticoRota,
@@ -2327,7 +2327,7 @@ inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefi
             const auto& fisicas=configuracao.diagnosticoHC.capacidadesFisicasQSA;
             const auto& QSA=modelo.camadas[3].prepararQSA;
             if (fisicas.cacheK!=QSA.cache_k || fisicas.cacheV!=QSA.cache_v || fisicas.tabela!=QSA.tabela)
-                throw std::invalid_argument("capacidades físicas507 não correspondem aos vínculos numéricos de camada3");
+                throw std::invalid_argument("physical507 capacities do not match the numeric bindings of camada3");
             conferir_externo(fisicas.cacheK,fisicas.bytesCacheK,16,arena,bytesArena);
             conferir_externo(fisicas.cacheV,fisicas.bytesCacheV,16,arena,bytesArena);
             conferir_externo(fisicas.tabela,fisicas.bytesTabela,4,arena,bytesArena);
@@ -2337,13 +2337,13 @@ inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefi
         if (configuracao.diagnosticoHC.controleFontesCombinarQSA) {
             if (configuracao.diagnosticoHC.identidade.tokens != 2048 || configuracao.janela != 64 ||
                 configuracao.partesAtencao != moe_grande::PARTES_FONTES_COMBINAR_QSA_MOE || configuracao.tilesPorParte != 16)
-                throw std::invalid_argument("fontes da combinação QSA exigem M2048/janela64/partes9/tilesPorParte16");
+                throw std::invalid_argument("QSA combination sources require M2048/janela64/partes9/tilesPorParte16");
             conferir_externo(configuracao.diagnosticoHC.registrosFontesCombinarQSA,
                 configuracao.diagnosticoHC.bytesRegistrosFontesCombinarQSA,256,arena,bytesArena);
         }
         if (configuracao.diagnosticoHC.controlePublicacaoLocalQSA) {
             if (configuracao.janela != moe_grande::TOKENS_JANELA_PUBLICACAO_QSA_MOE)
-                throw std::invalid_argument("publicação local QSA exige janela64 explícita");
+                throw std::invalid_argument("QSA local publication requires explicit janela64");
             conferir_externo(configuracao.diagnosticoHC.registrosPublicacaoLocalQSA,
                 configuracao.diagnosticoHC.bytesRegistrosPublicacaoLocalQSA,256,arena,bytesArena);
         }
@@ -2358,7 +2358,7 @@ inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefi
     }
     const auto banco = [&](const void* ponteiro, uint64_t bytes, uint64_t alinhamento) {
         conferir_externo(ponteiro, bytes, alinhamento, arena, bytesArena);
-        if (bytes > SIZE_MAX) throw std::runtime_error("banco do modelo excede capacidade representável");
+        if (bytes > SIZE_MAX) throw std::runtime_error("model bank exceeds representable capacity");
         moe_grande::conferir_disjuncao_HC(configuracao.diagnosticoHC, ponteiro, size_t(bytes));
     };
     const auto HC = [&](const PesosHC& pesos, bool final) {
@@ -2375,27 +2375,27 @@ inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefi
     for (uint32_t i = 0; i < modelo.camadas.size(); ++i) {
         const auto& camada = modelo.camadas[i];
         if (camada.QSA != ((i + 1) % dimensoes_modelo::INTERVALO_ATENCAO == 0))
-            throw std::runtime_error("tipo de camada difere do modelo395");
+            throw std::runtime_error("layer type differs from modelo395");
         HC(camada.HCAtencao, false); HC(camada.HCMoE, false);
         const uint64_t n = camada.QSA ? int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) :
             int(dimensoes_modelo::GDN_LINHAS_ENTRADA);
         if (camada.entrada.pesoMXFP4) {
             if (!camada.QSA && i == 0)
-                throw std::runtime_error("entrada GDN MXFP4 densa só é admitida a partir de L01");
+                throw std::runtime_error("dense MXFP4 GDN input is only supported from L01 onward");
             banco(camada.entrada.pesoMXFP4, n * (dimensoes_modelo::OCULTO / 2), 16);
             banco(camada.entrada.escalaE8M0, n * (dimensoes_modelo::OCULTO / 32), 1);
             if (camada.entrada.pesoAB) {
                 if (camada.QSA)
-                    throw std::runtime_error("cauda b/a na entrada não se aplica a camadas QSA");
+                    throw std::runtime_error("b/a tail at the input does not apply to QSA layers");
                 const uint64_t nAB = 2u * uint64_t(dimensoes_modelo::GDN_CABECAS_V);
                 banco(camada.entrada.pesoAB, nAB * dimensoes_modelo::OCULTO, 16);
                 banco(camada.entrada.escalaAB, nAB * 4, 4);
             } else if (camada.entrada.escalaAB) {
-                throw std::runtime_error("escalaAB na entrada sem pesoAB");
+                throw std::runtime_error("escalaAB in input without pesoAB");
             }
         } else {
             if (camada.entrada.escalaE8M0 || camada.entrada.pesoAB || camada.entrada.escalaAB)
-                throw std::runtime_error("escala E8M0 ou cauda b/a na entrada sem peso MXFP4");
+                throw std::runtime_error("E8M0 scale or b/a tail in input without MXFP4 weight");
             banco(camada.entrada.peso, n * dimensoes_modelo::OCULTO, 16);
             banco(camada.entrada.escala, n * 4, 4);
         }
@@ -2404,7 +2404,7 @@ inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefi
             banco(camada.saida.escalaE8M0, uint64_t(dimensoes_modelo::OCULTO) * (dimensoes_modelo::SAIDA_MISTURADOR / 32), 1);
         } else {
             if (camada.saida.escalaE8M0)
-                throw std::runtime_error("escala E8M0 na saída sem peso MXFP4");
+                throw std::runtime_error("E8M0 scale in output without MXFP4 weight");
             banco(camada.saida.peso, uint64_t(dimensoes_modelo::OCULTO) * dimensoes_modelo::SAIDA_MISTURADOR, 16);
             banco(camada.saida.escala, dimensoes_modelo::OCULTO * 4, 4);
         }
@@ -2424,7 +2424,7 @@ inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefi
             if (camada.especialistas.bytes_escala_porta_delta < MIN_BYTES_DELTA_MOE ||
                 camada.especialistas.bytes_escala_expansao_delta < MIN_BYTES_DELTA_MOE ||
                 camada.especialistas.bytes_escala_reducao_delta < MIN_BYTES_DELTA_MOE)
-                throw std::runtime_error("bancos MoE Delta-E8M0 abaixo do tamanho mínimo para NUM_SB_MOE_GRANDE");
+                throw std::runtime_error("MoE Delta-E8M0 banks below the minimum size for NUM_SB_MOE_GRANDE");
             banco(camada.especialistas.escala_porta, camada.especialistas.bytes_escala_porta_delta, 16);
             banco(camada.especialistas.escala_expansao, camada.especialistas.bytes_escala_expansao_delta, 16);
             banco(camada.especialistas.escala_reducao, camada.especialistas.bytes_escala_reducao_delta, 16);
@@ -2451,9 +2451,9 @@ inline void conferir_modelo(const ModeloPrefill& modelo, const ConfiguracaoPrefi
             banco(QSA.cache_v, bytesBancoKV, 16);
             if (configuracao.kvCacheFp8) {
                 if (!QSA.escala_k || !QSA.escala_v)
-                    throw std::invalid_argument("modelo prefill KV FP8 sem ponteiros de escala K/V");
+                    throw std::invalid_argument("KV FP8 prefill model without K/V scale pointers");
             } else if (QSA.escala_k || QSA.escala_v) {
-                throw std::invalid_argument("modelo prefill BF16 com ponteiros de escala FP8 inesperados");
+                throw std::invalid_argument("BF16 prefill model with unexpected FP8 scale pointers");
             }
             banco(QSA.cache_raw, dimensoes_modelo::QSA_ANEL_RAW_BYTES, 16);
             banco(QSA.cache_comp, paginasKV * 4 * dimensoes_modelo::INDEXADOR_DIM_CABECA * 2, 16);
@@ -2520,7 +2520,7 @@ inline void conferir_fontes_HC_atencao(const ConfiguracaoPrefill& configuracao,
     for (uint32_t indice=0;indice<8;++indice) {
         moe_grande::exigir_ponteiro(fontes[indice],indice<5 ? 16 : 4);
         if (bytes[indice]<minimos[indice] || bytes[indice]>SIZE_MAX)
-            throw std::invalid_argument("fonteHCatenção516 sem capacidade física integral");
+            throw std::invalid_argument("sourceHCattention516 without full physical capacity");
         moe_grande::conferir_disjuncao_HC(vista,fontes[indice],size_t(bytes[indice]));
     }
 }
@@ -2634,16 +2634,16 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
     bool antecipacaoAssumida = configuracao.antecipacaoSubmetida;
     try {
     if (ciclo.invalidada || ciclo.residuoPendente || ciclo.controlesPendentes)
-        throw std::runtime_error("sessão prefill inválida ou resultado ainda não consumido/publicado");
+        throw std::runtime_error("invalid prefill session or result not yet consumed/published");
     ciclo.erroOriginal = nullptr; ciclo.erroLimpeza = nullptr; ciclo.erroAntecipacao = nullptr;
     host_win::conferir_pedido_prefill(pedido, configuracao.capacidadeTokens);
-    if (!configuracao.blocosMoE) throw std::runtime_error("prefill exige grade MoE explícita");
+    if (!configuracao.blocosMoE) throw std::runtime_error("prefill requires explicit MoE grid");
     const uint32_t m = pedido.quantidade;
     if (configuracao.diagnosticoHC.controle) {
         const auto& idHC = configuracao.diagnosticoHC.identidade;
         if (idHC.tokens != m || idHC.requisicao != pedido.requisicao || idHC.posicao != pedido.posicao ||
             idHC.contextoAnterior != pedido.contexto[0] || idHC.contextoUltimo != pedido.contexto[1])
-            throw std::runtime_error("identidade HC difere do pedido real do executor");
+            throw std::runtime_error("HC identity differs from the executor's real request");
     }
     const auto contrato = prefill_recorrencias::montar_contrato_bloco(m, uint32_t(pedido.posicao),
         configuracao.capacidadeTokens, configuracao.janela, configuracao.partesAtencao, configuracao.tilesPorParte);
@@ -2654,7 +2654,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
     else conferir_arena(plano, arena, bytesArena);
     conferir_modelo(modelo, configuracao, arena, bytesArena);
     if (bool(configuracao.inicioMedicao) != bool(configuracao.fimMedicao))
-        throw std::runtime_error("medição prefill exige o par de eventos já reservado");
+        throw std::runtime_error("prefill measurement requires the already reserved event pair");
     conferir_externo(quente.linhas_gpu(), multiplicar_bytes(quente.capacidade(), dimensoes_modelo::ENGRAM_LARGURA), 16, arena, bytesArena);
     moe_grande::conferir_disjuncao_HC(configuracao.diagnosticoHC, quente.linhas_gpu(),
         size_t(multiplicar_bytes(quente.capacidade(), dimensoes_modelo::ENGRAM_LARGURA)));
@@ -2704,9 +2704,9 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             (configuracao.donoPublicacaoHCAtencao->donoAtencao!=configuracao.donoHCAtencao ||
              configuracao.donoPublicacaoHCAtencao->chamada!=configuracao.diagnosticoHC.identidade.chamada ||
              configuracao.donoPublicacaoHCAtencao->fluxo!=configuracao.fluxo)))
-        throw std::invalid_argument("publicaçãoHCbaixo535 sem destino da mesma chamada516");
+        throw std::invalid_argument("publicacaoHCbaixo535 without destination of the same chamada516");
     if (bool(configuracao.diagnosticoHC.controleHCAtencao)!=bool(configuracao.donoHCAtencao))
-        throw std::invalid_argument("HCatenção516 exige ownerHOST externo e vista completa");
+        throw std::invalid_argument("HCattention516 requires external ownerHOST and full view");
     if (configuracao.donoHCAtencao) {
         const auto& vista=configuracao.diagnosticoHC;
         const auto& proprietario=*configuracao.donoHCAtencao;
@@ -2715,7 +2715,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         if (!proprietario.pendenteFonte || proprietario.leitores || proprietario.chamada!=vista.identidade.chamada ||
             proprietario.fluxo!=configuracao.fluxo || fisicas.norma!=pesos.norma ||
             fisicas.escalaBaixo!=pesos.escalaBaixo || fisicas.escalaCima!=pesos.escalaCima)
-            throw std::invalid_argument("HCatenção516 sem fontes físicas e owner da mesma chamada");
+            throw std::invalid_argument("HCattention516 without physical sources and owner from the same call");
         conferir_fontes_HC_atencao(configuracao,plano,arena);
     }
     const auto fluxo = configuracao.fluxo;
@@ -2727,13 +2727,13 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             const auto& cam = modelo.camadas[c];
             const char* tipo = cam.QSA ? "QSA" : "GDN";
             if (cedido(npu::OperadorPrefillE3::DENSA_ENTRADA, c) && cam.entrada.pesoMXFP4)
-                throw std::invalid_argument(std::string("cessão NPU E3 incompatível com entrada ") + tipo +
-                                            " MXFP4 na camada " + std::to_string(c));
+                throw std::invalid_argument(std::string("E3 NPU handoff incompatible with input ") + tipo +
+                                            " MXFP4 in layer " + std::to_string(c));
             if (cedido(npu::OperadorPrefillE3::DENSA_SAIDA, c) && cam.saida.pesoMXFP4)
-                throw std::invalid_argument(std::string("cessão NPU E3 incompatível com saída ") + tipo +
-                                            " MXFP4 na camada " + std::to_string(c));
+                throw std::invalid_argument(std::string("E3 NPU handoff incompatible with output ") + tipo +
+                                            " MXFP4 in layer " + std::to_string(c));
             if (cedido(npu::OperadorPrefillE3::MOE, c) && cam.especialistas.escala_delta_e8m0)
-                throw std::invalid_argument("cessão NPU E3 de MoE incompatível com escalas Delta-E8M0 na camada " +
+                throw std::invalid_argument("E3 NPU MoE handoff incompatible with Delta-E8M0 scales at layer " +
                                             std::to_string(c));
         }
     }
@@ -2757,7 +2757,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
                                bool projecaoQSABlocada = false, std::function<void()>* aposSubmissao = nullptr) {
         if (cedido(operador, camada)) {
             if (dados.pesoMXFP4 || !dados.peso)
-                throw std::invalid_argument("NPU E3 exige projeção densa INT8 na camada " + std::to_string(camada));
+                throw std::invalid_argument("NPU E3 requires INT8 dense projection on layer " + std::to_string(camada));
             configuracao.npu->executar_densa(operador, camada, dados, fluxo, aposSubmissao);
             return;
         }
@@ -2769,9 +2769,9 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
     // Opt-in prefill_zeragem=apos_entrada_camada0: a zeragem adiada só é equivalente no fluxo nulo, onde fica em
     // ordem FIFO antes da GDN/QSA da camada 0, primeira leitora dos estados.
     if (configuracao.zeragemAdiada && *configuracao.zeragemAdiada && fluxo != nullptr)
-        throw std::invalid_argument("zeragem de abertura adiada exige o fluxo nulo do prefill grande");
+        throw std::invalid_argument("deferred opening zeroing requires the null stream of the large prefill");
     if (configuracao.antecipacaoSubmetida && configuracao.engramAntecipado)
-        throw std::invalid_argument("prefill com hash submetido e preparo Engram antecipado ao mesmo tempo");
+        throw std::invalid_argument("prefill with submitted hash and early Engram preparation at the same time");
     if (!configuracao.antecipacaoSubmetida && !configuracao.engramAntecipado) {
         host_win::antecipar_engram_prefill(auxiliar, pedido, configuracao.capacidadeTokens);
         antecipacaoAssumida = true;
@@ -2827,7 +2827,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
     const int64_t* origemTokens = pedido.tokens.data();
     if (configuracao.tokensFixados) {
         if (m > configuracao.capacidadeTokensFixados)
-            throw std::invalid_argument("bloco maior que a área fixada de tokens do prefill");
+            throw std::invalid_argument("block larger than the fixed prefill token area");
         std::copy_n(pedido.tokens.data(), m, configuracao.tokensFixados);
         origemTokens = configuracao.tokensFixados;
     }
@@ -2865,7 +2865,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
     // A combinação fundida só existe no plano por fases (TEMP_MOE, NORMADO e TEMP_HC vivos em COMBINAR_MOE) e sem
     // diagnóstico de MoE/HC.
     const bool combinacaoFundidaPermitida = planoFases && !diagnostico_MoE_HC_ligado(configuracao);
-    static_assert(CAMADA_PLE != 0, "a combinação dentro da PLE é a da camada anterior à PLE");
+    static_assert(CAMADA_PLE != 0, "the combination inside the PLE is that of the layer before the PLE");
     // A combinação HC da camada CAMADA_PLE − 1 vai para dentro da PLE: o plano por fases mantém x' (RESIDUO_B), y
     // (SAIDA_MOE) e os logits (HC_INJECAO) vivos em PLE e põe o scratch PLE depois de RESIDUO_B.
     const bool combinacaoNaPLE = planoFases && blocoFusoes && !configuracao.perfil &&
@@ -2873,7 +2873,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
     // Contadores do HC baixo já zerados pela combinação fundida da camada anterior: a norma desta camada (ou a
     // final) já foi gravada por ela e não roda. Nulo quando a norma roda.
     const uint32_t* contadoresDaCombinacaoFundida = nullptr;
-    static_assert(CAMADA_PLE != 0, "a norma da camada 0 só se funde à entrada quando a PLE não a precede");
+    static_assert(CAMADA_PLE != 0, "the layer 0 norm is fused into the input only when the PLE does not precede it");
     // Na entrada normada, a norma da camada 0 já foi gravada pela expansão, que zerou os mesmos contadores que essa
     // norma zeraria (mesmo m, mixer não final, mesma arena TEMP_HC); o laço os recebe como os da combinação fundida.
     if (entradaNormada) {
@@ -2981,7 +2981,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             static bool avisoFormaEntradaEmitido = false;
             if (!avisoFormaEntradaEmitido) {
                 avisoFormaEntradaEmitido = true;
-                std::fprintf(stderr, "prefill_grande aviso R5: projecao entrada nao blocada m=%d n=%d k=%d\n",
+                std::fprintf(stderr, "prefill_grande warning R5: input projection not blocked m=%d n=%d k=%d\n",
                              densa.m, densa.n, densa.k);
             }
         }
@@ -3014,7 +3014,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         densa_F32(npu::OperadorPrefillE3::DENSA_ENTRADA, indice, densa, projecaoGDNBlocada, projecaoQSABlocada,
                   indice == 0 ? configuracao.zeragemAdiada : nullptr);
         if (indice == 0 && configuracao.zeragemAdiada && *configuracao.zeragemAdiada)
-            throw std::logic_error("zeragem de abertura adiada não foi executada na camada 0");
+            throw std::logic_error("deferred opening zeroing was not executed in layer 0");
         if (observarProdutores) {
             hipLaunchKernelGGL(moe_grande::resumir_P1_produtores_QSA,dim3((m+127)/128),dim3(128),0,fluxo,
                 configuracao.diagnosticoHC,projecao);
@@ -3039,7 +3039,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             const bool observarLocalQSA = configuracao.diagnosticoHC.controlePublicacaoLocalQSA && indice == moe_grande::CAMADA_HC_MOE;
             const auto bytesSaidaQSA = plano.bancos[uint32_t(BancoPrefill::ATENCAO)].bytes;
             if (observarLocalQSA && (bytesSaidaQSA > SIZE_MAX || bytesSaidaQSA < multiplicar_bytes(contrato.saida,sizeof(uint16_t))))
-                throw std::invalid_argument("publicação local QSA exige capacidade real da saída BF16");
+                throw std::invalid_argument("QSA local publication requires real BF16 output capacity");
             (void)prefill_recorrencias::executar_qsa_bloco(contrato, preparar, indexar, atender, fluxo, observacao,
                 observarLocalQSA ? configuracao.diagnosticoHC : moe_grande::VistaHCMOE{},
                 observarLocalQSA ? size_t(bytesSaidaQSA) : 0,
@@ -3073,7 +3073,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             }
             if (dividirEntradaGDN) {
                 if (!metadeSaidaGDN)
-                    throw std::logic_error("entrada GDN dividida sem a saída sobreposta da mesma camada");
+                    throw std::logic_error("split GDN input without the overlapping output of the same layer");
                 sobreposicao.lancarEntrada = &lancar_segunda_metade_entrada_GDN;
                 sobreposicao.contextoEntrada = &contextoEntradaGDN;
                 contextoEntradaGDN = {&entradaDividida, fluxo};
@@ -3094,12 +3094,12 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             static_assert(moe_grande::CABECAS_PROJECAO_QSA_MOE == f3_qsahc::CAB_Q &&
                 moe_grande::ELEMENTOS_CABECA_PROJECAO_QSA_MOE == f3_qsahc::DIM &&
                 moe_grande::CABECAS_PROJECAO_QSA_MOE * moe_grande::ELEMENTOS_CABECA_PROJECAO_QSA_MOE == f3_qsahc::DIM_ATENCAO,
-                "fronteira da projeção deve acompanhar as cabeças e dimensões reais da QSA");
+                "projection boundary must follow the real QSA heads and dimensions");
             const auto bytesEntradaProjecao = plano.bancos[uint32_t(BancoPrefill::ATENCAO)].bytes;
             const auto bytesExigidos = multiplicar_bytes(m, uint64_t(f3_qsahc::DIM_ATENCAO) * sizeof(uint16_t));
             if (!camada.QSA || densa.x != atencao || densa.m != int(m) || densa.n != int(moe_grande::OCULTO) ||
                 densa.k != f3_qsahc::DIM_ATENCAO || bytesEntradaProjecao < bytesExigidos || bytesEntradaProjecao > SIZE_MAX)
-                throw std::invalid_argument("fronteira da projeção QSA sem forma ou capacidade real");
+                throw std::invalid_argument("QSA projection boundary without real shape or capacity");
             moe_grande::exigir_ponteiro(densa.x,16); moe_grande::exigir_ponteiro(densa.escala,4);
             moe_grande::conferir_disjuncao_HC(configuracao.diagnosticoHC,densa.x,size_t(bytesEntradaProjecao));
             moe_grande::conferir_disjuncao_HC(configuracao.diagnosticoHC,densa.escala,size_t(moe_grande::OCULTO) * sizeof(float));
@@ -3223,7 +3223,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             }
         } else {
             if (adiarResiduoAtencao)
-                throw std::logic_error("resíduo da atenção adiado sem a combinação fundida da mesma camada");
+                throw std::logic_error("deferred attention residual without the fused combination of the same layer");
             if (!(combinacaoNaPLE && indice + 1 == CAMADA_PLE))
             {
                 norma = {atual, saida, injecao, outro, nullptr, nullptr, nullptr};
@@ -3334,7 +3334,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
  */
 inline void liberar_residuo_prefill(CicloPrefill& ciclo, const float* residuo) {
     if (ciclo.invalidada || ciclo.controlesPendentes || !residuo || ciclo.residuoPendente != residuo)
-        throw std::runtime_error("liberação de resíduo prefill sem recibo válido");
+        throw std::runtime_error("prefill residue release without valid receipt");
     ciclo.residuoPendente = nullptr;
 }
 

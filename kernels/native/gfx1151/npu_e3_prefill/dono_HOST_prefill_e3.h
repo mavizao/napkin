@@ -107,7 +107,7 @@ public:
      *   Falha posterior de montar não destrói o coordenador durante stack unwinding. */
     void assumir(std::shared_ptr<CoordenadorPrefillE3> plug, std::shared_ptr<void> contexto) {
         std::lock_guard<std::mutex> trava(mutex_);
-        if (plug_ || !plug || !contexto) throw std::logic_error("dono HOST E3 repetido ou sem donos reais");
+        if (plug_ || !plug || !contexto) throw std::logic_error("repeated E3 HOST owner or without real owners");
         plug_ = std::move(plug);
         contexto_ = std::move(contexto);
     }
@@ -209,7 +209,7 @@ private:
             resultado_.ultimo_termino &&
             resultado_.ultimo_termino->desfecho == e3::DesfechoFechamentoE3::FALHA_LIBERACAO
             ? "FALHA_LIBERACAO" : "RETIDA_COM_USUARIO";
-        std::fprintf(stderr, "RESULTADO HOST E3 impedimento fechamento=%s capacidades_retidas=%zu fatais=%zu diagnostico_incompleto=%u processo_retido=sim saida_SO_nao_e_fence=sim\n",
+        std::fprintf(stderr, "RESULTADO HOST E3 blocked fechamento=%s capacidades_retidas=%zu fatais=%zu diagnostico_incompleto=%u processo_retido=sim saida_SO_nao_e_fence=sim\n",
             desfecho, resultado_.capacidades_retidas, resultado_.fatais, unsigned(resultado_.diagnostico_incompleto));
         if (resultado_.falha) {
             try { std::rethrow_exception(resultado_.falha); }

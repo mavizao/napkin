@@ -110,26 +110,26 @@ inline void gemm_densa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const
         parametro_host(g,t,Parametro::SLOT,UINT64_MAX)==UINT64_MAX && m>=1 && m<=32 &&
         t.inicio%16==0 && t.inicio<n && (t.quantidade==16 || t.quantidade==32) && t.inicio+t.quantidade<=n &&
         t.acessos_quantidade==2+m,
-        "GEMM densa GDN U3 forma/tile divergente");
+        "Dense GDN U3 GEMM shape/tile mismatch");
     // P1 (--gdn-densa-larga): qkvzba M4-16 na ordem hipBLASLt em tarefas de 32 colunas, x/w alinhados a 16 B;
     // espelha contrato_gemm_gdn_densa (operacoes.h, quantidade 32).
     const uint64_t q=t.quantidade;
     exigir(q==16 || (parametro_host(g,t,Parametro::ENTRADA_ISOLADA)==1 && n==16480 && m<=16 &&
                      !((v[a[0].buffer].endereco|v[a[1].buffer].endereco)&15u)),
-        "GEMM densa GDN U3 larga (32 colunas) fora de qkvzba M4-16 ordem hipBLASLt/alinhamento 16 B");
+        "Wide (32 columns) dense GDN U3 GEMM outside qkvzba M4-16 hipBLASLt order/16 B alignment");
     // R45: ENTRADA_ISOLADA=1 = ordem hipBLASLt Original, só nas formas fechadas
     // (espelha gdn_densa_ordem_fechada de operacoes.h e runtime.gdn_composto_u3_mi300).
     const uint64_t ordem=parametro_host(g,t,Parametro::ENTRADA_ISOLADA);
     const bool fechada=(n==2560 && ((m>=1 && m<=8) || m%4==0)) || (n==16480 && m>=4 && m%4==0);
-    exigir(ordem==0 || (ordem==1 && fechada),"GEMM densa GDN U3 ordem Original fora das formas fechadas");
-    span(v,a[0],1,2,m*k,"Entrada GEMM densa GDN U3 divergente");
-    span(v,a[1],1,2,q*k,"Peso GEMM densa GDN U3 divergente");
-    readonly(v,a[1],"Peso GEMM densa GDN U3 deve ser readonly");
+    exigir(ordem==0 || (ordem==1 && fechada),"Dense GDN U3 GEMM Original order outside the closed shapes");
+    span(v,a[0],1,2,m*k,"Dense GDN U3 GEMM input mismatch");
+    span(v,a[1],1,2,q*k,"GDN U3 dense GEMM weight mismatch");
+    readonly(v,a[1],"GDN U3 dense GEMM weight must be readonly");
     exigir(!ini(a[0]) && v[a[0].buffer].elementos==m*k && ini(a[1])==uint64_t(t.inicio)*k &&
-        v[a[1].buffer].elementos==n*k && v[a[2].buffer].elementos==m*n,"Spans GEMM densa GDN U3 divergentes");
+        v[a[1].buffer].elementos==n*k && v[a[2].buffer].elementos==m*n,"GDN U3 dense GEMM spans mismatch");
     for(uint32_t r=0;r<m;++r) {
-        span(v,a[2+r],2,2,q,"Saida GEMM densa GDN U3 divergente");
-        exigir(a[2+r].buffer==a[2].buffer && ini(a[2+r])==uint64_t(r)*n+t.inicio,"Linha GEMM densa GDN U3 divergente");
+        span(v,a[2+r],2,2,q,"GDN U3 dense GEMM output mismatch");
+        exigir(a[2+r].buffer==a[2].buffer && ini(a[2+r])==uint64_t(r)*n+t.inicio,"Dense GDN U3 GEMM row mismatch");
     }
     hc_composto::conferir_spans_distintos(v,a,3);
 }
@@ -162,35 +162,35 @@ inline void conv(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
         exigir((fase==2 || fase==3) && C==10240 && parametro_host(g,t,Parametro::KERNEL)==4 && parametro_host(g,t,Parametro::DILATACAO)==1 &&
             (T==1 || T==4) && (L==3 || L==6) && T+2<=L && ld>=16480 && layout<=1 && slots>=1 && slots<=65536 &&
             B>=1 && B<=8 && B<=slots && t.requisicao>=0 && r<B &&
-            t.acessos_quantidade==(fase==2 ? 6*T+7 : 7*T+8),"Conv+preparacao GDN G1 forma divergente");
+            t.acessos_quantidade==(fase==2 ? 6*T+7 : 7*T+8),"GDN G1 conv+preparation shape mismatch");
         auto faixa=[&](const AcessoGPU* x,const AcessoGPU& pool,const AcessoGPU* y,uint64_t c0,uint64_t n) {
             for(uint32_t j=0;j<T;++j) {
-                span(v,x[j],1,2,n,"Entrada conv GDN G1 divergente");span(v,y[j],2,2,n,"Saida conv GDN G1 divergente");
+                span(v,x[j],1,2,n,"GDN G1 conv input mismatch");span(v,y[j],2,2,n,"GDN G1 conv output mismatch");
                 exigir(x[j].buffer==x[0].buffer && ini(x[j])==(r*T+j)*ld+c0 && y[j].buffer==y[0].buffer &&
-                    ini(y[j])==(r*T+j)*C+c0,"Linha conv GDN G1 divergente");
+                    ini(y[j])==(r*T+j)*C+c0,"GDN G1 conv row mismatch");
             }
-            span(v,pool,3,2,n*L,"Pool conv GDN G1 divergente");
-            exigir(ini(pool)==(r*C+c0)*L && v[pool.buffer].elementos==slots*C*L,"Faixa virtual do pool conv GDN G1 divergente");
+            span(v,pool,3,2,n*L,"GDN G1 conv pool mismatch");
+            exigir(ini(pool)==(r*C+c0)*L && v[pool.buffer].elementos==slots*C*L,"GDN G1 conv pool virtual range mismatch");
         };
         auto controles=[&](const AcessoGPU* ctl) {
             const uint64_t nc[]={B,B,1,B+1},ic[]={0,0,r,0};
             for(uint32_t i=0;i<4;++i) {
-                span(v,ctl[i],1,4,nc[i],"Controle conv GDN G1 divergente");
-                exigir(ini(ctl[i])==ic[i],"Controle conv GDN G1 fora do lugar");
-                readonly(v,ctl[i],"Controles vivos conv GDN G1 devem ser readonly");
+                span(v,ctl[i],1,4,nc[i],"GDN G1 conv control mismatch");
+                exigir(ini(ctl[i])==ic[i],"GDN G1 conv control out of place");
+                readonly(v,ctl[i],"Live GDN G1 conv controls must be readonly");
             }
         };
         if(fase==2) {
             const uint64_t kh=uint64_t(t.cabeca);
-            exigir(t.cabeca>=0 && kh<16 && t.inicio==kh*128 && t.quantidade==128,"Cabeca QK G1 divergente");
+            exigir(t.cabeca>=0 && kh<16 && t.inicio==kh*128 && t.quantidade==128,"QK G1 head mismatch");
             faixa(a,a[2*T+1],a+2*T+3,kh*128,128);faixa(a+T,a[2*T+2],a+3*T+3,2048+kh*128,128);
             exigir(a[T].buffer==a[0].buffer && a[2*T+2].buffer==a[2*T+1].buffer && a[3*T+3].buffer==a[2*T+3].buffer,
-                "Buffers QK G1 divergentes");
-            span(v,a[2*T],1,2,C*4,"Peso conv GDN G1 divergente");readonly(v,a[2*T],"Peso conv GDN G1 deve ser readonly");
+                "QK G1 buffers mismatch");
+            span(v,a[2*T],1,2,C*4,"GDN G1 conv weight mismatch");readonly(v,a[2*T],"GDN G1 conv weight must be readonly");
             for(uint32_t j=0;j<T;++j) {
-                span(v,a[4*T+3+j],2,1,128,"Prepared Q G1 divergente");span(v,a[5*T+3+j],2,1,128,"Prepared K G1 divergente");
+                span(v,a[4*T+3+j],2,1,128,"G1 prepared Q mismatch");span(v,a[5*T+3+j],2,1,128,"G1 prepared K mismatch");
                 exigir(a[4*T+3+j].buffer==a[4*T+3].buffer && a[5*T+3+j].buffer==a[4*T+3].buffer &&
-                    ini(a[4*T+3+j])==(r*T+j)*Q+kh*128 && ini(a[5*T+3+j])==(r*T+j)*Q+2048+kh*128,"Linha prepared QK G1 divergente");
+                    ini(a[4*T+3+j])==(r*T+j)*Q+kh*128 && ini(a[5*T+3+j])==(r*T+j)*Q+2048+kh*128,"G1 prepared QK row mismatch");
             }
             controles(a+6*T+3);
             const AcessoGPU d[]={a[0],a[2*T],a[2*T+1],a[2*T+3],a[4*T+3]};
@@ -198,23 +198,23 @@ inline void conv(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
             estado(p,a,2*T+1);estado(p,a,2*T+2);
         } else {
             const uint64_t vp=uint64_t(t.cabeca),c0=4096+vp*256;
-            exigir(t.cabeca>=0 && vp<24 && t.inicio==c0 && t.quantidade==256,"Par de cabecas V G1 divergente");
+            exigir(t.cabeca>=0 && vp<24 && t.inicio==c0 && t.quantidade==256,"G1 V head pair mismatch");
             faixa(a,a[T+1],a+T+2,c0,256);
-            span(v,a[T],1,2,C*4,"Peso conv GDN G1 divergente");readonly(v,a[T],"Peso conv GDN G1 deve ser readonly");
+            span(v,a[T],1,2,C*4,"GDN G1 conv weight mismatch");readonly(v,a[T],"GDN G1 conv weight must be readonly");
             for(uint32_t j=0;j<T;++j) {
                 const uint64_t row=r*T+j;
-                span(v,a[2*T+2+j],2,1,256,"Prepared V G1 divergente");
-                span(v,a[3*T+2+j],2,1,2,"gb G1 divergente");span(v,a[4*T+2+j],2,1,2,"beta G1 divergente");
-                span(v,a[5*T+2+j],1,2,2,"a G1 divergente");span(v,a[6*T+2+j],1,2,2,"b G1 divergente");
+                span(v,a[2*T+2+j],2,1,256,"G1 prepared V mismatch");
+                span(v,a[3*T+2+j],2,1,2,"gb G1 mismatch");span(v,a[4*T+2+j],2,1,2,"G1 beta mismatch");
+                span(v,a[5*T+2+j],1,2,2,"G1 a mismatch");span(v,a[6*T+2+j],1,2,2,"G1 b mismatch");
                 exigir(a[2*T+2+j].buffer==a[2*T+2].buffer && ini(a[2*T+2+j])==row*Q+c0 &&
                     a[3*T+2+j].buffer==a[3*T+2].buffer && ini(a[3*T+2+j])==row*96+2*vp &&
                     a[4*T+2+j].buffer==a[3*T+2].buffer && ini(a[4*T+2+j])==row*96+48+2*vp &&
                     a[5*T+2+j].buffer==a[0].buffer && ini(a[5*T+2+j])==row*ld+16384+48+2*vp &&
-                    a[6*T+2+j].buffer==a[0].buffer && ini(a[6*T+2+j])==row*ld+16384+2*vp,"Linha V/gates G1 divergente");
+                    a[6*T+2+j].buffer==a[0].buffer && ini(a[6*T+2+j])==row*ld+16384+2*vp,"G1 V/gates row mismatch");
             }
             for(uint32_t i=7*T+2;i<7*T+4;++i) {
-                span(v,a[i],1,2,48,"A_log/dt_bias G1 divergente");readonly(v,a[i],"A_log/dt_bias G1 readonly");
-                exigir(!ini(a[i]),"A_log/dt_bias G1 inteiros");
+                span(v,a[i],1,2,48,"A_log/dt_bias G1 mismatch");readonly(v,a[i],"A_log/dt_bias G1 readonly");
+                exigir(!ini(a[i]),"A_log/dt_bias G1 whole");
             }
             controles(a+7*T+4);
             const AcessoGPU d[]={a[0],a[T],a[T+1],a[T+2],a[2*T+2],a[3*T+2]};
@@ -233,22 +233,22 @@ inline void conv(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
             parametro_host(g,t,Parametro::DILATACAO)==1 &&
             (T==1 || T==4) && (L==3 || L==6) && T+2<=L && ld>=C && layout<=1 && slots>=1 && slots<=65536 &&
             B>=1 && B<=8 && B<=slots && t.requisicao>=0 && r<B && t.acessos_quantidade==2*T+6 && n>=1 && c0%64==0 &&
-            c0+n<=C,"Conv GDN R73 forma divergente");
+            c0+n<=C,"GDN R73 conv shape mismatch");
         for(uint32_t j=0;j<T;++j) {
-            span(v,a[j],1,2,n,"Entrada conv GDN R73 divergente");
-            span(v,a[T+2+j],2,2,n,"Saida conv GDN R73 divergente");
+            span(v,a[j],1,2,n,"GDN R73 conv input mismatch");
+            span(v,a[T+2+j],2,2,n,"GDN R73 conv output mismatch");
             exigir(a[j].buffer==a[0].buffer && ini(a[j])==(r*T+j)*ld+c0 && a[T+2+j].buffer==a[T+2].buffer &&
-                ini(a[T+2+j])==(r*T+j)*C+c0,"Linha conv GDN R73 divergente");
+                ini(a[T+2+j])==(r*T+j)*C+c0,"GDN R73 conv row mismatch");
         }
-        span(v,a[T],1,2,C*4,"Peso conv GDN R73 divergente");readonly(v,a[T],"Peso conv GDN R73 deve ser readonly");
-        span(v,a[T+1],3,2,n*L,"Pool conv GDN R73 divergente");
+        span(v,a[T],1,2,C*4,"GDN R73 conv weight mismatch");readonly(v,a[T],"GDN R73 conv weight must be readonly");
+        span(v,a[T+1],3,2,n*L,"GDN R73 conv pool mismatch");
         exigir(ini(a[T+1])==(r*C+c0)*L && v[a[T+1].buffer].elementos==slots*C*L,
-            "Faixa virtual do pool conv GDN R73 divergente");
+            "GDN R73 conv pool virtual range mismatch");
         const uint64_t nc[]={B,B,1,B+1},ic[]={0,0,r,0};
         for(uint32_t i=0;i<4;++i) {
-            span(v,a[2*T+2+i],1,4,nc[i],"Controle conv GDN R73 divergente");
-            exigir(ini(a[2*T+2+i])==ic[i],"Controle conv GDN R73 fora do lugar");
-            readonly(v,a[2*T+2+i],"Controles vivos conv GDN R73 devem ser readonly");
+            span(v,a[2*T+2+i],1,4,nc[i],"GDN R73 conv control mismatch");
+            exigir(ini(a[2*T+2+i])==ic[i],"GDN R73 conv control out of place");
+            readonly(v,a[2*T+2+i],"Live GDN R73 conv controls must be readonly");
         }
         const AcessoGPU distintos[]={a[0],a[T],a[T+1],a[T+2]};
         hc_composto::conferir_spans_distintos(v,distintos,4);
@@ -258,15 +258,15 @@ inline void conv(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
     exigir(t.acessos_quantidade==8 && C==dimensoes_modelo::GDN_CANAIS_CONV && parametro_host(g,t,Parametro::KERNEL)==4 &&
         parametro_host(g,t,Parametro::DILATACAO)==1 && (T==1 || T==4) && (L==3 || L==6) && T+2<=L &&
         ld>=C && layout<=1 && slots>=1 && slots<=65536 && t.quantidade==C && t.requisicao>=0 && t.requisicao<8,
-        "Conv GDN U3 forma divergente");
-    span(v,a[0],1,2,(T-1)*ld+C,"Entrada conv GDN U3 divergente");
-    span(v,a[1],1,2,C*4,"Peso conv GDN U3 divergente");readonly(v,a[1],"Peso conv GDN U3 deve ser readonly");
-    span(v,a[2],3,2,slots*C*L,"Pool conv GDN U3 divergente");
-    exigir(!ini(a[2]) && v[a[2].buffer].elementos==slots*C*L,"Pool conv GDN U3 exige slots completos");
-    span(v,a[3],2,2,T*C,"Saida conv GDN U3 divergente");
+        "GDN U3 conv shape mismatch");
+    span(v,a[0],1,2,(T-1)*ld+C,"GDN U3 conv input mismatch");
+    span(v,a[1],1,2,C*4,"GDN U3 conv weight mismatch");readonly(v,a[1],"GDN U3 conv weight must be readonly");
+    span(v,a[2],3,2,slots*C*L,"GDN U3 conv pool mismatch");
+    exigir(!ini(a[2]) && v[a[2].buffer].elementos==slots*C*L,"GDN U3 conv pool requires full slots");
+    span(v,a[3],2,2,T*C,"GDN U3 conv output mismatch");
     for(uint32_t i=4;i<8;++i) {
-        span(v,a[i],1,4,i==7?2:1,"Controle conv GDN U3 divergente");
-        readonly(v,a[i],"Controles vivos conv GDN U3 devem ser readonly");
+        span(v,a[i],1,4,i==7?2:1,"GDN U3 conv control mismatch");
+        readonly(v,a[i],"Live GDN U3 conv controls must be readonly");
     }
     hc_composto::conferir_spans_distintos(v,a,4);
     estado(p,a,2);
@@ -286,13 +286,13 @@ inline void preparar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
     exigir(t.acessos_quantidade==7 && parametro_host(g,t,Parametro::HEADS_K)==dimensoes_modelo::GDN_CABECAS_QK &&
         (parametro_host(g,t,Parametro::TAMANHO)==1 || parametro_host(g,t,Parametro::TAMANHO)==4) &&
         parametro_host(g,t,Parametro::HEADS_V)==dimensoes_modelo::GDN_CABECAS_V && parametro_host(g,t,Parametro::DIM_K)==128 &&
-        parametro_host(g,t,Parametro::DIM_V)==128,"GDN_PREPARAR U3 forma divergente");
+        parametro_host(g,t,Parametro::DIM_V)==128,"GDN_PREPARAR U3 shape mismatch");
     const uint64_t n[]={dimensoes_modelo::GDN_CANAIS_CONV,dimensoes_modelo::GDN_CABECAS_V,dimensoes_modelo::GDN_CABECAS_V,
         dimensoes_modelo::GDN_CABECAS_V,dimensoes_modelo::GDN_CABECAS_V,dimensoes_modelo::GDN_CANAIS_CONV,
         2*dimensoes_modelo::GDN_CABECAS_V};
-    for(uint32_t i=0;i<7;++i)span(v,a[i],i<5?1:2,i<5?2:1,n[i],"Span GDN_PREPARAR U3 divergente");
-    readonly(v,a[3],"A_log GDN U3 deve ser readonly");readonly(v,a[4],"dt_bias GDN U3 deve ser readonly");
-    exigir(!ini(a[3]) && !ini(a[4]),"Pesos GDN_PREPARAR U3 inteiros");
+    for(uint32_t i=0;i<7;++i)span(v,a[i],i<5?1:2,i<5?2:1,n[i],"GDN_PREPARAR U3 span mismatch");
+    readonly(v,a[3],"A_log GDN U3 must be readonly");readonly(v,a[4],"dt_bias GDN U3 must be readonly");
+    exigir(!ini(a[3]) && !ini(a[4]),"GDN_PREPARAR U3 weights whole");
 }
 /**
  * GDN_RECONSTRUIR U3 (CORPO 8) nas fases 0 (records), 1 (resumo) e 2 (checkpoint F32/BF16).
@@ -312,29 +312,29 @@ inline void reconstruir(const GrafoHost& g,const std::vector<VinculoGPU>& v,cons
         fase=parametro_host(g,t,Parametro::ENTRADA_ISOLADA,UINT64_MAX);
     exigir(slots>=1 && slots<=65536 && janela>=1 && janela<=4 && cap>=2*janela && cap<=256 && bh>=16 &&
         bh<=256 && !(bh&(bh-1)) && bh>=cap-janela && fase<=2 && t.cabeca>=0 && t.cabeca<dimensoes_modelo::GDN_CABECAS_V,
-        "GDN_RECONSTRUIR U3 forma divergente");
+        "GDN_RECONSTRUIR U3 shape mismatch");
     const uint32_t count=fase==0?9:fase==1?6:5;
-    exigir(t.acessos_quantidade==count,"GDN_RECONSTRUIR U3 acessos divergentes");
+    exigir(t.acessos_quantidade==count,"GDN_RECONSTRUIR U3 accesses mismatch");
     if(fase==0) {
         const uint64_t n[]={slots*dimensoes_modelo::GDN_CABECAS_V*cap*128,slots*dimensoes_modelo::GDN_CABECAS_V*cap*128,
             slots*dimensoes_modelo::GDN_CABECAS_V*cap,slots,1,128*bh,128*bh,128*bh,1};
         const uint32_t d[]={2,2,1,4,4,2,2,2,1};
-        for(uint32_t i=0;i<9;++i)span(v,a[i],i<5?1:2,d[i],n[i],"Span RECONSTRUIR fase0 U3 divergente");
-        readonly(v,a[3],"write_pos RECONSTRUIR U3 readonly");readonly(v,a[4],"slot RECONSTRUIR U3 readonly");
+        for(uint32_t i=0;i<9;++i)span(v,a[i],i<5?1:2,d[i],n[i],"RECONSTRUIR fase0 U3 span mismatch");
+        readonly(v,a[3],"write_pos RECONSTRUIR U3 readonly");readonly(v,a[4],"RECONSTRUIR U3 slot readonly");
         for(uint32_t i=0;i<3;++i)estado(p,a,i);  // records: versao lida antes da publicacao
     } else if(fase==1) {
         const uint64_t n[]={slots,1,128*bh,128*bh,128*bh,2048};
         const uint32_t d[]={4,4,2,2,2,1};
-        for(uint32_t i=0;i<6;++i)span(v,a[i],i<5?1:2,d[i],n[i],"Span RECONSTRUIR fase1 U3 divergente");
-        readonly(v,a[0],"write_pos RECONSTRUIR U3 readonly");readonly(v,a[1],"slot RECONSTRUIR U3 readonly");
+        for(uint32_t i=0;i<6;++i)span(v,a[i],i<5?1:2,d[i],n[i],"RECONSTRUIR fase1 U3 span mismatch");
+        readonly(v,a[0],"write_pos RECONSTRUIR U3 readonly");readonly(v,a[1],"RECONSTRUIR U3 slot readonly");
         estado(p,a,5);
     } else {
         const uint32_t ck=v[a[0].buffer].dtype;
-        exigir(ck==1 || ck==2,"Checkpoint RECONSTRUIR U3 F32/BF16");
+        exigir(ck==1 || ck==2,"RECONSTRUIR U3 checkpoint F32/BF16");
         const uint64_t n[]={slots*dimensoes_modelo::GDN_CABECAS_V*128*128,slots,1,1,128*128};
         const uint32_t d[]={ck,4,4,1,1};
-        for(uint32_t i=0;i<5;++i)span(v,a[i],i==4?3:1,d[i],n[i],"Span RECONSTRUIR fase2 U3 divergente");
-        readonly(v,a[1],"write_pos RECONSTRUIR U3 readonly");readonly(v,a[2],"slot RECONSTRUIR U3 readonly");
+        for(uint32_t i=0;i<5;++i)span(v,a[i],i==4?3:1,d[i],n[i],"RECONSTRUIR fase2 U3 span mismatch");
+        readonly(v,a[1],"write_pos RECONSTRUIR U3 readonly");readonly(v,a[2],"RECONSTRUIR U3 slot readonly");
         estado(p,a,0);estado(p,a,4);
     }
 }
@@ -362,15 +362,15 @@ inline void atualizar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const 
             parametro_host(g,t,Parametro::CONTEXTO)==16 && parametro_host(g,t,Parametro::TAMANHO)==1 &&
             slots>=1 && slots<=65536 && t.cabeca>=0 && t.cabeca<dimensoes_modelo::GDN_CABECAS_V && t.requisicao>=0 &&
             t.requisicao<8,
-            "GDN_ATUALIZAR T1 U3 forma divergente");
+            "GDN_ATUALIZAR T1 U3 shape mismatch");
         const uint64_t n[]={128,128,128,1,1,128*128,128,128,slots*dimensoes_modelo::GDN_CABECAS_V*128*128,
             slots*dimensoes_modelo::GDN_CABECAS_V*16*128,slots*dimensoes_modelo::GDN_CABECAS_V*16*128,
             slots*dimensoes_modelo::GDN_CABECAS_V*16,slots,1,2};
         const uint32_t d[]={1,1,1,1,1,1,1,1,1,2,2,1,4,4,4};
         for(uint32_t i=0;i<15;++i)
-            span(v,a[i],i==5?3:(i==6 || i==7)?2:1,d[i],n[i],"Span GDN_ATUALIZAR T1 U3 divergente");
-        for(uint32_t i=8;i<12;++i)exigir(!ini(a[i]),"Pools T1 U3 inteiros");
-        for(uint32_t i=12;i<15;++i)readonly(v,a[i],"Controles T1 U3 readonly");
+            span(v,a[i],i==5?3:(i==6 || i==7)?2:1,d[i],n[i],"GDN_ATUALIZAR T1 U3 span mismatch");
+        for(uint32_t i=8;i<12;++i)exigir(!ini(a[i]),"T1 U3 pools whole");
+        for(uint32_t i=12;i<15;++i)readonly(v,a[i],"T1 U3 controls readonly");
         estado(p,a,5);for(uint32_t i=8;i<12;++i)estado(p,a,i);
         return;
     }
@@ -383,18 +383,18 @@ inline void atualizar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const 
             parametro_host(g,t,Parametro::DIM_K)==128 && parametro_host(g,t,Parametro::DIM_V)==128 &&
             t.cabeca>=0 && t.cabeca<dimensoes_modelo::GDN_CABECAS_V && t.requisicao>=0 && t.requisicao<8 &&
             t.inicio%32==0 && t.inicio<128 &&
-            t.quantidade==32,"GDN_ATUALIZAR FATIA forma divergente");
+            t.quantidade==32,"GDN_ATUALIZAR FATIA shape mismatch");
         // ESTADO-MORTO: LER_GRAVAR (recorrencia.estado, como antes) ou LER (reconstruir.inicial, sem gravação)
-        span(v,a[0],a[0].modo==1 ? 1u : 3u,1,4096,"Span estado FATIA divergente");
-        exigir(ini(a[0])==cab+g0*128 && v[a[0].buffer].elementos>=cab+128*128,"Faixa estado FATIA divergente");
+        span(v,a[0],a[0].modo==1 ? 1u : 3u,1,4096,"FATIA state span mismatch");
+        exigir(ini(a[0])==cab+g0*128 && v[a[0].buffer].elementos>=cab+128*128,"FATIA state range mismatch");
         for(uint32_t j=0;j<4;++j) {
             const uint64_t row=r*4+j,lh=(row*dimensoes_modelo::GDN_CABECAS_V+h)*128+g0,
                 pq=row*dimensoes_modelo::GDN_CANAIS_CONV;
             const AcessoGPU* x=a+9+5*j;
-            span(v,a[1+j],2,1,32,"Span y FATIA divergente");span(v,a[5+j],2,1,32,"Span u FATIA divergente");
-            span(v,x[0],1,1,128,"Span q FATIA divergente");span(v,x[1],1,1,128,"Span k FATIA divergente");
-            span(v,x[2],1,1,32,"Span v FATIA divergente");
-            span(v,x[3],1,1,1,"Span g FATIA divergente");span(v,x[4],1,1,1,"Span beta FATIA divergente");
+            span(v,a[1+j],2,1,32,"FATIA y span mismatch");span(v,a[5+j],2,1,32,"FATIA u span mismatch");
+            span(v,x[0],1,1,128,"FATIA q span mismatch");span(v,x[1],1,1,128,"FATIA k span mismatch");
+            span(v,x[2],1,1,32,"FATIA v span mismatch");
+            span(v,x[3],1,1,1,"FATIA g span mismatch");span(v,x[4],1,1,1,"FATIA beta span mismatch");
             exigir(a[1+j].buffer==a[1].buffer && a[5+j].buffer==a[5].buffer && ini(a[1+j])==lh && ini(a[5+j])==lh &&
                 x[0].buffer==a[9].buffer && x[1].buffer==a[9].buffer && x[2].buffer==a[9].buffer &&
                 x[3].buffer==a[12].buffer && x[4].buffer==a[12].buffer &&
@@ -402,10 +402,10 @@ inline void atualizar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const 
                 ini(x[2])==pq+(2*dimensoes_modelo::GDN_DIM_QK)+h*128+g0 &&
                 ini(x[3])==row*(2*dimensoes_modelo::GDN_CABECAS_V)+h &&
                 ini(x[4])==row*(2*dimensoes_modelo::GDN_CABECAS_V)+dimensoes_modelo::GDN_CABECAS_V+h,
-                "Linha FATIA divergente");
+                "FATIA row mismatch");
         }
         exigir(a[1].buffer!=a[5].buffer && a[1].buffer!=a[0].buffer && a[5].buffer!=a[0].buffer,
-            "Buffers FATIA distintos");
+            "Distinct FATIA buffers");
         estado(p,a,0);
         return;
     }
@@ -420,31 +420,31 @@ inline void atualizar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const 
             parametro_host(g,t,Parametro::EPS_BITS,0x358637bdu)==0x358637bdu && cap>=8 && cap<=256 &&
             slots>=1 && slots<=65536 && t.cabeca>=0 && t.cabeca<dimensoes_modelo::GDN_CABECAS_V && t.requisicao>=0 &&
             t.requisicao<8,
-            "GDN_ATUALIZAR G2 forma divergente");
-        span(v,a[0],1,1,4*dimensoes_modelo::GDN_CANAIS_CONV,"Span prep G2 divergente");
-        span(v,a[1],1,1,4*(2*dimensoes_modelo::GDN_CABECAS_V),"Span gb G2 divergente");
-        span(v,a[2],3,1,128*128,"Span estado G2 divergente");
+            "GDN_ATUALIZAR G2 shape mismatch");
+        span(v,a[0],1,1,4*dimensoes_modelo::GDN_CANAIS_CONV,"G2 prep span mismatch");
+        span(v,a[1],1,1,4*(2*dimensoes_modelo::GDN_CABECAS_V),"G2 gb span mismatch");
+        span(v,a[2],3,1,128*128,"G2 state span mismatch");
         exigir(ini(a[0])==r*4*dimensoes_modelo::GDN_CANAIS_CONV && ini(a[1])==r*4*(2*dimensoes_modelo::GDN_CABECAS_V) &&
-            ini(a[2])==(r*dimensoes_modelo::GDN_CABECAS_V+h)*128*128,"Faixas prep/gb/estado G2 divergentes");
+            ini(a[2])==(r*dimensoes_modelo::GDN_CABECAS_V+h)*128*128,"G2 prep/gb/state ranges mismatch");
         for(uint32_t j=0;j<4;++j) {
             const uint64_t row=r*4+j,lh=(row*dimensoes_modelo::GDN_CABECAS_V+h)*128;
-            span(v,a[3+j],2,1,128,"Span y G2 divergente");span(v,a[7+j],2,1,128,"Span u G2 divergente");
-            span(v,a[11+j],2,2,128,"Span core G2 divergente");span(v,a[15+j],1,2,128,"Span z G2 divergente");
-            span(v,a[20+j],2,2,128,"Span norm.saida G2 divergente");
+            span(v,a[3+j],2,1,128,"G2 y span mismatch");span(v,a[7+j],2,1,128,"G2 u span mismatch");
+            span(v,a[11+j],2,2,128,"G2 core span mismatch");span(v,a[15+j],1,2,128,"G2 z span mismatch");
+            span(v,a[20+j],2,2,128,"G2 norm.saida span mismatch");
             exigir(a[3+j].buffer==a[3].buffer && a[7+j].buffer==a[7].buffer && a[11+j].buffer==a[11].buffer &&
                 a[15+j].buffer==a[15].buffer && a[20+j].buffer==a[20].buffer && ini(a[3+j])==lh && ini(a[7+j])==lh &&
                 ini(a[11+j])==lh &&
                 ini(a[15+j])==row*dimensoes_modelo::GDN_LINHAS_ENTRADA+dimensoes_modelo::GDN_CANAIS_CONV+h*128 &&
                 ini(a[20+j])==row*dimensoes_modelo::GDN_DIM_V+h*128,
-                "Linha G2 divergente");
+                "G2 row mismatch");
         }
-        span(v,a[19],1,2,128,"Peso da norma G2 divergente");
-        readonly(v,a[19],"Peso da norma G2 readonly");exigir(!ini(a[19]),"Peso da norma G2 inteiro");
+        span(v,a[19],1,2,128,"G2 norm weight mismatch");
+        readonly(v,a[19],"G2 norm weight readonly");exigir(!ini(a[19]),"G2 norm weight whole");
         const uint64_t nc[]={slots,1,2},ic[]={0,r,r};
         for(uint32_t i=0;i<3;++i) {
-            span(v,a[24+i],1,4,nc[i],"Controle G2 divergente");
-            exigir(ini(a[24+i])==ic[i],"Controle G2 fora do lugar");
-            readonly(v,a[24+i],"Controles G2 readonly");
+            span(v,a[24+i],1,4,nc[i],"G2 control mismatch");
+            exigir(ini(a[24+i])==ic[i],"G2 control out of place");
+            readonly(v,a[24+i],"G2 controls readonly");
         }
         const AcessoGPU d[]={a[0],a[2],a[3],a[7],a[11],a[15],a[19],a[20]};
         hc_composto::conferir_spans_distintos(v,d,8);
@@ -457,21 +457,21 @@ inline void atualizar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const 
         exigir(parametro_host(g,t,Parametro::TAMANHO)==4 && parametro_host(g,t,Parametro::PARTES)==4 &&
             parametro_host(g,t,Parametro::DIM_K)==128 && parametro_host(g,t,Parametro::DIM_V)==128 &&
             t.cabeca>=0 && t.cabeca<dimensoes_modelo::GDN_CABECAS_V && t.requisicao>=0,
-            "GDN_ATUALIZAR T4 fundido U3 forma divergente");
-        span(v,a[0],1,1,4*dimensoes_modelo::GDN_CANAIS_CONV,"Span prep T4 fundido divergente");
-        span(v,a[1],1,1,4*(2*dimensoes_modelo::GDN_CABECAS_V),"Span gb T4 fundido divergente");
-        span(v,a[2],3,1,128*128,"Span estado T4 fundido divergente");
-        for(uint32_t i=3;i<11;++i)span(v,a[i],2,1,128,"Span y/u T4 fundido divergente");
+            "GDN_ATUALIZAR T4 fused U3 shape mismatch");
+        span(v,a[0],1,1,4*dimensoes_modelo::GDN_CANAIS_CONV,"Fused T4 prep span mismatch");
+        span(v,a[1],1,1,4*(2*dimensoes_modelo::GDN_CABECAS_V),"Fused T4 gb span mismatch");
+        span(v,a[2],3,1,128*128,"Fused T4 state span mismatch");
+        for(uint32_t i=3;i<11;++i)span(v,a[i],2,1,128,"Fused T4 y/u span mismatch");
         estado(p,a,2);
         return;
     }
     // MACDECAY T4 exige TAMANHO=4 explicito; T1 so pelo corpo T1 tiled (15 acessos).
-    exigir(parametro_host(g,t,Parametro::TAMANHO)==4,"GDN_ATUALIZAR MACDECAY U3 so em T4; T1 exige o corpo T1 tiled");
+    exigir(parametro_host(g,t,Parametro::TAMANHO)==4,"GDN_ATUALIZAR MACDECAY U3 only in T4; T1 requires the tiled T1 body");
     exigir(t.acessos_quantidade==8 && parametro_host(g,t,Parametro::DIM_K)==128 &&
         parametro_host(g,t,Parametro::DIM_V)==128 && t.cabeca>=0 && t.cabeca<dimensoes_modelo::GDN_CABECAS_V,
-        "GDN_ATUALIZAR U3 forma divergente");
+        "GDN_ATUALIZAR U3 shape mismatch");
     const uint64_t n[]={128,128,128,1,1,128*128,128,128};
-    for(uint32_t i=0;i<8;++i)span(v,a[i],i<5?1:i==5?3:2,1,n[i],"Span GDN_ATUALIZAR U3 divergente");
+    for(uint32_t i=0;i<8;++i)span(v,a[i],i<5?1:i==5?3:2,1,n[i],"GDN_ATUALIZAR U3 span mismatch");
     estado(p,a,5);
 }
 /**
@@ -498,23 +498,23 @@ inline void publicar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
         exigir(T==4 && tmax==4 && cap>=2*tmax && cap<=256 && slots>=1 && slots<=65536 && req>=1 && req<=8 &&
             req<=slots && t.requisicao>=0 && uint64_t(t.requisicao)<req && t.cabeca>=0 &&
             t.cabeca<dimensoes_modelo::GDN_CABECAS_V &&
-            t.acessos_quantidade==10+T,"Publicacao GDN G2 forma divergente");
+            t.acessos_quantidade==10+T,"GDN G2 publication shape mismatch");
         const uint64_t r=uint64_t(t.requisicao),h=uint64_t(t.cabeca),RH=r*dimensoes_modelo::GDN_CABECAS_V+h,
             S=dimensoes_modelo::GDN_CABECAS_V*dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA;
         const uint32_t ck=v[a[3+T].buffer].dtype;
-        exigir(ck==1 || ck==2,"Checkpoint publicacao GDN G2 F32/BF16");
-        span(v,a[0],1,1,T*dimensoes_modelo::GDN_CANAIS_CONV,"Prepared publicacao GDN G2 divergente");
-        span(v,a[1],1,1,T*(2*dimensoes_modelo::GDN_CABECAS_V),"gb publicacao GDN G2 divergente");
+        exigir(ck==1 || ck==2,"GDN G2 publication checkpoint F32/BF16");
+        span(v,a[0],1,1,T*dimensoes_modelo::GDN_CANAIS_CONV,"GDN G2 publication prepared mismatch");
+        span(v,a[1],1,1,T*(2*dimensoes_modelo::GDN_CABECAS_V),"gb GDN G2 publication mismatch");
         span(v,a[2+T],1,1,dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA,
-            "Inicial publicacao GDN G2 divergente");
+            "GDN G2 publication initial mismatch");
         exigir(ini(a[0])==r*T*dimensoes_modelo::GDN_CANAIS_CONV && ini(a[1])==r*T*(2*dimensoes_modelo::GDN_CABECAS_V) &&
             ini(a[2+T])==RH*dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA,
-            "Faixas publicacao GDN G2 divergentes");
+            "GDN G2 publication ranges mismatch");
         for(uint32_t j=0;j<T;++j) {
-            span(v,a[2+j],1,1,dimensoes_modelo::GDN_DIM_CABECA,"u publicacao GDN G2 divergente");
+            span(v,a[2+j],1,1,dimensoes_modelo::GDN_DIM_CABECA,"u GDN G2 publication mismatch");
             exigir(a[2+j].buffer==a[2].buffer &&
                 ini(a[2+j])==((r*T+j)*dimensoes_modelo::GDN_CABECAS_V+h)*dimensoes_modelo::GDN_DIM_CABECA,
-                "Linha publicacao GDN G2 divergente");
+                "GDN G2 publication row mismatch");
         }
         const uint64_t np[]={dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA,
                 cap*dimensoes_modelo::GDN_DIM_CABECA,cap*dimensoes_modelo::GDN_DIM_CABECA,cap},
@@ -525,16 +525,16 @@ inline void publicar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
                 slots*dimensoes_modelo::GDN_CABECAS_V*cap};
         const uint32_t dp[]={ck,2,2,1};
         for(uint32_t i=0;i<4;++i) {
-            span(v,a[3+T+i],3,dp[i],np[i],"Pool publicacao GDN G2 divergente");
+            span(v,a[3+T+i],3,dp[i],np[i],"GDN G2 publication pool mismatch");
             exigir(ini(a[3+T+i])==ip[i] && v[a[3+T+i].buffer].elementos==tot[i],
-                "Faixa virtual de pool da publicacao GDN G2 divergente");
+                "GDN G2 publication pool virtual range mismatch");
             estado(p,a,3+T+i);
         }
         const uint64_t nc[]={slots,req,req+1};
         for(uint32_t i=0;i<3;++i) {
-            span(v,a[7+T+i],1,4,nc[i],"Controle publicacao GDN G2 divergente");
-            exigir(!ini(a[7+T+i]),"Controle publicacao GDN G2 inteiro");
-            readonly(v,a[7+T+i],"Controles publicacao GDN G2 readonly");
+            span(v,a[7+T+i],1,4,nc[i],"GDN G2 publication control mismatch");
+            exigir(!ini(a[7+T+i]),"GDN G2 publication control whole");
+            readonly(v,a[7+T+i],"GDN G2 publication controls readonly");
         }
         estado(p,a,2+T);
         return;
@@ -545,26 +545,26 @@ inline void publicar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
         // espelha contrato_publicar_gdn_r73.
         exigir((T==1 || T==4) && tmax>=T && tmax<=4 && cap>=2*tmax && cap<=256 && slots>=1 && slots<=65536 &&
             req>=1 && req<=8 && req<=slots && t.requisicao>=0 && uint64_t(t.requisicao)<req && t.cabeca>=0 &&
-            t.cabeca<dimensoes_modelo::GDN_CABECAS_V && t.acessos_quantidade==10+3*T,"Publicacao GDN R73 forma divergente");
+            t.cabeca<dimensoes_modelo::GDN_CABECAS_V && t.acessos_quantidade==10+3*T,"GDN R73 publication shape mismatch");
         const uint64_t r=uint64_t(t.requisicao),h=uint64_t(t.cabeca),RH=r*dimensoes_modelo::GDN_CABECAS_V+h,
             S=dimensoes_modelo::GDN_CABECAS_V*dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA;
         const uint32_t ck=v[a[3+3*T].buffer].dtype;
-        exigir(ck==1 || ck==2,"Checkpoint publicacao GDN R73 F32/BF16");
-        span(v,a[0],1,1,T*dimensoes_modelo::GDN_CANAIS_CONV,"Prepared publicacao GDN R73 divergente");
-        span(v,a[1],1,1,T*(2*dimensoes_modelo::GDN_CABECAS_V),"gb publicacao GDN R73 divergente");
+        exigir(ck==1 || ck==2,"GDN R73 publication checkpoint F32/BF16");
+        span(v,a[0],1,1,T*dimensoes_modelo::GDN_CANAIS_CONV,"GDN R73 publication prepared mismatch");
+        span(v,a[1],1,1,T*(2*dimensoes_modelo::GDN_CABECAS_V),"gb GDN R73 publication mismatch");
         span(v,a[2+T],1,1,dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA,
-            "Inicial publicacao GDN R73 divergente");
+            "GDN R73 publication initial mismatch");
         exigir(ini(a[0])==r*T*dimensoes_modelo::GDN_CANAIS_CONV && ini(a[1])==r*T*(2*dimensoes_modelo::GDN_CABECAS_V) &&
             ini(a[2+T])==RH*dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA,
-            "Faixas publicacao GDN R73 divergentes");
+            "GDN R73 publication ranges mismatch");
         for(uint32_t j=0;j<T;++j) {
             const uint64_t lh=((r*T+j)*dimensoes_modelo::GDN_CABECAS_V+h)*dimensoes_modelo::GDN_DIM_CABECA;
-            span(v,a[2+j],1,1,dimensoes_modelo::GDN_DIM_CABECA,"u publicacao GDN R73 divergente");
-            span(v,a[3+T+j],1,1,dimensoes_modelo::GDN_DIM_CABECA,"y publicacao GDN R73 divergente");
-            span(v,a[3+2*T+j],2,2,dimensoes_modelo::GDN_DIM_CABECA,"Saida publicacao GDN R73 divergente");
+            span(v,a[2+j],1,1,dimensoes_modelo::GDN_DIM_CABECA,"u GDN R73 publication mismatch");
+            span(v,a[3+T+j],1,1,dimensoes_modelo::GDN_DIM_CABECA,"y GDN R73 publication mismatch");
+            span(v,a[3+2*T+j],2,2,dimensoes_modelo::GDN_DIM_CABECA,"GDN R73 publication output mismatch");
             exigir(a[2+j].buffer==a[2].buffer && a[3+T+j].buffer==a[3+T].buffer &&
                 a[3+2*T+j].buffer==a[3+2*T].buffer && ini(a[2+j])==lh && ini(a[3+T+j])==lh && ini(a[3+2*T+j])==lh,
-                "Linha publicacao GDN R73 divergente");
+                "GDN R73 publication row mismatch");
         }
         const uint64_t np[]={dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA,
                 cap*dimensoes_modelo::GDN_DIM_CABECA,cap*dimensoes_modelo::GDN_DIM_CABECA,cap},
@@ -575,35 +575,35 @@ inline void publicar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
                 slots*dimensoes_modelo::GDN_CABECAS_V*cap};
         const uint32_t dp[]={ck,2,2,1};
         for(uint32_t i=0;i<4;++i) {
-            span(v,a[3+3*T+i],3,dp[i],np[i],"Pool publicacao GDN R73 divergente");
+            span(v,a[3+3*T+i],3,dp[i],np[i],"GDN R73 publication pool mismatch");
             exigir(ini(a[3+3*T+i])==ip[i] && v[a[3+3*T+i].buffer].elementos==tot[i],
-                "Faixa virtual de pool da publicacao GDN R73 divergente");
+                "GDN R73 publication pool virtual range mismatch");
             estado(p,a,3+3*T+i);
         }
         const uint64_t nc[]={slots,req,req+1};
         for(uint32_t i=0;i<3;++i) {
-            span(v,a[7+3*T+i],1,4,nc[i],"Controle publicacao GDN R73 divergente");
-            exigir(!ini(a[7+3*T+i]),"Controle publicacao GDN R73 inteiro");
-            readonly(v,a[7+3*T+i],"Controles publicacao GDN R73 readonly");
+            span(v,a[7+3*T+i],1,4,nc[i],"GDN R73 publication control mismatch");
+            exigir(!ini(a[7+3*T+i]),"GDN R73 publication control whole");
+            readonly(v,a[7+3*T+i],"GDN R73 publication controls readonly");
         }
         estado(p,a,2+T);
         return;
     }
     exigir(t.acessos_quantidade==13 && (T==1 || T==4) && tmax>=T && tmax<=4 && cap>=2*tmax && cap<=256 &&
         slots>=1 && slots<=65536 && req>=1 && req<=8 && t.requisicao>=0 && uint64_t(t.requisicao)<req,
-        "Publicacao GDN U3 forma divergente");
+        "GDN U3 publication shape mismatch");
     const uint64_t HD=dimensoes_modelo::GDN_CABECAS_V*dimensoes_modelo::GDN_DIM_CABECA,
         S=dimensoes_modelo::GDN_CABECAS_V*dimensoes_modelo::GDN_DIM_CABECA*dimensoes_modelo::GDN_DIM_CABECA;
     const uint32_t ck=v[a[6].buffer].dtype;
-    exigir(ck==1 || ck==2,"Checkpoint publicacao GDN U3 F32/BF16");
+    exigir(ck==1 || ck==2,"GDN U3 publication checkpoint F32/BF16");
     const uint64_t n[]={T*dimensoes_modelo::GDN_CANAIS_CONV,T*(2*dimensoes_modelo::GDN_CABECAS_V),T*HD,S,T*HD,T*HD,
         slots*S,slots*dimensoes_modelo::GDN_CABECAS_V*cap*dimensoes_modelo::GDN_DIM_CABECA,
         slots*dimensoes_modelo::GDN_CABECAS_V*cap*dimensoes_modelo::GDN_DIM_CABECA,
         slots*dimensoes_modelo::GDN_CABECAS_V*cap,slots,1,2};
     const uint32_t d[]={1,1,1,1,1,2,ck,2,2,1,4,4,4},m[]={1,1,1,1,1,2,3,3,3,3,1,1,1};
-    for(uint32_t i=0;i<13;++i)span(v,a[i],m[i],d[i],n[i],"Span publicacao GDN U3 divergente");
-    for(uint32_t i=6;i<11;++i)exigir(!ini(a[i]),"Pools publicacao GDN U3 inteiros");
-    for(uint32_t i=10;i<13;++i)readonly(v,a[i],"Controles publicacao GDN U3 readonly");
+    for(uint32_t i=0;i<13;++i)span(v,a[i],m[i],d[i],n[i],"GDN U3 publication span mismatch");
+    for(uint32_t i=6;i<11;++i)exigir(!ini(a[i]),"GDN U3 publication pools whole");
+    for(uint32_t i=10;i<13;++i)readonly(v,a[i],"GDN U3 publication controls readonly");
     for(uint32_t i=6;i<10;++i)estado(p,a,i);
     estado(p,a,3);
 }
@@ -629,33 +629,33 @@ inline void gate(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
             parametro_host(g,t,Parametro::EPS_BITS,0x358637bdu)==0x358637bdu && cap>=8 && cap<=256 &&
             slots>=1 && slots<=65536 && t.cabeca>=0 && t.cabeca<dimensoes_modelo::GDN_CABECAS_V && t.requisicao>=0 &&
             t.requisicao<8 &&
-            t.quantidade==128,"GDN_GATE P3 forma divergente");
+            t.quantidade==128,"GDN_GATE P3 shape mismatch");
         for(uint32_t j=0;j<4;++j) {
             const uint64_t row=r*4+j,lh=(row*dimensoes_modelo::GDN_CABECAS_V+h)*128;
-            span(v,a[j],1,1,128,"Span y GATE P3 divergente");span(v,a[4+j],2,2,128,"Span core GATE P3 divergente");
-            span(v,a[8+j],1,2,128,"Span z GATE P3 divergente");span(v,a[13+j],2,2,128,"Span norm.saida GATE P3 divergente");
+            span(v,a[j],1,1,128,"GATE P3 y span mismatch");span(v,a[4+j],2,2,128,"GATE P3 core span mismatch");
+            span(v,a[8+j],1,2,128,"GATE P3 z span mismatch");span(v,a[13+j],2,2,128,"GATE P3 norm.saida span mismatch");
             exigir(a[j].buffer==a[0].buffer && a[4+j].buffer==a[4].buffer && a[8+j].buffer==a[8].buffer &&
                 a[13+j].buffer==a[13].buffer && ini(a[j])==lh && ini(a[4+j])==lh &&
                 ini(a[8+j])==row*dimensoes_modelo::GDN_LINHAS_ENTRADA+dimensoes_modelo::GDN_CANAIS_CONV+h*128 &&
-                ini(a[13+j])==row*dimensoes_modelo::GDN_DIM_V+h*128,"Linha GATE P3 divergente");
+                ini(a[13+j])==row*dimensoes_modelo::GDN_DIM_V+h*128,"GATE P3 row mismatch");
         }
-        span(v,a[12],1,2,128,"Peso da norma GATE P3 divergente");
-        readonly(v,a[12],"Peso da norma GATE P3 readonly");exigir(!ini(a[12]),"Peso da norma GATE P3 inteiro");
+        span(v,a[12],1,2,128,"GATE P3 norm weight mismatch");
+        readonly(v,a[12],"GATE P3 norm weight readonly");exigir(!ini(a[12]),"GATE P3 norm weight whole");
         const uint64_t nc[]={slots,1,2},ic[]={0,r,r};
         for(uint32_t i=0;i<3;++i) {
-            span(v,a[17+i],1,4,nc[i],"Controle GATE P3 divergente");
-            exigir(ini(a[17+i])==ic[i],"Controle GATE P3 fora do lugar");
-            readonly(v,a[17+i],"Controles GATE P3 readonly");
+            span(v,a[17+i],1,4,nc[i],"GATE P3 control mismatch");
+            exigir(ini(a[17+i])==ic[i],"GATE P3 control out of place");
+            readonly(v,a[17+i],"GATE P3 controls readonly");
         }
         exigir(a[4].buffer!=a[13].buffer && a[4].buffer!=a[8].buffer && a[13].buffer!=a[8].buffer,
-            "Buffers GATE P3 distintos");
+            "Distinct GATE P3 buffers");
         return;
     }
     exigir(t.acessos_quantidade==4 && t.quantidade==128 && !parametro_host(g,t,Parametro::GEMMA) &&
-        parametro_host(g,t,Parametro::EPS_BITS,0x358637bdu)==0x358637bdu,"Gated RMSNorm GDN U3 divergente");
-    for(uint32_t i=0;i<4;++i)span(v,a[i],i==3?2:1,2,128,"Span gated RMSNorm GDN U3 divergente");
-    readonly(v,a[2],"Peso gated RMSNorm GDN U3 readonly");
-    exigir(!ini(a[2]),"Peso gated RMSNorm GDN U3 inteiro");
+        parametro_host(g,t,Parametro::EPS_BITS,0x358637bdu)==0x358637bdu,"Gated RMSNorm GDN U3 mismatch");
+    for(uint32_t i=0;i<4;++i)span(v,a[i],i==3?2:1,2,128,"GDN U3 gated RMSNorm span mismatch");
+    readonly(v,a[2],"GDN U3 gated RMSNorm weight readonly");
+    exigir(!ini(a[2]),"GDN U3 gated RMSNorm weight whole");
 }
 /**
  * Cópia de estado GDN U3 (128x128 F32) entre buffers distintos.
@@ -669,10 +669,10 @@ inline void gate(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
  * @llmdoc Os dois lados entram na regra de versões.
  */
 inline void copiar_estado(const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a,Papel& p) {
-    exigir(t.acessos_quantidade==2 && t.quantidade==128*128,"Copia de estado GDN U3 divergente");
-    span(v,a[0],1,1,128*128,"Origem copia estado GDN U3 divergente");
-    span(v,a[1],2,1,128*128,"Destino copia estado GDN U3 divergente");
-    exigir(a[0].buffer!=a[1].buffer,"Copia estado GDN U3 exige buffers distintos");
+    exigir(t.acessos_quantidade==2 && t.quantidade==128*128,"GDN U3 state copy mismatch");
+    span(v,a[0],1,1,128*128,"GDN U3 state copy source mismatch");
+    span(v,a[1],2,1,128*128,"GDN U3 state copy destination mismatch");
+    exigir(a[0].buffer!=a[1].buffer,"GDN U3 state copy requires distinct buffers");
     estado(p,a,0);estado(p,a,1);
 }
 // Faixa do composto U3 (GDN 3..12, PLE 13..19); U4/U5/U6 usam 20..69 com
@@ -734,15 +734,15 @@ inline void ro(const std::vector<VinculoGPU>& v,const AcessoGPU& a,const char* e
  * @llmdoc Pool inteiro e múltiplo da linha; req em [1,8]; slots readonly.
  */
 inline void snapshot(const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a,Papel& p) {
-    exigir(t.opcode==uint32_t(Opcode::COPIAR) && t.acessos_quantidade==3,"Snapshot PLE U3 exige COPIAR com 3 acessos");
+    exigir(t.opcode==uint32_t(Opcode::COPIAR) && t.acessos_quantidade==3,"PLE U3 snapshot requires COPIAR with 3 accesses");
     const uint32_t dt=v[a[0].buffer].dtype;
     const uint64_t req=qtd(a[1]),linha=req?qtd(a[2])/req:0;
     exigir((dt==5 || dt==2) && req>=1 && req<=8 && linha && linha*req==qtd(a[2]) && qtd(a[0])%linha==0,
-        "Snapshot PLE U3 forma divergente");
-    span(v,a[0],1,dt,qtd(a[0]),"Pool snapshot PLE U3 divergente");
-    exigir(!ini(a[0]) && v[a[0].buffer].elementos==qtd(a[0]),"Pool snapshot PLE U3 inteiro");
-    span(v,a[1],1,4,req,"Slots snapshot PLE U3 divergentes");ro(v,a[1],"Slots snapshot PLE U3 readonly");
-    span(v,a[2],2,dt,req*linha,"Saida snapshot PLE U3 divergente");
+        "PLE U3 snapshot shape mismatch");
+    span(v,a[0],1,dt,qtd(a[0]),"PLE U3 snapshot pool mismatch");
+    exigir(!ini(a[0]) && v[a[0].buffer].elementos==qtd(a[0]),"PLE U3 snapshot pool whole");
+    span(v,a[1],1,4,req,"PLE U3 snapshot slots mismatch");ro(v,a[1],"PLE U3 snapshot slots readonly");
+    span(v,a[2],2,dt,req*linha,"PLE U3 snapshot output mismatch");
     estado(p,a,0);
 }
 /**
@@ -765,30 +765,30 @@ inline void publicar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
     exigir(t.opcode==uint32_t(Opcode::PUBLICAR_ESTADO) && (fase==1 || fase==2) &&
         t.acessos_quantidade==(fase==1?9u:8u) && req>=1 && req<=8 &&
         (req==1 ? (m==1 || m==4) : (m==req || m==4*req)) && (cap==width || cap==width+3) &&
-        (write==width || write==cap),"Publisher PLE U3 forma divergente");
+        (write==width || write==cap),"PLE U3 publisher shape mismatch");
     const uint32_t dt=fase==1?5:2;
-    span(v,a[0],1,dt,m*ch,"Entrada publisher PLE U3 divergente");
-    span(v,a[1],1,dt,req*ch*cap,"Snapshot publisher PLE U3 divergente");
+    span(v,a[0],1,dt,m*ch,"PLE U3 publisher input mismatch");
+    span(v,a[1],1,dt,req*ch*cap,"PLE U3 snapshot publisher mismatch");
     if(fase==2 && t.quantidade) {
         // PACOTE-PLE: publicação conv por faixa de canais [inicio, +quantidade); o pool declara a faixa VIRTUAL
         // canal-major [c0*S*cap, +n*S*cap) (espelha validar_publicacao_ple_caller).
         const uint64_t el=v[a[2].buffer].elementos,c0=uint64_t(t.inicio),n=t.quantidade;
-        exigir(c0%64==0 && c0+n<=ch && el && el%(ch*cap)==0,"Faixa publisher PLE U3 divergente");
+        exigir(c0%64==0 && c0+n<=ch && el && el%(ch*cap)==0,"PLE U3 publisher range mismatch");
         const uint64_t S=el/(ch*cap);
-        span(v,a[2],3,dt,n*S*cap,"Pool publisher PLE U3 divergente");
-        exigir(ini(a[2])==c0*S*cap,"Faixa virtual de pool publisher PLE U3 divergente");
+        span(v,a[2],3,dt,n*S*cap,"PLE U3 publisher pool mismatch");
+        exigir(ini(a[2])==c0*S*cap,"PLE U3 publisher pool virtual range mismatch");
     } else
     {
-    span(v,a[2],3,dt,qtd(a[2]),"Pool publisher PLE U3 divergente");
+    span(v,a[2],3,dt,qtd(a[2]),"PLE U3 publisher pool mismatch");
     exigir(!ini(a[2]) && v[a[2].buffer].elementos==qtd(a[2]) && qtd(a[2]) && qtd(a[2])%(ch*cap)==0,
-        "Pool publisher PLE U3 exige slots completos");
+        "PLE U3 publisher pool requires full slots");
     }
-    span(v,a[3],1,4,req+1,"Starts publisher PLE U3 divergentes");
+    span(v,a[3],1,4,req+1,"PLE U3 publisher starts mismatch");
     for(uint32_t i=3;i<8;++i) {
-        if(i>3)span(v,a[i],1,4,req,"Controle publisher PLE U3 divergente");
-        ro(v,a[i],"Controles publisher PLE U3 readonly");
+        if(i>3)span(v,a[i],1,4,req,"PLE U3 publisher control mismatch");
+        ro(v,a[i],"PLE U3 publisher controls readonly");
     }
-    if(fase==1)span(v,a[8],2,5,req*2,"Contexto ngram PLE U3 divergente");
+    if(fase==1)span(v,a[8],2,5,req*2,"PLE U3 ngram context mismatch");
     estado(p,a,2);
 }
 /**
@@ -807,38 +807,38 @@ inline void publicar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
  */
 inline void literal(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
     const uint64_t m=parametro_host(g,t,Parametro::M);
-    exigir(parametro_host(g,t,Parametro::ENTRADA_ISOLADA)==1,"Corpo literal PLE U3 exige ENTRADA_ISOLADA=1");
+    exigir(parametro_host(g,t,Parametro::ENTRADA_ISOLADA)==1,"PLE U3 literal body requires ENTRADA_ISOLADA=1");
     if(t.opcode==uint32_t(Opcode::PLE_HASH)) {
         const uint64_t req=parametro_host(g,t,Parametro::PARTES);
         exigir(t.acessos_quantidade==7 && m>=1 && m<=64 && req>=1 && req<=8 &&
             parametro_host(g,t,Parametro::NGRAM)==3 && parametro_host(g,t,Parametro::HEADS_NGRAM)==8,
-            "Hash PLE U3 forma divergente");
+            "PLE U3 hash shape mismatch");
         // HASH-HOST: espelha validar_ple_caller (req>1 ⇒ M ∈ {req, 4*req}: um ou quatro tokens por requisição). O
         // limite de 4 tokens por requisição nos starts é dado lido pelo device e fica fora do host.
-        exigir(req==1 || m==req || m==4*req,"Hash PLE U3 M fora de {PARTES, 4*PARTES} com PARTES>1");
+        exigir(req==1 || m==req || m==4*req,"PLE U3 hash M outside {PARTES, 4*PARTES} with PARTES>1");
         const uint64_t n[]={m,req*2,req+1,3,16,16,m*16};
-        for(uint32_t i=0;i<7;++i)span(v,a[i],i==6?2:1,i==2?4:5,n[i],"Span hash PLE U3 divergente");
-        for(uint32_t i=2;i<6;++i)ro(v,a[i],"Starts/constantes hash PLE U3 readonly");
+        for(uint32_t i=0;i<7;++i)span(v,a[i],i==6?2:1,i==2?4:5,n[i],"PLE U3 hash span mismatch");
+        for(uint32_t i=2;i<6;++i)ro(v,a[i],"PLE U3 hash starts/constants readonly");
     } else if(t.opcode==uint32_t(Opcode::PLE_GATHER)) {
-        exigir(t.acessos_quantidade==4 && m>=1 && m<=32,"Gather PLE U3 forma divergente");
-        span(v,a[0],1,5,m*16,"IDs gather PLE U3 divergentes");
-        span(v,a[1],1,3,qtd(a[1]),"Tabela PLE U3 divergente");
-        exigir(!ini(a[1]) && v[a[1].buffer].elementos==51200245760ull,"Tabela PLE U3 inteira (320001536x160 FP8)");
-        ro(v,a[1],"Tabela PLE U3 readonly");
-        span(v,a[2],1,1,1,"Escala PLE U3 divergente");ro(v,a[2],"Escala PLE U3 readonly");
-        span(v,a[3],2,1,m*2560,"Saida gather PLE U3 divergente");
+        exigir(t.acessos_quantidade==4 && m>=1 && m<=32,"PLE U3 gather shape mismatch");
+        span(v,a[0],1,5,m*16,"PLE U3 gather IDs mismatch");
+        span(v,a[1],1,3,qtd(a[1]),"PLE U3 table mismatch");
+        exigir(!ini(a[1]) && v[a[1].buffer].elementos==51200245760ull,"Full PLE U3 table (320001536x160 FP8)");
+        ro(v,a[1],"PLE U3 table readonly");
+        span(v,a[2],1,1,1,"PLE U3 scale mismatch");ro(v,a[2],"PLE U3 scale readonly");
+        span(v,a[3],2,1,m*2560,"PLE U3 gather output mismatch");
     } else {
         const bool pub_bf16=false;
         exigir(t.opcode==uint32_t(Opcode::PLE_GATE) && (t.acessos_quantidade==4 || pub_bf16) &&
             parametro_host(g,t,Parametro::HC)==4 && parametro_host(g,t,Parametro::HIDDEN)==2560,
-            "Gate PLE U3 forma divergente");
+            "PLE U3 gate shape mismatch");
         const uint64_t b=qtd(a[0])/10240;
-        exigir(b>=1 && b<=32 && qtd(a[0])==b*10240,"Gate PLE U3 linhas divergentes");
-        span(v,a[0],1,2,b*10240,"Key gate PLE U3 divergente");span(v,a[1],1,2,b*10240,"Query gate PLE U3 divergente");
-        span(v,a[2],1,2,b*2560,"Value gate PLE U3 divergente");span(v,a[3],2,1,b*10240,"Saida gate PLE U3 divergente");
+        exigir(b>=1 && b<=32 && qtd(a[0])==b*10240,"PLE U3 gate rows mismatch");
+        span(v,a[0],1,2,b*10240,"PLE U3 key gate mismatch");span(v,a[1],1,2,b*10240,"PLE U3 gate query mismatch");
+        span(v,a[2],1,2,b*2560,"PLE U3 value gate mismatch");span(v,a[3],2,1,b*10240,"PLE U3 gate output mismatch");
         if(pub_bf16) {
-            span(v,a[4],2,2,b*10240,"Publicacao BF16 gate PLE U3 divergente");
-            exigir(a[4].buffer!=a[3].buffer,"Publicacao BF16 gate PLE U3 sobre a saida F32");
+            span(v,a[4],2,2,b*10240,"PLE U3 gate BF16 publication mismatch");
+            exigir(a[4].buffer!=a[3].buffer,"PLE U3 gate BF16 publication over the F32 output");
         }
     }
 }
@@ -854,13 +854,13 @@ inline void literal(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Ta
  */
 inline void bf16(const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
     const uint64_t n=t.quantidade;
-    exigir(n>=1 && n<=32ull*10240,"Publicacao BF16 PLE U3 tamanho divergente");
+    exigir(n>=1 && n<=32ull*10240,"PLE U3 BF16 publication size mismatch");
     if(t.opcode==uint32_t(Opcode::COPIAR)) {
-        exigir(t.acessos_quantidade==2,"Publicacao BF16 PLE U3 exige 2 acessos");
-        span(v,a[0],1,1,n,"Origem F32 PLE U3 divergente");span(v,a[1],2,2,n,"Destino BF16 PLE U3 divergente");
+        exigir(t.acessos_quantidade==2,"PLE U3 BF16 publication requires 2 accesses");
+        span(v,a[0],1,1,n,"PLE U3 F32 source mismatch");span(v,a[1],2,2,n,"PLE U3 BF16 destination mismatch");
     } else {
-        exigir(t.opcode==uint32_t(Opcode::SOMAR) && t.acessos_quantidade==3,"Soma BF16 PLE U3 exige SOMAR 3 acessos");
-        for(uint32_t i=0;i<3;++i)span(v,a[i],i==2?2:1,2,n,"Span soma BF16 PLE U3 divergente");
+        exigir(t.opcode==uint32_t(Opcode::SOMAR) && t.acessos_quantidade==3,"PLE U3 BF16 sum requires SOMAR 3 accesses");
+        for(uint32_t i=0;i<3;++i)span(v,a[i],i==2?2:1,2,n,"PLE U3 BF16 sum span mismatch");
     }
 }
 /**
@@ -879,21 +879,21 @@ inline void gemm(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
     exigir(((n==10240 && k==2560) || (n==2560 && k==2560)) && !parametro_host(g,t,Parametro::FP8) &&
         parametro_host(g,t,Parametro::SLOT,UINT64_MAX)==UINT64_MAX && m>=1 && m<=32 && t.cabeca>=0 &&
         uint64_t(t.cabeca)<(m+15)/16 && t.inicio%16==0 && t.inicio<n && t.quantidade==16,
-        "GEMM PLE U3 forma/tile divergente");
+        "PLE U3 GEMM shape/tile mismatch");
     // R46: ENTRADA_ISOLADA=1 = ordem hipBLASLt Original do key, só nas formas fechadas
     // (espelha ple_key_ordem_fechada de operacoes.h e runtime.gdn_composto_u3_mi300).
     const uint64_t ordem=parametro_host(g,t,Parametro::ENTRADA_ISOLADA);
     const bool fechada=n==10240 && ((m>=1 && m<=8) || m%4==0);
-    exigir(ordem==0 || (ordem==1 && fechada),"GEMM PLE U3 ordem Original fora das formas fechadas");
+    exigir(ordem==0 || (ordem==1 && fechada),"PLE U3 GEMM Original order outside the closed shapes");
     const uint32_t rows=uint32_t(std::min<uint64_t>(16,m-uint64_t(t.cabeca)*16));
-    exigir(t.acessos_quantidade==2+rows,"GEMM PLE U3 acessos divergentes");
-    span(v,a[0],1,2,m*k,"Entrada GEMM PLE U3 divergente");span(v,a[1],1,2,n*k,"Peso GEMM PLE U3 divergente");
-    ro(v,a[1],"Peso GEMM PLE U3 readonly");
+    exigir(t.acessos_quantidade==2+rows,"PLE U3 GEMM accesses mismatch");
+    span(v,a[0],1,2,m*k,"PLE U3 GEMM input mismatch");span(v,a[1],1,2,n*k,"PLE U3 GEMM weight mismatch");
+    ro(v,a[1],"PLE U3 GEMM weight readonly");
     exigir(!ini(a[0]) && !ini(a[1]) && v[a[0].buffer].elementos==m*k && v[a[1].buffer].elementos==n*k &&
-        v[a[2].buffer].elementos==m*n,"Spans GEMM PLE U3 divergentes");
+        v[a[2].buffer].elementos==m*n,"PLE U3 GEMM spans mismatch");
     for(uint32_t r=0;r<rows;++r) {
-        span(v,a[2+r],2,2,16,"Saida GEMM PLE U3 divergente");
-        exigir(a[2+r].buffer==a[2].buffer && ini(a[2+r])==(uint64_t(t.cabeca)*16+r)*n+t.inicio,"Linha GEMM PLE U3 divergente");
+        span(v,a[2+r],2,2,16,"PLE U3 GEMM output mismatch");
+        exigir(a[2+r].buffer==a[2].buffer && ini(a[2+r])==(uint64_t(t.cabeca)*16+r)*n+t.inicio,"PLE U3 GEMM row mismatch");
     }
     hc_composto::conferir_spans_distintos(v,a,3);
 }
@@ -917,19 +917,19 @@ inline void conv(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
         parametro_host(g,t,Parametro::DILATACAO)==3 && (q==1 || q==4) && (L==9 || L==12) && spec<=1 &&
         (!spec || L==12) && slots>=1 && slots<=65536 && reqs>=1 && reqs<=8 && t.requisicao>=0 &&
         uint64_t(t.requisicao)<reqs && t.quantidade>=1 && t.inicio%64==0 && uint64_t(t.inicio)+t.quantidade<=C &&
-        t.acessos_quantidade==8+q,"Conv PLE U3 forma divergente");
+        t.acessos_quantidade==8+q,"PLE U3 conv shape mismatch");
     const uint64_t r=uint64_t(t.requisicao);
-    span(v,a[0],1,2,q*C,"Entrada conv PLE U3 divergente");exigir(ini(a[0])==r*q*C,"Linhas conv PLE U3 divergentes");
-    span(v,a[1],1,2,C*4,"Peso conv PLE U3 divergente");ro(v,a[1],"Peso conv PLE U3 readonly");
-    span(v,a[2],1,2,slots*C*L,"Pool conv PLE U3 divergente");
-    exigir(!ini(a[2]) && v[a[2].buffer].elementos==slots*C*L,"Pool conv PLE U3 exige slots completos");
+    span(v,a[0],1,2,q*C,"PLE U3 conv input mismatch");exigir(ini(a[0])==r*q*C,"PLE U3 conv rows mismatch");
+    span(v,a[1],1,2,C*4,"PLE U3 conv weight mismatch");ro(v,a[1],"PLE U3 conv weight readonly");
+    span(v,a[2],1,2,slots*C*L,"PLE U3 conv pool mismatch");
+    exigir(!ini(a[2]) && v[a[2].buffer].elementos==slots*C*L,"PLE U3 conv pool requires full slots");
     for(uint32_t i=3;i<8;++i) {
-        span(v,a[i],1,4,i==3?2:1,"Controle conv PLE U3 divergente");
-        exigir(ini(a[i])==r,"Controle conv PLE U3 fora do request");ro(v,a[i],"Controles conv PLE U3 readonly");
+        span(v,a[i],1,4,i==3?2:1,"PLE U3 conv control mismatch");
+        exigir(ini(a[i])==r,"PLE U3 conv control outside the request");ro(v,a[i],"PLE U3 conv controls readonly");
     }
     for(uint32_t j=0;j<q;++j) {
-        span(v,a[8+j],2,2,t.quantidade,"Saida conv PLE U3 divergente");
-        exigir(a[8+j].buffer==a[8].buffer && ini(a[8+j])==(r*q+j)*C+t.inicio,"Linha conv PLE U3 divergente");
+        span(v,a[8+j],2,2,t.quantidade,"PLE U3 conv output mismatch");
+        exigir(a[8+j].buffer==a[8].buffer && ini(a[8+j])==(r*q+j)*C+t.inicio,"PLE U3 conv row mismatch");
     }
     estado(p,a,2);
 }

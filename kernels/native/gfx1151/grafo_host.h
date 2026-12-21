@@ -34,15 +34,15 @@ inline void hip(hipError_t e) { if (e!=hipSuccess) throw std::runtime_error(hipG
 inline void exigir(bool ok, const char* mensagem) { if (!ok) throw std::runtime_error(mensagem); }
 inline std::vector<char> ler(const std::string& nome) {
     std::ifstream f(nome,std::ios::binary);
-    exigir(bool(f),"Arquivo ausente");
+    exigir(bool(f),"File missing");
     return {(std::istreambuf_iterator<char>(f)),{}};
 }
 template<class T> T campo(const std::vector<char>& bytes,size_t offset) {
-    exigir(offset<=bytes.size() && sizeof(T)<=bytes.size()-offset,"Campo truncado");
+    exigir(offset<=bytes.size() && sizeof(T)<=bytes.size()-offset,"Truncated field");
     T v; std::memcpy(&v,bytes.data()+offset,sizeof(T)); return v;
 }
 template<class T> std::vector<T> registros(const std::vector<char>& bytes) {
-    exigir(bytes.size()%sizeof(T)==0,"Registro truncado");
+    exigir(bytes.size()%sizeof(T)==0,"Truncated record");
     std::vector<T> v(bytes.size()/sizeof(T));
     if (!bytes.empty()) std::memcpy(v.data(),bytes.data(),bytes.size());
     return v;
@@ -65,19 +65,19 @@ struct Arena {
     }
     void configurar_mapeadas(size_t limite) {
         exigir(alocacoes.empty() && mapeadas.empty() && !reservas_logicas && !tentativas_malloc,
-               "Configurar memoria mapeada antes da primeira reserva");
-        exigir(limite>0,"Limite mapeado positivo exigido");
+               "Configure mapped memory before the first reservation");
+        exigir(limite>0,"Positive mapped limit required");
         limite_mapeado=limite;
     }
     void* reservar_mapeada(size_t bytes) {
-        exigir(bytes && bytes<=std::numeric_limits<size_t>::max()-4095,"Reserva mapeada vazia/excessiva");
+        exigir(bytes && bytes<=std::numeric_limits<size_t>::max()-4095,"Mapped reservation empty/excessive");
         const size_t paginas=(bytes+4095)/4096*4096;
         exigir(limite_mapeado && paginas<=limite_mapeado && bytes_host_orcados<=limite_mapeado-paginas,
-               "Memoria mapeada excede limite antes hipHostMalloc");
+               "Mapped memory exceeds limit before hipHostMalloc");
         exigir(paginas<=limite_bytes && bytes_reservados<=limite_bytes-paginas,
-               "Reserva mapeada excede limite total da arena");
+               "Mapped reservation exceeds the arena total limit");
         int pode=0;hip(hipDeviceGetAttribute(&pode,hipDeviceAttributeCanMapHostMemory,0));
-        exigir(pode!=0,"Device0 nao comprova memoria host mapeada");
+        exigir(pode!=0,"Device0 does not prove mapped host memory");
         // Registro anterior a HIP: um pointer parcial nunca perde seu owner.
         mapeadas.push_back({});auto& p=mapeadas.back();++tentativas_host;
         const auto erro=hipHostMalloc(&p.host,bytes,hipHostMallocMapped);
@@ -86,10 +86,10 @@ struct Arena {
             bytes_host_logicos+=bytes;bytes_host_orcados+=paginas;
             bytes_reservados+=paginas;bytes_logicos+=bytes;++reservas_logicas;
         }
-        hip(erro);exigir(p.host!=nullptr,"hipHostMalloc retornou pointer nulo");
+        hip(erro);exigir(p.host!=nullptr,"hipHostMalloc returned null pointer");
         hip(hipHostGetDevicePointer(&p.device,p.host,0));
         exigir(p.device && reinterpret_cast<uintptr_t>(p.device)%256==0,
-               "Alias GPU mapeado nulo/desalinhado");
+               "Mapped GPU alias null/misaligned");
         return p.device;
     }
     void* host_mapeado(uint64_t endereco,uint64_t bytes) const {
@@ -115,28 +115,28 @@ struct Arena {
     }
     void configurar(size_t bloco,size_t limite) {
         exigir(alocacoes.empty() && mapeadas.empty() && !reservas_logicas && !tentativas_malloc,
-            "Configurar arena somente antes da primeira reserva");
+            "Configure arena only before the first reservation");
         exigir(limite>0 && (!bloco || (bloco>=256 && bloco<=64*1024*1024 && bloco%256==0)),
-            "Arena exige limite positivo e bloco0 ou multiplo256 ate64MiB");
+            "Arena requires positive limit and block 0 or multiple of 256 up to 64MiB");
         bloco_bytes=bloco;limite_bytes=limite;
     }
     template<class T> static size_t bytes_pedido(size_t n) {
-        static_assert(alignof(T)<=256,"Arena admite alinhamento de tipos ate256");
+        static_assert(alignof(T)<=256,"Arena supports type alignment up to 256");
         n=std::max(size_t(1),n);
-        exigir(n<=std::numeric_limits<size_t>::max()/sizeof(T),"Tamanho da reserva arena excedido");
+        exigir(n<=std::numeric_limits<size_t>::max()/sizeof(T),"Arena reservation size exceeded");
         return n*sizeof(T);
     }
     void configurar_pedidos(const std::vector<size_t>& pedidos) {
         // Orçamento dos pais desta sequência concreta, incluindo seções vazias.
         // O teto64MiB de cada bloco é o contrato existente, não um cap do grafo.
-        exigir(!pedidos.empty(),"Sequencia de reservas da arena vazia");
+        exigir(!pedidos.empty(),"Empty arena reservation sequence");
         size_t soma=0;
         for(size_t bytes:pedidos) {
             exigir(bytes && bytes<=std::numeric_limits<size_t>::max()-255,
-                   "Pedido da arena vazio/excessivo");
+                   "Arena request empty/excessive");
             const size_t alinhados=(bytes+255)/256*256;
             exigir(soma<=std::numeric_limits<size_t>::max()-alinhados,
-                   "Orcamento alinhado da arena excedido");
+                   "Arena aligned budget exceeded");
             soma+=alinhados;
         }
         const size_t bloco=std::min(soma,size_t(64)*1024*1024);
@@ -150,24 +150,24 @@ struct Arena {
                 usado+=alinhados;
             }
             exigir(limite<=std::numeric_limits<size_t>::max()-adicional,
-                   "Orcamento dos pais da arena excedido");
+                   "Arena parents budget exceeded");
             limite+=adicional;
         }
         configurar(bloco,limite);
     }
     void* alocar_pai(size_t bytes,size_t logicos) {
         exigir(bytes<=limite_bytes && bytes_reservados<=limite_bytes-bytes,
-            "Arena excede orcamento fisico antes de hipMalloc");
-        exigir(tentativas_malloc<std::numeric_limits<size_t>::max(),"Ordinal hipMalloc excedido");
+            "Arena exceeds physical budget before hipMalloc");
+        exigir(tentativas_malloc<std::numeric_limits<size_t>::max(),"hipMalloc ordinal exceeded");
         ++tentativas_malloc;
         void* p=nullptr;auto e=hipMalloc(&p,bytes);
         if(e!=hipSuccess)throw std::runtime_error("hipMalloc ordinal="+std::to_string(tentativas_malloc)+
-            " bytes="+std::to_string(bytes)+" pedido_logico="+std::to_string(logicos)+
-            " reservado="+std::to_string(bytes_reservados)+" limite="+std::to_string(limite_bytes)+
+            " bytes="+std::to_string(bytes)+" logical_request="+std::to_string(logicos)+
+            " reserved="+std::to_string(bytes_reservados)+" limite="+std::to_string(limite_bytes)+
             ": "+hipGetErrorString(e));
         if(!p || (bloco_bytes && reinterpret_cast<uintptr_t>(p)%256)) {
             if(p)hipFree(p);
-            throw std::runtime_error("hipMalloc retornou pointer nulo/desalinhado para arena256");
+            throw std::runtime_error("hipMalloc returned null/misaligned pointer for arena256");
         }
         // Falha no bookkeeping HOST não perde o único proprietário do pai.
         try { alocacoes.push_back(p); }
@@ -178,7 +178,7 @@ struct Arena {
     template<class T> T* reservar(size_t n) {
         const size_t bytes=bytes_pedido<T>(n);
         exigir(bytes_logicos<=std::numeric_limits<size_t>::max()-bytes &&
-            reservas_logicas<std::numeric_limits<size_t>::max(),"Contagem logica da arena excedida");
+            reservas_logicas<std::numeric_limits<size_t>::max(),"Arena logical count exceeded");
         void* p=nullptr;
         if(!bloco_bytes || bytes>bloco_bytes) p=alocar_pai(bytes,bytes);
         else {
@@ -196,9 +196,9 @@ struct Arena {
     static size_t soma_pedidos(const std::vector<size_t>& pedidos) {
         size_t soma=0;
         for(size_t bytes:pedidos) {
-            exigir(bytes && bytes<=std::numeric_limits<size_t>::max()-255,"Pedido da arena vazio/excessivo");
+            exigir(bytes && bytes<=std::numeric_limits<size_t>::max()-255,"Arena request empty/excessive");
             const size_t alinhados=(bytes+255)/256*256;
-            exigir(soma<=std::numeric_limits<size_t>::max()-alinhados,"Orcamento alinhado da arena excedido");
+            exigir(soma<=std::numeric_limits<size_t>::max()-alinhados,"Arena aligned budget exceeded");
             soma+=alinhados;
         }
         return soma;
@@ -208,9 +208,9 @@ struct Arena {
     // faixa só volta ao fechar a sessão. Pedido fora da faixa recusa (limite=bytes).
     void adotar(char* base,size_t bytes) {
         exigir(alocacoes.empty() && mapeadas.empty() && !reservas_logicas && !tentativas_malloc,
-            "Adotar faixa somente em arena vazia");
+            "Adopt range only in empty arena");
         exigir(base && bytes && reinterpret_cast<uintptr_t>(base)%256==0 && bytes%256==0,
-            "Faixa adotada nula/desalinhada");
+            "Adopted range null/misaligned");
         bloco_bytes=bytes;limite_bytes=bytes;bytes_reservados=bytes;
         bloco_atual=base;bloco_usado=0;
     }
@@ -230,23 +230,23 @@ struct GrafoHost {
 inline GrafoHost carregar_grafo_bytes(const std::vector<char>& raw,
         uint32_t limite_tarefas=LIMITE_TAREFAS_PADRAO) {
     exigir(limite_tarefas>=LIMITE_TAREFAS_PADRAO && limite_tarefas<=LIMITE_TAREFAS_MAXIMO,
-           "Limite de tarefas fora da capacidade admitida");
-    exigir(raw.size()>=256 && std::memcmp(raw.data(),"MKG1",4)==0 && campo<uint32_t>(raw,4)==VERSAO_GRAFO && campo<uint32_t>(raw,8)==6,"Cabecalho MKG1 invalido");
+           "Task limit outside the supported capacity");
+    exigir(raw.size()>=256 && std::memcmp(raw.data(),"MKG1",4)==0 && campo<uint32_t>(raw,4)==VERSAO_GRAFO && campo<uint32_t>(raw,8)==6,"Invalid MKG1 header");
     std::array<std::vector<char>,6> dados;
     const char* nomes[]={"tarefas","dependencias","acessos","parametros","filhos_offsets","filhos_ids"};
     uint64_t esperado=256;
     for (int i=0;i<6;++i) {
         std::array<char,24> nome={}; std::memcpy(nome.data(),nomes[i],std::strlen(nomes[i]));
-        exigir(std::memcmp(raw.data()+16+i*40,nome.data(),24)==0,"Nome de secao invalido");
+        exigir(std::memcmp(raw.data()+16+i*40,nome.data(),24)==0,"Invalid section name");
         uint64_t n=campo<uint64_t>(raw,40+i*40), off=campo<uint64_t>(raw,48+i*40);
-        exigir(off==esperado && off<=raw.size() && n<=(raw.size()-off)/4,"Secao fora do arquivo");
+        exigir(off==esperado && off<=raw.size() && n<=(raw.size()-off)/4,"Section outside the file");
         dados[i]={raw.begin()+off,raw.begin()+off+4*n}; esperado=off+4*n;
     }
-    exigir(esperado==raw.size(),"Dados excedentes no grafo");
+    exigir(esperado==raw.size(),"Excess data in the graph");
     GrafoHost g{campo<uint32_t>(raw,12),registros<TarefaGPU>(dados[0]),registros<AcessoGPU>(dados[2]),
         registros<ParametroGPU>(dados[3]),registros<uint32_t>(dados[1]),registros<uint32_t>(dados[4]),registros<uint32_t>(dados[5])};
-    size_t nt=g.tarefas.size(); exigir(nt>0 && nt<limite_tarefas && g.nbuffers>0,"Grafo vazio/excessivo");
-    exigir(g.offsets.size()==nt+1 && g.offsets.front()==0 && g.offsets.back()==g.filhos.size(),"CSR invalido");
+    size_t nt=g.tarefas.size(); exigir(nt>0 && nt<limite_tarefas && g.nbuffers>0,"Empty/oversized graph");
+    exigir(g.offsets.size()==nt+1 && g.offsets.front()==0 && g.offsets.back()==g.filhos.size(),"Invalid CSR");
     std::vector<std::vector<uint32_t>> filhos(nt);
     size_t dep=0, acesso=0, param=0;
     // R85 (opt-in): duplicata de predecessor por carimbo (O(deps)) em vez de std::find nos pais já vistos
@@ -254,30 +254,30 @@ inline GrafoHost carregar_grafo_bytes(const std::vector<char>& raw,
     std::vector<uint32_t> carimbo(nt,0);
     for (size_t i=0;i<nt;++i) {
         auto t=g.tarefas[i];
-        exigir(t.id==i && t.flags==0 && std::all_of(std::begin(t.reservados),std::end(t.reservados),[](auto x){return x==0;}),"Tarefa invalida");
-        exigir(t.deps_inicio==dep && t.acessos_inicio==acesso && t.parametros_inicio==param,"Offsets nao contiguos");
+        exigir(t.id==i && t.flags==0 && std::all_of(std::begin(t.reservados),std::end(t.reservados),[](auto x){return x==0;}),"Invalid task");
+        exigir(t.deps_inicio==dep && t.acessos_inicio==acesso && t.parametros_inicio==param,"Non-contiguous offsets");
         exigir(dep<=g.deps.size() && t.deps_quantidade<=g.deps.size()-dep && acesso<=g.acessos.size() &&
-            t.acessos_quantidade<=g.acessos.size()-acesso && param<=g.parametros.size() && t.parametros_quantidade<=g.parametros.size()-param,"Faixa de secao invalida");
+            t.acessos_quantidade<=g.acessos.size()-acesso && param<=g.parametros.size() && t.parametros_quantidade<=g.parametros.size()-param,"Invalid section range");
         for (uint32_t j=0;j<t.deps_quantidade;++j) {
-            auto d=g.deps[dep+j]; exigir(d<nt && d!=i && carimbo[d]!=uint32_t(i)+1,"Predecessor invalido/duplicado");
+            auto d=g.deps[dep+j]; exigir(d<nt && d!=i && carimbo[d]!=uint32_t(i)+1,"Invalid/duplicate predecessor");
             carimbo[d]=uint32_t(i)+1; filhos[d].push_back(uint32_t(i));
         }
         dep+=t.deps_quantidade; acesso+=t.acessos_quantidade; param+=t.parametros_quantidade;
     }
-    exigir(dep==g.deps.size() && acesso==g.acessos.size() && param==g.parametros.size(),"Registros sem proprietario");
+    exigir(dep==g.deps.size() && acesso==g.acessos.size() && param==g.parametros.size(),"Records without owner");
     for (size_t i=0;i<nt;++i) {
-        exigir(g.offsets[i]<=g.offsets[i+1] && g.offsets[i+1]<=g.filhos.size(),"CSR excedido");
-        exigir(std::vector<uint32_t>(g.filhos.begin()+g.offsets[i],g.filhos.begin()+g.offsets[i+1])==filhos[i],"CSR difere dos predecessores");
+        exigir(g.offsets[i]<=g.offsets[i+1] && g.offsets[i+1]<=g.filhos.size(),"CSR exceeded");
+        exigir(std::vector<uint32_t>(g.filhos.begin()+g.offsets[i],g.filhos.begin()+g.offsets[i+1])==filhos[i],"CSR differs from predecessors");
     }
     std::vector<uint32_t> pendentes, prontos;
     for (auto t:g.tarefas) { pendentes.push_back(t.deps_quantidade); if (!t.deps_quantidade) prontos.push_back(t.id); }
     size_t visitados=0;
     while (!prontos.empty()) { auto id=prontos.back(); prontos.pop_back(); ++visitados;
         for (auto f:filhos[id]) if (!--pendentes[f]) prontos.push_back(f); }
-    exigir(visitados==nt,"Ciclo no grafo");
+    exigir(visitados==nt,"Cycle in the graph");
     return g;
 }
-inline void validar_grid(uint32_t grid,uint32_t maximo) { exigir(grid && grid<=maximo,"Grid excede residencia calculada"); }
+inline void validar_grid(uint32_t grid,uint32_t maximo) { exigir(grid && grid<=maximo,"Grid exceeds computed residency"); }
 inline size_t bytes_elemento(uint32_t tipo) {
     return tipo==1 || tipo==4 ? 4 : tipo==2 ? 2 : tipo==3 ? 1 : tipo==5 ? 8 : 0;
 }
@@ -297,18 +297,18 @@ inline std::vector<bool> validar_paginas(const GrafoHost& g,const std::vector<Vi
             case Opcode::QSA_ATENDER: indice=5; break;
             default: continue;
         }
-        exigir(t.acessos_quantidade>indice,"Tabela de paginas ausente");
+        exigir(t.acessos_quantidade>indice,"Page table missing");
         uint32_t id=g.acessos[t.acessos_inicio+indice].buffer;
-        exigir(id<g.nbuffers,"Tabela de paginas fora do binding");
+        exigir(id<g.nbuffers,"Page table outside the binding");
         if (verificados[id]) continue;
         verificados[id]=true;
-        auto b=layout[id]; exigir(b.dtype==4 && b.imutavel,"Tabela de paginas deve ser I32 imutavel");
+        auto b=layout[id]; exigir(b.dtype==4 && b.imutavel,"Page table must be immutable I32");
         std::vector<bool> usados(size_t(b.elementos),false);
         for (uint64_t i=0;i<b.elementos;++i) {
             int32_t p=campo<int32_t>(dados,size_t(b.endereco+i*4));
             if (p<0 || uint64_t(p)>=b.elementos || usados[size_t(p)]) {
-                std::fprintf(stderr,"Tabela=%u indice=%llu pagina=%d limite=%llu\n",id,(unsigned long long)i,p,(unsigned long long)b.elementos);
-                throw std::runtime_error("Tabela de paginas nao e bijetiva");
+                std::fprintf(stderr,"Tabela=%u index=%llu page=%d limit=%llu\n",id,(unsigned long long)i,p,(unsigned long long)b.elementos);
+                throw std::runtime_error("Page table is not bijective");
             }
             usados[size_t(p)]=true;
         }
@@ -319,31 +319,31 @@ inline std::vector<uint64_t> carregar_catalogo(const std::string& pasta,const Gr
         const std::vector<VinculoGPU>& layout,char* memoria) {
     if (!std::ifstream(pasta+"/catalogo.bin",std::ios::binary).good()) return {};
     auto raw=ler(pasta+"/catalogo.bin");
-    exigir(raw.size()>=12 && std::memcmp(raw.data(),"MKC1",4)==0 && campo<uint32_t>(raw,4)==1,"Catalogo invalido");
+    exigir(raw.size()>=12 && std::memcmp(raw.data(),"MKC1",4)==0 && campo<uint32_t>(raw,4)==1,"Invalid catalog");
     uint32_t n=campo<uint32_t>(raw,8);
-    exigir(n && raw.size()==12+uint64_t(n)*16,"Catalogo truncado/excedente");
+    exigir(n && raw.size()==12+uint64_t(n)*16,"Truncated/excess catalog");
     std::vector<uint64_t> stride(g.nbuffers,0),tabela(size_t(g.nbuffers)*dimensoes_modelo::EXPERTS,0);
     for (auto t:g.tarefas) if (t.opcode==uint32_t(Opcode::GEMM) &&
             parametro_host(g,t,Parametro::SLOT,UINT64_MAX)!=UINT64_MAX) {
-        exigir(t.acessos_quantidade==5,"GEMM expert exige ids e escalas");
+        exigir(t.acessos_quantidade==5,"Expert GEMM requires ids and scales");
         uint64_t k=parametro_host(g,t,Parametro::K),ncol=parametro_host(g,t,Parametro::N);
-        exigir(k && k<=65536 && ncol && ncol<=65536,"Forma expert invalida");
+        exigir(k && k<=65536 && ncol && ncol<=65536,"Invalid expert shape");
         uint32_t ids[]={g.acessos[t.acessos_inicio+1].buffer,g.acessos[t.acessos_inicio+3].buffer};
         uint64_t tamanhos[]={k*ncol,((k+127)/128)*((ncol+127)/128)*4};
         for (uint32_t i=0;i<2;++i) {
-            exigir(ids[i]<g.nbuffers && (!stride[ids[i]] || stride[ids[i]]==tamanhos[i]),"Stride expert inconsistente");
+            exigir(ids[i]<g.nbuffers && (!stride[ids[i]] || stride[ids[i]]==tamanhos[i]),"Expert stride inconsistent");
             stride[ids[i]]=tamanhos[i];
         }
     }
     for (uint32_t i=0;i<n;++i) {
         uint32_t id=campo<uint32_t>(raw,12+i*16),expert=campo<uint32_t>(raw,16+i*16);
         uint64_t off=campo<uint64_t>(raw,20+i*16);
-        exigir(id<g.nbuffers && expert<dimensoes_modelo::EXPERTS,"Id de catalogo invalido");
+        exigir(id<g.nbuffers && expert<dimensoes_modelo::EXPERTS,"Invalid catalog id");
         auto b=layout[id]; uint64_t bytes=b.elementos*bytes_elemento(b.dtype),tam=stride[id];
         exigir(b.imutavel && (b.dtype==1 || b.dtype==3) && tam && off>=b.endereco &&
             off-b.endereco<=bytes && tam<=bytes-(off-b.endereco) && (off-b.endereco)%tam==0,
-            "Matriz expert fora do binding/stride");
-        auto& destino=tabela[size_t(id)*dimensoes_modelo::EXPERTS+expert]; exigir(!destino,"Expert duplicado no catalogo");
+            "Expert matrix outside the binding/stride");
+        auto& destino=tabela[size_t(id)*dimensoes_modelo::EXPERTS+expert]; exigir(!destino,"Duplicate expert in catalog");
         destino=reinterpret_cast<uint64_t>(memoria+off);
     }
     return tabela;
@@ -357,14 +357,14 @@ inline const char* nome_erro_runtime(uint32_t erro) {
     return erro<=latch::ERRO_LATCH_ANTERIOR ? nomes[erro] : "DESCONHECIDO";
 }
 inline std::string descrever_latch(const latch::LatchErroGPU& l,uint64_t grafo=0,uint32_t ordinal=latch::SEM_TAREFA) {
-    if(!l.erro) return "latch DEF-A3 limpo";
-    std::string s="latch DEF-A3 armado: erro="+std::to_string(l.erro)+"("+nome_erro_runtime(l.erro)+")";
+    if(!l.erro) return "latch DEF-A3 cleared";
+    std::string s="latch DEF-A3 armed: error="+std::to_string(l.erro)+"("+nome_erro_runtime(l.erro)+")";
     s+=" tarefa="+(l.tarefa==latch::SEM_TAREFA ? std::string("nao_atribuida") : std::to_string(l.tarefa));
     s+=" controle=0x"; char hex[17]; std::snprintf(hex,sizeof hex,"%llx",static_cast<unsigned long long>(l.controle)); s+=hex;
     if(grafo) { std::snprintf(hex,sizeof hex,"%llx",static_cast<unsigned long long>(grafo)); s+=" child=0x"; s+=hex; }
     if(ordinal!=latch::SEM_TAREFA) s+=" ordinal="+std::to_string(ordinal);
-    s+=" children_pulados="+std::to_string(l.children_pulados)+" tarefas_puladas="+std::to_string(l.tarefas_puladas)+
-       " interrompidos="+std::to_string(l.interrompidos);
+    s+=" children_skipped="+std::to_string(l.children_pulados)+" tasks_skipped="+std::to_string(l.tarefas_puladas)+
+       " interrupted="+std::to_string(l.interrompidos);
     return s;
 }
 } // namespace megakernel::host

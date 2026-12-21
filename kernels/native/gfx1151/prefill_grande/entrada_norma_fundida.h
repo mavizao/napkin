@@ -76,7 +76,7 @@ expandir_embedding_normar_HC(
     constexpr int RAMOS_RESIDUO_GRAVADOS = RESIDUO_RAMO_UNICO ? 1 : HC;
     constexpr int POR = HIDDEN / int(THREADS_ENTRADA_NORMADA);
     static_assert(POR * int(THREADS_ENTRADA_NORMADA) == HIDDEN && HC == 4,
-                  "as 256 threads virtuais do hc_normar_ramo<·,256> sobre quatro ramos de 2560");
+                  "the 256 virtual threads of hc_normar_ramo<·,256> over four branches of 2560");
     const uint32_t linha = blockIdx.x;
     const int t = int(threadIdx.x);
     if (linha == 0)
@@ -172,7 +172,7 @@ inline void enfileirar_entrada_normada(const EntradaPrefill& entrada, uint64_t b
     conferir_norma<false>(norma, m, capacidades);
     if (norma.x != entrada.residuo || norma.y_bloco || norma.inject || norma.x_saida || norma.carimbos ||
         !contadoresHCBaixo || !quantidadeContadores)
-        throw std::runtime_error("entrada normada: norma sem o resíduo da entrada, com campos de combinação ou sem contadores");
+        throw std::runtime_error("normed input: norm without the input residual, with combination fields or without counters");
     const uint64_t residuo = multiplicar_bytes(m, dimensoes_modelo::HC_LARGURA * 4);
     const struct { const void* inicio; uint64_t bytes; } spans[] = {
         {entrada.tokens, multiplicar_bytes(m, 8)},
@@ -187,7 +187,7 @@ inline void enfileirar_entrada_normada(const EntradaPrefill& entrada, uint64_t b
     for (size_t i = PRIMEIRO_GRAVADO; i < std::size(spans); ++i)
         for (size_t j = 0; j < std::size(spans); ++j)
             if (i != j && intervalos_sobrepostos(spans[i].inicio, spans[i].bytes, spans[j].inicio, spans[j].bytes))
-                throw std::runtime_error("entrada normada: span gravado sobrepõe outro span");
+                throw std::runtime_error("normed input: written span overlaps another span");
     if (residuoRamoUnico)
         hipLaunchKernelGGL((expandir_embedding_normar_HC<true>), dim3(m), dim3(THREADS_ENTRADA_NORMADA), 0, stream,
                            entrada, norma.w_norma, norma.normado, contadoresHCBaixo, quantidadeContadores);
@@ -196,7 +196,7 @@ inline void enfileirar_entrada_normada(const EntradaPrefill& entrada, uint64_t b
                            entrada, norma.w_norma, norma.normado, contadoresHCBaixo, quantidadeContadores);
     const hipError_t erro = hipGetLastError();
     if (erro != hipSuccess)
-        throw std::runtime_error(std::string("entrada normada do prefill: ") + hipGetErrorString(erro));
+        throw std::runtime_error(std::string("normed prefill input: ") + hipGetErrorString(erro));
 }
 
 }  // namespace megakernel::prefill_grande

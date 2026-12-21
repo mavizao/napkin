@@ -186,7 +186,7 @@ __device__ __forceinline__ void calcular_unidade_int8(const uint4 (&qv)[cargas_u
                                                       const uint32_t* xs, int lane, float (&acc)[RU * M]) {
     constexpr int FPL = K / 16;
     constexpr int NC = RU * FPL;
-    static_assert(K % 16 == 0 && NC % ONDA == 0, "unidade precisa cobrir cargas inteiras da wave");
+    static_assert(K % 16 == 0 && NC % ONDA == 0, "unit must cover whole wave loads");
     constexpr int NL = NC / ONDA;
     const uint32_t* linhas[M];
 #pragma unroll
@@ -268,7 +268,7 @@ __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __r
     const int tiles = v_linhas / CAB_TILE;
     constexpr int NL = cargas_unidade_int8<CAB_K, CAB_RU>();
     constexpr int UNIDADES = CAB_TILE / CAB_RU;
-    static_assert(UNIDADES % 2 == 0, "as unidades do ladrilho andam aos pares");
+    static_assert(UNIDADES % 2 == 0, "the tile units advance in pairs");
     if (onda < tiles) {
         uint4 jogoA[NL], jogoB[NL];
         pedir_unidade_int8<CAB_K, CAB_RU>(q + uint64_t(onda) * CAB_TILE * CAB_K, lane, jogoA);

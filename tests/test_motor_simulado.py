@@ -192,14 +192,14 @@ class TesteMotorSimulado(unittest.TestCase):
         @llmdoc Modo de erro.
         """
         for fase, tipo_anterior in (("inicio", None), ("lendo", "fase"), ("gerando", "texto")):
-            motor = MotorSimulado(escala_tempo=0, erro_fase=fase, erro_mensagem="falhou")
+            motor = MotorSimulado(escala_tempo=0, erro_fase=fase, erro_mensagem="failed")
             eventos = list(motor.gerar(pedido("y" * 4000)))
-            self.assertEqual(eventos[-1], {"tipo": "erro", "mensagem": "falhou"}, fase)
+            self.assertEqual(eventos[-1], {"tipo": "erro", "mensagem": "failed"}, fase)
             self.assertNotIn("fim", [e["tipo"] for e in eventos])
             if tipo_anterior:
                 self.assertEqual(eventos[-2]["tipo"], tipo_anterior, fase)
             self.assertEqual(motor.estado()["estado"], "erro")
-        self.motor.falhar_proxima("gerando", "uma vez")
+        self.motor.falhar_proxima("gerando", "once")
         self.assertEqual(list(self.motor.gerar(pedido()))[-1]["tipo"], "erro")
         self.assertEqual(list(self.motor.gerar(pedido()))[-1]["tipo"], "fim")
         self.assertEqual(self.motor.estado()["estado"], "ocioso")
@@ -266,11 +266,12 @@ class TesteMotorSimulado(unittest.TestCase):
         self.assertEqual(orcamento_saida(20000, None, 32768), 12768)
         self.assertEqual(orcamento_saida(768, 32000, 32768), 32000)
         self.assertEqual(orcamento_saida(1000, SAIDA_MAXIMA, 262144), SAIDA_MAXIMA)
-        with self.assertRaises(PedidoInvalido) as excedida:
-            orcamento_saida(1000, SAIDA_MAXIMA + 1, 262144)
-        self.assertEqual(excedida.exception.recusa, "saida_excedida")
-        with self.assertRaises(PedidoInvalido):
-            orcamento_saida(769, 32000, 32768)
+        self.assertEqual(orcamento_saida(1000, SAIDA_MAXIMA + 1, 262144), SAIDA_MAXIMA)
+        self.assertEqual(orcamento_saida(1000, 100000, 65536), SAIDA_MAXIMA)
+        for m in (32000, 32001):
+            with self.assertRaises(PedidoInvalido) as excedida:
+                orcamento_saida(769, m, 32768)
+            self.assertEqual(excedida.exception.recusa, "contexto_excedido")
         sem_limite = pedido()
         del sem_limite["max_tokens"]
         motor = MotorSimulado(escala_tempo=0.0, resposta_fixa="abcdef", contexto_max=600)
@@ -508,7 +509,6 @@ class TesteSeparadorRaciocinio(unittest.TestCase):
 
         argv_min = [
             "C:\\host\\mk395_host.exe",
-            "C:\\mk395\\build\\HSACO\\persistente.hsaco",
             "pesos=C:\\mk395\\pesos",
             "modo=serve",
             "programa=m1.mkg1",
@@ -525,7 +525,6 @@ class TesteSeparadorRaciocinio(unittest.TestCase):
                         "motor_dll": "C:\\mk395\\build\\X\\mk395_motor.dll",
                         "contrato_carga": {
                             "pesos": "C:\\mk395\\pesos",
-                            "hsaco": "C:\\mk395\\build\\HSACO\\persistente.hsaco",
                             "contexto": "32768",
                         },
                     }
@@ -543,6 +542,7 @@ class TesteSeparadorRaciocinio(unittest.TestCase):
                 m_nt = MotorReal(
                     configuracao=str(cfg_p),
                     liberar_apos_ocioso_s=None,
+                    transporte=object(),
                     trava_gpu=TravaGPU(str(Path(pasta) / f"gpu_{idx}.lock")),
                 )
                 try:
@@ -554,6 +554,7 @@ class TesteSeparadorRaciocinio(unittest.TestCase):
                 configuracao=dict(base_cfg),
                 variaveis_template={},
                 liberar_apos_ocioso_s=None,
+                transporte=object(),
                 trava_gpu=TravaGPU(str(Path(pasta) / "gpu_kw.lock")),
             )
             try:
@@ -564,6 +565,7 @@ class TesteSeparadorRaciocinio(unittest.TestCase):
             m_typo = MotorReal(
                 configuracao={**base_cfg, "variaveis_template": {"enable_thinkng": True}},
                 liberar_apos_ocioso_s=None,
+                transporte=object(),
                 trava_gpu=TravaGPU(str(Path(pasta) / "gpu_typo.lock")),
             )
             try:
@@ -581,6 +583,7 @@ class TesteSeparadorRaciocinio(unittest.TestCase):
             m_on = MotorReal(
                 configuracao=str(cfg_on),
                 liberar_apos_ocioso_s=None,
+                transporte=object(),
                 trava_gpu=TravaGPU(str(Path(pasta) / "gpu_on.lock")),
             )
             try:
@@ -596,6 +599,7 @@ class TesteSeparadorRaciocinio(unittest.TestCase):
             m_eff = MotorReal(
                 configuracao=str(cfg_eff),
                 liberar_apos_ocioso_s=None,
+                transporte=object(),
                 trava_gpu=TravaGPU(str(Path(pasta) / "gpu_eff.lock")),
             )
             try:

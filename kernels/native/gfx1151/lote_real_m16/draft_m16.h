@@ -62,7 +62,7 @@ inline constexpr int QSA_PARTES_DRAFT = 65;
 /** Tiles de 16 tokens por parte na atenção QSA do draft. */
 inline constexpr int QSA_TILES_POR_PARTE_DRAFT = 2;
 static_assert(QSA_PARTES_DRAFT == QSA_PARTES_VERIFY && QSA_TILES_POR_PARTE_DRAFT == QSA_TILES_POR_PARTE_VERIFY,
-              "qsa_combinar_lote_m16 combina partes do draft com as constantes do verify; elas devem coincidir");
+              "qsa_combinar_lote_m16 combines draft parts with the verify constants; they must match");
 
 /**
  * Ponteiros de entrada, estado persistente e saída de uma vaga no draft unido (com ou sem re-draft R ∈ {0..3}).
@@ -98,7 +98,7 @@ struct PonteirosVagaDraftM16 {
  */
 template <int V>
 struct BancoVagasDraftM16 {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V deve estar em 1..4");
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V must be in 1..4");
     PonteirosVagaDraftM16 vagas[V];
     const uint8_t* base_comum_peso;     ///< base comum imutável única U8 [corte_comum * 2560] (seqs[0])
     const float* base_comum_escala;     ///< base comum imutável única F32 [corte_comum] (seqs[0])
@@ -109,6 +109,7 @@ struct BancoVagasDraftM16 {
     int32_t partes_comuns;              ///< faixas da base comum imutável (ex.: 160 para 69760)
     int32_t largas_podadas;             ///< faixas de 448 colunas (ex.: 64 para 69760)
     int32_t corte_comum;                ///< início da cauda privada em linhas (ex.: 65536 para 69760)
+    float mscale_yarn = 1.0f;           ///< fator atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
 };
 
 /**
@@ -166,9 +167,9 @@ struct ArenaDraftM16 {
 inline ArenaDraftM16 fatiar_arena_draft_m16(uint64_t base, uint64_t capacidade_bytes, int v, int r,
                                             int grupos_max_qsa) {
     if (!base || (base % ALINHAMENTO_ARENA) != 0u)
-        throw std::runtime_error("draft M16: ArenaM8B nula ou desalinhada a 256 B");
+        throw std::runtime_error("draft M16: ArenaM8B null or not aligned to 256 B");
     if (v < 1 || v > VAGAS_MAXIMAS || r < 0 || r > 7 || r * v > 12 || grupos_max_qsa <= 0)
-        throw std::runtime_error("draft M16: parâmetros inválidos para fatiamento da arena");
+        throw std::runtime_error("draft M16: invalid parameters for arena slicing");
 
     const uint64_t m_max = uint64_t((r > 0 ? r : 1) * v);
     const uint64_t vu = uint64_t(v);
@@ -178,7 +179,7 @@ inline ArenaDraftM16 fatiar_arena_draft_m16(uint64_t base, uint64_t capacidade_b
         const uint64_t inicio = off;
         off += bytes;
         if (off > capacidade_bytes)
-            throw std::runtime_error("draft M16: ArenaM8B insuficiente (" + std::to_string(off) + " > " +
+            throw std::runtime_error("draft M16: insufficient ArenaM8B (" + std::to_string(off) + " > " +
                                      std::to_string(capacidade_bytes) + " B)");
         return base + inicio;
     };
@@ -356,7 +357,7 @@ __global__ void __launch_bounds__(128) draft_fc_lds_lote_m16(const uint16_t* __r
                                                              const uint8_t* __restrict__ w,
                                                              const float* __restrict__ esc,
                                                              float* __restrict__ y) {
-    static_assert(M >= 1 && M <= 4, "draft_fc_lds_lote_m16: M em 1..4");
+    static_assert(M >= 1 && M <= 4, "draft_fc_lds_lote_m16: M in 1..4");
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int M_PAD = (M == 1) ? 1 : (M == 2) ? 2 : 4;
     constexpr int V_RED = 2 * M_PAD;
@@ -472,8 +473,8 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_m16(con
                                                                              int N,
                                                                              float* __restrict__ saida_f32,
                                                                              uint16_t* __restrict__ saida_bf16) {
-    static_assert(M >= 1 && M <= 12 && K % 512 == 0, "draft_densa_w8a16_valu_m16: M em 1..12 e K múltiplo de 512");
-    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "modo suportado");
+    static_assert(M >= 1 && M <= 12 && K % 512 == 0, "draft_densa_w8a16_valu_m16: M in 1..12 and K multiple of 512");
+    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "supported mode");
     constexpr int R = (M <= 8) ? 2 : 1;
     constexpr int THREADS = ONDAS_BLK * 32;
     constexpr int FATIAS = K / 512;
@@ -588,8 +589,8 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w8a16_valu_sem_lds
                                                                                      int N,
                                                                                      float* __restrict__ saida_f32,
                                                                                      uint16_t* __restrict__ saida_bf16) {
-    static_assert(M >= 1 && M <= 4 && K % 512 == 0, "draft_densa_w8a16_valu_sem_lds_m16: M em 1..4 e K múltiplo de 512");
-    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "modo suportado");
+    static_assert(M >= 1 && M <= 4 && K % 512 == 0, "draft_densa_w8a16_valu_sem_lds_m16: M in 1..4 and K multiple of 512");
+    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "supported mode");
     constexpr int FATIAS = K / 512;
 
     const int tid = int(threadIdx.x);
@@ -696,10 +697,10 @@ __global__ void __launch_bounds__(256) draft_hc_cima_valu_sem_lds_m16(const int8
                                                                       const uint16_t* __restrict__ x,
                                                                       const uint16_t* __restrict__ normado,
                                                                       uint16_t* __restrict__ misturado) {
-    static_assert(M >= 1 && M <= 4, "draft_hc_cima_valu_sem_lds_m16: M em 1..4");
+    static_assert(M >= 1 && M <= 4, "draft_hc_cima_valu_sem_lds_m16: M in 1..4");
     constexpr int K = f3_qsahc::LOWRANK;
     constexpr int PEDACOS = K / 16;
-    static_assert(PEDACOS <= 32, "PEDACOS deve caber numa wave32");
+    static_assert(PEDACOS <= 32, "PEDACOS must fit in one wave32");
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -811,6 +812,7 @@ __global__ void __launch_bounds__(32) draft_qsa_preparar_lote_m16(BancoVagasDraf
     p.cache_v = vaga.qsa_v_cache;
     p.escala_k = vaga.qsa_k_escala;
     p.escala_v = vaga.qsa_v_escala;
+    p.mscale_yarn = banco.mscale_yarn;
     p.cache_raw = vaga.qsa_raw_cache;
     p.cache_comp = vaga.qsa_comp_cache;
     p.q = qsa_q + size_t(base_m) * f3_qsahc::DIM_ATENCAO;
@@ -1239,7 +1241,7 @@ __global__ void __launch_bounds__(128) draft_moe_gate_up_w8_lote_m16(const uint1
                                                                      const int8_t* __restrict__ uw0,
                                                                      const float* __restrict__ us0,
                                                                      uint16_t* __restrict__ h) {
-    static_assert(MC >= 1 && MC <= 4, "draft_moe_gate_up_w8_lote_m16: MC em 1..4");
+    static_assert(MC >= 1 && MC <= 4, "draft_moe_gate_up_w8_lote_m16: MC in 1..4");
     if constexpr (MC <= 3) {
         __shared__ __attribute__((aligned(16))) uint16_t xl[MC * f3moe::OCULTO];
         ::f3moe::corpo_gate_up_w8(x, tab, gw0, gs0, uw0, us0, h, blockIdx.x, gridDim.x, 8u, xl, nullptr, MC);
@@ -1594,7 +1596,7 @@ __global__ void __launch_bounds__(128) draft_cabeca_cauda_valu_sem_lds_lote_m16(
                                                                                 int64_t* __restrict__ argmax_idx) {
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int FATIAS = K / 512;
-    static_assert(K % 512 == 0, "OCULTO deve ser múltiplo de 512");
+    static_assert(K % 512 == 0, "OCULTO must be a multiple of 512");
 
     __shared__ int32_t lds_chave[4];
     __shared__ uint32_t lds_indice[4];
@@ -1706,7 +1708,7 @@ __global__ void __launch_bounds__(128) draft_densa_w8a16_wmma_splitk4_m16(const 
                                                                           const uint16_t* __restrict__ x,
                                                                           int N,
                                                                           float* __restrict__ saida) {
-    static_assert(M >= 1 && M <= 16 && K % 256 == 0, "draft_densa_w8a16_wmma_splitk4_m16: M em 1..16 e K múltiplo de 256");
+    static_assert(M >= 1 && M <= 16 && K % 256 == 0, "draft_densa_w8a16_wmma_splitk4_m16: M in 1..16 and K multiple of 256");
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int KT = 256;
     constexpr int NFATIAS = K / KT;
@@ -1806,7 +1808,7 @@ __global__ void __launch_bounds__(256) draft_hc_baixo_wmma_s8_m16(const int8_t* 
                                                                   int N,
                                                                   float* __restrict__ saida_inject,
                                                                   uint16_t* __restrict__ saida_silu) {
-    static_assert(M >= 1 && M <= 12, "draft_hc_baixo_wmma_s8_m16: M em 1..12");
+    static_assert(M >= 1 && M <= 12, "draft_hc_baixo_wmma_s8_m16: M in 1..12");
     corpo_hc_baixo_wmma_s8_m16<M>(W, escala, x, N, saida_inject, saida_silu);
 }
 
@@ -1829,7 +1831,7 @@ __global__ void __launch_bounds__(256) draft_hc_cima_wmma_m16(const int8_t* __re
                                                               const uint16_t* __restrict__ x,
                                                               const uint16_t* __restrict__ normado,
                                                               uint16_t* __restrict__ misturado) {
-    static_assert(M >= 1 && M <= 12, "draft_hc_cima_wmma_m16: M em 1..12");
+    static_assert(M >= 1 && M <= 12, "draft_hc_cima_wmma_m16: M in 1..12");
     corpo_hc_cima_wmma_m16<M>(W, escala, x, normado, misturado);
 }
 
@@ -1911,7 +1913,7 @@ __global__ void __launch_bounds__(128) draft_argmax_final_lote_m16(BancoVagasDra
  */
 template <int V>
 struct BancoVagasPublicarM16 {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "BancoVagasPublicarM16: V em 1..4");
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "BancoVagasPublicarM16: V in 1..4");
     const float* conv_entrada[V];   ///< L01.ple.conv.entrada F32 [4][10240]
     uint16_t* ple_conv_state[V];    ///< L01.ple.ple_conv_state BF16 [10240][9]
     const int32_t* num_bonus[V];    ///< mtp.num_bonus I32 [1]

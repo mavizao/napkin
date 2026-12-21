@@ -4,7 +4,7 @@ NAPKIN is open source under the [Apache-2.0](LICENSE) license: you are free to u
 
 ## Reporting bugs
 
-Open an issue with the **Bug report** form and fill in the APU and memory split, graphics and NPU driver versions, ROCm SDK version, model and mode, NAPKIN commit and the steps to reproduce. The output of `napkin doctor` answers most of these at once. Reports without a way to reproduce are hard to act on.
+Open an issue with the **Bug report** form and fill in the OS (Windows 11 or Linux / WSL2), APU and memory split, graphics and NPU driver versions (if applicable), ROCm SDK version, model and mode, NAPKIN commit and the steps to reproduce. The output of `napkin doctor` answers most of these at once. Reports without a way to reproduce are hard to act on.
 
 Security issues go through **Security → Report a vulnerability**, never through a public issue.
 
@@ -22,7 +22,7 @@ For anything larger than a small fix, open an issue first describing the problem
    PYTHONPATH=. pytest -q tests/
    ```
 
-4. Kernel changes must build with `napkin build` for both catalog models (`qwen3.8-flash-next` and `qwen4-35b-a3b`) and keep generated tokens unchanged at the same settings, unless the change is explicitly justified.
+4. Kernel changes must build with `napkin build` for all affected catalog models (`qwen3.8-flash-next`, `qwen4-35b-a3b`, and `mistral-5-nano`), verify `0 B/lane` register spill, and keep generated tokens unchanged at the same settings unless the change is explicitly justified.
 5. Performance changes need before/after numbers measured on the same machine, power limit and starting temperature, in the format of [BENCHMARKS.md](BENCHMARKS.md).
 6. Fill in the pull request template.
 

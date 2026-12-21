@@ -53,8 +53,7 @@ inline constexpr std::chrono::milliseconds PRAZO_FRONTEIRA_E3{20000};
 
 /** Código de saída do processo quando o prazo da fronteira esgota com o dono E3 impedido.
  * @llmdoc 70 (EX_SOFTWARE do sysexits), fora dos códigos do executar_motor (0, 1 e 2): o residente sai com ele, e a
- *   recuperação pela PRODUCAO-UNIFICADA-20261202 começa por esse sinal (LEIA-ME da NPU-TODAS-VAGAS-COMPOSTA-20261204,
- *   seção da recuperação). */
+ *   recuperação começa por esse sinal, que a distingue das outras saídas. */
 inline constexpr int CODIGO_SAIDA_PRAZO_FRONTEIRA_E3 = 70;
 
 /** Saída do processo usada no prazo esgotado: std::_Exit na DLL, um registrador na prova de CPU. */
@@ -97,7 +96,7 @@ auto encerrar_E3_com_prazo(Dono& dono,const char* origem,const std::exception_pt
  *   enquanto houver usuário E3 indeterminado. Sem impedimento a espera não acontece; com o impedimento de pé no fim do
  *   prazo, publica `FALHA-FRONTEIRA-E3` com a exceção original registrada e encerra o processo por std::_Exit com
  *   CODIGO_SAIDA_PRAZO_FRONTEIRA_E3: nenhum destrutor roda e nada do grafo é liberado dentro do processo enquanto a NPU
- *   ou a GPU podem usá-lo. A saída do SO não é cerca; ela só torna a falha explícita para a recuperação pela unificada.
+ *   ou a GPU podem usá-lo. A saída do SO não é cerca; ela só torna a falha explícita para a recuperação.
  *   Não faz retry.
  */
 template<class Dono>

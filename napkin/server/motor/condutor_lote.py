@@ -44,8 +44,8 @@ from typing import Callable, Iterator
 from .montador import MontadorTexto
 from .prefixo_kv import (ArvorePrefixoRadix, deve_guardar_fronteira_prefixo, fnv1a64_ids, fnv1a64_prefixo_com_ids,
                          guarda_prefixo, plano_prefill_reaproveitado, tem_marcas)
-from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ImagemLinha, RecusaLinha, RecusaSequencia,
-                             ler_aceitos_lote, ler_argmax,
+from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocoloLote, ImagemLinha, RecusaLinha,
+                             RecusaSequencia, ler_aceitos_lote, ler_argmax,
                              ler_entrada, ler_fim, ler_imagem, linha_bloco, linha_entrar, linha_fim, linha_imagem,
                              linha_mtp_lote, linha_passo, recusa_imagem_do_pedido)
 
@@ -72,7 +72,7 @@ def validar_politica_lote_npu(politica: str) -> str:
             nunca decidindo se um bloco vai à NPU ou à GPU.
     """
     if politica not in POLITICAS_LOTE_NPU:
-        raise ValueError("prefill_NPU_politica_lote aceita somente %s, recebeu %r"
+        raise ValueError("prefill_NPU_politica_lote accepts only %s, got %r"
                          % ("|".join(POLITICAS_LOTE_NPU), politica))
     return politica
 
@@ -147,6 +147,7 @@ class SequenciaLote:
         self.secao = None
         self.caixa: queue.Queue = queue.Queue()
         self.estado = "entrando"
+        self.aguardando_pool_kv = False
         self.indice_plano = self.consumidos_item = self.emitidos = 0
         self.consumidos = base
         self.posicao = self.ancora = None
@@ -207,15 +208,15 @@ class CondutorLote:
         @llmdoc A thread é daemon e termina com `parar()` sem sequências ou na primeira falha fatal.
         """
         if capacidade < 1:
-            raise ValueError("condutor em lote exige capacidade >= 1")
+            raise ValueError("batch conductor requires capacity >= 1")
         if prefixo_por_vaga and (capacidade_linha is None or capacidade_linha < 2048):
-            raise ValueError("prefixo por vaga exige a capacidade da linha (prefill_pedaco_M8B) >= 2048: %r"
+            raise ValueError("per-slot prefix requires a row capacity (prefill_pedaco_M8B) >= 2048: %r"
                              % (capacidade_linha,))
         politica_validada = validar_politica_lote_npu(politica_lote_npu)
         if janela_d0_s <= 0:
-            raise ValueError("janela_d0_s deve ser positiva, recebeu %r" % (janela_d0_s,))
+            raise ValueError("janela_d0_s must be positive, got %r" % (janela_d0_s,))
         if limite_blocos_d0_com_decode < 1:
-            raise ValueError("limite_blocos_d0_com_decode deve ser >= 1, recebeu %r" % (limite_blocos_d0_com_decode,))
+            raise ValueError("limite_blocos_d0_com_decode must be >= 1, got %r" % (limite_blocos_d0_com_decode,))
         self._comando = comando
         self.capacidade = capacidade
         self._eos = frozenset(eos)
@@ -228,6 +229,8 @@ class CondutorLote:
         self._parar = False
         self.falha: BaseException | None = None
         self._vez_prefill = True
+        self._passos_decode_seguidos = 0
+        self._limite_decode_entre_prefill = 4
         self._passos_lote = self._entradas_mtp = self._linhas = 0
         self.prefixo_por_vaga = prefixo_por_vaga
         self.capacidade_linha = capacidade_linha
@@ -245,6 +248,7 @@ class CondutorLote:
         self._hashes_ids: list[tuple[list[int], int]] = []
         self._reaproveitamentos = self._tokens_reaproveitados = self._invalidacoes = 0
         self._reaproveitamentos_radix = 0
+        self._esperas_pool_kv = 0
         self._ultimo_motivo_invalidacao: str | None = None
         self._fio = threading.Thread(target=self._laco, name=nome, daemon=True)
         self._fio.start()
@@ -289,9 +293,9 @@ class CondutorLote:
         """
         chave = ids if chave is None else chave
         if len(chave) != len(ids):
-            raise ValueError("chave de identidade com %d posições para %d ids" % (len(chave), len(ids)))
+            raise ValueError("identity key with %d positions for %d ids" % (len(chave), len(ids)))
         if publicar is not None and imagens:
-            raise ValueError("admissão com linhas imagem prontas e com publicar ao mesmo tempo")
+            raise ValueError("admission with ready image rows and publicar at the same time")
         guarda = fnv_guarda = None
         if self.prefixo_por_vaga:
             guarda = guarda_prefixo(len(ids))
@@ -312,9 +316,9 @@ class CondutorLote:
         with self._condicao:
             while True:
                 if self.falha is not None:
-                    raise ErroLote("condutor em lote em falha: %s: %s" % (type(self.falha).__name__, self.falha))
+                    raise ErroLote("batch conductor failed: %s: %s" % (type(self.falha).__name__, self.falha))
                 if self._parar:
-                    raise ErroLote("condutor em lote parado")
+                    raise ErroLote("batch conductor stopped")
                 if self.prefixo_por_vaga:
                     # Coalescência concorrente Radix: se outra vaga já está fazendo prefill do mesmo prefixo G>=2048
                     # e ainda não concluiu a guarda, aguarda a conclusão dessa guarda para reaproveitar em ~3 ms.
@@ -438,7 +442,7 @@ class CondutorLote:
             if sequencia.imagens_prontas or sequencia.base != base:
                 if secao is not None:
                     secao.fechar()
-                raise ErroLote("entrega de imagens fora de hora na vaga %d (base %d, publicada para %d, prontas %s)"
+                raise ErroLote("image delivery out of time on slot %d (base %d, published for %d, ready %s)"
                                % (sequencia.vaga, sequencia.base, base, sequencia.imagens_prontas))
             self._soltar_secao(sequencia)
             sequencia.secao, sequencia.imagens, sequencia.imagens_prontas = secao, tuple(linhas), True
@@ -463,12 +467,12 @@ class CondutorLote:
         """
         with self._condicao:
             if any(s is not None for s in self._vagas) and self.falha is None:
-                raise ErroLote("parar com sequência em curso no lote")
+                raise ErroLote("stop with a sequence in progress in the batch")
             self._parar = True
             self._condicao.notify_all()
         self._fio.join(prazo)
         if self._fio.is_alive():
-            raise ErroLote("condutor em lote não terminou em %s s" % prazo)
+            raise ErroLote("batch conductor did not finish in %s s" % prazo)
 
     def telemetria(self) -> dict:
         """Retrato da telemetria por sequência e do lote.
@@ -709,8 +713,15 @@ class CondutorLote:
         """
         ordenadas = self._ordenadas()
         for s in ordenadas:
-            if s.estado == "entrando" and (s.encerrar or s.imagens_prontas):
-                return ("descartar" if s.encerrar else "entrar"), s
+            if s.estado == "entrando" and s.encerrar:
+                return "descartar", s
+        for s in ordenadas:
+            if s.estado != "entrando":
+                continue
+            if s.aguardando_pool_kv:
+                break
+            if s.imagens_prontas:
+                return "entrar", s
         for s in ordenadas:
             if s.prompt_consumido() and (s.estado == "concluindo" or s.encerrar):
                 return "fim", s
@@ -742,21 +753,30 @@ class CondutorLote:
                     self._blocos_npu_seguidos_com_decode += 1
                 return "prefill", alvo
         if prefill and decode:
-            self._vez_prefill = not self._vez_prefill
-            if not self._vez_prefill:
+            if self._vez_prefill:
+                self._vez_prefill = False
+                self._passos_decode_seguidos = 0
                 alvo = prefill[0]
                 if self.politica_lote_npu == "agrupar_prefill_d0" and self._proximo_eh_bloco_npu(alvo):
                     self._vaga_bloco_npu_ativa = alvo.vaga
                     self._blocos_npu_seguidos_com_decode = 1
                 return "prefill", alvo
             self._blocos_npu_seguidos_com_decode = 0
+            self._passos_decode_seguidos += 1
+            if self._passos_decode_seguidos >= self._limite_decode_entre_prefill:
+                self._vez_prefill = True
+                self._passos_decode_seguidos = 0
             return "mtp", decode
         if prefill:
+            self._vez_prefill = True
+            self._passos_decode_seguidos = 0
             alvo = prefill[0]
             if self.politica_lote_npu == "agrupar_prefill_d0" and self._proximo_eh_bloco_npu(alvo):
                 self._vaga_bloco_npu_ativa = alvo.vaga
             return "prefill", alvo
         if decode:
+            self._vez_prefill = True
+            self._passos_decode_seguidos = 0
             self._blocos_npu_seguidos_com_decode = 0
             return "mtp", decode
         return None
@@ -830,6 +850,14 @@ class CondutorLote:
                 ler_entrada(self._enviar(linha), alvo.vaga)
             except (RecusaSequencia, RecusaLinha) as recusa:
                 with self._condicao:
+                    if (isinstance(recusa, RecusaSequencia) and recusa.motivo.startswith("pool_kv_cheio")
+                            and not alvo.encerrar
+                            and any(outra is not None and outra is not alvo
+                                    and outra.estado in ("lendo", "gerando", "concluindo")
+                                    for outra in self._vagas)):
+                        alvo.aguardando_pool_kv = True
+                        self._esperas_pool_kv += 1
+                        return
                     if self.prefixo_por_vaga:
                         self._esquecer_prefixo(alvo.vaga, "recusa")
                         if alvo.base:
@@ -868,7 +896,7 @@ class CondutorLote:
                 self._liberar(alvo)
                 alvo.caixa.put(("concluida", metricas, detalhe))
             return
-        raise ErroLote("ação desconhecida do condutor: %r" % acao)
+        raise ErroLote("unknown conductor action: %r" % acao)
 
     def _enviar_imagens(self, s: SequenciaLote) -> bool:
         """Manda as linhas `imagem` da sequência, depois do `entrou` e antes da primeira linha do prompt.
@@ -906,7 +934,7 @@ class CondutorLote:
                     # Imagem inteira no prefixo reaproveitado: o KV dela já está no motor, a torre não roda de novo.
                     imagem = replace(imagem, fonte=FONTE_IMAGEM_PREFIXO)
                 elif imagem.fonte == FONTE_IMAGEM_PREFIXO:
-                    raise ErroLote("imagem em %d sem pixels publicados e fora da base %d da vaga %d"
+                    raise ErroLote("image at %d without published pixels and outside base %d of slot %d"
                                    % (imagem.inicio, s.base, s.vaga))
                 try:
                     ler_imagem(self._enviar(linha_imagem(s.vaga, imagem)), s.vaga, linhas_vetor)
@@ -923,8 +951,8 @@ class CondutorLote:
                             s.caixa.put(("falha_sequencia", recusa))
                     return False
                 except RecusaLinha as recusa:
-                    raise ErroLote("o HOST respondeu 'recusado' à linha imagem da vaga %d depois do entrou (%s): a "
-                                   "vaga ficou aberta no motor com estado desconhecido" % (s.vaga, recusa)) from recusa
+                    raise ErroLote("the HOST answered 'recusado' to the image line of slot %d after entrou (%s): the "
+                                   "slot stayed open in the engine in an unknown state" % (s.vaga, recusa)) from recusa
             return True
         finally:
             with self._condicao:
@@ -1026,7 +1054,7 @@ class CondutorLote:
                 s.caixa.put(("progresso", s.consumidos / len(s.ids)))
                 return
             if token is None:
-                raise ErroProtocoloLote("último comando do prompt devolveu argmax omitido")
+                raise ErroProtocoloLote("last prompt command returned an omitted argmax")
             agora = self._relogio()
             s.posicao, s.ancora, s.primeiro_token_em = len(s.ids), token, agora
             s.estado = "gerando"
@@ -1128,6 +1156,9 @@ class CondutorLote:
             self._vaga_bloco_npu_ativa = None
         if self._vagas[s.vaga] is s:
             self._vagas[s.vaga] = None
+        for outra in self._vagas:
+            if outra is not None:
+                outra.aguardando_pool_kv = False
         self._condicao.notify_all()
 
     def _falhar(self, erro: BaseException) -> None:
@@ -1197,7 +1228,9 @@ def estado_de_lote(retrato: dict, falha: BaseException | None, contexto_max: int
             "requisicao_atual": atual, "sequencias": sequencias, "lote": retrato["lote"]}
 
 
-def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokenizador, paradas: list[str]
+def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokenizador, paradas: list[str], *,
+                       anti_loop: bool = False, thinking_budget: int | None = None,
+                       raciocinio_aberto: bool = False, fim_raciocinio: str = "</think>"
                        ) -> Iterator[dict]:
     """Eventos do contrato do Motor para uma sequência já admitida, a partir da caixa dela.
 
@@ -1205,6 +1238,10 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
     @param sequencia sequência admitida (`admitir`).
     @param tokenizador objeto com `decodificar(ids)` e `eos`.
     @param paradas sequências de parada do pedido.
+    @param anti_loop quando verdadeiro, interrompe loops repetitivos degenerados em decodificação greedy.
+    @param thinking_budget teto opcional de tokens dentro do bloco de raciocínio antes de `fim_raciocinio`.
+    @param raciocinio_aberto verdadeiro quando o prompt abriu `<think>` / `[THINK]`.
+    @param fim_raciocinio marca de fechamento do bloco de raciocínio (`"</think>"` ou `"[/THINK]"`).
     @return Iterator[dict] `fase lendo` (progresso), `fase gerando`, `texto` e `fim` (com `lote` no lugar de
             `motor_real`).
     @throws RecusaSequencia ou RecusaLinha recusa limpa da vaga (`recusado_seq` no `entrar` ou na primeira linha do
@@ -1219,7 +1256,15 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
             thread de quem conduz, e entrega a seção e as linhas ao condutor; a exceção da publicação sobe como está,
             e o `finally` encerra a sequência, que o condutor descarta sem mandar o `entrar`.
     """
+    from .raciocinio import DetectorLoopGreedy
+
     montador = MontadorTexto(tokenizador, paradas)
+    detector_loop = DetectorLoopGreedy() if anti_loop else None
+    no_raciocinio = bool(raciocinio_aberto and thinking_budget is not None and thinking_budget > 0)
+    buf_raciocinio = ""
+    tokens_raciocinio = 0
+    loop_detectado = False
+    raciocinio_truncado = False
     emitidos, motivo, gerando = 0, None, False
     try:
         while True:
@@ -1240,10 +1285,25 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
                         delta, motivo = montador.concluir(), "fim_turno"
                     else:
                         delta, parou = montador.adicionar(token)
+                        if no_raciocinio:
+                            tokens_raciocinio += 1
+                            if delta:
+                                buf_raciocinio += delta
+                                if fim_raciocinio in buf_raciocinio:
+                                    no_raciocinio = False
+                                    buf_raciocinio = ""
+                                elif len(buf_raciocinio) > len(fim_raciocinio) * 2:
+                                    buf_raciocinio = buf_raciocinio[-(len(fim_raciocinio) * 2):]
                         if parou:
                             motivo = "parada"
                         elif emitidos >= sequencia.maximo:
                             delta, motivo = delta + montador.concluir(), "max_tokens"
+                        elif no_raciocinio and thinking_budget is not None and tokens_raciocinio >= thinking_budget:
+                            delta, motivo = delta + montador.concluir(), "max_tokens"
+                            raciocinio_truncado = True
+                        elif detector_loop is not None and detector_loop.alimentar(int(token)):
+                            delta, motivo = delta + montador.concluir(), "max_tokens"
+                            loop_detectado = True
                     if delta:
                         yield {"tipo": "texto", "delta": delta}
                     if motivo is not None:
@@ -1251,24 +1311,30 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
                         break
             elif tipo == "concluida":
                 if motivo is None:
-                    raise ErroLote("condutor concluiu a vaga %d sem EOS, parada nem max_tokens" % sequencia.vaga)
-                yield {"tipo": "fim", "motivo": motivo, "tokens_saida": len(montador.ids), "metricas": item[1],
+                    raise ErroLote("conductor finished slot %d without EOS, stop or max_tokens" % sequencia.vaga)
+                metricas = dict(item[1]) if isinstance(item[1], dict) else item[1]
+                if isinstance(metricas, dict):
+                    if loop_detectado:
+                        metricas["loop_detectado"] = True
+                    if raciocinio_truncado:
+                        metricas["raciocinio_truncado"] = True
+                yield {"tipo": "fim", "motivo": motivo, "tokens_saida": len(montador.ids), "metricas": metricas,
                        "lote": item[2]}
                 return
             elif tipo == "publicar":
                 if sequencia.publicar is None:
-                    raise ErroLote("pedido de publicação na vaga %d sem função de publicar" % sequencia.vaga)
+                    raise ErroLote("publish request on slot %d without a publish function" % sequencia.vaga)
                 secao, linhas = sequencia.publicar(item[1])
                 condutor.entregar_imagens(sequencia, item[1], secao, linhas)
             elif tipo == "recusa":
                 raise item[1]
             elif tipo == "falha_sequencia":
-                raise ErroSequenciaLote("falha só na vaga %d: %s: %s"
+                raise ErroSequenciaLote("failure only on slot %d: %s: %s"
                                         % (sequencia.vaga, type(item[1]).__name__, item[1])) from item[1]
             elif tipo == "erro":
-                raise ErroLote("condutor em lote falhou: %s: %s" % (type(item[1]).__name__, item[1])) from item[1]
+                raise ErroLote("batch conductor failed: %s: %s" % (type(item[1]).__name__, item[1])) from item[1]
             else:
-                raise ErroLote("item desconhecido na caixa da sequência: %r" % (tipo,))
+                raise ErroLote("unknown item in the sequence mailbox: %r" % (tipo,))
     finally:
         if not sequencia.concluida:
             condutor.encerrar(sequencia)

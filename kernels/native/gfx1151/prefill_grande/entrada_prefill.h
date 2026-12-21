@@ -85,10 +85,10 @@ inline void conferir_tokens(const std::vector<int64_t>& tokens, int64_t posicao,
     if (posicao < 0 || uint64_t(posicao) > capacidadeTokens ||
         tokens.size() > capacidadeTokens - uint64_t(posicao) ||
         capacidadeTokens > uint64_t(INT32_MAX))
-        throw std::runtime_error("entrada prefill além do contexto físico reservado");
+        throw std::runtime_error("prefill input beyond the reserved physical context");
     for (int64_t token : tokens)
         if (token < 0 || token >= dimensoes_modelo::VOCABULARIO)
-            throw std::runtime_error("token prefill fora do vocabulário");
+            throw std::runtime_error("prefill token outside the vocabulary");
 }
 
 /**
@@ -180,7 +180,7 @@ inline void conferir_entrada(const EntradaPrefill& entrada, uint64_t bytesTokens
         (!entrada.origemPorSlot || !entrada.vetores || entrada.slotPrimeiraLinha < 0 || !entrada.linhasVetores ||
          (reinterpret_cast<uintptr_t>(entrada.origemPorSlot) & 3u) ||
          (reinterpret_cast<uintptr_t>(entrada.vetores) & 15u)))
-        throw std::runtime_error("entrada multimodal do embedding prefill incompleta ou desalinhada");
+        throw std::runtime_error("multimodal embedding prefill input incomplete or misaligned");
     if (!entrada.tokens || !entrada.peso || !entrada.escala || !entrada.residuo || !entrada.comprimentos ||
         (reinterpret_cast<uintptr_t>(entrada.peso) & 15u) ||
         (reinterpret_cast<uintptr_t>(entrada.residuo) & 15u) ||
@@ -193,7 +193,7 @@ inline void conferir_entrada(const EntradaPrefill& entrada, uint64_t bytesTokens
         bytesEscala < uint64_t(dimensoes_modelo::VOCABULARIO) * 4 ||
         bytesResiduo < uint64_t(m) * dimensoes_modelo::HC_LARGURA * 4 ||
         bytesComprimentos < uint64_t(m) * 4)
-        throw std::runtime_error("buffers ou posição inválidos no embedding prefill");
+        throw std::runtime_error("invalid buffers or position in the prefill embedding");
 }
 
 /**
@@ -237,11 +237,11 @@ inline void enfileirar_vetores_de_ids(const int64_t* ids, uint32_t linhas, const
                                       uint16_t* saida, hipStream_t stream) {
     if (!ids || !peso || !escala || !saida || !linhas || (reinterpret_cast<uintptr_t>(ids) & 7u) ||
         (reinterpret_cast<uintptr_t>(saida) & 15u))
-        throw std::runtime_error("vetores de prova por ID: ponteiro nulo, desalinhado ou sem linhas");
+        throw std::runtime_error("proof vectors per ID: pointer null, misaligned or without rows");
     hipLaunchKernelGGL(materializar_vetores_de_ids, dim3(linhas), dim3(128), 0, stream, ids, peso, escala, saida);
     const hipError_t erro = hipGetLastError();
     if (erro != hipSuccess)
-        throw std::runtime_error(std::string("vetores de prova por ID: ") + hipGetErrorString(erro));
+        throw std::runtime_error(std::string("proof vectors per ID: ") + hipGetErrorString(erro));
 }
 
 }  // namespace megakernel::prefill_grande

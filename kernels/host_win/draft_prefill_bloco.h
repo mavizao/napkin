@@ -57,14 +57,14 @@ struct LinhasDraftPrefillBlocoMTP {
 inline LinhasDraftPrefillBlocoMTP linhas_draft_prefill_bloco(const PlanoDraftPrefillMTP& plano,const float* anterior) {
     LinhasDraftPrefillBlocoMTP linhas;
     if(plano.janelas.empty()) {
-        if(plano.tokens.size()!=1 || anterior) throw std::runtime_error("draft-prefill de bloco sem janelas fora de p0");
+        if(plano.tokens.size()!=1 || anterior) throw std::runtime_error("block draft-prefill without windows outside p0");
         return linhas;
     }
     const auto& primeira=plano.janelas.front();
     linhas.fronteira=primeira.linha_hidden<0;
     if((linhas.fronteira && (!anterior || primeira.inicio!=0 || primeira.quantidade!=1)) ||
        (!linhas.fronteira && (anterior || primeira.inicio!=1)) || primeira.primeiro_comprimento<0)
-        throw std::runtime_error("fronteira do draft-prefill de bloco inválida");
+        throw std::runtime_error("invalid block draft-prefill boundary");
     linhas.primeiro_comprimento=primeira.primeiro_comprimento;
     uint64_t proximo=primeira.inicio;
     for(size_t k=0;k<plano.janelas.size();++k) {
@@ -73,10 +73,10 @@ inline LinhasDraftPrefillBlocoMTP linhas_draft_prefill_bloco(const PlanoDraftPre
            janela.linha_hidden!=int64_t(janela.inicio)-1 || (k && janela.linha_hidden<0) ||
            int64_t(janela.primeiro_comprimento)!=int64_t(linhas.primeiro_comprimento)+(janela.inicio-primeira.inicio) ||
            int64_t(janela.primeiro_comprimento)+janela.quantidade>INT32_MAX)
-            throw std::runtime_error("janela causal do draft-prefill de bloco inválida");
+            throw std::runtime_error("invalid block draft-prefill causal window");
         proximo+=janela.quantidade;
     }
-    if(proximo!=plano.tokens.size()) throw std::runtime_error("draft-prefill de bloco omite cauda causal");
+    if(proximo!=plano.tokens.size()) throw std::runtime_error("block draft-prefill omits the causal tail");
     linhas.tokens.assign(plano.tokens.begin()+primeira.inicio,plano.tokens.end());
     return linhas;
 }
@@ -119,7 +119,7 @@ struct ExecutorDraftPrefillBlocoMTP {
      *   mesmo vetor que o alvo recebeu nesse slot e gira pelas posições T, H e W dele.
      */
     virtual void definir_multimodal(const prefill_grande::EntradaMultimodalPrefill* multimodal) {
-        if (multimodal) throw std::runtime_error("entrada multimodal não implementada neste executor do draft-prefill");
+        if (multimodal) throw std::runtime_error("multimodal input not implemented in this draft-prefill executor");
     }
 };
 
@@ -147,6 +147,7 @@ struct VinculosDraftPrefillBlocoMTP {
     uint64_t capacidadeTokens=0;  ///< 16 × entradas da tabela (os caches têm exatamente essa capacidade)
     uint64_t cacheK=0, cacheV=0, cacheRaw=0, cacheComp=0;
     uint64_t escalaK=0, escalaV=0; ///< escalas FP32 de cacheK/cacheV quando `kv_cache=fp8` (0 em BF16)
+    float mscaleYarn=1.0f;         ///< fator de atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
 };
 
 /**
@@ -178,10 +179,10 @@ inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(const Ligacoes&
         const typename Ligacoes::value_type* achado = nullptr;
         for (const auto& l : ligacoes) if (l.nome == nome) {
             if (achado || l.categoria != categoria || !enderecos.at(l.buffer))
-                throw std::runtime_error("vínculo do draft-prefill de bloco repetido ou incoerente: " + nome);
+                throw std::runtime_error("repeated or inconsistent block draft-prefill binding: " + nome);
             achado = &l;
         }
-        if (!achado) throw std::runtime_error("vínculo do draft-prefill de bloco ausente: " + nome);
+        if (!achado) throw std::runtime_error("missing block draft-prefill binding: " + nome);
         return *achado;
     };
     /**
@@ -197,7 +198,7 @@ inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(const Ligacoes&
     const auto exigir = [&](const std::string& nome, const char* categoria, uint32_t tipo, uint64_t elementos) {
         const auto& l = achar(nome, categoria);
         if (l.tipo != tipo || l.elementos != elementos)
-            throw std::runtime_error("vínculo do draft-prefill de bloco fora do contrato: " + nome);
+            throw std::runtime_error("block draft-prefill binding outside the contract: " + nome);
         return enderecos.at(l.buffer);
     };
     /**
@@ -212,7 +213,7 @@ inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(const Ligacoes&
     const auto normaPrologo = [&](const std::string& nome, uint64_t elementos, bool& f32) {
         const auto& l = achar(nome, "peso");
         if ((l.tipo != 1 && l.tipo != 2) || l.elementos != elementos)
-            throw std::runtime_error("norma do prólogo do draft-prefill de bloco fora do contrato: " + nome);
+            throw std::runtime_error("block draft-prefill prologue norm outside the contract: " + nome);
         f32 = l.tipo == 1;
         return enderecos.at(l.buffer);
     };
@@ -248,7 +249,7 @@ inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(const Ligacoes&
     v.frequencias = exigir("mtp.qsa.freq", "peso", 1, 32);
     const auto& tabela = achar("global.qsa.tabela", "entrada");
     if (tabela.tipo != 4 || !tabela.elementos)
-        throw std::runtime_error("tabela do draft-prefill de bloco fora do contrato");
+        throw std::runtime_error("block draft-prefill table outside the contract");
     v.tabela = enderecos.at(tabela.buffer);
     v.capacidadeTokens = uint64_t(tabela.elementos) * 16;
     v.cacheK = exigir("mtp.self_attn.w8a16.k_cache", "estado", 2, v.capacidadeTokens * dimensoes_modelo::ATENCAO_DIM_KV);
@@ -293,7 +294,7 @@ struct OrcamentoDraftPrefillBlocoMTP {
  *   tem no máximo 2048 linhas de draft; a arena não cresce com o pedaço de 8192.
  */
 inline uint32_t linhas_draft_prefill_bloco_por_capacidade(uint32_t capacidadeTokens) {
-    if (!capacidadeTokens) throw std::runtime_error("draft-prefill de bloco sem capacidade");
+    if (!capacidadeTokens) throw std::runtime_error("block draft-prefill without capacity");
     return std::min(capacidadeTokens, LINHAS_SUBBLOCO_DRAFT_PREFILL);
 }
 
@@ -309,8 +310,8 @@ inline uint32_t linhas_draft_prefill_bloco_por_capacidade(uint32_t capacidadeTok
 inline OrcamentoDraftPrefillBlocoMTP orcar_draft_prefill_bloco(uint32_t linhas, uint32_t blocos,
                                                                uint64_t bytesTemporariosHC) {
     if (!linhas || linhas > LINHAS_SUBBLOCO_DRAFT_PREFILL)
-        throw std::runtime_error("linhas do draft-prefill de bloco fora de 1..2048");
-    if (!blocos || blocos > 4096) throw std::runtime_error("sub-blocos do draft-prefill de bloco fora de 1..4096");
+        throw std::runtime_error("block draft-prefill rows outside 1..2048");
+    if (!blocos || blocos > 4096) throw std::runtime_error("block draft-prefill sub-blocks outside 1..4096");
     /**
      * Alinha uma extensão a 256 B.
      * @param bytes extensão

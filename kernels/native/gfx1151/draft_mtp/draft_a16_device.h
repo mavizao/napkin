@@ -112,7 +112,7 @@ template <uint32_t N>
 __device__ __forceinline__ void norma_linha(const float* __restrict__ x, const void* __restrict__ w, bool w_f32,
                                             uint16_t* __restrict__ y, float* parciais) {
 #pragma clang fp contract(off)
-    static_assert(N == OCULTO || N == LARGURA_HIDDEN, "norma do draft: 2560 ou 10240");
+    static_assert(N == OCULTO || N == LARGURA_HIDDEN, "draft norm: 2560 or 10240");
     constexpr uint32_t POR = N / (4 * THREADS);
     const uint32_t j = threadIdx.x;
     const float4* x4 = reinterpret_cast<const float4*>(x);

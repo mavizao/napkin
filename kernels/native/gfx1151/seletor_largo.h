@@ -80,7 +80,7 @@ template<uint32_t R>
 __device__ __attribute__((noinline)) bool selecionar_expandir_fatia(const float* pf,int64_t* ids,int32_t* out,
         uint32_t grupos,uint32_t n,uint32_t ratio,uint32_t total,uint32_t p0,uint32_t p1,uint32_t* lds) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    static_assert(R<=64,"um bloco por lane na soma prefixada");
+    static_assert(R<=64,"one block per lane in the prefix sum");
     if (blockDim.x!=128 || blockDim.y!=1 || blockDim.z!=1 || !n || n>grupos || grupos>128*R || !ratio) return false;
     SelPalavra* const area=sel_area(lds);
     SelPalavra* hist=area+P5_LDS_HIST;

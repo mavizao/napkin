@@ -240,7 +240,7 @@ def rota_quebrada(contexto: dict) -> dict:
     @throws RuntimeError Sempre.
     @llmdoc Confere o 500 no formato da API.
     """
-    raise RuntimeError("quebrou")
+    raise RuntimeError("broke")
 
 
 class TesteNucleo(unittest.TestCase):
@@ -317,7 +317,7 @@ class TesteNucleo(unittest.TestCase):
         status, cab, corpo = self.requisitar("GET", "/api/estado")
         self.assertEqual(status, 200)
         self.assertTrue(cab["content-type"].startswith("application/json"))
-        self.assertEqual(json.loads(corpo)["fila"], 0)
+        self.assertEqual(json.loads(corpo)["queue"], 0)
         status, _, corpo = self.requisitar("GET", "/api/historico?janela=6h")
         self.assertEqual((status, json.loads(corpo)["janela"]), (200, "6h"))
         self.assertEqual(self.requisitar("GET", "/api/historico?janela=2h")[0], 400)
@@ -343,7 +343,7 @@ class TesteNucleo(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertEqual(json.loads(corpo)["error"]["type"], "server_error")
         status, _, corpo = self.requisitar("GET", "/api/nada")
-        self.assertEqual((status, list(json.loads(corpo))), (404, ["erro"]))
+        self.assertEqual((status, list(json.loads(corpo))), (404, ["error"]))
 
     def test_cors_localhost(self) -> None:
         """Confere CORS só para origem local e o preflight.
@@ -418,11 +418,11 @@ class TesteNucleo(unittest.TestCase):
             if linha.startswith("data: "):
                 eventos.append(json.loads(linha[6:]))
         conexao.close()
-        self.assertEqual(set(eventos[0]), {"instantaneo", "estado", "razao_tokens", "tempo_no_ar_s", "vazao_ao_vivo"})
-        self.assertEqual((eventos[0]["vazao_ao_vivo"]["total"], eventos[0]["vazao_ao_vivo"]["pedidos"]), ([], []))
-        self.assertGreaterEqual(eventos[0]["tempo_no_ar_s"], 0)
-        self.assertGreater(eventos[1]["tempo_no_ar_s"], eventos[0]["tempo_no_ar_s"])
-        self.assertEqual(eventos[1]["estado"]["fila"], 0)
+        self.assertEqual(set(eventos[0]), {"snapshot", "state", "token_ratio", "uptime_s", "live_throughput"})
+        self.assertEqual((eventos[0]["live_throughput"]["total"], eventos[0]["live_throughput"]["requests"]), ([], []))
+        self.assertGreaterEqual(eventos[0]["uptime_s"], 0)
+        self.assertGreater(eventos[1]["uptime_s"], eventos[0]["uptime_s"])
+        self.assertEqual(eventos[1]["state"]["queue"], 0)
 
     def test_fila_duas_requisicoes_concorrentes(self) -> None:
         """Confere que duas requisições simultâneas passam uma por vez, em ordem de chegada.
@@ -449,7 +449,7 @@ class TesteNucleo(unittest.TestCase):
         segunda.start()
         time.sleep(0.1)
         _, _, corpo = self.requisitar("GET", "/api/estado")
-        self.assertEqual(json.loads(corpo)["fila"], 1)
+        self.assertEqual(json.loads(corpo)["queue"], 1)
         primeira.join(10)
         segunda.join(10)
         self.assertEqual(self.motor.max_ativos, 1)
@@ -506,7 +506,7 @@ class TesteIntegracaoModulos(unittest.TestCase):
             from napkin.server.motor.simulado import MotorSimulado
             from napkin.server.tradutores import anthropic, openai
         except ImportError as erro:
-            self.skipTest(f"módulo ainda ausente: {erro}")
+            self.skipTest(f"module still missing: {erro}")
         pasta = tempfile.TemporaryDirectory()
         self.addCleanup(pasta.cleanup)
         registro = Registro(os.path.join(pasta.name, "metricas.sqlite"), gravacao_automatica=False)
@@ -603,7 +603,7 @@ class TesteIntegracaoModulos(unittest.TestCase):
         self.assertGreater(com, sem)
         linhas = registro.requisicoes(10)
         self.assertEqual([linha["motivo"] for linha in linhas], ["fim_turno", "chamada"])
-        self.assertIn("função desconhecida", linhas[0]["diagnostico_ferramentas"][0])
+        self.assertIn("unknown function", linhas[0]["diagnostico_ferramentas"][0])
         self.assertNotIn("diagnostico_ferramentas", linhas[1])
 
     def test_registro_sem_valor_gerado(self) -> None:
@@ -623,11 +623,11 @@ class TesteIntegracaoModulos(unittest.TestCase):
         self.assertEqual([b["type"] for b in resposta["content"]], ["tool_use"])
         linhas = registro.requisicoes(10)
         self.assertEqual(linhas[1]["diagnostico_ferramentas"],
-                         ["parâmetro 'n' da função 'ler': valor não é integer"])
+                         ["parameter 'n' of function 'ler': value is not integer"])
         self.assertNotIn("SEGREDO", json.dumps(linhas, ensure_ascii=False))
         self.assertEqual(linhas[0]["motivo"], "chamada")
         self.assertEqual(linhas[0]["diagnostico_ferramentas"],
-                         ["chamada da função 'ler' descartada: o pedido aceita no máximo uma chamada"])
+                         ["call of function 'ler' discarded: the request accepts at most one call"])
 
 
 class TesteFilaStatus(unittest.TestCase):
@@ -688,7 +688,7 @@ class TesteFilaStatus(unittest.TestCase):
         ocupada = fila.gerar({"id": "r0"})
         next(ocupada)
         fila.conferir_pedido({"id": "r1"})
-        motor.recusa_previa = PedidoInvalido("contexto_excedido", "não cabe")
+        motor.recusa_previa = PedidoInvalido("contexto_excedido", "does not fit")
         with self.assertRaises(PedidoInvalido):
             fila.conferir_pedido({"id": "r2"})
         ocupada.close()

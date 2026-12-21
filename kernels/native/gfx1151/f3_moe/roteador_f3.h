@@ -49,7 +49,7 @@
 static_assert(roteador::OCULTO == uint32_t(dimensoes_modelo::OCULTO) &&
                   roteador::EXPERTS == uint32_t(dimensoes_modelo::EXPERTS) &&
                   roteador::TOPK == uint32_t(dimensoes_modelo::TOPK),
-              "interface_roteador.h (cópia da bancada) diferente do dimensoes_modelo.h");
+              "interface_roteador.h (bench copy) differs from dimensoes_modelo.h");
 
 namespace candidato {
 
@@ -70,11 +70,11 @@ constexpr uint32_t EXP_POR_LANE = roteador::EXPERTS / 32; ///< experts mantidos 
 constexpr uint32_t M_LOTE_REAL_MAX = 16;                 ///< teto de tokens do streaming KT=256 (J2/J3/J4: M = 8, 12, 16)
 constexpr uint32_t KT_LOTE_REAL = 256;                   ///< largura de streaming em K (BF16) na arena LDS
 constexpr uint32_t B128_KT_LOTE = KT_LOTE_REAL / 8;      ///< blocos de 8 BF16 (uint4) por token em cada fatia KT
-static_assert(roteador::OCULTO % KT_LOTE_REAL == 0, "roteador lote real: OCULTO múltiplo de KT=256");
+static_assert(roteador::OCULTO % KT_LOTE_REAL == 0, "real batch router: OCULTO multiple of KT=256");
 static_assert(BYTES_MARCA + 2u * M_LOTE_REAL_MAX * KT_LOTE_REAL * 2u <= 18432u - 16u,
-              "roteador lote real: buffer duplo KT=256 x M=16 cabe na arena LDS-UNICA");
-static_assert(roteador::OCULTO % 256 == 0 && CARGAS_K % 2 == 0, "roteador: OCULTO múltiplo de 512");
-static_assert(roteador::EXPERTS % 32 == 0, "roteador: EXPERTS múltiplo de 32");
+              "real batch router: double buffer KT=256 x M=16 fits in arena LDS-UNICA");
+static_assert(roteador::OCULTO % 256 == 0 && CARGAS_K % 2 == 0, "router: OCULTO multiple of 512");
+static_assert(roteador::EXPERTS % 32 == 0, "router: EXPERTS multiple of 32");
 
 /**
  * Tarefas ROTEADOR do passo.
@@ -190,7 +190,7 @@ __device__ __forceinline__ void escores_lote_vagas_streaming_lds(const uint16_t*
                                                                  const uint16_t* w_ptr, float* const (&lg_vagas)[V],
                                                                  uint32_t bloco, unsigned char* lds) {
     static_assert(V >= 2u && V <= 4u && 4u * V <= M_LOTE_REAL_MAX,
-                  "roteador por vagas: V deve ser 2, 3 ou 4 (4*V <= 16)");
+                  "slot router: V must be 2, 3 or 4 (4*V <= 16)");
     constexpr uint32_t M_TOT = 4u * V;
     const uint32_t onda = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;

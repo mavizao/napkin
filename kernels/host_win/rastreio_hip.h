@@ -16,7 +16,7 @@
 //   a retenção é interna ao runtime.
 #pragma once
 #if !defined(_WIN32)
-#error "rastreio_hip.h: só Windows"
+#error "rastreio_hip.h: Windows only"
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -177,7 +177,7 @@ inline hipError_t r_hipStreamEndCapture(hipStream_t s,hipGraph_t* g) { const aut
  */
 inline uint32_t instalar(HMODULE motor) {
     HMODULE hip=GetModuleHandleW(L"amdhip64_7.dll");
-    if(!hip) throw std::runtime_error("rastreio HIP: amdhip64_7.dll não carregada");
+    if(!hip) throw std::runtime_error("HIP trace: amdhip64_7.dll not loaded");
     auto& o=originais();
     struct Item { const char* nome; void** original; void* involucro; };
     const Item itens[]={
@@ -203,7 +203,7 @@ inline uint32_t instalar(HMODULE motor) {
     };
     for(const auto& i:itens) {
         *i.original=reinterpret_cast<void*>(GetProcAddress(hip,i.nome));
-        if(!*i.original) throw std::runtime_error(std::string("rastreio HIP: amdhip64_7.dll não exporta ")+i.nome);
+        if(!*i.original) throw std::runtime_error(std::string("HIP trace: amdhip64_7.dll does not export ")+i.nome);
     }
     {
         auto& e=estado();
@@ -212,9 +212,9 @@ inline uint32_t instalar(HMODULE motor) {
     }
     auto* base=reinterpret_cast<uint8_t*>(motor);
     const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if(dos->e_magic!=IMAGE_DOS_SIGNATURE) throw std::runtime_error("rastreio HIP: motor sem MZ");
+    if(dos->e_magic!=IMAGE_DOS_SIGNATURE) throw std::runtime_error("HIP trace: engine without MZ");
     const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
-    if(nt->Signature!=IMAGE_NT_SIGNATURE) throw std::runtime_error("rastreio HIP: motor sem PE");
+    if(nt->Signature!=IMAGE_NT_SIGNATURE) throw std::runtime_error("HIP trace: engine without PE");
     const auto& dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     uint32_t trocadas=0;
     for(auto* d=reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base+dir.VirtualAddress);d->Name;++d) {
@@ -228,11 +228,11 @@ inline uint32_t instalar(HMODULE motor) {
             if(it==std::end(itens)) continue;
             DWORD antiga=0;
             if(!VirtualProtect(&iat->u1.Function,sizeof iat->u1.Function,PAGE_READWRITE,&antiga))
-                throw std::runtime_error("rastreio HIP: VirtualProtect da IAT");
+                throw std::runtime_error("HIP trace: IAT VirtualProtect");
             iat->u1.Function=reinterpret_cast<ULONGLONG>(it->involucro);
             DWORD restaurada=0;
             if(!VirtualProtect(&iat->u1.Function,sizeof iat->u1.Function,antiga,&restaurada))
-                throw std::runtime_error("rastreio HIP: VirtualProtect da IAT (restauração)");
+                throw std::runtime_error("HIP trace: IAT VirtualProtect (restore)");
             ++trocadas;
         }
     }

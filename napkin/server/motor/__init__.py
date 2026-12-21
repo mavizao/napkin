@@ -52,7 +52,7 @@ def criar_motor(nome: str, vagas: int | None = None, **opcoes) -> Motor:
     @llmdoc O import é tardio para que o simulado rode sem as dependências do motor real e vice-versa.
     """
     if vagas is not None and (isinstance(vagas, bool) or vagas not in VAGAS_START):
-        raise ValueError(f"vagas aceita só 1, 2 ou 4: {vagas!r}")
+        raise ValueError(f"vagas accepts only 1, 2 or 4: {vagas!r}")
     if nome == "simulado":
         if vagas is not None and vagas > 1:
             from .lote_simulado import MotorLoteSimulado
@@ -67,4 +67,4 @@ def criar_motor(nome: str, vagas: int | None = None, **opcoes) -> Motor:
         if vagas is not None:
             opcoes["vagas"] = vagas
         return MotorReal(**opcoes)
-    raise ValueError(f"motor desconhecido: {nome!r} (use 'simulado' ou 'real')")
+    raise ValueError(f"unknown engine: {nome!r} (use 'simulado' or 'real')")

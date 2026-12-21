@@ -52,12 +52,12 @@ inline void executar_corpo_soma_densa_E3(
     uint32_t camada = 0u, uint32_t operador = 0u) {
   (void)grafo.obter_admissao_normal();
   programa.validar();
-  if (&grafo != &programa.grafo) throw std::logic_error("soma E3 com sessões diferentes");
+  if (&grafo != &programa.grafo) throw std::logic_error("E3 sum with different sessions");
   const auto &forma = programa.forma;
   const int canais_NPU = dados.n - canais_GPU;
   if (canais_GPU <= 0 || canais_GPU >= dados.n || !erros || dados.m <= 0 || dados.m > forma.linhas ||
       dados.k != forma.reducao || canais_NPU > forma.colunas)
-    throw std::invalid_argument("divisão ou forma da soma E3 inválida");
+    throw std::invalid_argument("invalid E3 sum split or shape");
   megakernel::prefill_denso::planejar_faixa_densa(dados.m, dados.n, dados.k, 0, canais_GPU);
   megakernel::prefill_denso::validar_densa(dados, megakernel::prefill_denso::ModoSaidaDensa::F32, 0, 0);
   validar_consumo(forma, programa.C_GPU, dados.m, canais_NPU, canais_GPU, dados.n);
@@ -109,7 +109,7 @@ inline void executar_corpo_soma_densa_E3(
   });
   if (erro) {
     grafo.gravar_fluxos();
-    throw std::runtime_error("quantização X da soma E3 recusada, erro=" + std::to_string(erro));
+    throw std::runtime_error("E3 sum X quantization rejected, error=" + std::to_string(erro));
   }
   grafo.registrar_marco_sonda_GPU(MarcoSondaGPUE3::PREPARO_COMPROVADO);
   // A4.1: pula bo_B.sync quando B já foi sincronizado na montagem (ou no 1º bloco em modo único).
@@ -143,7 +143,7 @@ inline void executar_corpo_soma_densa_E3(
 inline std::vector<LeaseRegiaoE3> montar_leases_densa_E3(const std::vector<DonoAlocacaoE3> &alocacoes,
     const megakernel::prefill_denso::ParametrosDensos &dados, unsigned *erros) {
   if (dados.m <= 0 || dados.n <= 0 || dados.k <= 0)
-    throw std::invalid_argument("dimensões da soma densa E3 inválidas");
+    throw std::invalid_argument("invalid E3 dense sum dimensions");
   const std::vector<RegiaoUsoE3> regioes{
       {dados.x, size_t(dados.m) * dados.k * sizeof(uint16_t), false},
       {dados.peso, size_t(dados.n) * dados.k * sizeof(int8_t), false},

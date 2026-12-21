@@ -104,7 +104,7 @@ inline constexpr int LINHA_B_PRODUCAO = f3_gdn::LINHA_Z + f3_gdn::DV;
 inline constexpr int LINHA_A_PRODUCAO = LINHA_B_PRODUCAO + f3_gdn::CABECAS_V;
 static_assert(LINHA_A_PRODUCAO + f3_gdn::CABECAS_V == f3_gdn::LINHAS_IN &&
               LINHA_B_PRODUCAO == f3_gdn::LINHA_A && LINHA_A_PRODUCAO == f3_gdn::LINHA_B,
-              "produção e primitiva diferem só pela troca dos slots a/b");
+              "production and primitive differ only by swapping slots a/b");
 /** Elementos F32 do estado plano da camada (cabeças V × DIM_K × DIM_V), unsigned como o limite dos laços. */
 inline constexpr uint32_t ESTADO_ELEMENTOS_GDN =
     uint32_t(dimensoes_modelo::GDN_CABECAS_V) * dimensoes_modelo::GDN_DIM_CABECA * dimensoes_modelo::GDN_DIM_CABECA;
@@ -209,7 +209,7 @@ static_assert(THREADS_GDN % f3_gdn::ONDA == 0 && ONDAS_GDN % LOTE_GDN == 0 &&
               PRIMEIRA_THREAD_PORTAS_GDN + LOTE_GDN <= THREADS_GDN &&
               2 * LOTE_GDN <= f3_gdn::ONDA &&
               SIGMOIDES_POR_VIA_GDN * f3_gdn::ONDA == COLUNAS_POR_ONDA_GDN * LOTE_GDN,
-              "papéis do bloco GDN não cobrem a forma");
+              "GDN block roles do not cover the shape");
 
 /**
  * Rascunho de LDS da recorrência de uma cabeça no prefill, em dois slots alternados por lote.
@@ -229,7 +229,7 @@ struct alignas(16) LDSRecorrenciaGDN {
     float portas[2][LOTE_GDN][2];
     float quadraV[2][LOTE_GDN][METADE_COLUNAS_GDN][2 * COLUNAS_POR_VIA_GDN];
 };
-static_assert(3 * sizeof(LDSRecorrenciaGDN) <= 128 * 1024, "três blocos GDN por WGP exigem a LDS dentro de 128 KiB");
+static_assert(3 * sizeof(LDSRecorrenciaGDN) <= 128 * 1024, "three GDN blocks per WGP require LDS within 128 KiB");
 
 /**
  * @llmdoc Valores crus da projeção de um lote lidos por uma thread (pedir_lote). bruto/brutoV/z fora
@@ -885,7 +885,7 @@ __device__ __forceinline__ void recorrer_cabeca_lotes(const float* __restrict__ 
     const f3_gdn::ParametrosGDN& p, const float* __restrict__ conv_ent, float* __restrict__ conv_sai,
     float* __restrict__ estado, uint16_t* __restrict__ y, float eps, LDSRecorrenciaGDN& lds,
     uint32_t inicioProjecao = 0, float* checkpoint = nullptr, float* anelConv = nullptr, uint32_t inicioHistorico = 0) {
-    static_assert(!EXTREMOS_FUNDIDOS || PROJECAO_BLOCADA, "extremos fundidos requerem projeção blocada");
+    static_assert(!EXTREMOS_FUNDIDOS || PROJECAO_BLOCADA, "fused ends require blocked projection");
     using f3_gdn::DIM;
     using f3_gdn::ONDA;
     constexpr int C = COLUNAS_POR_VIA_GDN;
@@ -1440,8 +1440,8 @@ __device__ __forceinline__ void recorrer_cabeca_lotes(const float* __restrict__ 
         float oNorma[GRUPOS_NORMA_GDN], oSaida[SAIDAS_POR_VIA_GDN];
         if constexpr (propriedades_modelo::GDN_F3) {
             static_assert(ONDAS_SAIDA_POR_TOKEN_GDN == 1 && GRUPOS_NORMA_GDN == 4 && SAIDAS_POR_VIA_GDN == 4,
-                          "otimização G2 assume 1 onda por token de saída (4 colunas por via)");
-            static_assert(SIGMOIDES_POR_VIA_GDN == 4 && C == 2, "otimização G2 assume 4 sigmoides por via e C == 2");
+                          "G2 optimization assumes 1 wave per output token (4 columns per lane)");
+            static_assert(SIGMOIDES_POR_VIA_GDN == 4 && C == 2, "G2 optimization assumes 4 sigmoids per lane and C == 2");
             float2 parO0, parO1;
             __builtin_memcpy(&parO0, &lds.quadraV[slotSaida][tokenSaida][via][C], sizeof(float2));
             __builtin_memcpy(&parO1, &lds.quadraV[slotSaida][tokenSaida][via + ONDA][C], sizeof(float2));
@@ -1756,9 +1756,9 @@ inline constexpr uint32_t CTAS_LIVRES_GDN = CTAS_COMPACTADAS_GDN - uint32_t(dime
 /** Valor de cabeça que manda a CTA sair sem trabalho. */
 inline constexpr uint32_t SEM_CABECA_GDN = 0xffffffffu;
 static_assert(uint32_t(dimensoes_modelo::GDN_CABECAS_V) % 4u == 0u,
-              "GDN_CABECAS_V precisa dividir em 4 SAs para a recorrência compactada");
+              "GDN_CABECAS_V must split into 4 SAs for the compacted recurrence");
 static_assert(CTAS_COMPACTADAS_GDN - CTAS_LIVRES_GDN == uint32_t(f3_gdn::CABECAS_V),
-              "as CTAs que podem sair sem cabeça deixam exatamente uma tomadora por cabeça no pior caso");
+              "the CTAs that may exit without a head leave exactly one taker per head in the worst case");
 
 /**
  * Bilhete das CTAs do lançamento compactado em andamento.
@@ -1901,7 +1901,7 @@ namespace megakernel::prefill_recorrencias {
  */
 inline void conferir_lancamento_gdn(hipError_t erro) {
     if (erro != hipSuccess)
-        throw std::runtime_error(std::string("GDN bloco: ") + hipGetErrorString(erro));
+        throw std::runtime_error(std::string("GDN block: ") + hipGetErrorString(erro));
 }
 
 /**
@@ -2025,7 +2025,7 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
         !buffers.estado_plano || !buffers.historico_a || !buffers.historico_b ||
         buffers.historico_a == buffers.historico_b || !buffers.saida ||
         buffers.estado_plano == buffers.checkpoint)
-        throw std::invalid_argument("ligação da GDN grande inválida");
+        throw std::invalid_argument("invalid large GDN binding");
     // Forma do recorte dos extremos fundidos: a mesma regra do executor (forma_recorte_fundido_gdn).
     const uint32_t metadeSobreposta = metade_sobreposicao_saida_gdn(contrato.tokens);
     const bool recorteFundido = extremosFundidos && sobreposicao.lancar && !observacao.notificar &&
@@ -2033,7 +2033,7 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
         forma_recorte_fundido_gdn(contrato.tokens) && controle.registros == 0;
     if (sobreposicao.lancarEntrada) {
         if (!recorteFundido)
-            throw std::invalid_argument("entrada GDN dividida fora do recorte dos extremos fundidos");
+            throw std::invalid_argument("split GDN input outside the fused-ends cut");
         const uint32_t metadeFundida = metadeSobreposta;
         const uint32_t inicioHistorico = uint32_t(controle.historico);
         hipLaunchKernelGGL(recorrer_gdn_bloco_extremos_compactados, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
@@ -2071,7 +2071,7 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
     const uint32_t metade = sobreposicao.lancar && !observada ?
         metade_sobreposicao_saida_gdn(contrato.tokens) : 0u;
     if (sobreposicao.lancar && !metade)
-        throw std::invalid_argument("sobreposição da saída GDN pedida fora da forma admitida sem observação");
+        throw std::invalid_argument("GDN output overlap requested outside the admitted shape without observation");
     for (uint32_t inicio = 0; inicio < contrato.tokens;) {
         const int32_t janela = int32_t(inicio / contrato.janela);
         uint32_t fim = contrato.tokens;

@@ -43,7 +43,7 @@ struct BufferCompartilhado {
       const AdmissaoNormalEntradaE3 *admissao = nullptr) {
     exigir_admissao_normal_E3(admissao);
     if (buffer || !bytes || bytes > SIZE_MAX - 65535)
-      throw std::invalid_argument("montagem BO E3 inválida");
+      throw std::invalid_argument("invalid E3 BO assembly");
     capacidade = ((bytes + 65535) / 65536) * 65536;
     buffer = std::make_unique<xrt::bo>(dispositivo, capacidade, xrt::bo::flags::host_only, grupo);
     host = buffer->map<void *>();
@@ -52,7 +52,7 @@ struct BufferCompartilhado {
     registrado = true;
     verificar_orquestracao_HIP(hipHostGetDevicePointer(&GPU, host, 0));
     if ((reinterpret_cast<uintptr_t>(GPU) & 15u) != 0u) {
-      throw ErroIntegracao("ponteiro GPU do BO E3 desalinhado para cargas dwordx4 de 16 B");
+      throw ErroIntegracao("E3 BO GPU pointer misaligned for 16 B dwordx4 loads");
     }
   }
 

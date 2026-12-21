@@ -70,13 +70,12 @@ FERRAMENTAS_REAL = [{"type": "function", "function": {"name": "ler", "parameters
     "type": "object", "properties": {"caminho": {"type": "string"}, "linhas": {"type": "integer"}}}}}]
 CHAMADA_LER = ("<tool_call>\n<function=ler>\n<parameter=caminho>\n/b\n</parameter>\n<parameter=linhas>\n3\n"
                "</parameter>\n</function>\n</tool_call>")
-HSACO = "C:\\mk395\\build\\HSACO\\persistente.hsaco"
 PESOS = "C:\\mk395\\pesos"
 MTP = ["programa_mtp=v.mkg1", "manifesto_mtp=v.tsv", "programa_draft=d.mkg1", "manifesto_draft=d.tsv",
        "programa_publicar=p.mkg1", "manifesto_publicar=p.tsv"]
-ARGV_CONTINUO = ["C:\\host\\mk395_host.exe", HSACO, "pesos=" + PESOS, "modo=serve", "programa=m1.mkg1",
+ARGV_CONTINUO = ["C:\\host\\mk395_host.exe", "pesos=" + PESOS, "modo=serve", "programa=m1.mkg1",
                  "manifesto=m1.tsv", *MTP, "contexto=32768", "prefill64=b64.mkg1", "manifesto64=b64.tsv"]
-ARGV_POR_REQUISICAO = ["C:\\host\\mk395_host.exe", HSACO, "pesos=" + PESOS, "modo=serve", "programa=m1.mkg1",
+ARGV_POR_REQUISICAO = ["C:\\host\\mk395_host.exe", "pesos=" + PESOS, "modo=serve", "programa=m1.mkg1",
                        "manifesto=m1.tsv", *MTP, "redraft_diretorio=C:\\redraft", "draft_cabeca=inteira",
                        "contexto=32768", "quente_linhas=100000000", "prefill_grande=2048", "prefill_NPU=entrada",
                        "prefill_NPU_camadas=0", "prefill_NPU_diretorio=C:\\npu", "prefill_NPU_fontes=abc"]
@@ -211,7 +210,7 @@ class TransporteTCP:
         @llmdoc Espelha a autenticação do TransporteWin32.
         """
         if nome != self.residente.controle or identidade != self.residente.identidade:
-            raise RuntimeError("controle ou identidade divergentes do residente falso")
+            raise RuntimeError("control or identity differs from the fake resident")
         return self._conectar("127.0.0.1", self.residente.porta, "rwb")
 
     def abrir_pipes_troca(self, entrada: str, saida: str):
@@ -255,7 +254,7 @@ class ResidenteFalso:
             `recusar_cabecalho` e `recusar_linha` recusam só a requisição. Por padrão fala como o residente da base B
             (ROCm 10.2), sem hash dos bancos; com `hash_bancos_101` manda ainda `hash_antes` no `conectar` e
             `hash_depois` no `fim`, como o residente das produções 10.1. Com `falha_carga` (texto), imita a falha da
-            carga antes do `separar_protocolo` do HOST: escreve `RESULTADO host falhou excecao: <texto>` no canal de
+            carga antes do `separar_protocolo` do HOST: escreve `RESULTADO host failed with exception: <texto>` no canal de
             saída, nada no stderr, e a troca termina com código 2. `saida_antes` são linhas escritas no canal de
             saída antes do protocolo, com a troca seguindo normal.
     """
@@ -339,12 +338,12 @@ class ResidenteFalso:
                 `falha_carga` escrevem no canal de saída antes do protocolo (ver a classe).
         """
         if self.contaminado or self.recusar:
-            self._responder(canal, {"etapa": "recusa", "motivo": "recusada pelo residente falso"})
+            self._responder(canal, {"etapa": "recusa", "motivo": "refused by the fake resident"})
             return
         erros = Path(pedido["erros"])
         if not erros.is_file() or erros.stat().st_size:
             self.contaminado = True
-            self._responder(canal, {"etapa": "erro", "motivo": "stderr ausente ou não vazio"})
+            self._responder(canal, {"etapa": "erro", "motivo": "stderr missing or not empty"})
             return
         troca = {"argv": pedido["argv"], "linhas": [], "codigo": None, "numero": len(self.trocas) + 1}
         self.trocas.append(troca)
@@ -365,7 +364,7 @@ class ResidenteFalso:
             for linha in self.saida_antes:
                 escritor.write((linha + "\n").encode("ascii"))
             if self.falha_carga is not None:
-                escritor.write(("RESULTADO host falhou excecao: %s\n" % self.falha_carga).encode("utf-8"))
+                escritor.write(("RESULTADO host failed with exception: %s\n" % self.falha_carga).encode("utf-8"))
                 codigo = 2
             else:
                 stderr.write(b"serve carga ok\n")
@@ -374,7 +373,7 @@ class ResidenteFalso:
                 codigo = self._servir(troca, leitor, escritor, stderr)
         troca["codigo"] = codigo
         if codigo:
-            self.contaminado, self.motivo = True, "motor terminou com código %d" % codigo
+            self.contaminado, self.motivo = True, "engine exited with code %d" % codigo
         fim = {"etapa": "fim", "troca": troca["numero"], "codigo": codigo, "executou": True, "descarregado": True,
                "contaminado": self.contaminado, "motivo": self.motivo}
         if self.hash_bancos_101:
@@ -414,8 +413,8 @@ class ResidenteFalso:
             troca["linhas"].append(linha)
             partes = linha.split()
             if self.recusar_linha and (recusada or (requisicao == 0 and consumidos == 0)):
-                motivo = ("troca encerrada pela recusa da primeira linha; feche a entrada" if recusada else
-                          "bloco textual nao contem os tokens do plano")
+                motivo = ("exchange closed by the rejection of the first line; close the input" if recusada else
+                          "text bloco does not contain the tokens of the plan")
                 recusada = True
                 escritor.write(("recusado %s\n" % motivo).encode("ascii"))
             elif partes[0] == "bloco":
@@ -523,11 +522,11 @@ class ResidenteFalso:
                     valido = (reaproveitar and campos[3].startswith("fnv=") and pedida == len(guardados) and
                               int(campos[3][4:], 16) == fnv1a64_ids(guardados))
                 if not valido or self.recusar_cabecalho:
-                    escritor.write(b"recusado cabecalho requisicao fora da sintaxe ou do prefixo guardado\n")
+                    escritor.write(b"recusado requisicao header outside the syntax or the saved prefix\n")
                     continue
                 total, base, tamanho_prompt, rodizio = int(campos[1]), pedida, None, 0
                 consumidos = base
-                stderr.write(b"sessao_aberta requisicao=%d total=%d base=%d estado=aberta\n" % (ordinal, total, base))
+                stderr.write(b"sessao_aberta request=%d total=%d base=%d state=open\n" % (ordinal, total, base))
                 escritor.write(b"requisicao %d\n" % ordinal)
                 continue
             primeira = consumidos == base and tamanho_prompt is None
@@ -536,8 +535,8 @@ class ResidenteFalso:
                                           partes[0] == "bloco" and (len(partes) - 2 != plano(total, base)[0] or
                                                                     int(partes[1]) != base))
             if primeira and (self.recusar_linha or fora_do_plano):
-                stderr.write(b"sessao_aberta requisicao=%d estado=recusada_na_primeira_linha\n" % ordinal)
-                escritor.write(b"recusado bloco textual nao contem os tokens do plano\n")
+                stderr.write(b"sessao_aberta request=%d state=rejected_in_first_row\n" % ordinal)
+                escritor.write(b"recusado text bloco does not contain the tokens of the plan\n")
                 total = None
                 continue
             if primeira and reaproveitar:
@@ -555,7 +554,7 @@ class ResidenteFalso:
                 guarda = total // 2048 * 2048
                 if reaproveitar and consumidos == guarda and guarda > base:
                     guardados = ids[:guarda]
-                    stderr.write(b"prefixo_KV guardado posicao=%d fnv=%016x\n" % (guarda, fnv1a64_ids(guardados)))
+                    stderr.write(b"prefix_KV saved position=%d fnv=%016x\n" % (guarda, fnv1a64_ids(guardados)))
                 escritor.write(b"argmax %d\n" % resposta[0])
             elif partes[0] == "passo":
                 posicao = int(partes[2])
@@ -586,7 +585,7 @@ class ResidenteFalso:
                 if consumidos != total:
                     return 1
                 troca.setdefault("ids_requisicoes", []).append(list(ids))
-                stderr.write(b"sessao_aberta requisicao=%d total=%d estado=concluida\n" % (ordinal, total))
+                stderr.write(b"sessao_aberta request=%d total=%d state=completed\n" % (ordinal, total))
                 escritor.write(b"fim\n")
                 troca["requisicoes"].append(total)
                 ordinal, total = ordinal + 1, None
@@ -649,7 +648,7 @@ class TestesMotorReal(unittest.TestCase):
         self.registro.write_text(json.dumps({
             "controle": self.residente.controle, "identidade_servidor_controle": self.residente.identidade,
             "motor_dll": "C:\\mk395\\build\\X\\mk395_motor.dll",
-            "contrato_carga": {"pesos": PESOS, "hsaco": HSACO, "contexto": contexto}}), encoding="utf-8")
+            "contrato_carga": {"pesos": PESOS, "contexto": contexto}}), encoding="utf-8")
 
     def criar_262k(self, argv: list[str] | None = None, **extra) -> MotorReal:
         """Cria um MotorReal com a carga e o argv do contexto 262144 (executor M8B).
@@ -783,7 +782,7 @@ class TestesMotorReal(unittest.TestCase):
         self.registro.write_text(json.dumps({
             "controle": self.residente.controle, "identidade_servidor_controle": self.residente.identidade,
             "motor_dll": "C:\\mk395\\build\\X\\mk395_motor.dll"}), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "contexto ausente"):
+        with self.assertRaisesRegex(ValueError, "context missing"):
             self.criar(argv)
         self.assertEqual(self.residente.pedidos, [])
 
@@ -964,7 +963,7 @@ class TestesMotorReal(unittest.TestCase):
         self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
         self.assertIs(eventos[-1]["pedido_invalido"], True)
         self.assertEqual(eventos[-1]["recusa"], "recusa_motor")
-        self.assertIn("bloco textual nao contem", eventos[-1]["mensagem"])
+        self.assertIn("text bloco does not contain", eventos[-1]["mensagem"])
         troca = self.residente.trocas[0]
         self.assertEqual(len(troca["linhas"]), 1)
         self.assertEqual(troca["codigo"], 0)
@@ -991,15 +990,14 @@ class TestesMotorReal(unittest.TestCase):
         self.conferir_recusa_limpa(ARGV_POR_REQUISICAO, ferramentas=FERRAMENTAS_REAL)
 
     def test_argv_nao_e_comparado_com_a_carga(self):
-        """hsaco e pesos diferentes do registro sobem igual; só o plano textual no argv base é recusado.
+        """pesos diferentes do registro sobem igual; hsaco posicional sem `=` e plano textual no argv base são recusados.
 
         @return None
         @llmdoc O argv não é comparado com o `contrato_carga` do registro (ordem do usuário de 09/12/2026: confiar nos
-                arquivos). O `prefill_prompt_tokens` continua recusado porque o servidor o acrescenta por requisição.
+                arquivos). Argumento posicional legado `.hsaco` e `prefill_prompt_tokens` são recusados no construtor.
         """
-        argv = list(ARGV_CONTINUO)
-        argv[1] = "C:\\outro\\persistente.hsaco"
-        self.criar(argv).desligar()
+        with self.assertRaises(ValueError):
+            self.criar([ARGV_CONTINUO[0], "C:\\outro\\persistente.hsaco", *ARGV_CONTINUO[1:]])
         argv = [a if not a.startswith("pesos=") else "pesos=C:/mk395/pesos" for a in ARGV_CONTINUO]
         self.criar(argv).desligar()
         with self.assertRaises(ValueError):
@@ -1019,27 +1017,27 @@ class TestesMotorReal(unittest.TestCase):
 
     def test_falha_da_carga_aparece_no_erro_e_no_log_da_troca(self):
         """Motor que sai antes da prontidão: a exceção escrita no pipe de saída vai ao erro e ao log da troca."""
-        self.residente.falha_carga = "manifesto_mtp sem a linha de cabecalho"
+        self.residente.falha_carga = "manifesto_mtp without the header line"
         eventos = list(self.criar().gerar(pedido()))
         self.assertEqual(eventos[-1]["tipo"], "erro")
         mensagem = eventos[-1]["mensagem"]
         self.assertIn("engine exited before it was ready", mensagem)
-        self.assertIn("RESULTADO host falhou excecao: manifesto_mtp sem a linha de cabecalho", mensagem)
+        self.assertIn("RESULTADO host failed with exception: manifesto_mtp without the header line", mensagem)
         logs = list((self.pasta / "trocas").glob("*/saida-fora-protocolo.txt"))
         self.assertEqual(len(logs), 1)
         self.assertIn(str(logs[0].resolve()), mensagem)
         self.assertEqual(logs[0].read_text(encoding="utf-8"),
-                         "RESULTADO host falhou excecao: manifesto_mtp sem a linha de cabecalho\n")
+                         "RESULTADO host failed with exception: manifesto_mtp without the header line\n")
         self.assertEqual((logs[0].parent / "stderr-HOST.bin").read_bytes(), b"")
 
     def test_linha_fora_do_protocolo_antes_da_resposta_e_pulada(self):
         """`RESULTADO ...` antes da primeira resposta não é resposta: vai ao log e a geração segue igual."""
-        self.residente.saida_antes = ["RESULTADO carga residente ok bancos_peso=3"]
+        self.residente.saida_antes = ["RESULTADO resident load ok bancos_peso=3"]
         motor = self.criar()
         self.assertEqual(texto_de(list(motor.gerar(pedido()))), RESPOSTA)
         logs = list((self.pasta / "trocas").glob("*/saida-fora-protocolo.txt"))
         self.assertEqual([log.read_text(encoding="utf-8") for log in logs],
-                         ["RESULTADO carga residente ok bancos_peso=3\n"])
+                         ["RESULTADO resident load ok bancos_peso=3\n"])
 
     def test_trava_ocupada_depois_da_ociosidade_recusa_a_requisicao(self):
         """Recusa o pedido ocupado sem abrir troca ou substituir o estado saudável por erro persistente."""
@@ -1051,7 +1049,7 @@ class TestesMotorReal(unittest.TestCase):
             fcntl.flock(dono.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             eventos = list(motor.gerar(pedido()))
         self.assertEqual(eventos[-1]["tipo"], "erro")
-        self.assertIn("bancada ocupada", eventos[-1]["mensagem"])
+        self.assertIn("bench busy", eventos[-1]["mensagem"])
         self.assertEqual(motor.estado()["estado"], "ocioso")
         self.assertIsNone(motor.estado()["motor_real"]["ultimo_erro"])
         self.assertFalse(motor.estado()["motor_real"]["trava_gpu"])
@@ -1157,7 +1155,7 @@ class TestesMotorReal(unittest.TestCase):
                 self.assertIn("above the context of 32768 tokens", resposta["json"]["error"]["message"])
 
             for caminho, funcao, corpo in (("chat", openai.chat_completions, corpo_openai),
-                                           ("chat com ferramentas", openai.chat_completions,
+                                           ("chat with tools", openai.chat_completions,
                                             dict(corpo_openai, tools=FERRAMENTAS_REAL)),
                                            ("completions", openai.completions,
                                             {"model": "Qwen3.8-Flash-Next", "max_tokens": SAIDA_MAXIMA, "prompt": "z" * 1000})):
@@ -1256,7 +1254,7 @@ class TestesMotorReal(unittest.TestCase):
         eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL, max_tokens=20)))
         self.assertEqual(eventos[-1]["motivo"], "max_tokens", eventos[-1])
         self.assertEqual(texto_de(eventos), CHAMADA_LER[:20])
-        self.assertEqual(eventos[-1]["diagnostico_ferramentas"], ["chamada sem </tool_call> ao fim da geração"])
+        self.assertEqual(eventos[-1]["diagnostico_ferramentas"], ["call without </tool_call> at the end of generation"])
         self.assertFalse(any(e["tipo"] == "chamada" for e in eventos))
 
     def test_contar_tokens_com_ferramentas(self):
@@ -1455,9 +1453,8 @@ class TestesMotorReal(unittest.TestCase):
         eventos = list(motor.gerar(acima))
         self.conferir_recusa_de_contexto(motor, eventos)
         self.assertIn("= 262145 tokens, above the context of 262144 tokens", eventos[0]["mensagem"])
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 1000, max_tokens=SAIDA_MAXIMA + 1)))
-        self.conferir_recusa_de_contexto(motor, eventos, "saida_excedida")
-        self.assertIn("max_tokens 32001 is above the maximum output of 32000 tokens", eventos[0]["mensagem"])
+        acima_32k = list(motor.gerar(self.pedido_com_total(motor, 1000, max_tokens=SAIDA_MAXIMA + 1)))
+        self.assertEqual(acima_32k[-1]["tipo"], "fim", acima_32k[-1])
         livre = list(motor.gerar(self.pedido_com_total(motor, CONTEXTO_262K - 5, max_tokens=None)))
         self.assertEqual(livre[-1]["tipo"], "fim", livre[-1])
         self.assertLessEqual(livre[-1]["tokens_saida"], 5)
@@ -1492,12 +1489,12 @@ class TestesMotorReal(unittest.TestCase):
         self.assertFalse(self.residente.contaminado)
 
     def test_saida_excedida_vira_400_em_fluxo_pelos_tradutores(self):
-        """`max_tokens` acima de 32000 com `stream: true`: 400 JSON nas duas APIs, fila com 400, sem troca.
+        """`max_tokens` acima de 32000 sofre clamp seguro (200 SSE); prompt >= contexto continua 400 JSON sem troca.
 
         @return None
-        @llmdoc A conferência prévia (`conferir_pedido`) roda antes de o tradutor abrir o SSE, com e sem
-                ferramentas; o residente não recebe nenhum pedido e o motor segue ocioso. Na OpenAI o código é
-                `invalid_value`.
+        @llmdoc A conferência prévia (`conferir_pedido`) roda antes de o tradutor abrir o SSE: pedidos com
+                `max_tokens: 32001` em prompt curto passam com clamp seguro ao contexto, enquanto prompts que ocupam
+                o contexto inteiro continuam saindo como 400 `context_length_exceeded` sem abrir troca.
         """
         from napkin.server.metricas.registro import Registro
         from napkin.server.nucleo.fila import FilaMultiplexada
@@ -1507,25 +1504,33 @@ class TestesMotorReal(unittest.TestCase):
         self.addCleanup(registro.fechar)
         motor = self.criar_262k()
         fila = FilaMultiplexada(motor, registro)
-        mensagens = [{"role": "user", "content": "Oi"}]
+        mensagens_curtas = [{"role": "user", "content": "Oi"}]
+        # 1. max_tokens > 32000 sofre clamp seguro (não dá 400!)
+        resp_ok = openai.chat_completions({"corpo": {"model": "Qwen3.8-Flash-Next", "max_tokens": 64000,
+                                                     "messages": mensagens_curtas, "stream": False},
+                                           "cabecalhos": {}, "consulta": {}, "motor": fila, "registro": None})
+        self.assertEqual(resp_ok["status"], 200, resp_ok)
+        self.assertIn("timings", resp_ok["json"])
+        motor.desligar()
+        self.residente.pedidos.clear()
+        # 2. Prompt ocupando o contexto inteiro continua 400 JSON em todas as rotas
+        mensagens_cheias = [{"role": "user", "content": "z" * CONTEXTO_262K}]
         ferramenta_anthropic = {"name": "ler", "input_schema": FERRAMENTAS_REAL[0]["function"]["parameters"]}
-        chamadas = ((anthropic.tratar_mensagens, {"model": "Qwen3.8-Flash-Next", "max_tokens": 32001, "messages": mensagens}),
-                    (anthropic.tratar_mensagens, {"model": "Qwen3.8-Flash-Next", "max_tokens": 32001, "messages": mensagens,
+        chamadas = ((anthropic.tratar_mensagens, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias}),
+                    (anthropic.tratar_mensagens, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias,
                                                   "tools": [ferramenta_anthropic]}),
-                    (openai.chat_completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 32001, "messages": mensagens}),
-                    (openai.chat_completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 32001, "messages": mensagens,
+                    (openai.chat_completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias}),
+                    (openai.chat_completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias,
                                                "tools": FERRAMENTAS_REAL}),
-                    (openai.completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 32001, "prompt": "Oi"}))
+                    (openai.completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "prompt": "z" * CONTEXTO_262K}))
         for funcao, corpo in chamadas:
             resposta = funcao({"corpo": dict(corpo, stream=True), "cabecalhos": {}, "consulta": {}, "motor": fila,
                                "registro": None})
             self.assertEqual(resposta["status"], 400, (funcao.__name__, "tools" in corpo))
             self.assertNotIn("sse", resposta)
             self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
-            self.assertIn("maximum output of 32000 tokens", resposta["json"]["error"]["message"])
             if funcao is not anthropic.tratar_mensagens:
-                self.assertEqual(resposta["json"]["error"]["code"], "invalid_value")
-        self.assertEqual([linha["status"] for linha in registro.requisicoes(10)], [400] * 5)
+                self.assertEqual(resposta["json"]["error"]["code"], "context_length_exceeded")
         self.assertEqual(self.residente.pedidos, [])
         self.assertEqual(motor.estado()["estado"], "ocioso")
 
@@ -1968,7 +1973,7 @@ class TestesMotorReal(unittest.TestCase):
         sinais = [None]
         motor = self.motor_com_vigia(sinais)
         list(motor.gerar(self.pedido_com_total(motor, 8232)))
-        sinais.append("rodada da fila da GPU à frente (TESTE, PID 1)")
+        sinais.append("GPU queue run ahead (TESTE, PID 1)")
         self.assertTrue(self.esperar(lambda: self.residente.trocas[0]["codigo"] == 0 and self.trava_livre()))
         estado = motor.estado()
         self.assertEqual((estado["estado"], estado["fila"], estado["requisicao_atual"]), ("ocioso", 0, None))
@@ -1978,7 +1983,7 @@ class TestesMotorReal(unittest.TestCase):
         self.assertEqual(estado["cache_prefixo"]["posicao_guardada"], 0)
         recusado = list(motor.gerar(self.pedido_com_total(motor, 16684)))
         self.assertEqual(recusado[-1]["tipo"], "erro", recusado[-1])
-        self.assertIn("bancada cedida à fila da GPU", recusado[-1]["mensagem"])
+        self.assertIn("bench yielded to the GPU queue", recusado[-1]["mensagem"])
         self.assertEqual(motor.estado()["estado"], "ocioso")
         self.assertEqual(len(self.residente.trocas), 1)
         self.assertTrue(self.trava_livre())
@@ -1996,9 +2001,9 @@ class TestesMotorReal(unittest.TestCase):
         sinais = [None]
         motor = self.motor_com_vigia(sinais)
         list(motor.gerar(self.pedido_com_total(motor, 3000)))
-        sinais.append(ErroSonda("wsl.exe ausente"))
+        sinais.append(ErroSonda("wsl.exe missing"))
         self.assertTrue(self.esperar(lambda: self.trava_livre() and motor.estado()["motor_real"]["cessao"]))
-        self.assertIn("sonda da fila falhou duas vezes seguidas (wsl.exe ausente; releitura: wsl.exe ausente)",
+        self.assertIn("queue probe failed twice in a row (wsl.exe missing; reread: wsl.exe missing)",
                       motor.estado()["motor_real"]["cessao"]["motivo"])
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
 
@@ -2021,7 +2026,7 @@ class TestesMotorReal(unittest.TestCase):
             @llmdoc Registra a resposta em `chamadas` antes de devolvê-la ou levantá-la.
             """
             if not respostas:
-                raise AssertionError("sonda consultada além do roteiro")
+                raise AssertionError("probe queried beyond the script")
             resposta = respostas.pop(0)
             chamadas.append(resposta)
             if isinstance(resposta, Exception):
@@ -2046,10 +2051,10 @@ class TestesMotorReal(unittest.TestCase):
         """Falha uma vez e a releitura vê a fila pedindo: cede com o motivo da releitura, não com o da falha."""
         from napkin.server.motor.cessao import ErroSonda
 
-        sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("TimeoutExpired"), "pedido manual da bancada (t)"])
+        sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("TimeoutExpired"), "manual bench request (t)"])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
         list(motor.gerar(self.pedido_com_total(motor, 3000)))
-        self.assertEqual(motor._ceder_se_preciso(), "pedido manual da bancada (t)")
+        self.assertEqual(motor._ceder_se_preciso(), "manual bench request (t)")
         self.assertEqual(len(chamadas), 3)
         self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
         self.assertTrue(self.trava_livre())
@@ -2062,7 +2067,7 @@ class TestesMotorReal(unittest.TestCase):
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
         list(motor.gerar(self.pedido_com_total(motor, 3000)))
         motivo = motor._ceder_se_preciso()
-        self.assertEqual(motivo, "sonda da fila falhou duas vezes seguidas (TimeoutExpired 1; releitura: "
+        self.assertEqual(motivo, "queue probe failed twice in a row (TimeoutExpired 1; reread: "
                                  "TimeoutExpired 2)")
         self.assertEqual(len(chamadas), 3)
         self.assertEqual(motor.estado()["motor_real"]["cessao"]["motivo"], motivo)
@@ -2074,7 +2079,7 @@ class TestesMotorReal(unittest.TestCase):
         """Sonda com 3 tentativas que falha sem passar por elas (código 2, saída fora do contrato) ainda é relida."""
         from napkin.server.motor.cessao import ErroSonda
 
-        sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("sonda pelo wsl.exe saiu com 2: b''"), None])
+        sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("probe through wsl.exe exited with 2: b''"), None])
         sonda.tentativas = 3
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
         list(motor.gerar(self.pedido_com_total(motor, 3000)))
@@ -2087,12 +2092,12 @@ class TestesMotorReal(unittest.TestCase):
         """Falha que já esgotou as retentativas do transporte não é relida: a sessão cede na hora, com o erro no motivo."""
         from napkin.server.motor.cessao import ErroSondaAposRetentativas
 
-        erro = ErroSondaAposRetentativas("sonda pelo wsl.exe falhou após 3 tentativas: TimeoutExpired")
+        erro = ErroSondaAposRetentativas("probe through wsl.exe failed after 3 attempts: TimeoutExpired")
         sonda, chamadas = self.sonda_roteirizada([None, erro])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
         list(motor.gerar(self.pedido_com_total(motor, 3000)))
         self.assertEqual(motor._ceder_se_preciso(),
-                         "sonda da fila falhou após retentativas (sonda pelo wsl.exe falhou após 3 tentativas: "
+                         "queue probe failed after retries (probe through wsl.exe failed after 3 attempts: "
                          "TimeoutExpired)")
         self.assertEqual(len(chamadas), 2)
         self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
@@ -2105,7 +2110,7 @@ class TestesMotorReal(unittest.TestCase):
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
         list(motor.gerar(self.pedido_com_total(motor, 3000)))
         motivo = motor._tique_vigia()
-        self.assertTrue(motivo.startswith("vigia da cessão falhou (UnicodeDecodeError: "), motivo)
+        self.assertTrue(motivo.startswith("yield watcher failed (UnicodeDecodeError: "), motivo)
         self.assertEqual(len(chamadas), 2)
         detalhe = motor.estado()["motor_real"]
         self.assertEqual((detalhe["sessao"], detalhe["cessao"]["motivo"], detalhe["ultimo_erro"]),
@@ -2127,14 +2132,14 @@ class TestesMotorReal(unittest.TestCase):
             """
             if motivo_imposto is None:
                 tiques.append(1)
-            raise RuntimeError("cessão quebrada %d" % len(tiques))
+            raise RuntimeError("broken yield %d" % len(tiques))
 
         motor._ceder_se_preciso = ceder
         motor.intervalo_cessao_s = 0.01
         motor._iniciar_vigia()
         self.assertTrue(self.esperar(lambda: len(tiques) >= 3))
         self.assertTrue(motor._vigia.is_alive())
-        self.assertIn("cessão forçada falhou (RuntimeError: cessão quebrada", motor.estado()["motor_real"]["ultimo_erro"])
+        self.assertIn("forced yield failed (RuntimeError: broken yield", motor.estado()["motor_real"]["ultimo_erro"])
         motor._parar_vigia.set()
         motor._vigia.join(timeout=5.0)
         self.assertFalse(motor._vigia.is_alive())
@@ -2148,15 +2153,15 @@ class TestesMotorReal(unittest.TestCase):
         motor.desligar()
         recusado = list(motor.gerar(self.pedido_com_total(motor, 3000)))
         self.assertEqual(recusado[-1]["tipo"], "erro", recusado[-1])
-        self.assertIn("bancada cedida à fila da GPU: sonda da fila fechada", recusado[-1]["mensagem"])
+        self.assertIn("bench yielded to the GPU queue: queue probe closed", recusado[-1]["mensagem"])
         self.assertEqual(len(self.residente.trocas), 1)
         self.assertTrue(self.trava_livre())
 
     def test_chaves_da_sonda_wsl_sem_sonda_ligada_recusadas(self):
         """sonda_wsl_* sem intervalo_cessao_s, ou com sonda injetada, é ValueError; com a sonda padrão ligada vale."""
-        with self.assertRaisesRegex(ValueError, "sonda_wsl_modo, sonda_wsl_tentativas sem intervalo_cessao_s"):
+        with self.assertRaisesRegex(ValueError, "sonda_wsl_modo, sonda_wsl_tentativas without intervalo_cessao_s"):
             self.criar(configuracao={"sonda_wsl_modo": "persistente", "sonda_wsl_tentativas": 5})
-        with self.assertRaisesRegex(ValueError, "sonda_wsl_prazo_s com sonda_fila injetada"):
+        with self.assertRaisesRegex(ValueError, "sonda_wsl_prazo_s with an injected sonda_fila"):
             self.criar(configuracao={"intervalo_cessao_s": 60.0, "sonda_wsl_prazo_s": 5.0}, sonda_fila=lambda: None)
         motor = self.criar(configuracao={"intervalo_cessao_s": 60.0, "sonda_wsl_modo": "persistente",
                                          "sonda_wsl_tentativas": 5})
@@ -2190,7 +2195,7 @@ class TestesMotorReal(unittest.TestCase):
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
         eventos = list(motor.gerar(self.pedido_com_total(motor, 3000)))
         self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
-        self.assertIn("BancadaOcupada: bancada cedida à fila da GPU: sonda da fila falhou duas vezes seguidas",
+        self.assertIn("BancadaOcupada: bench yielded to the GPU queue: queue probe failed twice in a row",
                       eventos[-1]["mensagem"])
         self.assertEqual((len(chamadas), len(self.residente.trocas)), (2, 0))
         self.assertEqual(motor.estado()["estado"], "ocioso")
@@ -2201,11 +2206,11 @@ class TestesMotorReal(unittest.TestCase):
         sinais = [None]
         motor = self.motor_com_vigia(sinais, intervalo_cessao_s=60.0)
         list(motor.gerar(self.pedido_com_total(motor, 3000)))
-        sinais.append("pedido manual da bancada (teste)")
+        sinais.append("manual bench request (test)")
         with motor._trava_geracao:
             self.assertIsNone(motor._ceder_se_preciso())
             self.assertEqual(motor.estado()["motor_real"]["sessao"], "pronta")
-        self.assertEqual(motor._ceder_se_preciso(), "pedido manual da bancada (teste)")
+        self.assertEqual(motor._ceder_se_preciso(), "manual bench request (test)")
         self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
         self.assertTrue(self.trava_livre())
         self.assertIsNone(motor._ceder_se_preciso())
@@ -2336,24 +2341,24 @@ class TestesSaidaForaProtocolo(unittest.TestCase):
     def test_pipe_aberto_sem_dados_nao_prende_a_drenagem_nem_o_fechar(self):
         """Leitor que bloquearia: a drenagem volta no prazo, anota o pipe aberto e o `fechar` volta na hora."""
         sessao = self.sessao()
-        self.par_aberto(sessao, b"RESULTADO host falhou excecao: carga\nparcial sem quebra")
+        self.par_aberto(sessao, b"RESULTADO host failed with exception: load\npartial without newline")
         inicio = time.monotonic()
         linhas = sessao.drenar_saida(prazo=0.3)
         self.assertLess(time.monotonic() - inicio, 2.0)
-        self.assertEqual(linhas, ["RESULTADO host falhou excecao: carga", "parcial sem quebra",
+        self.assertEqual(linhas, ["RESULTADO host failed with exception: load", "partial without newline",
                                   "(protocol output still open after 0.3 s; stopped reading)"])
         inicio = time.monotonic()
         sessao.fechar()
         self.assertLess(time.monotonic() - inicio, 1.0)
         self.assertEqual(sessao.caminho_fora_protocolo.read_text(encoding="utf-8"),
-                         "RESULTADO host falhou excecao: carga\nparcial sem quebra\n")
+                         "RESULTADO host failed with exception: load\npartial without newline\n")
 
     def test_pipe_fechado_drena_ate_o_eof(self):
         """Residente que fecha o pipe: a drenagem lê tudo e para no EOF, sem nota de prazo."""
         sessao = self.sessao()
-        motor = self.par_aberto(sessao, b"RESULTADO host falhou excecao: x\n")
+        motor = self.par_aberto(sessao, b"RESULTADO host failed with exception: x\n")
         motor.close()
-        self.assertEqual(sessao.drenar_saida(prazo=5.0), ["RESULTADO host falhou excecao: x"])
+        self.assertEqual(sessao.drenar_saida(prazo=5.0), ["RESULTADO host failed with exception: x"])
         sessao.fechar()
 
     def test_erro_cita_so_as_linhas_da_chamada(self):
@@ -2361,19 +2366,19 @@ class TestesSaidaForaProtocolo(unittest.TestCase):
         sessao = self.sessao()
         sessao.escrita = io.BytesIO()
         sessao.leitura = io.BufferedReader(io.BytesIO(
-            b"RESULTADO carga residente ok bancos_peso=3\nargmax 7\nRESULTADO host falhou excecao: tarde\n"))
+            b"RESULTADO resident load ok bancos_peso=3\nargmax 7\nRESULTADO host failed with exception: late\n"))
         self.assertEqual(sessao.comando_bruto("passo 0 0"), "argmax 7")
         with self.assertRaises(ErroResidente) as caso:
             sessao.comando_bruto("passo 0 1")
         mensagem = str(caso.exception)
-        self.assertIn("RESULTADO host falhou excecao: tarde", mensagem)
-        self.assertNotIn("carga residente ok", mensagem)
+        self.assertIn("RESULTADO host failed with exception: late", mensagem)
+        self.assertNotIn("resident load ok", mensagem)
         self.assertEqual(sessao.caminho_fora_protocolo.read_text(encoding="utf-8"),
-                         "RESULTADO carga residente ok bancos_peso=3\nRESULTADO host falhou excecao: tarde\n")
+                         "RESULTADO resident load ok bancos_peso=3\nRESULTADO host failed with exception: late\n")
         # Erro seguinte sem linhas novas (o `encerrar` depois deste EOF): aponta o arquivo, sem negar a saída.
-        seguinte = sessao.com_saida_fora_protocolo("troca terminou fora do contrato", [])
+        seguinte = sessao.com_saida_fora_protocolo("exchange ended outside the contract", [])
         self.assertIn("earlier lines of this exchange in %s" % sessao.caminho_fora_protocolo, seguinte)
-        self.assertNotIn("carga residente ok", seguinte)
+        self.assertNotIn("resident load ok", seguinte)
 
     def test_troca_sem_saida_fora_do_protocolo_diz_que_nao_houve(self):
         """Sem nenhuma linha na troca, o erro diz que o motor não escreveu nada fora do protocolo."""
@@ -2438,15 +2443,18 @@ class TestesFuncoesPuras(unittest.TestCase):
         self.assertEqual(plano_prefill(19640, 2048)[:9], [2048] * 9)
 
     def test_orcamento_saida(self):
-        """Saída máxima de 32000 em qualquer contexto e limite pelo contexto carregado."""
+        """Clamp monotônico em `SAIDA_MAXIMA` (32000) e conferência estrita pelo contexto carregado."""
         self.assertEqual(SAIDA_MAXIMA, 32000)
         self.assertEqual(orcamento_saida(1000, 32000, 262144), 32000)
         self.assertEqual(orcamento_saida(230144, 32000, 262144), 32000)
         self.assertEqual(orcamento_saida(1000, None, 262144), MAX_TOKENS_PADRAO)
         self.assertEqual(orcamento_saida(262140, None, 262144), 4)
-        for prompt, saida, contexto, recusa in ((1000, 32001, 262144, "saida_excedida"),
-                                                (230145, 32000, 262144, "contexto_excedido"),
+        self.assertEqual(orcamento_saida(1000, 32001, 262144), SAIDA_MAXIMA)
+        self.assertEqual(orcamento_saida(1000, 100000, 65536), SAIDA_MAXIMA)
+        for prompt, saida, contexto, recusa in ((230145, 32000, 262144, "contexto_excedido"),
+                                                (230145, 32001, 262144, "contexto_excedido"),
                                                 (1000, 32000, 32768, "contexto_excedido"),
+                                                (1000, 32001, 32768, "contexto_excedido"),
                                                 (262144, None, 262144, "contexto_excedido")):
             with self.assertRaises(PedidoInvalido) as caso:
                 orcamento_saida(prompt, saida, contexto)

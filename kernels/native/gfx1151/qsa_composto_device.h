@@ -726,7 +726,7 @@ __device__ inline void gate_linha_r82(const atom::EntradaQSAOperacao& e) {
 __device__ __attribute__((noinline)) void operacao_tarefa(const ConfigRuntime& c,const TarefaGPU& t,uint64_t corpo) {
     MK_DD_F(4,1);  // DESPACHO-DIRETO (só medição): entrada do handler QSA
     // Layout EXTERNA de qsa_operacao_corpo ocupa [0,QSA_OPERACAO_LDS_FIM).
-    static_assert(QSA_OPERACAO_LDS_FIM<=832,"Entrada U4 sobreposta ao caller");
+    static_assert(QSA_OPERACAO_LDS_FIM<=832,"U4 input overlapping the caller");
     MK_U4_ENTRADA(atom::EntradaQSAOperacao,e,832);
     MK_U4_ENTRADA(uint32_t,bloco,1120);
     if(!threadIdx.x) {

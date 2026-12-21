@@ -247,8 +247,8 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_lote_m16(cons
                                                                             int N,
                                                                             float* __restrict__ saida_f32,
                                                                             uint16_t* __restrict__ saida_bf16) {
-    static_assert(K % 512 == 0, "K deve ser múltiplo de 512");
-    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "modo suportado pelo streaming KT=512");
+    static_assert(K % 512 == 0, "K must be a multiple of 512");
+    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "mode supported by KT=512 streaming");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int R = (M <= 8) ? 2 : 1;
     constexpr int THREADS = ONDAS_BLK * 32;
@@ -368,8 +368,8 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
                                                                                     int N,
                                                                                     float* __restrict__ saida_f32,
                                                                                     uint16_t* __restrict__ saida_bf16) {
-    static_assert(K % 512 == 0, "K deve ser múltiplo de 512");
-    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "modo suportado");
+    static_assert(K % 512 == 0, "K must be a multiple of 512");
+    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "supported mode");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int FATIAS = K / 512;
 
@@ -491,7 +491,7 @@ __global__ void __launch_bounds__(256, (V <= 2) ? 16 : 1) densa_hc_cima_valu_lot
     constexpr int K = f3_qsahc::LOWRANK;  // 320
     constexpr int U4_K = K / 8;           // 40 uint4 por linha
     constexpr int PEDACOS = K / 16;       // 20 pedaços de 16 elementos
-    static_assert(PEDACOS <= 32, "PEDACOS deve caber numa wave32");
+    static_assert(PEDACOS <= 32, "PEDACOS must fit in one wave32");
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -797,7 +797,7 @@ __global__ void __launch_bounds__(256) cabeca_converter_x_f16_lote_m16(const uin
 template <int V>
 __device__ __forceinline__ const uint32_t* copiar_ativacao_cabeca_lds(const uint32_t* __restrict__ x_f16) {
     constexpr int PALAVRAS = V * TOKENS_POR_VAGA * (dimensoes_modelo::OCULTO / 2);
-    static_assert(PALAVRAS % 4 == 0, "a cópia anda em palavras de 16 B");
+    static_assert(PALAVRAS % 4 == 0, "the copy advances in 16 B words");
     __shared__ __attribute__((aligned(16))) uint32_t x_lds[PALAVRAS];
     const uint4* origem = reinterpret_cast<const uint4*>(x_f16);
     uint4* destino = reinterpret_cast<uint4*>(x_lds);
@@ -1058,11 +1058,11 @@ __device__ __forceinline__ void corpo_hc_baixo_wmma_s8_m16(const int8_t* __restr
                                                            int N,
                                                            float* __restrict__ saida_inject,
                                                            uint16_t* __restrict__ saida_silu) {
-    static_assert(M >= 1 && M <= 16, "corpo_hc_baixo_wmma_s8_m16: M em 1..16");
+    static_assert(M >= 1 && M <= 16, "corpo_hc_baixo_wmma_s8_m16: M in 1..16");
     constexpr int K = dimensoes_modelo::HC_LARGURA;  // 10240
     constexpr int KT = 512;                          // 8 waves × 64 colunas (1 linha de cache inteira por wave)
     constexpr int NFATIAS = K / KT;                  // 20
-    static_assert(K % KT == 0, "HC_LARGURA múltipla de 512");
+    static_assert(K % KT == 0, "HC_LARGURA multiple of 512");
 
     __shared__ float red[7 * 8 * 32];
 
@@ -1175,11 +1175,11 @@ __device__ __forceinline__ void corpo_hc_cima_wmma_m16(const int8_t* __restrict_
                                                        const float* __restrict__ tap_res_hc = nullptr,
                                                        uint16_t* __restrict__ tap_dst = nullptr,
                                                        int tap_m_max = 0) {
-    static_assert(M >= 1 && M <= 16, "corpo_hc_cima_wmma_m16: M em 1..16");
+    static_assert(M >= 1 && M <= 16, "corpo_hc_cima_wmma_m16: M in 1..16");
     constexpr int K = f3_qsahc::LOWRANK;  // 320
     constexpr int PASSO = K + 8;          // 328
     constexpr int BLOCOS64 = K / 64;      // 5
-    static_assert(K % 64 == 0, "LOWRANK múltiplo de 64");
+    static_assert(K % 64 == 0, "LOWRANK multiple of 64");
 
     __shared__ __attribute__((aligned(16))) uint16_t lds_x[M * PASSO];
 
@@ -1299,7 +1299,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_wmma_lote_m16(cons
                                                                             const uint16_t* __restrict__ x,
                                                                             int N,
                                                                             float* __restrict__ saida) {
-    static_assert(K % KT == 0 && KT % 64 == 0, "KT deve dividir K e ser múltiplo de 64 (linha de cache)");
+    static_assert(K % KT == 0 && KT % 64 == 0, "KT must divide K and be a multiple of 64 (cache line)");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int NBLOCOS64 = K / 64;
@@ -1417,7 +1417,7 @@ __global__ void __launch_bounds__(128) densa_w8a16_wmma_splitk4_lote_m16(const i
                                                                          const uint16_t* __restrict__ x,
                                                                          int N,
                                                                          float* __restrict__ saida) {
-    static_assert(K % 256 == 0, "K deve ser múltiplo de 256 para Split-K S = 4 com 64 B/wave");
+    static_assert(K % 256 == 0, "K must be a multiple of 256 for Split-K S = 4 with 64 B/wave");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int KT = 256;
@@ -1566,9 +1566,9 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
                                                                             const int8_t* __restrict__ W_ab = nullptr,
                                                                             const float* __restrict__ escala_ab = nullptr,
                                                                             int N_ab = 0) {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V deve estar em 1..4");
-    static_assert(K % KT == 0 && KT % 64 == 0, "KT deve dividir K e ser múltiplo de 64");
-    static_assert(!TEM_CAUDA_AB || (K % 512 == 0), "TEM_CAUDA_AB exige K múltiplo de 512");
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V must be in 1..4");
+    static_assert(K % KT == 0 && KT % 64 == 0, "KT must divide K and be a multiple of 64");
+    static_assert(!TEM_CAUDA_AB || (K % 512 == 0), "TEM_CAUDA_AB requires K multiple of 512");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int NBLOCOS64 = K / 64;
@@ -1744,8 +1744,8 @@ __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const u
                                                                          const uint16_t* __restrict__ x,
                                                                          int N,
                                                                          float* __restrict__ saida) {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V deve estar em 1..4");
-    static_assert(K % 256 == 0, "K deve ser múltiplo de 256 para Split-K S = 4");
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V must be in 1..4");
+    static_assert(K % 256 == 0, "K must be a multiple of 256 for Split-K S = 4");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int KT = 256;
@@ -1923,7 +1923,7 @@ __global__ void __launch_bounds__(256) cabeca_faixa_wmma_lote_m16(const uint16_t
     constexpr int K = dimensoes_modelo::OCULTO;  // 2560 ou 2048
     constexpr int NBLOCOS64 = K / 64;            // 40 ou 32
     constexpr int TV = 2;                        // 2 tiles de 16 linhas por wave (256 linhas/rodada no bloco)
-    static_assert(K % 64 == 0, "OCULTO deve ser múltiplo de 64");
+    static_assert(K % 64 == 0, "OCULTO must be a multiple of 64");
 
     __shared__ int32_t lchv[8 * M];
     __shared__ uint32_t lids[8 * M];
@@ -1935,9 +1935,9 @@ __global__ void __launch_bounds__(256) cabeca_faixa_wmma_lote_m16(const uint16_t
     constexpr uint32_t LADRILHOS_ESTREITA = 48u;  // 3 rodadas de 16
     static_assert(FAIXAS_LARGAS * LADRILHOS_LARGA + (uint32_t(CABECA_FAIXAS_P4) - FAIXAS_LARGAS) * LADRILHOS_ESTREITA ==
                       uint32_t(dimensoes_modelo::VOCABULARIO) / 16u,
-                  "as faixas cheias precisam cobrir os ladrilhos do vocabulário");
+                  "the full ranges must cover the vocabulary tiles");
     static_assert(LADRILHOS_LARGA % (8u * TV) == 0 && LADRILHOS_ESTREITA % (8u * TV) == 0,
-                  "toda rodada de 8 ondas × TV ladrilhos fica cheia");
+                  "every round of 8 waves x TV tiles is full");
     const int tile_ini = (faixa < FAIXAS_LARGAS)
                              ? int(faixa * LADRILHOS_LARGA)
                              : int(FAIXAS_LARGAS * LADRILHOS_LARGA + (faixa - FAIXAS_LARGAS) * LADRILHOS_ESTREITA);

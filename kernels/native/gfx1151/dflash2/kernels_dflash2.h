@@ -348,7 +348,7 @@ __global__ void __launch_bounds__(256) dflash2_preparar_entrada_rmsnorm_bloco_w3
     const uint16_t* __restrict__ norm0_peso,
     uint16_t* __restrict__ residual_out,
     uint16_t* __restrict__ normado_out) {
-    static_assert(OCULTO_DF2 % 8 == 0 && (OCULTO_DF2 / 8) <= 512, "OCULTO_DF2 deve caber em <= 2 uint4 por thread");
+    static_assert(OCULTO_DF2 % 8 == 0 && (OCULTO_DF2 / 8) <= 512, "OCULTO_DF2 must fit in <= 2 uint4 per thread");
     __shared__ float s_wave[8];
 
     const int t = int(blockIdx.x);
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) dflash2_gemm_mxfp4_bf16_w32(co
                                                                                int N,
                                                                                uint16_t* __restrict__ saida,
                                                                                const int32_t* __restrict__ m_din_ptr) {
-    static_assert(K % 64 == 0, "K deve ser múltiplo de 64");
+    static_assert(K % 64 == 0, "K must be a multiple of 64");
     constexpr int M_MAX = BLOCO_T_DF2;
     constexpr int M_PARES = M_MAX / 2;  // 4
     constexpr int NBLOCOS64 = K / 64;
@@ -548,7 +548,7 @@ __device__ __forceinline__ void df2_acumular_tile_splitk4(const uint8_t* __restr
                                                           float (*s_parcial)[BLOCO_T_DF2][16],
                                                           f3_gdn::v8f32& acc_out,
                                                           int onda_sk_override = -1) {
-    static_assert(K % 256 == 0, "K deve ser múltiplo de 256 para Split-K4");
+    static_assert(K % 256 == 0, "K must be a multiple of 256 for Split-K4");
     constexpr int M_MAX = BLOCO_T_DF2;
     constexpr int M_PARES = M_MAX / 2;
     constexpr int SPLIT_K = 4;
@@ -747,7 +747,7 @@ __global__ void __launch_bounds__(128) dflash2_conv_proj_pre_splitk4_bf16_w32(
     const uint16_t* __restrict__ base_pre,
     uint16_t* __restrict__ conv_din_out,
     uint16_t* __restrict__ conv_pre_out) {
-    static_assert(CONV_GRUPOS_DF2 % 8 == 0, "CONV_GRUPOS_DF2 deve ser múltiplo de 8");
+    static_assert(CONV_GRUPOS_DF2 % 8 == 0, "CONV_GRUPOS_DF2 must be a multiple of 8");
     constexpr int M_MAX = BLOCO_T_DF2;
     constexpr int M_PARES = M_MAX / 2;
     constexpr int TILES_PRE = CONV_GRUPOS_DF2 / 8;
@@ -833,7 +833,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) dflash2_gemm_mxfp4_prefill_w32
     int N,
     int M_total,
     uint16_t* __restrict__ saida) {
-    static_assert(K % 64 == 0, "K deve ser múltiplo de 64");
+    static_assert(K % 64 == 0, "K must be a multiple of 64");
     constexpr int M_PARES = 8;
     constexpr int NBLOCOS64 = K / 64;
     constexpr size_t GRUPOS_K = size_t(K / 32);
@@ -939,7 +939,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) dflash2_gemm_mxfp4_gate_up_swi
     const uint16_t* __restrict__ x,
     int I,
     uint16_t* __restrict__ saida) {
-    static_assert(K % 64 == 0, "K deve ser múltiplo de 64");
+    static_assert(K % 64 == 0, "K must be a multiple of 64");
     constexpr int M_MAX = BLOCO_T_DF2;
     constexpr int M_PARES = M_MAX / 2;
     constexpr int NBLOCOS64 = K / 64;
@@ -1505,7 +1505,7 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
     __shared__ float s_val[N_WAVES][GAMMA_DF2][16];
     __shared__ int32_t s_id[N_WAVES][GAMMA_DF2][16];
     static_assert(sizeof(s_val) >= 2u * 3u * BLOCO_T_DF2 * 16u * sizeof(float),
-                  "s_val deve comportar 2 tiles de s_parcial Split-K4 por CTA de 256 threads");
+                  "s_val must hold 2 Split-K4 s_parcial tiles per 256-thread CTA");
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -1754,7 +1754,7 @@ __global__ void __launch_bounds__(128) dflash2_cabeca_podada_topk16_fase1_w32(
     __shared__ uint16_t x_lds[GAMMA_DF2][K];
     __shared__ float s_val[N_WAVES][GAMMA_DF2][16];
     __shared__ int32_t s_id[N_WAVES][GAMMA_DF2][16];
-    static_assert(sizeof(s_val) >= 3u * BLOCO_T_DF2 * 16u * sizeof(float), "s_val deve comportar s_parcial Split-K4");
+    static_assert(sizeof(s_val) >= 3u * BLOCO_T_DF2 * 16u * sizeof(float), "s_val must hold Split-K4 s_parcial");
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;

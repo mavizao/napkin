@@ -37,10 +37,10 @@
 // LDS de cada array. Sem o opt-in o texto anterior e mantido (#else literal).
 // R35: o staging K em fatias usa o seed da MFMA (so na configuracao Original).
 #define MK_LDS_REGIAO_(regiao,limite,tipo,nome,desl,n) \
-    static_assert((desl)%alignof(tipo)==0 && (desl)+sizeof(tipo)*(n)<=(limite),"LDS uniao: fora da regiao"); \
+    static_assert((desl)%alignof(tipo)==0 && (desl)+sizeof(tipo)*(n)<=(limite),"LDS union: outside the region"); \
     tipo (&nome)[n]=*reinterpret_cast<tipo(*)[n]>(::megakernel::operadores::regiao()+(desl))
 #define MK_LDS_REGIAO_VAR_(regiao,limite,tipo,nome,desl) \
-    static_assert((desl)%alignof(tipo)==0 && (desl)+sizeof(tipo)<=(limite),"LDS uniao: fora da regiao"); \
+    static_assert((desl)%alignof(tipo)==0 && (desl)+sizeof(tipo)<=(limite),"LDS union: outside the region"); \
     tipo& nome=*reinterpret_cast<tipo*>(::megakernel::operadores::regiao()+(desl))
 #define MK_LDS_FOLHA(tipo,nome,desl,n) MK_LDS_REGIAO_(lds_folha,::megakernel::operadores::LDS_FOLHA_BYTES,tipo,nome,desl,n)
 #define MK_LDS_FOLHA_VAR(tipo,nome,desl) MK_LDS_REGIAO_VAR_(lds_folha,::megakernel::operadores::LDS_FOLHA_BYTES,tipo,nome,desl)
@@ -283,7 +283,7 @@ __device__ VinculoGPU resolver_expert(const ConfigRuntime& c, const AcessoGPU& p
 // cobre a area U3b (768 floats), o pooling (2064) e o radix (1064).
 inline constexpr uint32_t LDS_EXTERNA_BYTES=1856;
 inline constexpr uint32_t LDS_FOLHA_BYTES=7320;
-static_assert(LDS_FOLHA_BYTES>=768*sizeof(float),"FOLHA cobre a area U3b");
+static_assert(LDS_FOLHA_BYTES>=768*sizeof(float),"FOLHA covers area U3b");
 __device__ inline unsigned char* lds_uniao() {
     __shared__ __attribute__((aligned(16))) unsigned char area_uniao[LDS_EXTERNA_BYTES+LDS_FOLHA_BYTES];
     return area_uniao;

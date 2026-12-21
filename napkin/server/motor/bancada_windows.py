@@ -130,7 +130,7 @@ class SondaWindows:
         @llmdoc Só ERROR_FILE_NOT_FOUND indica ausência, sem assumir fila vazia em falhas.
         """
         if self._fechada:
-            raise ErroSondaFechada('sonda da fila fechada')
+            raise ErroSondaFechada('queue probe closed')
         identificador = _abrir(SINCRONIZAR, False, self.nome)
         if not identificador:
             erro = ctypes.get_last_error()
@@ -141,7 +141,7 @@ class SondaWindows:
             _liberar(identificador)
         except OSError as erro:
             raise ErroSonda(str(erro)) from erro
-        return 'bancada nativa do Windows aguardando a GPU'
+        return 'native Windows bench waiting for the GPU'
 
     def fechar(self) -> None:
         """Finaliza a sonda de forma terminal.
@@ -156,14 +156,15 @@ class SondaWindows:
 def reservar_GPU(prazo_s: float = 120.0, *, nome_GPU: str = NOME_GPU, nome_pedido: str = NOME_PEDIDO):
     """Sinaliza a intenção, espera a sessão ceder e mantém a GPU na bancada.
     @param prazo_s prazo total, em segundos, para obter os dois recursos
-    @param nome_GPU evento da posse compartilhado com o HTTP
-    @param nome_pedido evento da solicitação de cessão
+    @param nome_GPU evento/trava da posse compartilhado com o HTTP
+    @param nome_pedido evento/trava da solicitação de cessão
     @return gerenciador de contexto que só entra com a posse real da GPU
-    @throws TimeoutError sem vaga no prazo; OSError em falha da API do Windows
+    @throws TimeoutError sem vaga no prazo; OSError em falha do sistema operacional
     @llmdoc A segunda bancada espera a primeira liberar o pedido. O pedido é liberado por último.
     """
     fim = time.monotonic() + prazo_s
-    pedido, GPU = PosseWindows(nome_pedido), PosseWindows(nome_GPU)
+    classe = PosseWindows if os.name == 'nt' else PossePOSIX
+    pedido, GPU = classe(nome_pedido), classe(nome_GPU)
     try:
         for recurso in (pedido, GPU):
             while not recurso.tentar():
@@ -177,3 +178,120 @@ def reservar_GPU(prazo_s: float = 120.0, *, nome_GPU: str = NOME_GPU, nome_pedid
             GPU.soltar()
         finally:
             pedido.soltar()
+
+
+class PossePOSIX:
+    """Dono de uma trava exclusiva `fcntl.flock` entre processos POSIX (equivalente a `PosseWindows`).
+
+    @llmdoc Usa um arquivo em `$XDG_RUNTIME_DIR/napkin/` (modo `0700`); o kernel libera automaticamente o `flock`
+            caso o processo encerre abruptamente.
+    """
+
+    def __init__(self, nome: str = NOME_GPU):
+        """Prepara a tentativa sem reservar o recurso.
+
+        @param nome Identificador lógico do recurso.
+        @return None
+        @throws OSError No Windows.
+        """
+        if os.name == 'nt':
+            raise OSError('PossePOSIX is for POSIX platforms only')
+        from napkin.plataforma import caminho_trava_posix
+        self.nome = nome
+        self._caminho = caminho_trava_posix(nome)
+        self._arquivo = None
+        self._acesso = threading.Lock()
+
+    @property
+    def tomada(self) -> bool:
+        """Consulta a posse desta instância.
+
+        @return bool Verdadeiro quando o descritor travado está aberto.
+        """
+        return self._arquivo is not None
+
+    def tentar(self) -> bool:
+        """Tenta adquirir `LOCK_EX | LOCK_NB` sem bloquear.
+
+        @return bool Verdadeiro se esta instância obteve a posse exclusiva.
+        @throws OSError Em falha de abertura ou `flock` que não seja contenção (`BlockingIOError`).
+        """
+        import fcntl
+        with self._acesso:
+            if self.tomada:
+                return True
+            arquivo = open(self._caminho, "a+b")
+            try:
+                fcntl.flock(arquivo.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                arquivo.close()
+                return False
+            except BaseException:
+                arquivo.close()
+                raise
+            self._arquivo = arquivo
+            return True
+
+    def soltar(self) -> None:
+        """Libera a trava se estiver tomada.
+
+        @return None
+        @llmdoc Idempotente. Fechar o arquivo libera automaticamente o `flock`.
+        """
+        with self._acesso:
+            if self._arquivo is not None:
+                try:
+                    self._arquivo.close()
+                finally:
+                    self._arquivo = None
+
+
+class SondaPOSIX:
+    """Observa um pedido de cessão POSIX (`PossePOSIX`) sem reter a posse.
+
+    @llmdoc Testa se o arquivo de pedido está travado por outro processo via `LOCK_EX | LOCK_NB`, soltando na hora se
+            estiver livre.
+    """
+
+    def __init__(self, nome: str = NOME_PEDIDO):
+        """Seleciona o recurso observado.
+
+        @param nome Identificador lógico do pedido de cessão.
+        @return None
+        @throws OSError No Windows.
+        """
+        if os.name == 'nt':
+            raise OSError('SondaPOSIX is for POSIX platforms only')
+        from napkin.plataforma import caminho_trava_posix
+        self.nome = nome
+        self._caminho = caminho_trava_posix(nome)
+        self._fechada = False
+
+    def __call__(self) -> str | None:
+        """Consulta se algum processo detém o pedido de cessão.
+
+        @return str | None Motivo de cessão quando ocupado, ou None quando livre/ausente.
+        @throws ErroSondaFechada Após `fechar()`; ErroSonda em falha de I/O.
+        """
+        if self._fechada:
+            raise ErroSondaFechada('queue probe closed')
+        if not self._caminho.exists():
+            return None
+        import fcntl
+        try:
+            with open(self._caminho, "a+b") as arquivo:
+                try:
+                    fcntl.flock(arquivo.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return 'POSIX bench waiting for the GPU'
+                fcntl.flock(arquivo.fileno(), fcntl.LOCK_UN)
+                return None
+        except OSError as erro:
+            raise ErroSonda(str(erro)) from erro
+
+    def fechar(self) -> None:
+        """Finaliza a sonda de forma terminal.
+
+        @return None
+        """
+        self._fechada = True

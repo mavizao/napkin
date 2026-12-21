@@ -94,7 +94,7 @@ inline void quantizar_bf16_para_mxfp4_n16k32(const uint16_t* bf16,
                                              std::vector<uint8_t>& dados_u4,
                                              std::vector<uint8_t>& escalas_e8m0) {
     if (!bf16 || N <= 0 || K <= 0 || (N % 16) != 0 || (K % 32) != 0) {
-        throw std::runtime_error("DFlash2 MXFP4: dimensões inválidas (N deve ser mult 16, K mult 32)");
+        throw std::runtime_error("DFlash2 MXFP4: invalid dimensions (N must be a multiple of 16, K a multiple of 32)");
     }
     const size_t n_tiles = size_t(N / 16);
     const size_t n_grupos_k = size_t(K / 32);
@@ -110,7 +110,7 @@ inline void quantizar_bf16_para_mxfp4_n16k32(const uint16_t* bf16,
                 for (int j = 0; j < 32; ++j) {
                     const float v = df2_host_bf16_para_f32(linha[g * 32u + size_t(j)]);
                     if (!std::isfinite(v)) {
-                        throw std::runtime_error("DFlash2 MXFP4: peso BF16 não finito não é quantizável");
+                        throw std::runtime_error("DFlash2 MXFP4: non-finite BF16 weight cannot be quantized");
                     }
                     vals[j] = v;
                     const float a = std::fabs(v);
@@ -159,7 +159,7 @@ struct EntradaSafetensorsDF2 {
 inline void validar_config_dflash2(const std::filesystem::path& dir_checkpoint) {
     const auto arq = dir_checkpoint / "config.json";
     std::ifstream f(arq, std::ios::binary);
-    if (!f) throw std::runtime_error("DFlash2: config.json ausente em " + dir_checkpoint.string());
+    if (!f) throw std::runtime_error("DFlash2: config.json missing in " + dir_checkpoint.string());
     const std::string texto((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     const auto raiz = json::analisar(texto);
 
@@ -170,7 +170,7 @@ inline void validar_config_dflash2(const std::filesystem::path& dir_checkpoint) 
     };
     auto ler_int = [&](const std::string& chave) -> int64_t {
         if (const auto* v = achar(chave)) return v->inteiro();
-        throw std::runtime_error("DFlash2 config.json: chave obrigatória ausente: " + chave);
+        throw std::runtime_error("DFlash2 config.json: required key missing: " + chave);
     };
 
     const int64_t h = ler_int("hidden_size");
@@ -183,7 +183,7 @@ inline void validar_config_dflash2(const std::filesystem::path& dir_checkpoint) 
 
     if (h != dflash2::OCULTO_DF2 || inter != dflash2::INTERMEDIARIA_DF2 || camadas != dflash2::CAMADAS_DF2 ||
         n_q != dflash2::CABECAS_Q_DF2 || n_kv != dflash2::CABECAS_KV_DF2 || hd != dflash2::HEAD_DIM_DF2) {
-        throw std::runtime_error("DFlash2 config.json incompatível com o modelo compilado: H=" + std::to_string(h) +
+        throw std::runtime_error("DFlash2 config.json incompatible with the compiled model: H=" + std::to_string(h) +
                                  " I=" + std::to_string(inter) + " L=" + std::to_string(camadas) +
                                  " Q=" + std::to_string(n_q) + " KV=" + std::to_string(n_kv) +
                                  " head_dim=" + std::to_string(hd));
@@ -192,33 +192,33 @@ inline void validar_config_dflash2(const std::filesystem::path& dir_checkpoint) 
     const int64_t blk = ler_int("block_size");
     const int64_t mask_id = ler_int("mask_token_id");
     if (blk != dflash2::BLOCO_T_DF2 || mask_id != dflash2::MASK_TOKEN_ID_DF2) {
-        throw std::runtime_error("DFlash2 config.json incompatível: block_size=" + std::to_string(blk) +
+        throw std::runtime_error("DFlash2 config.json incompatible: block_size=" + std::to_string(blk) +
                                  " mask_token_id=" + std::to_string(mask_id));
     }
     if (const auto* ck = achar("conv_kernel_size"); ck && ck->inteiro() != dflash2::CONV_K_DF2) {
-        throw std::runtime_error("DFlash2 config.json: conv_kernel_size incompatível");
+        throw std::runtime_error("DFlash2 config.json: incompatible conv_kernel_size");
     }
     if (const auto* cg = achar("conv_group_size"); cg && cg->inteiro() != dflash2::CONV_GRUPO_DF2) {
-        throw std::runtime_error("DFlash2 config.json: conv_group_size incompatível");
+        throw std::runtime_error("DFlash2 config.json: incompatible conv_group_size");
     }
     if (const auto* sr = achar("selector_rank"); sr && sr->inteiro() != dflash2::SELETOR_RANK_DF2) {
-        throw std::runtime_error("DFlash2 config.json: selector_rank incompatível");
+        throw std::runtime_error("DFlash2 config.json: incompatible selector_rank");
     }
     if (const auto* stk = achar("selector_top_k"); stk && stk->inteiro() != dflash2::SELETOR_TOPK_DF2) {
-        throw std::runtime_error("DFlash2 config.json: selector_top_k incompatível");
+        throw std::runtime_error("DFlash2 config.json: incompatible selector_top_k");
     }
     if (const auto* sw = achar("sliding_window"); sw && sw->inteiro() != dflash2::JANELA_SWA_DF2) {
-        throw std::runtime_error("DFlash2 config.json: sliding_window incompatível");
+        throw std::runtime_error("DFlash2 config.json: incompatible sliding_window");
     }
 
     const auto* taps_val = achar("target_layer_ids");
     if (!taps_val || taps_val->tipo != json::Valor::Tipo::LISTA ||
         taps_val->lista.size() != size_t(dflash2::NUM_TAPS_DF2)) {
-        throw std::runtime_error("DFlash2 config.json: target_layer_ids ausente ou tamanho divergente");
+        throw std::runtime_error("DFlash2 config.json: target_layer_ids missing or with a mismatched size");
     }
     for (size_t i = 0; i < size_t(dflash2::NUM_TAPS_DF2); ++i) {
         if (taps_val->lista[i].inteiro() != int64_t(dflash2::CAMADAS_TAP_DF2[i])) {
-            throw std::runtime_error("DFlash2 config.json: target_layer_ids[" + std::to_string(i) + "] incompatível");
+            throw std::runtime_error("DFlash2 config.json: target_layer_ids[" + std::to_string(i) + "] incompatible");
         }
     }
 
@@ -228,14 +228,14 @@ inline void validar_config_dflash2(const std::filesystem::path& dir_checkpoint) 
     }
     if (!rope_val || rope_val->tipo != json::Valor::Tipo::NUMERO ||
         std::fabs(rope_val->numero - double(dflash2::ROPE_THETA_DF2)) > 1.0) {
-        throw std::runtime_error("DFlash2 config.json: rope_theta ausente ou incompatível com ROPE_THETA_DF2");
+        throw std::runtime_error("DFlash2 config.json: rope_theta missing or incompatible with ROPE_THETA_DF2");
     }
 
     const json::Valor* causal_val = achar("block_causal");
     if (!causal_val) causal_val = achar("is_causal");
     if (!causal_val || causal_val->tipo != json::Valor::Tipo::BOOLEANO ||
         causal_val->booleano != dflash2::BLOCO_CAUSAL_DF2) {
-        throw std::runtime_error("DFlash2 config.json: modo causal ausente ou incompatível com BLOCO_CAUSAL_DF2");
+        throw std::runtime_error("DFlash2 config.json: causal mode missing or incompatible with BLOCO_CAUSAL_DF2");
     }
 }
 
@@ -255,19 +255,19 @@ public:
      */
     explicit LeitorSafetensorsDF2(const std::filesystem::path& caminho) : caminho_(caminho) {
         arquivo_.open(caminho, std::ios::binary);
-        if (!arquivo_) throw std::runtime_error("DFlash2: falha ao abrir " + caminho.string());
+        if (!arquivo_) throw std::runtime_error("DFlash2: failed to open " + caminho.string());
         uint64_t tam_cab = 0;
         arquivo_.read(reinterpret_cast<char*>(&tam_cab), sizeof(uint64_t));
         if (!arquivo_ || tam_cab == 0 || tam_cab > (64ull << 20))
-            throw std::runtime_error("DFlash2: cabeçalho safetensors inválido");
+            throw std::runtime_error("DFlash2: invalid safetensors header");
         std::string cab(size_t(tam_cab), '\0');
         arquivo_.read(cab.data(), std::streamsize(tam_cab));
-        if (!arquivo_) throw std::runtime_error("DFlash2: cabeçalho safetensors truncado");
+        if (!arquivo_) throw std::runtime_error("DFlash2: truncated safetensors header");
         base_dados_ = 8ull + tam_cab;
 
         const auto obj = json::analisar(cab);
         if (obj.tipo != json::Valor::Tipo::OBJETO)
-            throw std::runtime_error("DFlash2: cabeçalho safetensors não é objeto JSON");
+            throw std::runtime_error("DFlash2: safetensors header is not a JSON object");
         for (size_t i = 0; i < obj.chaves.size(); ++i) {
             const std::string& nome = obj.chaves[i];
             if (nome == "__metadata__") continue;
@@ -276,10 +276,10 @@ public:
             e.dtype = meta["dtype"].texto;
             for (const auto& dim : meta["shape"].lista) e.forma.push_back(dim.inteiro());
             const auto& offs = meta["data_offsets"].lista;
-            if (offs.size() != 2) throw std::runtime_error("DFlash2: data_offsets inválido em " + nome);
+            if (offs.size() != 2) throw std::runtime_error("DFlash2: invalid data_offsets in " + nome);
             e.ini = uint64_t(offs[0].inteiro());
             e.fim = uint64_t(offs[1].inteiro());
-            if (e.fim < e.ini) throw std::runtime_error("DFlash2: intervalo invertido em " + nome);
+            if (e.fim < e.ini) throw std::runtime_error("DFlash2: inverted range in " + nome);
             indice_.emplace(nome, std::move(e));
         }
     }
@@ -298,21 +298,21 @@ public:
                                    const std::string& alias = "") {
         auto it = indice_.find(nome);
         if (it == indice_.end() && !alias.empty()) it = indice_.find(alias);
-        if (it == indice_.end()) throw std::runtime_error("DFlash2: tensor ausente em safetensors: " + nome);
+        if (it == indice_.end()) throw std::runtime_error("DFlash2: tensor missing in safetensors: " + nome);
         const auto& e = it->second;
         if (e.dtype != "BF16")
-            throw std::runtime_error("DFlash2: dtype esperado BF16 em " + it->first + ", obtido " + e.dtype);
+            throw std::runtime_error("DFlash2: expected dtype BF16 in " + it->first + ", obtido " + e.dtype);
         if (e.forma != forma_esperada)
-            throw std::runtime_error("DFlash2: forma divergente em " + it->first);
+            throw std::runtime_error("DFlash2: mismatched shape in " + it->first);
         uint64_t elems = 1;
         for (int64_t d : forma_esperada) elems *= uint64_t(d);
         const uint64_t bytes = elems * 2ull;
         if (e.fim - e.ini != bytes)
-            throw std::runtime_error("DFlash2: contagem de bytes incoerente em " + it->first);
+            throw std::runtime_error("DFlash2: inconsistent byte count in " + it->first);
         std::vector<uint16_t> buf(static_cast<size_t>(elems));
         arquivo_.seekg(std::streamoff(base_dados_ + e.ini), std::ios::beg);
         arquivo_.read(reinterpret_cast<char*>(buf.data()), std::streamsize(bytes));
-        if (!arquivo_) throw std::runtime_error("DFlash2: leitura truncada em " + it->first);
+        if (!arquivo_) throw std::runtime_error("DFlash2: truncated read in " + it->first);
         return buf;
     }
 
@@ -372,7 +372,7 @@ public:
                   int32_t cabeca_linhas) {
         using namespace dflash2;
         if (!embed_peso || !embed_escala || !cabeca_peso || !cabeca_escala || cabeca_linhas <= 0) {
-            throw std::runtime_error("DFlash2: ponteiros residentes de embed/cabeça nulos ou cabeca_linhas <= 0");
+            throw std::runtime_error("DFlash2: resident embed/head pointers are null or cabeca_linhas <= 0");
         }
         validar_config_dflash2(dir_checkpoint);
         LeitorSafetensorsDF2 leitor(dir_checkpoint / "model.safetensors");
@@ -444,7 +444,7 @@ public:
                             "candidate_selector.successor_codebook.weight"),
             "succ_codebook");
 
-        static_assert(CONV_GRUPOS_DF2 % 8 == 0, "CONV_GRUPOS_DF2 deve ser múltiplo de 8 para ladrilho conv_pre");
+        static_assert(CONV_GRUPOS_DF2 % 8 == 0, "CONV_GRUPOS_DF2 must be a multiple of 8 for the conv_pre tile");
         auto permutar_conv_proj_pre = [](const std::vector<uint16_t>& src) -> std::vector<uint16_t> {
             // Reordena sem perda as linhas [0..2*G) em tiles de 16 linhas [pre_k0[8b..8b+7], pre_k1[8b..8b+7]]
             // para fusão direta do epílogo conv_pre no Split-K4; mantém [2*G..4*G) intacto para conv_pos.
@@ -556,7 +556,7 @@ public:
             (cauda_peso == nullptr && cauda_escala == nullptr && cauda_mapa == nullptr && cauda_linhas == 0);
         if (mx_vazio) {
             if (!cauda_vazia) {
-                throw std::runtime_error("DFlash2: cauda privada INT8 informada sem base MXFP4 válida");
+                throw std::runtime_error("DFlash2: private INT8 tail given without a valid MXFP4 base");
             }
             pesos_.cabeca_peso_mxfp4 = nullptr;
             pesos_.cabeca_escala_e8m0 = nullptr;
@@ -570,7 +570,7 @@ public:
         }
         if (!peso_mx || !escala_e8m0 || !mapa_mx || linhas_mx < 256 || (linhas_mx % 16) != 0) {
             throw std::runtime_error(
-                "DFlash2: vínculo parcial ou inválido da cabeça MXFP4 (exige ponteiros não nulos, >= 256 e mult 16)");
+                "DFlash2: partial or invalid MXFP4 head binding (requires non-null pointers, >= 256 and a multiple of 16)");
         }
         pesos_.cabeca_peso_mxfp4 = peso_mx;
         pesos_.cabeca_escala_e8m0 = escala_e8m0;
@@ -583,7 +583,7 @@ public:
             pesos_.cauda_linhas = 0;
         } else {
             if (!cauda_peso || !cauda_escala || !cauda_mapa || cauda_linhas <= 0) {
-                throw std::runtime_error("DFlash2: vínculo parcial ou inválido da cauda privada INT8 da cabeça");
+                throw std::runtime_error("DFlash2: partial or invalid binding of the head's private INT8 tail");
             }
             pesos_.cauda_peso_int8 = cauda_peso;
             pesos_.cauda_escala_f32 = cauda_escala;

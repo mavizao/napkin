@@ -94,7 +94,7 @@ class RegistroMemoria:
         @llmdoc Auxiliar das asserções.
         """
         achadas = [linha for linha in self.linhas if linha["id"] == id_requisicao]
-        assert len(achadas) == 1, "esperada uma linha de %s, vieram %d" % (id_requisicao, len(achadas))
+        assert len(achadas) == 1, "expected one line for %s, got %d" % (id_requisicao, len(achadas))
         return achadas[0]
 
 
@@ -183,7 +183,7 @@ def consumir_em_thread(gerador, destino: dict, chave: str) -> threading.Thread:
     return fio
 
 
-def esperar(condicao, prazo: float = PRAZO_S, mensagem: str = "condição não atingida") -> None:
+def esperar(condicao, prazo: float = PRAZO_S, mensagem: str = "condition not met") -> None:
     """Espera uma condição ficar verdadeira.
 
     @param condicao função sem argumentos. @param prazo segundos máximos. @param mensagem texto da falha.
@@ -224,8 +224,8 @@ class TestesProtocolo(unittest.TestCase):
         """`recusado_seq` vira RecusaSequencia; resposta de outra vaga é fatal."""
         ler_entrada("entrou 1", 1)
         with self.assertRaises(RecusaSequencia) as recusa:
-            ler_entrada("recusado_seq 1 prompt grande demais", 1)
-        self.assertEqual(recusa.exception.motivo, "prompt grande demais")
+            ler_entrada("recusado_seq 1 prompt too large", 1)
+        self.assertEqual(recusa.exception.motivo, "prompt too large")
         for resposta in ("entrou 0", "recusado_seq 0 x", "fim 1"):
             with self.subTest(resposta=resposta), self.assertRaises(ErroProtocoloLote):
                 ler_entrada(resposta, 1)
@@ -235,7 +235,7 @@ class TestesProtocolo(unittest.TestCase):
 
     def test_argv_e_prontidao(self):
         """O argv da troca ganha `serve_lote=N`; a prontidão tem de declarar o mesmo N."""
-        argv = ["h.exe", "x.hsaco", "modo=serve", "prefill_grande=2048"]
+        argv = ["h.exe", "modo=serve", "prefill_grande=2048"]
         self.assertEqual(argv_troca_lote(argv, 2)[-1], "serve_lote=2")
         for ruim in (argv + ["serve_lote=2"], argv + ["prefill_prompt_tokens=10"]):
             with self.subTest(argv=ruim), self.assertRaises(ValueError):
@@ -251,23 +251,23 @@ class TestesProtocolo(unittest.TestCase):
     def test_recusas_na_leitura(self):
         """`recusado` vira RecusaLinha; `recusado_seq` vira RecusaSequencia por vaga e é fatal no `aceitos_lote`."""
         with self.assertRaises(RecusaLinha) as recusa:
-            ler_argmax("recusado comando desconhecido", 1)
-        self.assertEqual(recusa.exception.motivo, "comando desconhecido")
+            ler_argmax("recusado unknown command", 1)
+        self.assertEqual(recusa.exception.motivo, "unknown command")
         with self.assertRaises(RecusaSequencia) as recusa_seq:
-            ler_argmax("recusado_seq 1 prefill fora do plano", 1)
-        self.assertEqual((recusa_seq.exception.vaga, recusa_seq.exception.motivo), (1, "prefill fora do plano"))
+            ler_argmax("recusado_seq 1 prefill outside the plan", 1)
+        self.assertEqual((recusa_seq.exception.vaga, recusa_seq.exception.motivo), (1, "prefill outside the plan"))
         with self.assertRaises(RecusaSequencia):
-            ler_fim("recusado_seq 0 fim antes de consumir o prompt", 0)
+            ler_fim("recusado_seq 0 fim before consuming the prompt", 0)
         entradas = [(0, 5, 10, 4)]
         with self.assertRaises(RecusaLinha):
-            ler_aceitos_lote("recusado vaga 0 com prompt incompleto no mtp_lote", entradas)
+            ler_aceitos_lote("recusado slot 0 with an incomplete prompt in mtp_lote", entradas)
         for resposta in ("recusado_seq 0 x", "recusado_seq 1 x"):
             with self.subTest(resposta=resposta), self.assertRaises(ErroProtocoloLote):
                 ler_aceitos_lote(resposta, entradas)
 
     def test_argv_lote_com_M8B(self):
         """Com `prefill_M8B=sim`, o lote exige `prefill_pedaco_M8B` válido e recusa `prefill_NPU*` sem rota."""
-        argv = ["h.exe", "x.hsaco", "modo=serve", "prefill_grande=2048", "prefill_M8B=sim"]
+        argv = ["h.exe", "modo=serve", "prefill_grande=2048", "prefill_M8B=sim"]
         self.assertEqual(argv_troca_lote(argv + ["prefill_pedaco_M8B=8192"], 2)[-1], "serve_lote=2")
         for ruim in (argv, argv + ["prefill_pedaco_M8B=3000"], argv + ["prefill_pedaco_M8B=8192",
                                                                          "prefill_NPU=entrada"]):
@@ -277,18 +277,18 @@ class TestesProtocolo(unittest.TestCase):
     def test_argv_lote_rota_NPU(self):
         """Rota NPU_entrada: as opções NPU ficam na ordem; sem uma das três chaves exigidas, ou com prefill_NPU_tokens,
         recusa; sem `prefill_NPU_fontes`, que é só registro, aceita."""
-        base = ["h.exe", "x.hsaco", "modo=serve", "prefill_grande=2048", "prefill_NPU=entrada", "prefill_NPU_camadas=0",
+        base = ["h.exe", "modo=serve", "prefill_grande=2048", "prefill_NPU=entrada", "prefill_NPU_camadas=0",
                 "prefill_NPU_diretorio=C:\\npu", "prefill_NPU_fontes=abc", "prefill_preparo_B=antecipado_faixa_apos_X",
                 "prefill_M8B=sim"]
         npu = argv_troca_lote(base, 4, "C:\\J4", ROTA_LOTE_NPU, 8192)
         self.assertEqual(npu, base + ["prefill_pedaco_M8B=8192", "serve_lote=4", "lote_programas=C:\\J4"])
         gpu = argv_troca_lote(base, 4, "C:\\J4", ROTA_LOTE_GPU, 8192)
-        self.assertEqual(gpu, ["h.exe", "x.hsaco", "modo=serve", "prefill_grande=2048", "prefill_M8B=sim",
+        self.assertEqual(gpu, ["h.exe", "modo=serve", "prefill_grande=2048", "prefill_M8B=sim",
                                "prefill_pedaco_M8B=8192", "serve_lote=4", "lote_programas=C:\\J4"])
-        for i in range(4, 7):
+        for i in range(3, 6):
             with self.subTest(sem=base[i]), self.assertRaises(ValueError):
                 argv_troca_lote(base[:i] + base[i + 1:], 4, "C:\\J4", ROTA_LOTE_NPU, 8192)
-        sem_fontes = base[:7] + base[8:]
+        sem_fontes = base[:6] + base[7:]
         self.assertEqual(argv_troca_lote(sem_fontes, 4, "C:\\J4", ROTA_LOTE_NPU, 8192),
                          sem_fontes + ["prefill_pedaco_M8B=8192", "serve_lote=4", "lote_programas=C:\\J4"])
         for argv, rota in ((base + ["prefill_NPU_tokens=4096"], ROTA_LOTE_NPU), (base, None), (base, "NPU")):
@@ -355,8 +355,8 @@ class TestesMotorFalsoD15(unittest.TestCase):
             with self.subTest(linha=linha):
                 self.assertTrue(m.comando(linha).startswith(prefixo), m.recusas[-1])
         self.assertEqual(m.comando("entrar 0 20 5"), "entrou 0")
-        self.assertTrue(m.comando("entrar 0 20 5").startswith("recusado_seq 0 vaga ocupada"))
-        self.assertEqual(m.comando("fim 0"), "recusado_seq 0 fim antes de consumir o prompt")
+        self.assertTrue(m.comando("entrar 0 20 5").startswith("recusado_seq 0 slot occupied"))
+        self.assertEqual(m.comando("fim 0"), "recusado_seq 0 fim before consuming the prompt")
         self.assertTrue(m.comando("mtp_lote 0 1 20 4").startswith("recusado "))
         self.assertIsNone(m.morto)
         self.assertTrue(any(l.startswith("recusa_protocolo estado=sem_mudanca seq=0 ") for l in self.stderr))
@@ -366,8 +366,8 @@ class TestesMotorFalsoD15(unittest.TestCase):
         m = self.motor
         ids = " ".join(str(i) for i in range(1, 21))
         self.assertEqual(m.comando("entrar 0 20 5"), "entrou 0")
-        self.assertTrue(m.comando("bloco 0 0 " + ids[:20]).startswith("recusado_seq 0 prefill fora do plano"))
-        self.assertTrue(m.comando("bloco 0 0 " + ids).startswith("recusado_seq 0 vaga livre"))
+        self.assertTrue(m.comando("bloco 0 0 " + ids[:20]).startswith("recusado_seq 0 prefill outside the plan"))
+        self.assertTrue(m.comando("bloco 0 0 " + ids).startswith("recusado_seq 0 free slot"))
         grande = ResidenteLoteSimulado(1, (5, 5))
         self.assertEqual(grande.comando("entrar 0 2050 5"), "entrou 0")
         self.assertTrue(grande.comando("bloco 0 0 " + " ".join(["7"] * 2048)).startswith("argmax 0 "))
@@ -412,7 +412,7 @@ class TestesLoteSimulado(unittest.TestCase):
                 self.assertEqual(texto_de(resultados[pedido["id"]]), texto_de(eventos_sozinho))
                 self.assertEqual(texto_de(eventos_sozinho), texto_referencia(pedido, self.FAIXA))
         self.assertEqual(entradas_por_total(lote.residente.linhas), entradas_por_total(sozinho.residente.linhas))
-        self.assertEqual(max(lote.residente.tamanhos_mtp), 3, "nenhum passo serviu as três sequências juntas")
+        self.assertEqual(max(lote.residente.tamanhos_mtp), 3, "no step served the three sequences together")
 
     def test_recusa_por_sequencia_nao_afeta_as_outras(self):
         """`recusado_seq` vira 400 `recusa_motor` só para o pedido recusado; o outro termina normalmente."""
@@ -489,7 +489,7 @@ class TestesLoteSimulado(unittest.TestCase):
         for chave in ("a", "b"):
             with self.subTest(chave=chave):
                 self.assertEqual(resultados[chave][-1]["tipo"], "erro")
-                self.assertIn("falha injetada", resultados[chave][-1]["mensagem"])
+                self.assertIn("failure injected", resultados[chave][-1]["mensagem"])
         self.assertEqual(motor.estado()["estado"], "erro")
 
     def test_telemetria_por_sequencia(self):
@@ -596,8 +596,8 @@ class TestesHTTPLote(unittest.TestCase):
                 self.assertEqual(corpo["content"][0]["text"],
                                  texto_referencia(pedido_lote("cliente %d" % i, "x"), (200, 200)))
         self.assertEqual(sorted(respostas), [0, 1, 2])
-        self.assertTrue(all(e["vagas"] == 2 for e in estados))
-        self.assertTrue(all(len(e["sequencias"]) <= 2 for e in estados))
+        self.assertTrue(all(e["slots"] == 2 for e in estados))
+        self.assertTrue(all(len(e["sequences"]) <= 2 for e in estados))
         self.assertEqual([linha["status"] for linha in self.registro.requisicoes(10)], [200, 200, 200])
 
 
@@ -647,7 +647,7 @@ class TestesCondutorDireto(unittest.TestCase):
             @llmdoc Com as três admitidas antes do primeiro `entrar`, os dois prompts longos ficam em leitura juntos.
             """
             if not liberar.wait(PRAZO_S):
-                raise AssertionError("as sequências não foram admitidas no prazo")
+                raise AssertionError("the sequences were not admitted in time")
             linhas.append(linha)
             return motor.comando(linha)
 
@@ -668,15 +668,15 @@ class TestesCondutorDireto(unittest.TestCase):
         prompt = [(i, int(l.split()[1])) for i, l in enumerate(linhas) if l.split()[0] in ("bloco", "passo")]
         primeira_longa = min(i for i, v in prompt if v in longas)
         self.assertEqual(len(longas), 2)
-        self.assertTrue(all(entradas[v][0] < primeira_longa for v in longas), "os dois prompts longos não leram juntos")
+        self.assertTrue(all(entradas[v][0] < primeira_longa for v in longas), "the two long prompts were not read together")
         ordem = [v for _, v in prompt]
         corridas = [v for j, v in enumerate(ordem) if j == 0 or ordem[j - 1] != v]
-        self.assertEqual(len(corridas), len(set(corridas)), "linhas de prompt intercaladas: %r" % ordem)
+        self.assertEqual(len(corridas), len(set(corridas)), "interleaved prompt lines: %r" % ordem)
         for vaga in longas:
             indices = [i for i, v in prompt if v == vaga]
             self.assertEqual(len(indices), 3)
             self.assertTrue(any(linhas[k].startswith("mtp_lote ") for k in range(indices[0], indices[-1])),
-                            "sem decode entre as linhas do prompt da vaga %d" % vaga)
+                            "no decode between the prompt lines of slot %d" % vaga)
 
     def test_mtp_lote_recusado_encerra_as_vagas_da_linha(self):
         """`recusado` ao `mtp_lote` entrega a recusa às sequências da linha e as conclui com `fim <s>`."""
@@ -692,7 +692,7 @@ class TestesCondutorDireto(unittest.TestCase):
             """
             if linha.startswith("mtp_lote ") and not injetada:
                 injetada.append(linha)
-                return "recusado vaga 0 repetida no mtp_lote"
+                return "recusado slot 0 repeated in mtp_lote"
             return motor.comando(linha)
 
         condutor = CondutorLote(canal, 1, {EOS_SIMULADO})
@@ -729,7 +729,6 @@ MOTOR_REAL_PRODUCAO = {
 }
 ARGUMENTOS_HOST_PRODUCAO_JSON = r'''[
     "C:\\mk395\\build\\C1131-composicao-definitiva-r3-HOST-r1\\mk395_host.exe",
-    "C:\\mk395\\build\\HSACO-CONTEXTO-262K-20261125\\persistente.hsaco",
     "pesos=C:\\mk395\\pesos",
     "modo=serve",
     "programa=C:\\mk395\\build\\PROGRAMAS-CONTEXTO-262K\\decode-m1-conferencia.mkg1",
@@ -774,7 +773,6 @@ ARGUMENTOS_HOST_PRODUCAO_JSON = r'''[
     "prefill_prompt_tokens=8000",
     "prefill_estacionamento_bancos=1"
 ]'''
-HSACO_PRODUCAO = "C:\\mk395\\build\\HSACO-CONTEXTO-262K-20261125\\persistente.hsaco"
 CHAVES_ESTADO_E17 = {"estado", "fila", "contexto_usado", "contexto_max", "modelo", "modelo_nome", "modelo_ativo",
                      "requisicao_atual", "motor_real", "cache_prefixo"}
 CHAVES_MOTOR_REAL_E17 = {"modo", "sessao", "troca", "residente_pid", "contaminado", "ultimo_erro", "stderr",
@@ -924,7 +922,7 @@ class TestesPerfilUmaVaga(tmr.TestesMotorReal):
         self.registro.write_text(json.dumps({
             "controle": self.residente.controle, "identidade_servidor_controle": self.residente.identidade,
             "motor_dll": "C:\\mk395\\build\\X\\mk395_motor.dll",
-            "contrato_carga": {"pesos": "C:\\mk395\\pesos", "hsaco": HSACO_PRODUCAO, "contexto": "262144"}}),
+            "contrato_carga": {"pesos": "C:\\mk395\\pesos", "contexto": "262144"}}),
             encoding="utf-8")
         self.argumentos = json.loads(ARGUMENTOS_HOST_PRODUCAO_JSON)
         manifesto = self.pasta / "manifesto-producao-262k.json"
@@ -950,13 +948,13 @@ class TestesPerfilUmaVaga(tmr.TestesMotorReal):
         """Sem a chave, com `vagas` 1 e com `perfis_vagas` presente: argv, DLL, modo e estado da E17-R2."""
         esperado = ([a for a in self.argumentos if not a.startswith("prefill_prompt_tokens=")]
                     + MOTOR_REAL_PRODUCAO["opcoes_acrescentadas"])
-        self.assertEqual(len(esperado), 47)
+        self.assertEqual(len(esperado), 46)
         perfis = {"2": gravar_perfil(self.pasta, 2, 131072), "4": gravar_perfil(self.pasta, 4, 65536)}
         for extra in ({}, {"vagas": 1}, {"vagas": 1, "perfis_vagas": perfis}):
             with self.subTest(extra=sorted(extra)):
                 motor = self.criar_producao(**extra)
                 self.assertEqual(motor.argv, esperado)
-                self.assertEqual(motor.argv[1], HSACO_PRODUCAO)
+                self.assertEqual(motor.argv[1], "pesos=C:\\mk395\\pesos")
                 self.assertEqual(motor.motor_dll, "C:\\mk395\\build\\SESSAO-262K-dll\\mk395_motor.dll")
                 self.assertEqual((motor.modo, motor.contexto_max, motor.capacidade), ("sessao_aberta", 262144, 1))
                 self.assertEqual((motor.pedaco, motor.reaproveitar_prefixo, motor.argv_lote), (8192, True, None))
@@ -1116,15 +1114,17 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         self.assertEqual((self.residente.trocas[0]["codigo"], self.residente.contaminado), (0, False))
 
     def test_tres_recusas_do_lote(self):
-        """`saida_excedida`, `contexto_excedido` citando o contexto por vaga e `recusa_motor` só da vaga."""
+        """`max_tokens` > 32000 sofre clamp seguro; `contexto_excedido` quando prompt lota a vaga e `recusa_motor` só da vaga."""
         self.trocar_residente(recusar_acima=60)
         motor = self.criar_lote()
-        saida = list(motor.gerar(tmr.pedido("Oi", id="s", max_tokens=32001)))[-1]
-        self.assertEqual((saida.get("pedido_invalido"), saida.get("recusa")), (True, "saida_excedida"))
-        contexto = list(motor.gerar(tmr.pedido("z" * 100000, id="c", max_tokens=32000)))[-1]
+        # Prompt que ocupa toda a vaga (>= 131072) continua recusado com contexto_excedido antes de abrir troca
+        contexto = list(motor.gerar(tmr.pedido("z" * 131080, id="c", max_tokens=32000)))[-1]
         self.assertEqual(contexto.get("recusa"), "contexto_excedido")
         self.assertIn("per-slot context of 131072 tokens with 2 slots", contexto["mensagem"])
         self.assertEqual(self.residente.trocas, [])
+        # max_tokens=32001 em prompt curto sofre clamp seguro e conclui normalmente
+        clampado = list(motor.gerar(tmr.pedido("Oi", id="s", max_tokens=32001)))
+        self.assertEqual(clampado[-1]["tipo"], "fim")
         recusada = list(motor.gerar(tmr.pedido("z" * 80, id="grande")))[-1]
         self.assertEqual((recusada.get("pedido_invalido"), recusada.get("recusa")), (True, "recusa_motor"))
         self.assertIn("batch slot 0 (the exchange continues)", recusada["mensagem"])
@@ -1159,15 +1159,15 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         resultados = {}
         fio = consumir_em_thread(motor.gerar(tmr.pedido("longa", id="l")), resultados, "l")
         esperar(lambda: any(s["tokens_saida"] > 2 for s in motor.estado()["sequencias"]))
-        sinais.append("pedido manual da bancada (teste)")
+        sinais.append("manual bench request (test)")
         self.assertIsNone(motor._ceder_se_preciso())
         self.assertEqual(motor.estado()["motor_real"]["sessao"], "pronta")
         fio.join(PRAZO_S)
         self.assertEqual(resultados["l"][-1]["tipo"], "fim")
         esperar(lambda: motor._condutor.ocupadas() == 0)
-        self.assertEqual(motor._ceder_se_preciso(), "pedido manual da bancada (teste)")
+        self.assertEqual(motor._ceder_se_preciso(), "manual bench request (test)")
         self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
-        self.assertIn("teste", motor.estado()["motor_real"]["cessao"]["motivo"])
+        self.assertIn("test", motor.estado()["motor_real"]["cessao"]["motivo"])
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertTrue(self.trava_livre())
 
@@ -1187,7 +1187,7 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         eventos = list(motor.gerar(tmr.pedido("Oi", id="b")))
         self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
         self.assertTrue(eventos[-1]["mensagem"].startswith(
-            "bancada cedida à fila da GPU: sonda da fila falhou duas vezes seguidas"), eventos[-1]["mensagem"])
+            "bench yielded to the GPU queue: queue probe failed twice in a row"), eventos[-1]["mensagem"])
         self.assertEqual((len(chamadas), len(self.residente.trocas)), (2, 1))
         self.assertNotEqual(motor.estado()["estado"], "erro")
         self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
@@ -1223,10 +1223,10 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         from napkin.server.motor.cessao import ErroSonda
 
         motor, chamadas = self.lote_ocioso_com_sonda([None, ErroSonda("TimeoutExpired"),
-                                                      "pedido manual da bancada (t)"])
-        self.assertEqual(motor._ceder_lote_se_preciso(), "pedido manual da bancada (t)")
+                                                      "manual bench request (t)"])
+        self.assertEqual(motor._ceder_lote_se_preciso(), "manual bench request (t)")
         self.assertEqual(len(chamadas), 3)
-        self.assertEqual(motor.estado()["motor_real"]["cessao"]["motivo"], "pedido manual da bancada (t)")
+        self.assertEqual(motor.estado()["motor_real"]["cessao"]["motivo"], "manual bench request (t)")
         self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertTrue(self.trava_livre())

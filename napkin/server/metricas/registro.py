@@ -104,7 +104,7 @@ class Registro:
             ("intervalo_gravacao_s", intervalo_gravacao_s),
         ):
             if not valor > 0:
-                raise ValueError(f"{rotulo} precisa ser positivo, recebido {valor!r}")
+                raise ValueError(f"{rotulo} must be positive, got {valor!r}")
 
         self._caminho = caminho
         self._relogio = relogio
@@ -163,14 +163,14 @@ class Registro:
         @llmdoc Caminho quente: só memória. Agrega no balde pendente (nome, segundo) e no anel de 120 s.
         """
         if not isinstance(nome, str):
-            raise TypeError(f"nome de métrica precisa ser texto, recebido {type(nome).__name__}")
+            raise TypeError(f"metric name must be a string, got {type(nome).__name__}")
         if not nome:
-            raise ValueError("nome de métrica vazio")
+            raise ValueError("empty metric name")
         if isinstance(valor, bool) or not isinstance(valor, (int, float)):
-            raise TypeError(f"valor de {nome} precisa ser número, recebido {type(valor).__name__}")
+            raise TypeError(f"value of {nome} must be a number, got {type(valor).__name__}")
         valor = float(valor)
         if not math.isfinite(valor):
-            raise ValueError(f"valor de {nome} não é finito: {valor!r}")
+            raise ValueError(f"value of {nome} is not finite: {valor!r}")
         t = float(self._relogio()) if instante is None else float(instante)
         segundo = int(math.floor(t))
         with self._trava_memoria:
@@ -255,7 +255,7 @@ class Registro:
         @llmdoc Leitura sob a trava do banco. A média é ponderada pela contagem (soma/contagem).
         """
         if janela not in _JANELAS:
-            raise ValueError(f"janela desconhecida {janela!r}; use uma de {', '.join(_JANELAS)}")
+            raise ValueError(f"unknown window {janela!r}; use one of {', '.join(_JANELAS)}")
         tabela, balde, duracao = _JANELAS[janela]
         inicio = int(math.floor(float(self._relogio()) - duracao))
         sql = (
@@ -277,7 +277,7 @@ class Registro:
         @llmdoc Junta as pendentes (ainda não gravadas) com o banco, sob as duas travas, sem duplicar.
         """
         if not isinstance(limite, int) or limite <= 0:
-            raise ValueError(f"limite precisa ser inteiro positivo, recebido {limite!r}")
+            raise ValueError(f"limit must be a positive integer, got {limite!r}")
         colunas = ", ".join(_CAMPOS_REQUISICAO)
         with self._trava_banco:
             with self._trava_memoria:
@@ -462,10 +462,10 @@ class Registro:
         @llmdoc Não aceita valor padrão silencioso para campo obrigatório.
         """
         if not isinstance(linha, dict):
-            raise TypeError(f"linha de requisição precisa ser dict, recebido {type(linha).__name__}")
+            raise TypeError(f"request row must be a dict, got {type(linha).__name__}")
         faltando = [c for c in _CAMPOS_OBRIGATORIOS if c not in linha]
         if faltando:
-            raise KeyError(f"linha de requisição sem {', '.join(faltando)}")
+            raise KeyError(f"request row missing {', '.join(faltando)}")
         normal = dict(linha)
         normal["hora"] = float(self._relogio()) if linha.get("hora") is None else self._numero("hora", linha["hora"])
         for campo in _CAMPOS_OBRIGATORIOS:
@@ -474,7 +474,7 @@ class Registro:
             valor = linha.get(campo)
             normal[campo] = None if valor is None else self._numero(campo, valor)
         if "reingestao" in linha and not isinstance(linha["reingestao"], bool):
-            raise TypeError(f"reingestao precisa ser bool, recebido {type(linha['reingestao']).__name__}")
+            raise TypeError(f"reingestao must be a bool, got {type(linha['reingestao']).__name__}")
         return normal
 
     @staticmethod
@@ -488,7 +488,7 @@ class Registro:
         @llmdoc Auxiliar de `_normalizar_requisicao`.
         """
         if isinstance(valor, bool) or not isinstance(valor, (int, float)):
-            raise TypeError(f"campo {campo} precisa ser número, recebido {type(valor).__name__}")
+            raise TypeError(f"field {campo} must be a number, got {type(valor).__name__}")
         return float(valor)
 
     def _agregados(self, agora: float) -> dict:
@@ -532,7 +532,7 @@ class Registro:
             try:
                 self.descarregar()
             except sqlite3.Error:
-                _registrador.exception("falha ao gravar métricas em %s", self._caminho)
+                _registrador.exception("failed to write metrics to %s", self._caminho)
 
     def _descarregar_sob_trava(self) -> None:
         """Grava as pendências e roda a manutenção (exige a trava do banco).

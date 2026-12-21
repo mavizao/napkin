@@ -50,14 +50,14 @@ constexpr uint32_t CANAIS_ITEM_REDUCAO = 128u;
 constexpr uint32_t TAMANHO_BLOCO_REDUCAO = 256u;
 /** Itens de redução por faixa: OCULTO / CANAIS_ITEM_REDUCAO (40/20 Qwen3.8, 32/16 Qwen4). */
 constexpr uint32_t ITENS_POR_FAIXA_REDUCAO = OCULTO / CANAIS_ITEM_REDUCAO;
-static_assert(OCULTO % CANAIS_ITEM_REDUCAO == 0, "OCULTO precisa ser múltiplo de CANAIS_ITEM_REDUCAO");
+static_assert(OCULTO % CANAIS_ITEM_REDUCAO == 0, "OCULTO must be a multiple of CANAIS_ITEM_REDUCAO");
 
 /** @llmdoc Empacotamento de ordem (4 bits altos [31:28]) + token_id (28 bits baixos [27:0]) na CSR (A3.3.1). */
 constexpr uint32_t ORDEM_CSR_DESLOCAMENTO = 28u;
 constexpr uint32_t MASCARA_TOKEN_CSR = (1u << ORDEM_CSR_DESLOCAMENTO) - 1u;
 constexpr uint32_t MASCARA_ORDEM_CSR = 0xFu;
-static_assert(PARCELAS <= 16u, "ordem da CSR exige 4 bits (<= 16 parcelas)");
-static_assert(TOKENS_MAXIMOS <= (1u << ORDEM_CSR_DESLOCAMENTO), "token_id excede 28 bits na CSR");
+static_assert(PARCELAS <= 16u, "CSR order requires 4 bits (<= 16 terms)");
+static_assert(TOKENS_MAXIMOS <= (1u << ORDEM_CSR_DESLOCAMENTO), "token_id exceeds 28 bits in the CSR");
 
 #ifdef __HIPCC__
 #define MK395_MOE_CSR_HD __host__ __device__ __forceinline__
@@ -161,10 +161,10 @@ constexpr size_t deslocamento_ativacao_FP16(uint32_t tokens) {
     return size_t(tokens) * PARCELAS * OCULTO * sizeof(float) - bytes_ativacao_FP16(tokens);
 }
 static_assert((size_t(PARCELAS) * OCULTO * sizeof(float) - OCULTO * sizeof(uint16_t)) % 256 == 0,
-    "a cópia FP16 da entrada começa alinhada a 256 B para todo M");
+    "the FP16 copy of the input starts aligned to 256 B for every M");
 static_assert(OCULTO * sizeof(float) + palavras_controle_acumulador(1) * sizeof(uint32_t) <=
               size_t(PARCELAS) * OCULTO * sizeof(float) - OCULTO * sizeof(uint16_t),
-    "por token, acumulador e controle da redução ficam antes da cópia FP16 da entrada");
+    "per token, accumulator and reduction control stay before the FP16 copy of the input");
 
 /**
  * Faixa contígua de um especialista na CSR.
@@ -258,7 +258,7 @@ struct ControleDiagnosticoMOE {
     RegistroRoteamentoInvalidoMOE primeiroPesoInvalido;
 };
 static_assert(sizeof(ControleDiagnosticoMOE) == sizeof(uint32_t) +
-    2 * sizeof(RegistroRoteamentoInvalidoMOE), "controle diagnóstico MoE deve preservar os dois payloads completos");
+    2 * sizeof(RegistroRoteamentoInvalidoMOE), "MoE diagnostic control must preserve both full payloads");
 
 /** Identidade inteira da chamada observada, privada do executor durante o bloco.
  * @llmdoc Chamada é monotônica no dono HOST, nunca reutilizada após falha. Requisição,
@@ -290,9 +290,9 @@ struct ControleDiagnosticoHCMOE {
     RegistroHCMOE primeiroIDRepetido, primeiroPesoInvalido;
 };
 static_assert(offsetof(ControleDiagnosticoHCMOE, rotas) == 0,
-    "latch e controle histórico devem começar no mesmo endereço");
+    "latch and history control must start at the same address");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(IdentidadeHCMOE) == 48 && sizeof(RegistroHCMOE) == 120 &&
-    sizeof(ControleDiagnosticoHCMOE) == 576, "leiaute HC deve ter volume diagnóstico explícito");
+    sizeof(ControleDiagnosticoHCMOE) == 576, "HC layout must have explicit diagnostic volume");
 constexpr uint32_t TOKENS_MAXIMOS_HC_MOE = 2048;
 constexpr uint32_t CAMADA_HC_MOE = 3;
 
@@ -334,11 +334,11 @@ struct ControleDiagnosticoNormaHCMOE {
     TestemunhoNormaHCMOE primeiroIDRepetido, primeiroPesoInvalido;
 };
 static_assert(offsetof(ControleDiagnosticoNormaHCMOE, HC) == 0,
-    "prefixo HC deve começar no endereço inicial");
+    "HC prefix must start at the initial address");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(RegistroNormaHCMOE) == 400 &&
     sizeof(RegistroPesoNormaHCMOE) == 136 &&
     sizeof(TestemunhoNormaHCMOE) == 536 && sizeof(ControleDiagnosticoNormaHCMOE) == 1648,
-    "leiautes da norma devem declarar o volume lógico completo");
+    "norm layouts must declare the full logical volume");
 
 constexpr uint32_t CABECAS_PROJECAO_QSA_MOE = dimensoes_modelo::ATENCAO_CABECAS_Q;
 constexpr uint32_t ELEMENTOS_CABECA_PROJECAO_QSA_MOE = dimensoes_modelo::ATENCAO_DIM_CABECA;
@@ -383,11 +383,11 @@ struct ControleDiagnosticoProjecaoQSAHCMOE {
     TestemunhoProjecaoQSAHCMOE primeiroIDRepetido, primeiroPesoInvalido;
 };
 static_assert(offsetof(ControleDiagnosticoProjecaoQSAHCMOE, norma) == 0,
-    "prefixo norma deve começar no endereço inicial");
+    "norm prefix must start at the initial address");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(RegistroProjecaoQSAHCMOE) == 536 &&
     sizeof(RegistroEscalaProjecaoQSAHCMOE) == 72 &&
     sizeof(TestemunhoProjecaoQSAHCMOE) == 608 && sizeof(ControleDiagnosticoProjecaoQSAHCMOE) == 2864,
-    "leiautes da projeção QSA devem declarar o volume diagnóstico integral");
+    "QSA projection layouts must declare the full diagnostic volume");
 
 constexpr uint32_t TOKENS_JANELA_PUBLICACAO_QSA_MOE = 64;
 
@@ -418,10 +418,10 @@ struct ControleDiagnosticoPublicacaoLocalQSAHCMOE {
 };
 static_assert(offsetof(ControleDiagnosticoPublicacaoLocalQSAHCMOE, projecao) == 0 &&
     sizeof(RegistroPublicacaoLocalQSAHCMOE) == 96,
-    "publicação local QSA deve preservar prefixo");
+    "QSA local publication must preserve prefix");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(TestemunhoPublicacaoLocalQSAHCMOE) == 2304 &&
     sizeof(ControleDiagnosticoPublicacaoLocalQSAHCMOE) == 7472,
-    "publicação local QSA deve declarar seu volume diagnóstico completo");
+    "QSA local publication must declare its full diagnostic volume");
 
 constexpr uint32_t PARTES_FONTES_COMBINAR_QSA_MOE = 9;
 
@@ -483,7 +483,7 @@ struct ControleDiagnosticoFontesCombinarQSAHCMOE {
 static_assert(sizeof(ResumoClassesF32QSAHCMOE) == 28 && sizeof(RegistroParteFontesQSAHCMOE) == 48 &&
     sizeof(RegistroFontesCombinarQSAHCMOE) == 624 &&
     offsetof(ControleDiagnosticoFontesCombinarQSAHCMOE, publicacao) == 0,
-    "fontes da combinação QSA devem preservar o prefixo");
+    "QSA combination sources must preserve the prefix");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(TestemunhoFontesCombinarQSAHCMOE) == 14976 &&
     offsetof(RegistroFontesCombinarQSAHCMOE, estadoAnterior) == 96 &&
     offsetof(RegistroFontesCombinarQSAHCMOE, estadoPosterior) == 100 &&
@@ -494,7 +494,7 @@ static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(TestemunhoFontesCombina
     offsetof(ControleDiagnosticoFontesCombinarQSAHCMOE, primeiroPesoInvalido) == 22448 &&
     offsetof(ControleDiagnosticoFontesCombinarQSAHCMOE, errosContrato) == 37424 &&
     sizeof(ControleDiagnosticoFontesCombinarQSAHCMOE) == 37432,
-    "fontes da combinação QSA devem declarar todos os bytes e preservar o prefixo");
+    "QSA combination sources must declare all bytes and preserve the prefix");
 
 /** P0/P1 de um token da projeção de entrada, sem ativações integrais.
  * @llmdoc Estados próprios0ausente/1em preenchimento/2completo/3inválido;
@@ -581,7 +581,7 @@ struct ControleDiagnosticoProdutoresQSA {
     uint32_t escopo = 0, errosContrato = 0;
 };
 static_assert(offsetof(ControleDiagnosticoProdutoresQSA,fontes) == 0,
-    "prefixo fontes deve começar no endereço inicial");
+    "sources prefix must start at the initial address");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(RegistroProjecaoEntradaQSA) == 1544 && offsetof(RegistroProjecaoEntradaQSA,vetores) == 84 &&
     sizeof(RegistroIDsParteQSA) == 32 && sizeof(RegistroEntradaParcialQSA) == 840 &&
     offsetof(RegistroEntradaParcialQSA,QBF16) == 68 && offsetof(RegistroEntradaParcialQSA,partes) == 548 &&
@@ -598,7 +598,7 @@ static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(RegistroProjecaoEntrada
     offsetof(RegistroProjecaoEntradaQSA,entradaBF16) == 64 &&
     offsetof(RegistroFontesKVQSA,fontes) == 56 && offsetof(RegistroEscalasEntradaQSA,vetores) == 52 &&
     offsetof(TestemunhoProdutoresQSA,entrada) == 1544 && offsetof(TestemunhoProdutoresQSA,saida) == 2384 &&
-    sizeof(ControleDiagnosticoProdutoresQSA) == 274176,"leiaute507 explícito com prefixo499 preservado");
+    sizeof(ControleDiagnosticoProdutoresQSA) == 274176,"explicit leiaute507 with prefixo499 preserved");
 /** Identidade da atenção, distinta dos snapshots históricos do HC_MoE.
  * @llmdoc Origem1/versão516 acompanham todos os campos da mesma chamada507;
  * igualdade não compara padding nem certifica operandos originalmente usados. */
@@ -644,12 +644,12 @@ static_assert(sizeof(IdentidadeHCAtencao)==56 && alignof(IdentidadeHCAtencao)==8
     DESLOCAMENTO_TABELA_HC_ATENCAO==2048*sizeof(RegistroProjecaoEntradaQSA) &&
     BYTES_TABELA_HC_ATENCAO==2048*sizeof(RegistroHCAtencao) &&
     BYTES_FAIXA_P0_HC_ATENCAO==DESLOCAMENTO_TABELA_HC_ATENCAO+BYTES_TABELA_HC_ATENCAO,
-    "leiaute516 e tail explícitos sem alterar prefixo507");
+    "explicit leiaute516 and tail without changing prefixo507");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || offsetof(ControleDiagnosticoHCAtencao,pesosAtencao)==274176 &&
     offsetof(ControleDiagnosticoHCAtencao,primeiroIDRepetido)==274384 &&
     offsetof(ControleDiagnosticoHCAtencao,primeiroPesoInvalido)==274720 &&
     sizeof(ControleDiagnosticoHCAtencao)==275056,
-    "leiaute516 Qwen3.8 preservado");
+    "leiaute516 Qwen3.8 preserved");
 /** Testemunho dos registradores usados pelo publicadorHCbaixo da atenção3.
  * @llmdoc Estado0ausente/1reivindicado/2preenchido; CAS seleciona primeiroNaN
  * observado, independente dosCASde rota e sem ordenar produtores físicos.
@@ -695,10 +695,10 @@ constexpr size_t BYTES_CONTROLE_PUBLICACAO_HC_ATENCAO =
     DESLOCAMENTO_PUBLICACAO_HC_ATENCAO + sizeof(RegistroPublicacaoHCAtencao);
 static_assert(sizeof(RegistroPublicacaoHCAtencao)==5024 && alignof(RegistroPublicacaoHCAtencao)==8 &&
     BYTES_CONTROLE_PUBLICACAO_HC_ATENCAO<=BYTES_CONTROLE_PUBLICACAO_HC_ATENCAO_RESERVADOS,
-    "publicaçãoHCbaixo amplia somente o mesmo banco pré-Engram, com prefixo5016 intacto");
+    "publicacaoHCbaixo only extends the same pre-Engram bank, with prefixo5016 intact");
 static_assert(dimensoes_modelo::MODELO_ID != 1 ||
     DESLOCAMENTO_PUBLICACAO_HC_ATENCAO==275056 && BYTES_CONTROLE_PUBLICACAO_HC_ATENCAO==280080,
-    "leiaute535 Qwen3.8 preservado");
+    "leiaute535 Qwen3.8 preserved");
 /** Capacidades físicas dos vínculos reais, não inferidas do contexto lógico.
  * @llmdoc O HOST resolve tipos/bytes/endereço do manifesto antes da cadeia;
  * executor confere correspondência com os ponteiros numéricos de camada3. */
@@ -766,7 +766,7 @@ struct VistaHCMOE {
     RegistroPublicacaoHCAtencao* publicacaoHCAtencao = nullptr;  ///< somente no opt-in535, dentro da reserva do controle
 };
 static_assert(sizeof(CapacidadesPesosHCAtencao)==48 && sizeof(VistaHCMOE)==400,
-    "vista535 mantém8B emprestados sem ampliar payloads516/507");
+    "vista535 keeps 8B borrowed without extending payloads516/507");
 
 /**
  * Área de agrupamento e controle.
@@ -855,7 +855,7 @@ struct Dimensoes {
  */
 inline Dimensoes dimensionar(uint32_t tokens) {
     if(tokens == 0 || tokens > TOKENS_MAXIMOS)
-        throw std::invalid_argument("MoE grande: quantidade de tokens fora de 1..32768");
+        throw std::invalid_argument("Large MoE: token count outside 1..32768");
     const size_t linhas = size_t(tokens) * PARCELAS;
     const uint32_t grupos = (tokens + TOKENS_POR_GRUPO - 1) / TOKENS_POR_GRUPO;
     return {grupos, uint32_t((linhas + TOKENS_POR_FAIXA - 1) / TOKENS_POR_FAIXA + ESPECIALISTAS - 1),
@@ -875,7 +875,7 @@ inline Dimensoes dimensionar(uint32_t tokens) {
  */
 inline uint32_t capacidade_faixas_segmentos(uint32_t tokens, uint32_t tokensSegmento) {
     if(tokensSegmento == 0 || tokensSegmento % TOKENS_POR_GRUPO)
-        throw std::invalid_argument("MoE grande: segmento da CSR fora de múltiplos de 128 tokens");
+        throw std::invalid_argument("Large MoE: CSR segment not a multiple of 128 tokens");
     const uint32_t segmentos = (tokens + tokensSegmento - 1) / tokensSegmento;
     return dimensionar(tokens).capacidade_faixas + ESPECIALISTAS * (segmentos - 1);
 }

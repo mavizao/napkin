@@ -2,9 +2,9 @@
 
 Responsabilidades:
 - montar, a partir da pasta de origem do pacote e do build do modelo, um `.tar` determinístico com todos os artefatos
-  do molde e os binários do build (`napkin.hsaco`, `napkin-engine.dll`, `napkin-resident.exe`, `build-receipt.tsv`),
-  cortado em partes abaixo do limite de 2 GiB por arquivo do GitHub Releases, com o SHA-256 de cada parte e um JSON
-  com a lista (`napkin package --release`);
+  do molde e os binários do build (`napkin-engine.dll`/`libnapkin-engine.so`, `napkin-resident.exe`/`napkin-resident`,
+  `build-receipt.tsv`), cortado em partes abaixo do limite de 2 GiB por arquivo do GitHub Releases, com o SHA-256 de
+  cada parte e um JSON com a lista (`napkin package --release`);
 - gravar no molde `models/engines/<id>.json` a seção `release` (tag, partes e SHA-256 dos binários), que só deve ir
   ao repositório depois que o release existir;
 - no `pull`, quando o pacote do modelo falta em `kernels\\<id>`, baixar as partes do release com retomada, conferir o
@@ -34,10 +34,11 @@ import urllib.request
 from pathlib import Path
 
 from . import pacote
+from .plataforma import eh_windows, nomes_artefatos_build
 
 URL_RELEASES = "https://github.com/mavizao/napkin/releases/download"
 TAMANHO_PARTE = 1_900_000_000
-BINARIOS_BUILD = ("napkin.hsaco", "napkin-engine.dll", "napkin-resident.exe", "build-receipt.tsv")
+BINARIOS_BUILD = (*nomes_artefatos_build(), "build-receipt.tsv")
 PEDACO = 8 << 20
 
 
@@ -206,7 +207,8 @@ def montar_release(modelo_id: str, origem: Path, pasta_build: Path, saida: Path,
             `release` do molde, para conferência de quem publica.
     """
     molde = pacote.carregar_molde(modelo_id)
-    if not molde["artefatos"]:
+    sem_artefatos_nativo = (molde.get("motor_nativo") == "mistral5")
+    if not molde["artefatos"] and not sem_artefatos_nativo:
         raise SystemExit(f"the template of {modelo_id} lists no artifacts: record them first with --record")
     faltam = [n for n in BINARIOS_BUILD if not (pasta_build / n).is_file()]
     if faltam:
@@ -335,8 +337,12 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
     molde = pacote.carregar_molde(modelo_id)
     release = molde.get("release")
     faltas = pacote.conferir_pacote(molde, pasta_pacote)
-    diferentes = [n for n, sha in (release or {}).get("binarios", {}).items()
-                  if not (pasta_pacote / n).is_file() or pacote.sha256_arquivo(pasta_pacote / n) != sha]
+    binarios_release = (release or {}).get("binarios", {})
+    esperados_so = set(nomes_artefatos_build())
+    release_compativel_so = bool(release) and esperados_so.issubset(binarios_release.keys())
+    diferentes = ([n for n, sha in binarios_release.items()
+                   if not (pasta_pacote / n).is_file() or pacote.sha256_arquivo(pasta_pacote / n) != sha]
+                  if release_compativel_so else [])
     manter_build = bool(diferentes) and build_local(pasta_pacote)
     if manter_build:
         print(f"Keeping your own engine build in {pasta_pacote} (napkin build); the release binaries are not "
@@ -352,6 +358,15 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
         print(f"The engine package of {modelo_id} is not published yet: build it with 'napkin build {modelo_id}' "
               f"and install it with 'napkin package {modelo_id} --source <folder>'", flush=True)
         return
+    if not release_compativel_so:
+        if not build_local(pasta_pacote):
+            so_atual = "Windows" if eh_windows() else "Linux/POSIX"
+            print(f"The published engine release {release['tag']} of {modelo_id} does not include binaries for "
+                  f"{so_atual} (expected {', '.join(sorted(esperados_so))}): build locally with "
+                  f"'napkin build {modelo_id}' and install the package with 'napkin package {modelo_id} "
+                  "--source <folder>'", flush=True)
+            return
+        manter_build = True
     total = sum(p["bytes"] for p in release["partes"])
     pasta_downloads.mkdir(parents=True, exist_ok=True)
     livre = shutil.disk_usage(pasta_downloads).free

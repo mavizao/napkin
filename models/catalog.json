@@ -19,8 +19,9 @@
       },
       "disk_gb": 123,
       "context_max": 262144,
-      "context_per_slot_batch4": 65536,
-      "notes": "Default model. AMD's Quark checkpoint is already in the engine format: it is loaded as downloaded, with no conversion. Both modes apply lossless Delta-E8M0 SMEM compression to the 144 MoE scale banks (-2.88 GiB VRAM, delta = 0). Normal mode requantizes dense BF16 matrices to INT8 at load time (64.39-64.46 GiB resident GPU weights); --fast (gdn_mxfp4=6) requantizes GDN sem_ab (layers 1-47 in_proj + layers 0-47 out_proj), QSA, and MTP dense projections to MXFP4 W4A16 while keeping MoE experts, GDN b|a gates, layer-0 in_proj (NPU path), lm_head, and mtp.moe.* untouched (63.24 GiB resident GPU weights, 76.18-76.99 GiB total DXCore run footprint across B=1..4 on 128 GB unified memory). context_max is the single-slot profile (one request at a time); the default 4-slot batch gives each slot context_per_slot_batch4. disk_gb is the measured size of the weights folder."
+      "context_max_yarn": 524288,
+      "context_per_slot_batch4": 262144,
+      "notes": "Default model. AMD's Quark checkpoint is already in the engine format: it is loaded as downloaded, with no conversion. Both modes apply lossless Delta-E8M0 SMEM compression to the 144 MoE scale banks (-2.88 GiB VRAM, delta = 0). Normal mode requantizes dense BF16 matrices to INT8 at load time (64.39-64.46 GiB resident GPU weights); --fast (gdn_mxfp4=6) requantizes GDN sem_ab (layers 1-47 in_proj + layers 0-47 out_proj), QSA, and MTP dense projections to MXFP4 W4A16 while keeping MoE experts, GDN b|a gates, layer-0 in_proj (NPU path), lm_head, and mtp.moe.* untouched (63.24 GiB resident GPU weights, 76.18-76.99 GiB total DXCore run footprint across B=1..4 on 128 GB unified memory). With --kv-cache fp8 and a shared dynamic KV pool (--kv-pool 786432 = 49,152 pages, ~10.5 GiB KV), 4 slots serve up to 262,144 tokens natively or 524,288 tokens with opt-in --yarn. disk_gb is the measured size of the weights folder."
     },
     {
       "id": "qwen4-35b-a3b",
@@ -44,9 +45,32 @@
         "summary": "Streams AMD's Quark checkpoint over HTTP Range and converts the shared expert (BF16 -> MXFP4) and n-gram table (BF16 -> FP8 via 64 KiB LUT) on the fly using NumPy only (no PyTorch)."
       },
       "disk_gb": 42,
+      "context_max": 1048576,
+      "context_per_slot_batch4": 524288,
+      "notes": "Experimental port. Normal mode requantizes dense BF16 matrices to INT8 at load time; --fast (gdn_mxfp4=3) requantizes only GDN out_proj (layers 0-39) to MXFP4 W4A16 while keeping GDN in_proj in INT8 to preserve draft acceptance and quality. Native max_position_embeddings is 1,048,576 (no YaRN needed): with 19.7 GiB resident weights and the shared dynamic KV pool, 4 slots support 512k (2M pool = 23.7 GiB FP8 / 45.4 GiB BF16) or up to 1M per slot natively. disk_gb is the measured size of the converted weights folder."
+    },
+    {
+      "id": "mistral-5-nano",
+      "api_id": "Mistral-5-Nano",
+      "fast_api_id": "Mistral-5-Nano-fast",
+      "fast_mode": 6,
+      "build_macros": ["-DMK395_MODELO_MISTRAL5_NANO"],
+      "name": "Mistral 5 Nano (NemoChonk 95B-A7B MXFP4)",
+      "huggingface": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+      "model_type": "nemochonk",
+      "architecture": "NemoChonkForCausalLM",
+      "status": "experimental",
+      "memory": {
+        "gpu_dedicated_gb": 64,
+        "physical_ram_gb": 128,
+        "measured": true,
+        "basis": "Measured on Ryzen AI Max+ 395 (64 GB GPU / 128 GB RAM, 85 W, kv_cache=fp8, Delta-E8M0, Pixtral 30L imagem_linhas_max=2048): resident GPU footprint is 48.62 GiB (--fast) / 50.58 GiB (Normal), with total DXCore run footprint 52.69-54.25 GiB (--fast) / 54.65-56.21 GiB (Normal) across 1x65536..4x65536 (3.13-3.17 GiB host RAM delta)."
+      },
+      "disk_gb": 60,
       "context_max": 262144,
-      "context_per_slot_batch4": 131072,
-      "notes": "Experimental port. Normal mode requantizes dense BF16 matrices to INT8 at load time; --fast (gdn_mxfp4=3) requantizes only GDN out_proj (layers 0-39) to MXFP4 W4A16 while keeping GDN in_proj in INT8 to preserve draft acceptance and quality. context_max is the single-slot profile (one request at a time); the default 4-slot batch gives each slot context_per_slot_batch4. disk_gb is the measured size of the converted weights folder."
+      "context_per_slot_batch4": 65536,
+      "notes": "Experimental port for Mistral 5 Nano (44 physical blocks: 32 GDP H=3 + 8 DSA MQA-16 + 28 Shortcut Latent MoE 512E top-10 + 4 Dense FFN + MTP depth=1 default / up to 3 + 30-layer Pixtral WMMA vision). Uses NAPKIN Delta-E8M0 SMEM compression (96 engine kernels + 4 resident kernels, 0 B/lane spill), 2-plane WMMA lm_head triage, GPU-deduplicated MoE verify, tiled WMMA 64x128x64 + batched sparse DSA block prefill, native FP8 KV cache (5.09 KiB/token), and pure-Python Tekken v15 tokenizer without PyTorch."
     }
   ]
 }

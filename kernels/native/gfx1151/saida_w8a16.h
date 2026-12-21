@@ -40,7 +40,7 @@
 #include "modelos/propriedades_modelo.h"
 constexpr uint32_t U6W_K=uint32_t(U6_HIDDEN),U6W_LINHA_LDS=U6W_K*2,U6W_RED_DESL=U6W_LINHA_LDS;
 static_assert(3*U6W_LINHA_LDS<=MK_LDS_COMPART_BYTES && U6W_RED_DESL+128*12<=LDS_FOLHA_BYTES,
-              "W8A16: 3 linhas na arena, a 4a e o rascunho da redução na FOLHA");
+              "W8A16: 3 rows in the arena, the 4th and the reduction scratch in FOLHA");
 
 /**
  * Número de faixas da base comum imutável da cabeça podada de N colunas, derivado sem literais novos.
@@ -64,7 +64,7 @@ constexpr uint64_t u6w_podada_faixas_comuns(uint64_t n) {
  */
 template<int M>
 __device__ __forceinline__ void u6w_linhas_lds(uint32_t* (&xs)[M]) {
-    static_assert(M>=1 && M<=4,"W8A16: até 4 linhas de ativação na LDS");
+    static_assert(M>=1 && M<=4,"W8A16: up to 4 activation rows in LDS");
     #pragma unroll
     for(int m=0;m<M;++m)
         xs[m]=m<3 ? reinterpret_cast<uint32_t*>(mk_lds_compart)+m*(U6W_K/2) : reinterpret_cast<uint32_t*>(lds_folha());
@@ -370,7 +370,7 @@ __device__ __noinline__ void executar_head_faixa_w8a16_m3(const ConfigRuntime& c
  */
 template<class S,int V>
 __device__ __noinline__ void executar_head_faixa_w8a16_podada_vagas(const ConfigRuntime& c,const TarefaGPU& t) {
-    static_assert(V>=2 && V<=4,"B7.4 podada por vagas: V deve ser 2, 3 ou 4");
+    static_assert(V>=2 && V<=4,"B7.4 pruned per slots: V must be 2, 3 or 4");
     constexpr uint32_t BLOCO=7u;
     constexpr int M_PAD=(V==2) ? 2 : 4;
     constexpr int V_BORB=2*M_PAD;
@@ -449,12 +449,12 @@ __device__ __noinline__ void executar_head_faixa_w8a16_podada_vagas(const Config
  */
 template<class S,int M>
 __device__ __noinline__ void executar_head_faixa_w8a16_lote(const ConfigRuntime& c,const TarefaGPU& t) {
-    static_assert(M==8 || M==12 || M==16,"B7.2 lm_head lote real: M deve ser 8, 12 ou 16");
+    static_assert(M==8 || M==12 || M==16,"B7.2 lm_head real batch: M must be 8, 12 or 16");
     constexpr int KT=(U6W_K%256u==0u) ? 256 : 128;
     constexpr int PASSO_U4=KT/8+1;
     constexpr int PASSOS_K=int(U6W_K)/KT;
     static_assert(int(U6W_K)%KT==0 && 2*16*PASSO_U4*16<=int(MK_LDS_COMPART_BYTES),
-                  "B7.2 lm_head: buffer duplo KT x 16 F16 cabe na arena LDS-UNICA");
+                  "B7.2 lm_head: double buffer KT x 16 F16 fits in the LDS-UNICA arena");
     const auto* a=c.acessos+t.acessos_inicio;
     const uint32_t n=uint32_t(U6_VOCAB);
     const uint32_t lane=threadIdx.x&31u,onda=threadIdx.x>>5;
@@ -555,14 +555,14 @@ __device__ __noinline__ void executar_head_faixa_w8a16_lote(const ConfigRuntime&
  */
 template<class S,int V>
 __device__ __noinline__ void executar_head_faixa_w8a16_lote_vagas(const ConfigRuntime& c,const TarefaGPU& t) {
-    static_assert(V>=2 && V<=4,"B7.2 lm_head por vagas: V deve ser 2, 3 ou 4");
+    static_assert(V>=2 && V<=4,"B7.2 lm_head per slots: V must be 2, 3 or 4");
     constexpr int M_TOT=4*V;
     constexpr uint32_t BLOCO=15u;
     constexpr int KT=(U6W_K%256u==0u) ? 256 : 128;
     constexpr int PASSO_U4=KT/8+1;
     constexpr int PASSOS_K=int(U6W_K)/KT;
     static_assert(int(U6W_K)%KT==0 && 2*16*PASSO_U4*16<=int(MK_LDS_COMPART_BYTES),
-                  "B7.2 lm_head por vagas: buffer duplo KT x 16 F16 cabe na arena LDS-UNICA");
+                  "B7.2 lm_head per slots: double buffer KT x 16 F16 fits in the LDS-UNICA arena");
     const auto* a=c.acessos+t.acessos_inicio;
     const uint32_t n=uint32_t(U6_VOCAB);
     const uint32_t lane=threadIdx.x&31u,onda=threadIdx.x>>5;
@@ -880,8 +880,8 @@ __device__ __noinline__ void executar_fc_draft_w8a16_m(const ConfigRuntime& c,co
  */
 template<class S,int M>
 __device__ __noinline__ void executar_fc_draft_w8a16_sem_lds(const ConfigRuntime& c,const TarefaGPU& t,uint32_t g0) {
-    static_assert(U6W_K % 512 == 0, "A2.4 FC draft sem LDS (RU=1) exige OCULTO múltiplo de 512");
-    static_assert(M == 8 || M == 16, "A2.4 FC draft sem LDS suporta M = 8 ou M = 16");
+    static_assert(U6W_K % 512 == 0, "A2.4 FC draft without LDS (RU=1) requires OCULTO multiple of 512");
+    static_assert(M == 8 || M == 16, "A2.4 FC draft without LDS supports M = 8 or M = 16");
     const auto* a=c.acessos+t.acessos_inicio;
     const uint32_t n=uint32_t(U6_HIDDEN),lane=threadIdx.x&31u,onda=threadIdx.x>>5;
     const uint64_t row0=inicio(a[0])/U6W_K+g0;
@@ -956,7 +956,7 @@ __device__ __noinline__ void executar_fc_draft_w8a16_m3(const ConfigRuntime& c,c
  */
 template<class S,int V>
 __device__ __noinline__ void executar_fc_draft_w8a16_m1_vagas(const ConfigRuntime& c,const TarefaGPU& t) {
-    static_assert(V>=2 && V<=4,"B7.4b fc_draft m1 por vagas: V deve ser 2, 3 ou 4");
+    static_assert(V>=2 && V<=4,"B7.4b fc_draft m1 per slots: V must be 2, 3 or 4");
     const auto* a=c.acessos+t.acessos_inicio;
     const uint32_t n=uint32_t(U6_HIDDEN),lane=threadIdx.x&31u,onda=threadIdx.x>>5;
     const uint8_t* w=reinterpret_cast<const uint8_t*>(c.vinculos[a[1].buffer].endereco);
@@ -1009,7 +1009,7 @@ __device__ __noinline__ void executar_fc_draft_w8a16_m1_vagas(const ConfigRuntim
  */
 template<class S,int V>
 __device__ __noinline__ void executar_fc_draft_w8a16_m4_vagas(const ConfigRuntime& c,const TarefaGPU& t) {
-    static_assert(V>=2 && V<=4,"B7.4b fc_draft m4 por vagas: V deve ser 2, 3 ou 4");
+    static_assert(V>=2 && V<=4,"B7.4b fc_draft m4 per slots: V must be 2, 3 or 4");
     const auto* a=c.acessos+t.acessos_inicio;
     const uint32_t n=uint32_t(U6_HIDDEN),lane=threadIdx.x&31u,onda=threadIdx.x>>5;
     const uint8_t* w=reinterpret_cast<const uint8_t*>(c.vinculos[a[1].buffer].endereco);

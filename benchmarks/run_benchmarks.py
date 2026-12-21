@@ -61,7 +61,6 @@ CONFIG_PADRAO_B2 = os.path.join(RAIZ_MK395_PADRAO, r"build\catalogo\configs\B414
 CONFIG_PADRAO_B4 = os.path.join(RAIZ_MK395_PADRAO, r"build\catalogo\configs\B41439RMP26FASTR102.json")
 COMPARTILHADO_PADRAO = os.path.join(RAIZ_MK395_PADRAO, r"campanha\TRIAGEM-1131-RESIDENTE-r1\compartilhado.json")
 RESIDENTE_EXE_PADRAO = os.path.join(RAIZ_MK395_PADRAO, r"build\NAPKIN-5e8cfae-flashnext-20261218\residente_pesos.exe")
-HSACO_PADRAO = os.path.join(RAIZ_MK395_PADRAO, r"build\CAND102-p24-20261210-1601\persistente.hsaco")
 PESOS_PADRAO = os.path.join(RAIZ_MK395_PADRAO, "pesos")
 
 POWERSHELL_WIN = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -485,14 +484,14 @@ def resolver_binarios_residente(
     caminho_compartilhado: Path,
     caminho_catalogo: str = CATALOGO_PADRAO,
 ) -> dict:
-    """Resolve `residente_pesos.exe`, `persistente.hsaco`, `pesos` e `plano` de produção sem depender de pasta datada fixa.
+    """Resolve `residente_pesos.exe`, `pesos` e `plano` de produção sem depender de pasta datada fixa (100% sem HSACO).
 
-    @param args Argumentos da CLI (`--resident-exe`, `--hsaco`, `--weights-dir`).
+    @param args Argumentos da CLI (`--resident-exe`, `--weights-dir`).
     @param motor_dll_ativa Caminho Windows de `mk395_motor.dll` lido da configuração `B=4`.
     @param caminho_compartilhado Caminho de `compartilhado.json`.
     @param caminho_catalogo Caminho opcional de `producoes.json`.
     @return dict Caminhos resolvidos para o benchmark e retrato dos caminhos originais da produção para restauração.
-    @throws FileNotFoundError Se o `residente_pesos.exe` resolvido não existir em disco.
+    @throws FileNotFoundError Se o `residente_pesos.exe` ou a pasta de pesos resolvidos não existirem em disco.
     @llmdoc Precedência para o padrão quando omitido na CLI: `compartilhado.json` ativo -> berço `B73-J3-FAST-P24R102`
             em `producoes.json` -> `residente_pesos.exe` irmão de `motor_dll_ativa` -> `RESIDENTE_EXE_PADRAO`.
     """
@@ -523,11 +522,6 @@ def resolver_binarios_residente(
     res_prod = next((c for c in candidatos_res_prod if c and Path(c).is_file()), RESIDENTE_EXE_PADRAO)
 
     contrato = reg_comp.get("contrato_carga") if isinstance(reg_comp.get("contrato_carga"), dict) else {}
-    hsaco_cat = str(((berco_cat.get("hsaco") or {}).get("caminho_windows")) or "")
-    hsaco_prod = next(
-        (c for c in (str(contrato.get("hsaco") or ""), hsaco_cat, HSACO_PADRAO) if c and Path(c).is_file()),
-        HSACO_PADRAO,
-    )
     pesos_prod = next(
         (c for c in (str(contrato.get("pesos") or ""), PESOS_PADRAO) if c and Path(c).is_dir()),
         PESOS_PADRAO,
@@ -537,25 +531,20 @@ def resolver_binarios_residente(
     dll_prod = dll_prod_orig if (dll_prod_orig and Path(dll_prod_orig).is_file()) else motor_dll_ativa
 
     res_bench = args.resident_exe or res_prod
-    hsaco_bench = args.hsaco or hsaco_prod
     pesos_bench = args.weights_dir or pesos_prod
 
     if not Path(res_bench).is_file():
         raise FileNotFoundError(
             f"residente_pesos.exe not found at {res_bench!r}; pass --resident-exe pointing to a valid build."
         )
-    if not Path(hsaco_bench).is_file():
-        raise FileNotFoundError(f"persistente.hsaco not found at {hsaco_bench!r}; pass --hsaco.")
     if not Path(pesos_bench).is_dir():
         raise FileNotFoundError(f"Weights directory not found at {pesos_bench!r}; pass --weights-dir.")
 
     return {
         "bench_resident_exe": res_bench,
-        "bench_hsaco": hsaco_bench,
         "bench_weights_dir": pesos_bench,
         "prod_resident_exe": res_prod,
         "prod_motor_dll": dll_prod,
-        "prod_hsaco": hsaco_prod,
         "prod_weights_dir": pesos_prod,
         "prod_plan_path": plano_prod,
     }
@@ -717,7 +706,6 @@ def garantir_residente_modo(
     caminho_compartilhado: Path,
     motor_dll: str,
     residente_exe: str = RESIDENTE_EXE_PADRAO,
-    hsaco: str = HSACO_PADRAO,
     pesos: str = PESOS_PADRAO,
     *,
     gerenciar_http_8080: bool = False,
@@ -729,7 +717,6 @@ def garantir_residente_modo(
     @param caminho_compartilhado Caminho de `compartilhado.json` atualizado atomicamente via `gravar_texto_atomico`.
     @param motor_dll Caminho Windows da `mk395_motor.dll` ativa.
     @param residente_exe Caminho Windows do `residente_pesos.exe`.
-    @param hsaco Caminho Windows do `persistente.hsaco`.
     @param pesos Pasta Windows dos pesos do modelo.
     @param gerenciar_http_8080 Quando verdadeiro, aguarda cessão e para o servidor `napkin.server` em `:8080` antes de
                                trocar o residente; quando falso, falha alto se `:8080` estiver ativa durante uma troca.
@@ -811,7 +798,6 @@ def garantir_residente_modo(
         residente_exe,
         f"controle={ctrl_novo}",
         f"pesos={pesos}",
-        f"hsaco={hsaco}",
         "contexto=262144",
         "manter_vivo=1",
         f"gdn_mxfp4={modo_gdn_int}",
@@ -837,7 +823,7 @@ def garantir_residente_modo(
         if isinstance(reg_novo.get("contrato_carga"), dict):
             contrato_novo = dict(reg_novo["contrato_carga"])
             contrato_novo["pesos"] = pesos
-            contrato_novo["hsaco"] = hsaco
+            contrato_novo.pop("hsaco", None)
             reg_novo["contrato_carga"] = contrato_novo
         reg_novo["comando_residente"] = argv
         reg_novo["identidade_servidor_controle"] = id_novo
@@ -957,6 +943,13 @@ def inspecionar_dono_porta_8080() -> None:
         raise RuntimeError(f"PowerShell failed while inspecting port 8080 listener (rc={res.returncode}): {detalhe}")
 
 
+SESSOES_AUSENTES_HTTP = ("absent", "ausente", None, "")
+"""`real_engine.session` de `/api/estado` sem sessão aberta: o valor público (`absent`) e o interno de um servidor
+anterior à tradução dos valores (`ausente`), porque o `:8080` pode estar rodando uma versão mais antiga."""
+ESTADOS_GERANDO_HTTP = ("reading", "generating", "lendo", "gerando")
+"""`state` de `/api/estado` com geração em curso: os públicos e os internos de um servidor anterior à tradução."""
+
+
 def ceder_e_parar_http_8080(prazo_cessao_s: float = 120.0) -> None:
     """Aguarda a cessão limpa da troca em `/api/estado` (sem requisição ativa) e encerra `napkin.server` em `:8080`.
 
@@ -979,10 +972,10 @@ def ceder_e_parar_http_8080(prazo_cessao_s: float = 120.0) -> None:
                 est = json.loads(resp.read().decode("utf-8"))
             if isinstance(est, dict):
                 ultimo_estado = est
-                sessao = ((est.get("motor_real") or {}).get("sessao"))
-                fila = int(est.get("fila") or 0)
-                estado_txt = str(est.get("estado") or "")
-                if sessao in ("ausente", None, "") and fila == 0 and estado_txt not in ("lendo", "gerando"):
+                sessao = ((est.get("real_engine") or {}).get("session"))
+                fila = int(est.get("queue") or 0)
+                estado_txt = str(est.get("state") or "")
+                if sessao in SESSOES_AUSENTES_HTTP and fila == 0 and estado_txt not in ESTADOS_GERANDO_HTTP:
                     break
         except Exception:
             if not porta_8080_ativa():
@@ -990,12 +983,12 @@ def ceder_e_parar_http_8080(prazo_cessao_s: float = 120.0) -> None:
         time.sleep(0.5)
 
     if porta_8080_ativa() and isinstance(ultimo_estado, dict):
-        fila_ativa = int(ultimo_estado.get("fila") or 0)
-        estado_ativo = str(ultimo_estado.get("estado") or "")
-        if fila_ativa > 0 or estado_ativo in ("lendo", "gerando"):
+        fila_ativa = int(ultimo_estado.get("queue") or 0)
+        estado_ativo = str(ultimo_estado.get("state") or "")
+        if fila_ativa > 0 or estado_ativo in ESTADOS_GERANDO_HTTP:
             raise RuntimeError(
                 f"Refusing to force-stop HTTP :8080 with active generation in flight after {prazo_cessao_s:.0f}s "
-                f"(estado={estado_ativo!r}, fila={fila_ativa}). Wait for completion or stop the client first."
+                f"(state={estado_ativo!r}, queue={fila_ativa}). Wait for completion or stop the client first."
             )
     parar_http_8080()
 
@@ -1012,7 +1005,7 @@ def restaurar_http_8080(
     @param liberar_posse Callback opcional chamado imediatamente após o novo `napkin.server` fazer bind em `:8080` e
                          responder `/health == 200` (antes de `/api/motor/iniciar`, que adquire `PosseWindows`).
     @param python_exe Executável Python Windows para subir `napkin.server` (padrão: `PYTHON_WIN` / `sys.executable`).
-    @return dict Resumo com `http_pid`, `health`, `engine_start`, `text_ok` e `vision_azul`.
+    @return dict Resumo com `http_pid`, `health`, `engine_start`, `text_ok` e `vision_blue`.
     @throws RuntimeError Se a porta `:8080` não estiver livre, se o processo morrer, se `/health` falhar ou se as
                          respostas de texto `'OK'` ou visão `'Azul'` falharem.
     @llmdoc Realiza a parada de eventual servidor anterior e o bind da porta `:8080` ainda sob `PosseWindows`, verifica
@@ -1089,7 +1082,7 @@ def restaurar_http_8080(
         )
         with urllib.request.urlopen(req_ini, timeout=180.0) as resp:
             inicio_json = json.loads(resp.read().decode("utf-8"))
-        fase_ini = ((inicio_json.get("partida_motor") or {}).get("fase")) or inicio_json.get("fase")
+        fase_ini = ((inicio_json.get("engine_start") or {}).get("phase")) or inicio_json.get("phase")
         if fase_ini != "ready":
             raise RuntimeError(f"Restored HTTP :8080 failed to reach 'ready' phase on /api/motor/iniciar: {inicio_json}")
 
@@ -1167,7 +1160,7 @@ def restaurar_http_8080(
         "health": 200,
         "engine_start": inicio_json,
         "text_ok": txt_ok,
-        "vision_azul": txt_azul,
+        "vision_blue": txt_azul,
     }
 
 
@@ -2772,7 +2765,7 @@ def validar_assinatura_resume(existente: dict, commit_atual: str, assinatura_atu
 
     @param existente Dicionário carregado de `--output-json`.
     @param commit_atual Hash curto do commit resolvido para a corrida atual.
-    @param assinatura_atual Assinatura atual (`motor_dll`, `resident_exe_sha256`, `hsaco`, `weights_dir`, `corpus_sha256`, `max_tokens*`).
+    @param assinatura_atual Assinatura atual (`motor_dll`, `resident_exe_sha256`, `weights_dir`, `corpus_sha256`, `max_tokens*`).
     @return None
     @throws RuntimeError Se qualquer campo estrutural divergir entre o arquivo retomado e a configuração atual.
     @llmdoc Impede mesclar células de builds, DLLs, corpus ou limites `max_tokens` distintos num mesmo relatório oficial.
@@ -2785,7 +2778,7 @@ def validar_assinatura_resume(existente: dict, commit_atual: str, assinatura_atu
         )
     ass_ant = meta_ant.get("run_signature")
     if isinstance(ass_ant, dict) and ass_ant:
-        for ch_caminho in ("motor_dll", "hsaco", "weights_dir"):
+        for ch_caminho in ("motor_dll", "weights_dir"):
             v_ant = str(ass_ant.get(ch_caminho) or "")
             v_atu = str(assinatura_atual.get(ch_caminho) or "")
             if v_ant and v_atu and os.path.normcase(v_ant) != os.path.normcase(v_atu):
@@ -2887,7 +2880,6 @@ def executar_suite(args: argparse.Namespace) -> dict:
         "motor_dll": motor_dll_ativa,
         "resident_exe": bins_res["bench_resident_exe"],
         "resident_exe_sha256": hashlib.sha256(Path(bins_res["bench_resident_exe"]).read_bytes()).hexdigest(),
-        "hsaco": bins_res["bench_hsaco"],
         "weights_dir": bins_res["bench_weights_dir"],
         "corpus_sha256": sha_corpus,
         "max_tokens": int(args.max_tokens),
@@ -2986,7 +2978,6 @@ def executar_suite(args: argparse.Namespace) -> dict:
                 caminho_compartilhado=caminho_compartilhado,
                 motor_dll=motor_dll_ativa,
                 residente_exe=bins_res["bench_resident_exe"],
-                hsaco=bins_res["bench_hsaco"],
                 pesos=bins_res["bench_weights_dir"],
                 gerenciar_http_8080=bool(args.manage_http_8080),
                 caminho_plano=bins_res["prod_plan_path"],
@@ -3143,7 +3134,6 @@ def executar_suite(args: argparse.Namespace) -> dict:
                         caminho_compartilhado=caminho_compartilhado,
                         motor_dll=bins_res["prod_motor_dll"],
                         residente_exe=bins_res["prod_resident_exe"],
-                        hsaco=bins_res["prod_hsaco"],
                         pesos=bins_res["prod_weights_dir"],
                         gerenciar_http_8080=True,
                         caminho_plano=bins_res["prod_plan_path"],
@@ -3220,11 +3210,6 @@ def construir_parser() -> argparse.ArgumentParser:
         "--resident-exe",
         default="",
         help="Optional path to residente_pesos.exe (auto-resolved from active compartilhado.json / catalog if omitted).",
-    )
-    parser.add_argument(
-        "--hsaco",
-        default="",
-        help="Optional path to persistente.hsaco (auto-resolved from active compartilhado.json / catalog if omitted).",
     )
     parser.add_argument(
         "--weights-dir",

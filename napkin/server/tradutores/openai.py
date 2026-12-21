@@ -99,6 +99,7 @@ from ..motor.ferramentas import ferramenta_template, preparar_ferramentas, seria
 from ..motor.visao import ErroImagem, ImagemPreparada, imagem_de_url_dados
 from ..nucleo.catalogo_modelos import (ControladorTrocaModelo, id_modelo_ativo, motor_saudavel, recusa_modelo_legado,
                                        recusa_modelo_nao_servido)
+from ..nucleo.chaves_api import CAMINHOS_MODELOS_OPENAI, chaves_em_ingles, valor_publico_en, valores_em_ingles
 from ..nucleo.fila import ErroTrocaModeloEmAndamento
 from ..nucleo.manter_vivo import intercalar_manter_vivo
 
@@ -243,7 +244,7 @@ def _imagem_da_parte(parte: dict, caminho: str, orcamento: OrcamentoImagens) -> 
         raise ErroOpenAI(400, f"`{caminho}`: the image URL must be a base64 data URL (data:image/png;base64,...).",
                          codigo="invalid_value", parametro=f"{caminho}.image_url.url")
     try:
-        return imagem_de_url_dados(url, orcamento.reservar)
+        return imagem_de_url_dados(url, orcamento.reservar, formato=orcamento.formato_visao)
     except ErroImagem as erro:
         raise ErroOpenAI(400, f"`{caminho}`: {erro}.", codigo="invalid_image",
                          parametro=f"{caminho}.image_url.url") from erro
@@ -481,6 +482,11 @@ def _parametros_comuns(corpo: dict) -> dict:
     if max_tokens is None:
         max_tokens = _ler_inteiro_positivo(corpo, "max_tokens")
 
+    thinking_budget = _ler_inteiro_positivo(corpo, "thinking_budget")
+    anti_loop = corpo.get("anti_loop")
+    if anti_loop is not None and not isinstance(anti_loop, bool):
+        raise ErroOpenAI(400, "`anti_loop` must be a boolean.", codigo="invalid_type", parametro="anti_loop")
+
     temperatura = corpo.get("temperature")
     if temperatura is None:
         temperatura = TEMPERATURA_PADRAO
@@ -514,7 +520,8 @@ def _parametros_comuns(corpo: dict) -> dict:
                          codigo="invalid_type", parametro="stream_options.include_usage")
 
     return {"max_tokens": max_tokens, "temperatura": float(temperatura), "parar": parar,
-            "fluxo": fluxo, "incluir_uso": incluir_uso}
+            "fluxo": fluxo, "incluir_uso": incluir_uso, "thinking_budget": thinking_budget,
+            "anti_loop": anti_loop}
 
 
 def _traduzir_ferramentas(corpo: dict) -> dict:
@@ -662,6 +669,47 @@ class _Geracao:
         self.tokens_saida = 0
         self.metricas = {}
         self.motivo: str | None = None
+        self.inicio_mono = 0.0
+        self.primeiro_delta_mono: float | None = None
+        self.fim_mono = 0.0
+
+    def timings(self) -> dict:
+        """Bloco `timings` compatível com llama.cpp / OpenAI extras com métricas medidas da requisição.
+
+        @return dict `prompt_n`, `cache_n`, `prompt_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`,
+                `predicted_per_second` e `ttft_ms`.
+        @llmdoc Lê diretamente as chaves oficiais de `CHAVES_METRICAS` (`ttft_ms`, `prefill_tok_s`, `decode_tok_s`,
+                `duracao_ms`) publicadas pelo motor, evitando contaminar `predicted_ms` com fila ou preparo da troca.
+        """
+        m = self.metricas
+        prompt_calc = max(0, self.tokens_prompt - self.reaproveitados)
+        ttft_ms = m.get("ttft_ms")
+        if ttft_ms is None and self.primeiro_delta_mono is not None and self.inicio_mono > 0:
+            ttft_ms = (self.primeiro_delta_mono - self.inicio_mono) * 1000.0
+        prompt_ms = ttft_ms if ttft_ms is not None else 0.0
+        prefill_tps = m.get("prefill_tok_s")
+        if prefill_tps is None and prompt_calc > 0 and prompt_ms > 0:
+            prefill_tps = prompt_calc / (prompt_ms / 1000.0)
+        decode_tps = m.get("decode_tok_s")
+        if decode_tps is not None and decode_tps > 0 and self.tokens_saida > 0:
+            pred_ms = (self.tokens_saida / float(decode_tps)) * 1000.0
+        else:
+            duracao_ms = m.get("duracao_ms")
+            if duracao_ms is None and self.fim_mono > self.inicio_mono > 0:
+                duracao_ms = (self.fim_mono - self.inicio_mono) * 1000.0
+            pred_ms = max(0.0, float(duracao_ms) - float(prompt_ms)) if duracao_ms is not None else 0.0
+            if decode_tps is None and self.tokens_saida > 0 and pred_ms > 0:
+                decode_tps = self.tokens_saida / (pred_ms / 1000.0)
+        return {
+            "prompt_n": prompt_calc,
+            "cache_n": self.reaproveitados,
+            "prompt_ms": round(float(prompt_ms), 2),
+            "predicted_n": self.tokens_saida,
+            "predicted_ms": round(float(pred_ms), 2),
+            "ttft_ms": round(float(ttft_ms), 2) if ttft_ms is not None else None,
+            "prompt_per_second": round(float(prefill_tps), 2) if prefill_tps is not None else None,
+            "predicted_per_second": round(float(decode_tps), 2) if decode_tps is not None else None,
+        }
 
     def eventos(self) -> Iterator[dict]:
         """Itera os eventos `raciocinio`, `texto` e `chamada` da geração.
@@ -674,6 +722,7 @@ class _Geracao:
         @llmdoc Eventos `fase` são ignorados; ao terminar, `motivo` guarda o `finish_reason`.
         """
         try:
+            self.inicio_mono = time.monotonic()
             eventos = self.motor.gerar(self.pedido)
             for evento in eventos:
                 tipo = evento.get("tipo")
@@ -681,17 +730,20 @@ class _Geracao:
                     self.tokens_prompt = int(evento.get("tokens_prompt", 0))
                     self.reaproveitados = int(evento.get("tokens_reaproveitados", 0))
                 elif tipo in ("raciocinio", "texto", "chamada"):
+                    if self.primeiro_delta_mono is None:
+                        self.primeiro_delta_mono = time.monotonic()
                     yield evento
                 elif tipo == "fim":
+                    self.fim_mono = time.monotonic()
                     motivo = evento.get("motivo")
                     if motivo not in _MOTIVO_FIM:
                         raise ErroOpenAI(500, f"The engine finished with an unknown reason `{motivo}`.",
                                          tipo="server_error", codigo="engine_error")
                     self.motivo = _MOTIVO_FIM[motivo]
                     self.tokens_saida = int(evento.get("tokens_saida", 0))
+                    self.metricas = dict(evento.get("metricas") or {})
                     if evento.get("motor_real"):
                         detalhe = evento["motor_real"]
-                        self.metricas = dict(evento.get("metricas") or {})
                         self.metricas.update({nome: detalhe[nome] for nome in ("preparo_ms", "ttft_com_preparo_ms")
                                               if nome in detalhe})
                     return
@@ -791,6 +843,10 @@ def _montar_pedido(identificador: str, sistema: str, mensagens: list[dict], para
               "temperatura": parametros["temperatura"], "parar": parametros["parar"], "modelo": modelo_ativo}
     if parametros["max_tokens"] is not None:
         pedido["max_tokens"] = parametros["max_tokens"]
+    if parametros.get("thinking_budget") is not None:
+        pedido["thinking_budget"] = parametros["thinking_budget"]
+    if parametros.get("anti_loop") is not None:
+        pedido["anti_loop"] = parametros["anti_loop"]
     if variaveis_template:
         pedido["variaveis_template"] = variaveis_template
     if ferramentas:
@@ -878,9 +934,11 @@ def _fluxo_chat(geracao: _Geracao, identificador: str, criado: int, incluir_uso:
     yield _bloco_sse(chunk({}, geracao.motivo))
     if incluir_uso:
         fim = {"id": identificador, "object": "chat.completion.chunk", "created": criado, "model": modelo_resposta,
-               "choices": [], "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados)}
+               "choices": [], "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados),
+               "timings": geracao.timings()}
         if geracao.metricas:
-            fim["x_napkin"] = {"metricas": geracao.metricas}
+            # Extensão própria com as chaves públicas em inglês (`x_napkin.metrics`), as mesmas de `chaves_api`.
+            fim["x_napkin"] = chaves_em_ingles({"metricas": geracao.metricas})
         yield _bloco_sse(fim)
     yield _bloco_sse("[DONE]")
 
@@ -940,7 +998,8 @@ def chat_completions(contexto: dict) -> dict:
     return {"status": 200, "cabecalhos": {}, "json": {
         "id": identificador, "object": "chat.completion", "created": criado, "model": modelo_ativo,
         "choices": [{"index": 0, "message": mensagem, "logprobs": None, "finish_reason": geracao.motivo}],
-        "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados)}}
+        "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados),
+        "timings": geracao.timings()}}
 
 
 def _juntar(eventos: list[dict], tipo: str) -> str:
@@ -1021,7 +1080,8 @@ def _fluxo_legado(geracao: _Geracao, identificador: str, criado: int, incluir_us
     yield _bloco_sse(chunk("", geracao.motivo))
     if incluir_uso:
         yield _bloco_sse({"id": identificador, "object": "text_completion", "created": criado, "model": modelo_resposta,
-                          "choices": [], "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados)})
+                          "choices": [], "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados),
+                          "timings": geracao.timings()})
     yield _bloco_sse("[DONE]")
 
 
@@ -1065,7 +1125,8 @@ def completions(contexto: dict) -> dict:
         escolha["reasoning_content"] = raciocinio
     return {"status": 200, "cabecalhos": {}, "json": {
         "id": identificador, "object": "text_completion", "created": criado, "model": modelo_ativo,
-        "choices": [escolha], "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados)}}
+        "choices": [escolha], "usage": _uso(geracao.tokens_prompt, geracao.tokens_saida, geracao.reaproveitados),
+        "timings": geracao.timings()}}
 
 
 def modelos(contexto: dict) -> dict:
@@ -1080,14 +1141,19 @@ def modelos(contexto: dict) -> dict:
     motor = contexto.get("motor") if isinstance(contexto, dict) else None
     estado = motor.estado() if motor is not None else None
     controlador = (contexto.get("controlador_modelos") if isinstance(contexto, dict) else None) or ControladorTrocaModelo()
-    return {"status": 200, "cabecalhos": {}, "json": {"object": "list", "data": controlador.listar_modelos_openai(estado)}}
+    # Campos padrão da OpenAI (`id`, `object`, `created`, `owned_by`) ficam; os extras do NAPKIN saem em inglês, nas
+    # chaves e no modo do motor (`modelo_ativo.modo`).
+    itens = valores_em_ingles(controlador.listar_modelos_openai(estado), CAMINHOS_MODELOS_OPENAI)
+    return {"status": 200, "cabecalhos": {}, "json": {"object": "list", "data": chaves_em_ingles(itens)}}
 
 
 def saude(contexto: dict) -> dict:
     """Manipulador de `GET /health`.
 
     @param contexto Contexto da rota (usa `motor`).
-    @return 200 com `{"status": "ok", "motor": <estado>}`; 503 em erro no formato da OpenAI.
+    @return 200 com `{"status": "ok", "engine": <estado>, "queue": <fila>}`, com o estado em inglês
+            (`valor_publico_en("estado_motor", ...)`: `idle`, `reading`, `generating`...); 503 em erro no formato da
+            OpenAI.
     @llmdoc Motor não saudável (`motor_saudavel`, o mesmo predicado que segura a conclusão da troca de modelo) ou
             exceção em `estado()` responde 503.
     """
@@ -1100,7 +1166,9 @@ def saude(contexto: dict) -> dict:
     if not motor_saudavel(estado):
         return _resposta_erro(ErroOpenAI(503, "The engine is in an error state.", tipo="server_error",
                                          codigo="engine_unavailable"))
-    return {"status": 200, "cabecalhos": {}, "json": {"status": "ok", "motor": situacao, "fila": estado.get("fila")}}
+    return {"status": 200, "cabecalhos": {},
+            "json": {"status": "ok", "engine": valor_publico_en("estado_motor", situacao),
+                     "queue": chaves_em_ingles(estado.get("fila"))}}
 
 
 def registrar_rotas(rotas: Any) -> None:

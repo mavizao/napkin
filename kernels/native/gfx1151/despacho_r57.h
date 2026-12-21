@@ -239,7 +239,7 @@ inline constexpr uint32_t LD_GDN_DENSA=17, LD_GDN_CONV_PREP=20,
     LD_GDN_RAPIDO=27, LD_GDN_PUB_G2=28, LD_GDN_PUB_R73=29, LD_GDN_PUB=30, LD_GDN_COPIAR=31, LD_GDN_T1=32,
     LD_GDN_REC_CONV=33, LD_GDN_REC_COLUNAS=34, LD_GDN_REC_PORTA=35;  // PORTE-395 INTEG: gdn_recorrencia_w8a16.h
 static_assert(LD_GDN_REC_COLUNAS==LD_GDN_REC_CONV-GDN_REC_CONV+GDN_REC_COLUNAS &&
-              LD_GDN_REC_PORTA==LD_GDN_REC_CONV-GDN_REC_CONV+GDN_REC_PORTA,"classes na ordem de gdn_rec_forma");
+              LD_GDN_REC_PORTA==LD_GDN_REC_CONV-GDN_REC_CONV+GDN_REC_PORTA,"classes in gdn_rec_forma order");
 // Classe GDN da tarefa (CORPO 3..12, opcode fora de FIM/GDN_RECONSTRUIR), espelho da cadeia de executar().
 // @param c configuração; @param t tarefa; @param corpo CORPO já lido; @param o opcode
 // @return LD_GDN_* ou 0 (a tarefa segue por executar())
@@ -1024,7 +1024,7 @@ template <uint32_t K>
 __device__ __forceinline__ void esperar_pais_lote(const ConfigRuntime& c,uint32_t lane,uint32_t np,uint32_t pi,
                                                   uint64_t inicio,uint64_t prazo,uint32_t meu_xcc,
                                                   bool& erro,bool& xcc_errado) {
-    static_assert(K>=1u && K<=8u,"ESPERA-LEQUE: 1..8 pais por lane e lote");
+    static_assert(K>=1u && K<=8u,"ESPERA-LEQUE: 1..8 parents per lane and batch");
     const auto& d=MK_CAL_D;
     const auto* const pais=global_de(reinterpret_cast<const uint32_t*>(d.pais));
     const auto* const band=global_de(reinterpret_cast<const uint32_t*>(d.bandeiras));

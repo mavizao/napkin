@@ -72,7 +72,7 @@ class FilaMultiplexada:
         """
         capacidade = getattr(motor, "capacidade", 1)
         if isinstance(capacidade, bool) or not isinstance(capacidade, int) or capacidade < 1:
-            raise ValueError("capacidade do motor precisa ser inteiro >= 1: %r" % (capacidade,))
+            raise ValueError("engine capacity must be an integer >= 1: %r" % (capacidade,))
         self._motor = motor
         self._registro = registro
         self.vagas = capacidade
@@ -480,3 +480,11 @@ class FilaMultiplexada:
                 a fila, não o motor, então o orçamento chega ao motor por aqui.
         """
         return self._motor.limites_imagem()
+
+    def formato_visao(self) -> str:
+        """Formato de visão do motor ativo (`"qwen"` ou `"pixtral"`).
+
+        @return str formato reportado pelo motor subjacente.
+        @llmdoc Encaminha para `Motor.formato_visao` sem ocupar vaga na fila.
+        """
+        return self._motor.formato_visao()

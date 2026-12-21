@@ -125,7 +125,7 @@ __device__ __forceinline__ void registrar_bloco(Tempo* tp, unsigned long long t0
  *     (lane l lê a lane l da outra linha). Exige todas as lanes ativas.
  */
 template <int D> __device__ __forceinline__ float trocar_xor(float v) {
-    static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16, "xor de wave32");
+    static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16, "wave32 xor");
     const int i = __float_as_int(v);
     if constexpr (D < 16)
         return __int_as_float(__builtin_amdgcn_mov_dpp(i, 0x160 + D, 0xf, 0xf, false));
@@ -282,7 +282,7 @@ template <int K_, int LINHAS_, int L_> struct Geometria {
     static constexpr int W = 32 / L;
     static constexpr int N_LAD = LINHAS / W;
     static_assert(G % L == 0 && 32 % L == 0 && LINHAS % W == 0, "geometria");
-    static_assert(LINHAS * K / 2 == BYTES_PESO, "bytes da matriz");
+    static_assert(LINHAS * K / 2 == BYTES_PESO, "matrix bytes");
 
     /** Deslocamento do peso (linha, g). @param linha linha @param g grupo @return bytes @llmdoc natural ou ladrilho. */
     template <bool LADRILHO> __device__ __forceinline__ static uint32_t desl_peso(int linha, int g) {
@@ -929,7 +929,7 @@ __device__ __forceinline__ void item_down_wmma(const BancoExperts b, const Tabel
                                                uint4 (*xs)[((INTER % 320 == 0) ? 320 : 256) / 8]) {
     using Geo = Geometria<INTER, OCULTO, L>;
     constexpr int KC = (INTER % 320 == 0) ? 320 : 256, GC = KC / 32;
-    static_assert(INTER % KC == 0, "INTER deve ser múltiplo de KC na fatia WMMA");
+    static_assert(INTER % KC == 0, "INTER must be a multiple of KC in the WMMA slice");
     const Slot* sl = &tab->slot[s];
     const int n = int(sl->n_tok);
     if (n <= mc_valu) return;

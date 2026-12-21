@@ -55,6 +55,8 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 #include <hip/hip_runtime.h>
@@ -90,8 +92,8 @@ constexpr uint32_t CABECAS=uint32_t(dimensoes_modelo::ENGRAM_CABECAS),
     CABECAS_POR_ORDEM=uint32_t(dimensoes_modelo::ENGRAM_CABECAS_POR_ORDEM),
     LARGURA=uint32_t(dimensoes_modelo::ENGRAM_LARGURA),
     NGRAM=uint32_t(dimensoes_modelo::ENGRAM_ORDEM);
-static_assert(LARGURA % sizeof(uint64_t) == 0, "A1.6a: LARGURA PLE deve ser múltipla de 8 B para SWAR u64");
-static_assert(LARGURA % 16 == 0, "A1.2: LARGURA PLE deve ser múltipla de 16 B para engram_gravar_passo");
+static_assert(LARGURA % sizeof(uint64_t) == 0, "A1.6a: PLE WIDTH must be a multiple of 8 B for SWAR u64");
+static_assert(LARGURA % 16 == 0, "A1.2: PLE WIDTH must be a multiple of 16 B for engram_gravar_passo");
 constexpr uint32_t SEM_SLOT=0xffffffffu;
 constexpr uint32_t TOKENS_PASSO_MAX=64;  ///< Espelho do PLE_HASH/gather gfx1151; B1 admite o prefill até M64.
 constexpr const char* PREFIXO="model.language_model.layers.1.ple.ple_embedding.";
@@ -137,7 +139,7 @@ public:
                     try {
 #if defined(_WIN32)
                         if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) {
-                            throw std::runtime_error("leitura Engram: prioridade da thread leitora recusada (erro " +
+                            throw std::runtime_error("Engram read: reader thread priority rejected (error " +
                                                      std::to_string(GetLastError()) + ")");
                         }
 #endif
@@ -191,7 +193,7 @@ public:
             return;
         }
         if (fatias > trabalhadoras_.size() + 1) {
-            throw std::runtime_error("PoolLeituraPLE: fatias acima da capacidade do pool");
+            throw std::runtime_error("PoolLeituraPLE: slices above the pool capacity");
         }
         std::fill(erros_.begin(), erros_.begin() + ptrdiff_t(fatias), nullptr);
         auto thunk = [](void* ctx, size_t f) { (*static_cast<std::remove_reference_t<Fn>*>(ctx))(f); };
@@ -308,17 +310,17 @@ struct ConstantesPLE {
  */
 inline void ids_ngram(const ConstantesPLE& k,const int64_t* tokens,size_t total_tokens,const int32_t* inicios,
                       uint32_t requisicoes,const int64_t* contextos,int64_t eos,int64_t* ids) {
-    if(!requisicoes || requisicoes>8) throw std::runtime_error("ids_ngram: requisições fora de [1, 8]");
-    if(inicios[0]!=0) throw std::runtime_error("ids_ngram: inícios devem começar em 0");
+    if(!requisicoes || requisicoes>8) throw std::runtime_error("ids_ngram: requests outside [1, 8]");
+    if(inicios[0]!=0) throw std::runtime_error("ids_ngram: starts must begin at 0");
     for(uint32_t r=0;r<requisicoes;++r) {
-        if(inicios[r+1]<inicios[r]) throw std::runtime_error("ids_ngram: inícios fora de ordem");
-        if(requisicoes>1 && inicios[r+1]-inicios[r]>4) throw std::runtime_error("ids_ngram: requisição com mais de 4 tokens");
+        if(inicios[r+1]<inicios[r]) throw std::runtime_error("ids_ngram: starts out of order");
+        if(requisicoes>1 && inicios[r+1]-inicios[r]>4) throw std::runtime_error("ids_ngram: request with more than 4 tokens");
     }
     const int64_t m=inicios[requisicoes];
-    if(m<1 || m>TOKENS_PASSO_MAX) throw std::runtime_error("ids_ngram: tokens do passo fora de [1, 64]");
-    if(uint64_t(m)!=total_tokens) throw std::runtime_error("ids_ngram: inicios[requisicoes] difere de total_tokens");
+    if(m<1 || m>TOKENS_PASSO_MAX) throw std::runtime_error("ids_ngram: step tokens outside [1, 64]");
+    if(uint64_t(m)!=total_tokens) throw std::runtime_error("ids_ngram: inicios[requisicoes] differs from total_tokens");
     if(requisicoes>1 && m!=int64_t(requisicoes) && m!=4*int64_t(requisicoes))
-        throw std::runtime_error("ids_ngram: tokens têm de ser requisições ou 4·requisições");
+        throw std::runtime_error("ids_ngram: tokens must be requests or 4*requests");
     for(uint32_t r=0;r<requisicoes;++r) {
         for(int32_t j=inicios[r];j<inicios[r+1];++j) {
             const int64_t local=j-inicios[r];
@@ -361,13 +363,13 @@ struct TensorShard {
  */
 inline std::map<std::string,TensorShard> ler_cabecalho_shard(const std::filesystem::path& caminho) {
     std::ifstream f(caminho,std::ios::binary);
-    if(!f) throw std::runtime_error("shard ausente: "+caminho.string());
+    if(!f) throw std::runtime_error("missing shard: "+caminho.string());
     uint64_t n=0;
     f.read(reinterpret_cast<char*>(&n),8);
-    if(!f || !n || n>(64ull<<20)) throw std::runtime_error("cabeçalho safetensors inválido: "+caminho.string());
+    if(!f || !n || n>(64ull<<20)) throw std::runtime_error("invalid safetensors header: "+caminho.string());
     std::string t(size_t(n),'\0');
     f.read(t.data(),std::streamsize(n));
-    if(!f) throw std::runtime_error("cabeçalho safetensors truncado: "+caminho.string());
+    if(!f) throw std::runtime_error("truncated safetensors header: "+caminho.string());
     const auto raiz=host_win::json::analisar(t);
     std::map<std::string,TensorShard> r;
     for(size_t j=0;j<raiz.chaves.size();++j) {
@@ -377,10 +379,10 @@ inline std::map<std::string,TensorShard> ler_cabecalho_shard(const std::filesyst
         x.dtype=v["dtype"].str();
         for(const auto& d:v["shape"].lista) x.forma.push_back(uint64_t(d.inteiro()));
         const auto& o=v["data_offsets"].lista;
-        if(o.size()!=2) throw std::runtime_error("data_offsets inválido: "+raiz.chaves[j]);
+        if(o.size()!=2) throw std::runtime_error("invalid data_offsets: "+raiz.chaves[j]);
         const int64_t inicioRelativo=o[0].inteiro(),fimRelativo=o[1].inteiro();
         if(inicioRelativo<0 || fimRelativo<inicioRelativo)
-            throw std::runtime_error("data_offsets inválido: "+raiz.chaves[j]);
+            throw std::runtime_error("invalid data_offsets: "+raiz.chaves[j]);
         x.inicio=8+n+uint64_t(inicioRelativo);
         x.bytes=uint64_t(fimRelativo)-uint64_t(inicioRelativo);
         r[raiz.chaves[j]]=x;
@@ -420,14 +422,14 @@ inline ArquivoMapeado mapear(const std::filesystem::path& caminho) {
     a.arquivo=CreateFileW(caminho.wstring().c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
                           FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
     if(a.arquivo==INVALID_HANDLE_VALUE)
-        falhar("CreateFileW "+caminho.string()+": erro "+std::to_string(GetLastError()));
+        falhar("CreateFileW "+caminho.string()+": error "+std::to_string(GetLastError()));
     LARGE_INTEGER tamanho{};
     if(!GetFileSizeEx(a.arquivo,&tamanho)) falhar("GetFileSizeEx "+caminho.string());
     a.bytes=uint64_t(tamanho.QuadPart);
     a.mapa=CreateFileMappingW(a.arquivo,nullptr,PAGE_READONLY,0,0,nullptr);
-    if(!a.mapa) falhar("CreateFileMappingW "+caminho.string()+": erro "+std::to_string(GetLastError()));
+    if(!a.mapa) falhar("CreateFileMappingW "+caminho.string()+": error "+std::to_string(GetLastError()));
     a.base=static_cast<const uint8_t*>(MapViewOfFile(a.mapa,FILE_MAP_READ,0,0,0));
-    if(!a.base) falhar("MapViewOfFile "+caminho.string()+": erro "+std::to_string(GetLastError()));
+    if(!a.base) falhar("MapViewOfFile "+caminho.string()+": error "+std::to_string(GetLastError()));
 #else
     a.descritor=open(caminho.c_str(),O_RDONLY);
     if(a.descritor<0) falhar("open "+caminho.string());
@@ -499,7 +501,7 @@ private:
      */
     void abrir(const std::filesystem::path& pasta) {
         std::ifstream fi(pasta/"model.safetensors.index.json",std::ios::binary);
-        if(!fi) throw std::runtime_error("model.safetensors.index.json ausente em "+pasta.string());
+        if(!fi) throw std::runtime_error("model.safetensors.index.json missing in "+pasta.string());
         const std::string texto((std::istreambuf_iterator<char>(fi)),{});
         const auto indice=host_win::json::analisar(texto);
         const auto& mapa=indice["weight_map"];
@@ -517,12 +519,12 @@ private:
             const std::string& f=mapa[nome].str();
             if(!cabecalhos.count(f)) cabecalhos[f]=ler_cabecalho_shard(pasta/f);
             const auto it=cabecalhos[f].find(nome);
-            if(it==cabecalhos[f].end()) throw std::runtime_error("tensor ausente do cabeçalho de "+f+": "+nome);
+            if(it==cabecalhos[f].end()) throw std::runtime_error("tensor missing from header of "+f+": "+nome);
             if(!arquivo_de.count(f)) { arquivo_de[f]=uint32_t(arquivos_.size()); arquivos_.push_back(mapear(pasta/f)); }
             arquivo=arquivo_de[f];
             if(it->second.inicio>arquivos_[arquivo].bytes ||
                it->second.bytes>arquivos_[arquivo].bytes-it->second.inicio)
-                throw std::runtime_error("tensor além do fim do arquivo: "+nome);
+                throw std::runtime_error("tensor beyond end of file: "+nome);
             return it->second;
         };
         // Constantes do hash (vetores I64).
@@ -530,7 +532,7 @@ private:
             uint32_t a=0;
             const TensorShard t=tensor(std::string(PREFIXO)+sufixo,a);
             if(t.dtype!="I64" || t.forma!=std::vector<uint64_t>{n} || t.bytes!=8*n)
-                throw std::runtime_error(std::string("constante PLE fora do contrato: ")+sufixo);
+                throw std::runtime_error(std::string("PLE constant outside the contract: ")+sufixo);
             std::memcpy(destino,arquivos_[a].base+t.inicio,8*n);
         };
         vetor("layer_multipliers",k_.multiplicadores.data(),NGRAM);
@@ -538,18 +540,18 @@ private:
         vetor("ngram_heads_offsets",k_.deslocamentos.data(),CABECAS);
         for(uint32_t c=0;c<CABECAS;++c) {
             if(k_.tamanhos[c]<=0 || k_.deslocamentos[c]!=int64_t(k_.linhas))
-                throw std::runtime_error("constantes PLE incoerentes (tamanho ou deslocamento) na cabeça "+std::to_string(c));
+                throw std::runtime_error("inconsistent PLE constants (size or offset) in head "+std::to_string(c));
             k_.linhas+=uint64_t(k_.tamanhos[c]);
         }
         // Escala única BF16.
         {
             uint32_t a=0;
             const TensorShard t=tensor(std::string(PREFIXO)+"ngram_embedding.weight_scale",a);
-            if(t.dtype!="BF16" || t.bytes!=2) throw std::runtime_error("escala PLE fora do BF16 único");
+            if(t.dtype!="BF16" || t.bytes!=2) throw std::runtime_error("PLE scale outside the single BF16");
             std::memcpy(&escala_bf16_,arquivos_[a].base+t.inicio,2);
             const uint32_t u=uint32_t(escala_bf16_)<<16;
             std::memcpy(&escala_,&u,4);
-            if(!(escala_>0.0f) || escala_>3.4e38f) throw std::runtime_error("escala PLE não é finita e positiva");
+            if(!(escala_>0.0f) || escala_>3.4e38f) throw std::runtime_error("PLE scale is not finite and positive");
         }
         // Shards FP8, numerados de 0 sem buraco.
         const std::string base=std::string(PREFIXO)+"ngram_embedding.shard_";
@@ -558,16 +560,16 @@ private:
             Shard x;
             const TensorShard t=tensor(base+std::to_string(s)+".weight",x.arquivo);
             if(t.dtype!="F8_E4M3" || t.forma.size()!=2 || t.forma[1]!=LARGURA || t.bytes!=t.forma[0]*LARGURA)
-                throw std::runtime_error("shard PLE "+std::to_string(s)+" fora do FP8 E4M3 [L, 160]");
+                throw std::runtime_error("PLE shard "+std::to_string(s)+" outside FP8 E4M3 [L, 160]");
             x.inicio=t.inicio; x.linhas=t.forma[0];
             shards_.push_back(x);
             cobertas+=x.linhas;
         }
-        if(shards_.empty()) throw std::runtime_error("tabela PLE sem shards");
+        if(shards_.empty()) throw std::runtime_error("PLE table without shards");
         for(size_t s=0;s+1<shards_.size();++s)
-            if(shards_[s].linhas!=shards_[0].linhas) throw std::runtime_error("shards PLE intermediários desiguais");
+            if(shards_[s].linhas!=shards_[0].linhas) throw std::runtime_error("unequal intermediate PLE shards");
         if(shards_.back().linhas>shards_[0].linhas || cobertas<k_.linhas)
-            throw std::runtime_error("shards PLE não cobrem as linhas lógicas");
+            throw std::runtime_error("PLE shards do not cover the logical rows");
     }
 
 public:
@@ -619,7 +621,7 @@ public:
             uint64_t bloco=0;
             std::memcpy(&bloco,destino+w*sizeof(uint64_t),sizeof(uint64_t));
             if(contem_nan_fp8_u64(bloco))
-                throw std::runtime_error("linha PLE com código FP8 NaN: id "+std::to_string(id));
+                throw std::runtime_error("PLE row with FP8 NaN code: id "+std::to_string(id));
         }
     }
 
@@ -631,9 +633,12 @@ public:
      * @return void
      * @throws std::runtime_error: id fora das linhas lógicas
      * @llmdoc Windows: uma chamada de PrefetchVirtualMemory com as páginas de todas as linhas (a de 160 B que cruza a
-     *   borda leva as duas); falha do prefetch não é erro (a cópia lê a página de qualquer jeito). POSIX: madvise
-     *   WILLNEED por linha. Com telemetria HOST ativa no Windows, separa montagem de faixas e chamada,
-     *   preserva o BOOL real e captura GetLastError imediatamente em falha, sem lançar por ela.
+     *   borda leva as duas); falha do prefetch não é erro (a cópia lê a página de qualquer jeito). POSIX: ordena e
+     *   coalesce faixas contíguas de páginas e despacha em lote vetorial via `SYS_process_madvise(MADV_WILLNEED)`
+     *   (em fatias de até `IOV_MAX` = 1024 faixas por syscall, equivalente ao `PrefetchVirtualMemory`), com fallback
+     *   automático para `madvise(MADV_WILLNEED)` por faixa coalescida em kernels sem `process_madvise`. Com telemetria
+     *   HOST ativa no Windows, separa montagem de faixas e chamada, preserva o BOOL real e captura GetLastError
+     *   imediatamente em falha, sem lançar por ela.
      */
     void pre_carregar(const int64_t* ids,size_t n) const {
         if(!n) return;
@@ -659,11 +664,50 @@ public:
             medicaoPrefetch.registrar_retorno(int64_t(retorno));
         } else PrefetchVirtualMemory(GetCurrentProcess(),faixas.size(),faixas.data(),0);
 #else
+        // Coalesce páginas contíguas ordenadas e despacha em lote vetorial (`process_madvise` Linux 5.10+, até IOV_MAX).
+        std::vector<std::pair<uintptr_t,uintptr_t>> faixas;
+        faixas.reserve(n);
         for(size_t i=0;i<n;++i) {
             const Shard& s=shard(ids[i]);
             const uintptr_t p=uintptr_t(arquivos_[s.arquivo].base+s.inicio+(uint64_t(ids[i])%shards_[0].linhas)*LARGURA);
-            const uintptr_t pagina=p&~uintptr_t(4095);
-            madvise(reinterpret_cast<void*>(pagina),((p+LARGURA+4095)&~uintptr_t(4095))-pagina,MADV_WILLNEED);
+            const uintptr_t ini=p&~uintptr_t(4095);
+            const uintptr_t fim=(p+LARGURA+4095)&~uintptr_t(4095);
+            faixas.emplace_back(ini,fim);
+        }
+        std::sort(faixas.begin(),faixas.end());
+        std::vector<struct iovec> iovs;
+        iovs.reserve(faixas.size());
+        uintptr_t cur_ini=faixas[0].first,cur_fim=faixas[0].second;
+        for(size_t i=1;i<faixas.size();++i) {
+            if(faixas[i].first<=cur_fim) {
+                if(faixas[i].second>cur_fim) cur_fim=faixas[i].second;
+            } else {
+                iovs.push_back({reinterpret_cast<void*>(cur_ini),cur_fim-cur_ini});
+                cur_ini=faixas[i].first;cur_fim=faixas[i].second;
+            }
+        }
+        iovs.push_back({reinterpret_cast<void*>(cur_ini),cur_fim-cur_ini});
+
+        bool usou_lote=false;
+#if defined(SYS_pidfd_open) && defined(SYS_process_madvise)
+        const int pfd=static_cast<int>(::syscall(SYS_pidfd_open,::getpid(),0u));
+        if(pfd>=0) {
+            usou_lote=true;
+            constexpr size_t LOTE_IOV=1024;
+            for(size_t off=0;off<iovs.size();off+=LOTE_IOV) {
+                const size_t cnt=std::min(LOTE_IOV,iovs.size()-off);
+                if(::syscall(SYS_process_madvise,pfd,iovs.data()+off,cnt,MADV_WILLNEED,0u)<0) {
+                    usou_lote=false;
+                    break;
+                }
+            }
+            ::close(pfd);
+        }
+#endif
+        if(!usou_lote) {
+            for(const auto& iv:iovs) {
+                (void)madvise(iv.iov_base,iv.iov_len,MADV_WILLNEED);
+            }
         }
 #endif
     }
@@ -769,10 +813,10 @@ private:
      * @llmdoc Resolve a vista persistente sem mapear arquivos novos durante o passo.
      */
     const Shard& shard(int64_t id) const {
-        if(id<0 || uint64_t(id)>=k_.linhas) throw std::runtime_error("id PLE fora da tabela: "+std::to_string(id));
+        if(id<0 || uint64_t(id)>=k_.linhas) throw std::runtime_error("PLE id outside the table: "+std::to_string(id));
         const uint64_t s=uint64_t(id)/shards_[0].linhas;
         if(s>=shards_.size() || uint64_t(id)%shards_[0].linhas>=shards_[s].linhas)
-            throw std::runtime_error("id PLE além dos shards: "+std::to_string(id));
+            throw std::runtime_error("PLE id beyond the shards: "+std::to_string(id));
         return shards_[s];
     }
 };
@@ -794,7 +838,7 @@ struct ContaNivelQuente {
     std::string resumo() const {
         char b[360];
         const char* orig=forcada ? "forcada" : (via_dxcore ? "dxcore" : (sondada ? "sondagem" : "hipMemGetInfo"));
-        std::snprintf(b,sizeof b,"nivel_quente livre_informada=%.2fGiB livre_medida=%.2fGiB reserva=%.2fGiB S=%llu linhas bytes=%llu (%.2fGiB) origem=%s",
+        std::snprintf(b,sizeof b,"nivel_quente livre_informada=%.2fGiB livre_medida=%.2fGiB reserva=%.2fGiB S=%llu rows bytes=%llu (%.2fGiB) origem=%s",
                       livre_informada/1073741824.0,livre_medida/1073741824.0,reserva/1073741824.0,(unsigned long long)linhas,
                       (unsigned long long)bytes,bytes/1073741824.0,orig);
         return b;
@@ -874,12 +918,70 @@ inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool&
     if(viaDXCoreOut) return true;
 #endif
     size_t livre=0,total=0;
-    if(hipMemGetInfo(&livre,&total)==hipSuccess && livre>0 && livre<=total) {
+    const bool hipOk=(hipMemGetInfo(&livre,&total)==hipSuccess && total>0 && livre<=total);
+    if(!hipOk) (void)hipGetLastError();
+#if !defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
+    // Em APUs unificadas Linux (Strix Halo gfx1151), a particao VRAM fixa da BIOS pode ser pequena (ex.: 512 MiB..4 GiB)
+    // enquanto a maior parte das alocacoes HIP vai para GTT (limitado por ttm.pages_limit / amdgpu.gttsize e MemAvailable).
+    {
+        uint64_t memAvail=0,gttTotal=0,gttUsed=0,vramTotal=0,vramUsed=0;
+        {
+            std::ifstream fmem("/proc/meminfo");
+            std::string ln;
+            while(std::getline(fmem,ln)) {
+                unsigned long long kb=0;
+                if(ln.rfind("MemAvailable:",0)==0 && std::sscanf(ln.c_str()+13,"%llu",&kb)==1) {
+                    memAvail=uint64_t(kb)*1024ull;
+                    break;
+                }
+            }
+        }
+        std::error_code ec;
+        const std::filesystem::path raizDrm("/sys/class/drm");
+        if(std::filesystem::is_directory(raizDrm,ec)) {
+            for(const auto& ent:std::filesystem::directory_iterator(raizDrm,ec)) {
+                const std::string nome=ent.path().filename().string();
+                if(nome.rfind("card",0)!=0 || nome.find('-')!=std::string::npos) continue;
+                const auto dev=ent.path()/"device";
+                std::ifstream fv(dev/"vendor");
+                std::string vendor;
+                if(!(fv>>vendor) || (vendor!="0x1002" && vendor!="0X1002")) continue;
+                auto lerU64=[&](const char* arq,uint64_t& dst) {
+                    std::ifstream f(dev/arq);
+                    unsigned long long v=0;
+                    if(f>>v) dst=uint64_t(v);
+                };
+                lerU64("mem_info_vram_total",vramTotal);
+                lerU64("mem_info_vram_used",vramUsed);
+                lerU64("mem_info_gtt_total",gttTotal);
+                lerU64("mem_info_gtt_used",gttUsed);
+                if(vramTotal>0 || gttTotal>0) break;
+            }
+        }
+        if(vramTotal>0 || gttTotal>0) {
+            const uint64_t livreVram=(vramTotal>vramUsed) ? (vramTotal-vramUsed) : 0ull;
+            const uint64_t livreGtt=(gttTotal>gttUsed) ? (gttTotal-gttUsed) : 0ull;
+            const uint64_t folgaGtt=(memAvail>0) ? std::min<uint64_t>(livreGtt,memAvail) : livreGtt;
+            const uint64_t folgaUnif=livreVram+folgaGtt;
+            const uint64_t totalUnif=vramTotal+gttTotal;
+            if(hipOk && uint64_t(livre)>folgaUnif) {
+                livreOut=uint64_t(livre);
+                totalOut=uint64_t(total);
+                return true;
+            }
+            if(folgaUnif>0) {
+                livreOut=folgaUnif;
+                totalOut=totalUnif;
+                return true;
+            }
+        }
+    }
+#endif
+    if(hipOk && livre>0) {
         livreOut=uint64_t(livre);
         totalOut=uint64_t(total);
         return true;
     }
-    (void)hipGetLastError();
     return false;
 }
 
@@ -895,16 +997,16 @@ inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool&
  *   ROCm 10.2 Windows). O bloco de prova é liberado na hora.
  */
 inline uint64_t sondar_memoria_livre(uint64_t alvo,uint64_t degrau) {
-    if(!degrau) throw std::runtime_error("sondagem da memória livre: degrau 0");
+    if(!degrau) throw std::runtime_error("free memory probing: step 0");
     for(uint64_t b=alvo;b>=degrau;b-=degrau) {
         void* p=nullptr;
         if(hipMalloc(&p,size_t(b))==hipSuccess && p) {
-            if(hipFree(p)!=hipSuccess) throw std::runtime_error("hipFree da sondagem da memória livre");
+            if(hipFree(p)!=hipSuccess) throw std::runtime_error("hipFree of the free memory probe");
             return b;
         }
         (void)hipGetLastError();
     }
-    throw std::runtime_error("sondagem da memória livre: a GPU não aceitou nem "+std::to_string(degrau)+" B");
+    throw std::runtime_error("free memory probing: the GPU did not accept even "+std::to_string(degrau)+" B");
 }
 
 /**
@@ -929,24 +1031,24 @@ inline ContaNivelQuente dimensionar_nivel_quente(uint64_t reserva,uint64_t linha
     const bool confiavel=consultar_folga_gpu_real(livre,total,viaDXCore);
     c.livre_informada=livre;c.via_dxcore=viaDXCore;c.sondada=!confiavel;
     if(!confiavel)
-        throw std::runtime_error("nível quente: consulta de memória livre da GPU indisponível (DXCore/hipMemGetInfo)");
+        throw std::runtime_error("hot tier: GPU free memory query unavailable (DXCore/hipMemGetInfo)");
     if(livre<=reserva)
-        throw std::runtime_error("nível quente: memória livre ("+std::to_string(livre)+" B) não cobre a reserva de "+std::to_string(reserva)+" B");
+        throw std::runtime_error("hot tier: free memory ("+std::to_string(livre)+" B) does not cover the reservation of "+std::to_string(reserva)+" B");
     const uint64_t alvo=livre-reserva;
     if(linhas_forcadas) {
         c.livre_medida=livre;
         const uint64_t linhasDisponiveis=alvo/LARGURA;
         if(linhas_forcadas>linhasDisponiveis)
-            throw std::runtime_error("nível quente: S forçado "+std::to_string(linhas_forcadas)+" acima do calculado "+std::to_string(linhasDisponiveis));
+            throw std::runtime_error("hot tier: S forced "+std::to_string(linhas_forcadas)+" above the computed "+std::to_string(linhasDisponiveis));
         if(linhas_forcadas<linhas_minimas)
-            throw std::runtime_error("nível quente: S = "+std::to_string(linhas_forcadas)+" linhas abaixo do mínimo de um passo ("+std::to_string(linhas_minimas)+")");
+            throw std::runtime_error("hot tier: S = "+std::to_string(linhas_forcadas)+" lines below the minimum of one step ("+std::to_string(linhas_minimas)+")");
         c.linhas=linhas_forcadas;c.bytes=linhas_forcadas*LARGURA;c.forcada=true;
         return c;
     }
     const uint64_t medido=sondar_memoria_livre(alvo,degrau);
     c.livre_medida=medido+reserva;
     const uint64_t linhas=medido/LARGURA;
-    if(linhas<linhas_minimas) throw std::runtime_error("nível quente: S = "+std::to_string(linhas)+" linhas abaixo do mínimo de um passo ("+std::to_string(linhas_minimas)+")");
+    if(linhas<linhas_minimas) throw std::runtime_error("hot tier: S = "+std::to_string(linhas)+" lines below the minimum of one step ("+std::to_string(linhas_minimas)+")");
     c.linhas=linhas;c.bytes=linhas*LARGURA;
     return c;
 }
@@ -1009,15 +1111,15 @@ inline ModuloGravarPasso& modulo_gravar_passo() { static ModuloGravarPasso m; re
  */
 inline hipFunction_t funcao_gravar_passo() {
     if(modulo_gravar_passo().descarregado)
-        throw std::runtime_error("gravação do passo Engram: módulo já descarregado neste carregamento do motor");
+        throw std::runtime_error("Engram step write: module already unloaded in this engine load");
     static const hipFunction_t funcao=[] {
         int dispositivo=0;
         hipDeviceProp_t pr{};
         if(hipGetDevice(&dispositivo)!=hipSuccess || hipGetDeviceProperties(&pr,dispositivo)!=hipSuccess)
-            throw std::runtime_error("gravação do passo Engram: dispositivo HIP indisponível");
+            throw std::runtime_error("Engram step write: HIP device unavailable");
         hiprtcProgram programa=nullptr;
         if(hiprtcCreateProgram(&programa,FONTE_GRAVAR_PASSO,"engram_gravar_passo.hip",0,nullptr,nullptr)!=HIPRTC_SUCCESS)
-            throw std::runtime_error("hiprtcCreateProgram da gravação do passo Engram");
+            throw std::runtime_error("hiprtcCreateProgram of the Engram step write");
         const std::string arquitetura=std::string("--offload-arch=")+pr.gcnArchName;
         const std::string def_largura=std::string("-DENGRAM_LARGURA_BYTES=")+std::to_string(LARGURA)+"u";
         const char* opcoes[]={arquitetura.c_str(),"-O3",def_largura.c_str()};
@@ -1026,7 +1128,7 @@ inline hipFunction_t funcao_gravar_passo() {
         size_t tamanho=0;
         if(hiprtcGetProgramLogSize(programa,&tamanho)==HIPRTC_SUCCESS && tamanho>1) {
             log.resize(tamanho);
-            if(hiprtcGetProgramLog(programa,log.data())!=HIPRTC_SUCCESS) log="(log indisponível)";
+            if(hiprtcGetProgramLog(programa,log.data())!=HIPRTC_SUCCESS) log="(log unavailable)";
         }
         std::vector<char> codigo;
         if(r==HIPRTC_SUCCESS && hiprtcGetCodeSize(programa,&tamanho)==HIPRTC_SUCCESS && tamanho) {
@@ -1035,11 +1137,11 @@ inline hipFunction_t funcao_gravar_passo() {
         }
         hiprtcDestroyProgram(&programa);
         if(codigo.empty())
-            throw std::runtime_error(std::string("hiprtc da gravação do passo Engram (")+hiprtcGetErrorString(r)+"): "+log);
+            throw std::runtime_error(std::string("hiprtc of the Engram step write (")+hiprtcGetErrorString(r)+"): "+log);
         hipModule_t modulo=nullptr;
         hipFunction_t f=nullptr;
         if(hipModuleLoadData(&modulo,codigo.data())!=hipSuccess || hipModuleGetFunction(&f,modulo,"engram_gravar_passo")!=hipSuccess)
-            throw std::runtime_error("hipModuleLoadData/hipModuleGetFunction da gravação do passo Engram");
+            throw std::runtime_error("hipModuleLoadData/hipModuleGetFunction of the Engram step write");
         modulo_gravar_passo().modulo=modulo;
         return f;
     }();
@@ -1061,7 +1163,7 @@ inline bool descarregar_gravar_passo() {
     const hipError_t r=hipModuleUnload(m.modulo);
     m.modulo=nullptr;
     if(r!=hipSuccess)
-        throw std::runtime_error(std::string("hipModuleUnload da gravação do passo Engram: ")+hipGetErrorString(r));
+        throw std::runtime_error(std::string("hipModuleUnload of the Engram step write: ")+hipGetErrorString(r));
     return true;
 }
 
@@ -1103,20 +1205,20 @@ public:
     NivelQuente(uint64_t capacidade,uint64_t linhas_logicas,uint8_t* gpu_externo,
                 size_t stagings=1,bool ja_zerado=false)
         :cap_(capacidade),gpu_(gpu_externo),dono_(gpu_externo==nullptr) {
-        if(!capacidade || capacidade>=0x7fffffffull) throw std::runtime_error("nível quente: capacidade fora de [1, 2³¹)");
-        if(linhas_logicas>=SEM_SLOT) throw std::runtime_error("nível quente: linhas lógicas além do id u32");
-        if(stagings<1 || stagings>16) throw std::runtime_error("nível quente: engram_quente_stagings fora de [1, 16]");
-        if(dono_ && ja_zerado) throw std::runtime_error("nível quente: ja_zerado=true inválido para buffer próprio");
+        if(!capacidade || capacidade>=0x7fffffffull) throw std::runtime_error("hot tier: capacity outside [1, 2^31)");
+        if(linhas_logicas>=SEM_SLOT) throw std::runtime_error("hot tier: logical rows beyond u32 id");
+        if(stagings<1 || stagings>16) throw std::runtime_error("hot tier: engram_quente_stagings outside [1, 16]");
+        if(dono_ && ja_zerado) throw std::runtime_error("hot tier: already_zeroed=true invalid for own buffer");
         anel_.resize(stagings);
         mapa_.assign(linhas_logicas,SEM_SLOT);
         id_.assign(capacidade,SEM_SLOT); anterior_.assign(capacidade,SEM_SLOT); proximo_.assign(capacidade,SEM_SLOT);
         passo_.assign(capacidade,0);
         gravar_=funcao_gravar_passo();
-        if(dono_) verificar(hipMalloc(reinterpret_cast<void**>(&gpu_),capacidade*LARGURA),"hipMalloc do nível quente");
+        if(dono_) verificar(hipMalloc(reinterpret_cast<void**>(&gpu_),capacidade*LARGURA),"hipMalloc of the hot tier");
         if(!ja_zerado) {
             const hipError_t r=hipMemset(gpu_,0,capacidade*LARGURA);
             if(r!=hipSuccess && dono_) { (void)hipFree(gpu_); gpu_=nullptr; }
-            verificar(r,"hipMemset do nível quente");
+            verificar(r,"hipMemset of the hot tier");
         }
     }
     NivelQuente(const NivelQuente&)=delete;
@@ -1169,7 +1271,7 @@ public:
      * @llmdoc Consulta só o diretório HOST, sem ler o buffer device.
      */
     int64_t id_do_slot(uint64_t slot) const {
-        if(slot>=cap_) throw std::runtime_error("slot fora do nível quente");
+        if(slot>=cap_) throw std::runtime_error("slot outside the hot tier");
         return id_[slot]==SEM_SLOT ? -1 : int64_t(id_[slot]);
     }
 
@@ -1186,8 +1288,8 @@ public:
     };
 
     void reservar_preparo(size_t n,bool com_tabela) {
-        if(envenenado_) throw std::runtime_error("nível quente envenenado por falha HIP anterior: o diretório não é confiável");
-        if(n>=(1ull<<28)) throw std::runtime_error("nível quente: passo além dos índices u32 da gravação");
+        if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
+        if(n>=(1ull<<28)) throw std::runtime_error("hot tier: step beyond the write's u32 indices");
         // Prefill grande usa exclusivamente slot 0 para não multiplicar pico de memória fixada por K (A1.2).
         reservar_staging_slot(0,(uint64_t(n)*(LARGURA+4)+15)/16*16+(com_tabela ? uint64_t(n)*12 : 0));
     }
@@ -1210,13 +1312,13 @@ public:
      */
     PreparoResolver preparar_no_slot(const int64_t* ids,size_t n,const TabelaPLE& tabela,bool com_tabela,size_t idx) {
         prefill_grande::MedicaoHOSTPrefill medicaoPlano("Engram_planejamento_IDS");
-        if(envenenado_) throw std::runtime_error("nível quente envenenado por falha HIP anterior: o diretório não é confiável");
-        if(idx>=anel_.size()) throw std::runtime_error("nível quente: índice de slot de staging fora do anel");
+        if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
+        if(idx>=anel_.size()) throw std::runtime_error("hot tier: staging slot index outside the ring");
         aguardar_slot(idx);
-        if(n>=(1ull<<28)) throw std::runtime_error("nível quente: passo além dos índices u32 da gravação");
-        if(com_tabela && !n) throw std::runtime_error("nível quente: tabela do passo vazia");
+        if(n>=(1ull<<28)) throw std::runtime_error("hot tier: step beyond the write's u32 indices");
+        if(com_tabela && !n) throw std::runtime_error("hot tier: empty step table");
         for(size_t i=0;i<n;++i)
-            if(ids[i]<0 || uint64_t(ids[i])>=mapa_.size()) throw std::runtime_error("nível quente: id fora da tabela "+std::to_string(ids[i]));
+            if(ids[i]<0 || uint64_t(ids[i])>=mapa_.size()) throw std::runtime_error("hot tier: id outside the table "+std::to_string(ids[i]));
         PreparoResolver p;
         p.ids=ids;p.n=n;p.com_tabela=com_tabela;p.passo=passo_atual_;
         p.indice_staging=idx;
@@ -1226,7 +1328,7 @@ public:
             std::sort(buf_dist,buf_dist+n);
             int64_t* fim_dist=std::unique(buf_dist,buf_dist+n);
             const size_t n_dist=size_t(fim_dist-buf_dist);
-            if(n_dist>cap_) throw std::runtime_error("nível quente menor que as linhas distintas do passo");
+            if(n_dist>cap_) throw std::runtime_error("hot tier smaller than the step's distinct rows");
             for(size_t i=0;i<n_dist;++i) {
                 const int64_t id=buf_dist[i];
                 if(mapa_[size_t(id)]==SEM_SLOT) p.ids_faltas.push_back(id);
@@ -1235,7 +1337,7 @@ public:
             std::vector<int64_t> distintos(ids,ids+n);
             std::sort(distintos.begin(),distintos.end());
             distintos.erase(std::unique(distintos.begin(),distintos.end()),distintos.end());
-            if(distintos.size()>cap_) throw std::runtime_error("nível quente menor que as linhas distintas do passo");
+            if(distintos.size()>cap_) throw std::runtime_error("hot tier smaller than the step's distinct rows");
             for(const int64_t id:distintos) if(mapa_[size_t(id)]==SEM_SLOT) p.ids_faltas.push_back(id);
         }
         const size_t f=p.ids_faltas.size();
@@ -1272,7 +1374,7 @@ public:
     Contagem resolver(const int64_t* ids,size_t n,int32_t* slots,const TabelaPLE& tabela,int64_t* ids_gpu=nullptr,
                       int32_t* slots_gpu=nullptr) {
         if((ids_gpu==nullptr)!=(slots_gpu==nullptr))
-            throw std::runtime_error("nível quente: tabela do passo com só um dos destinos");
+            throw std::runtime_error("hot tier: step table with only one of the destinations");
         const auto p=preparar(ids,n,tabela,ids_gpu!=nullptr);
         return efetivar(p,ids,n,slots,ids_gpu,slots_gpu);
     }
@@ -1295,7 +1397,7 @@ public:
     Contagem resolver_no_fluxo(const int64_t* ids,size_t n,int32_t* slots,const TabelaPLE& tabela,int64_t* ids_gpu,
                                int32_t* slots_gpu,hipStream_t fluxo) {
         if((ids_gpu==nullptr)!=(slots_gpu==nullptr))
-            throw std::runtime_error("nível quente: tabela do passo com só um dos destinos");
+            throw std::runtime_error("hot tier: step table with only one of the destinations");
         // No B4 (anel_.size() > 1), rotaciona o slot para eliminar hipEventSynchronize entre vagas (A1.2).
         const size_t idx=proximo_slot_;
         const auto p=preparar_no_slot(ids,n,tabela,ids_gpu!=nullptr,idx);
@@ -1389,7 +1491,7 @@ private:
         if(!s.pendente) return;
         verificar(prefill_grande::medir_HOST_prefill("Engram_espera_gravacao_no_fluxo", [&] {
             return hipEventSynchronize(s.evento);
-        }),"hipEventSynchronize da gravação Engram enfileirada no fluxo");
+        }),"hipEventSynchronize of the Engram write enqueued on the stream");
     }
 
     void concluir_slot(size_t idx) {
@@ -1404,20 +1506,20 @@ private:
 
     Contagem efetivar_interno(const PreparoResolver& p,const int64_t* ids,size_t n,int32_t* slots,int64_t* ids_gpu,
                               int32_t* slots_gpu,bool noFluxo,hipStream_t fluxo) {
-        if(envenenado_) throw std::runtime_error("nível quente envenenado por falha HIP anterior: o diretório não é confiável");
+        if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
         if((ids_gpu==nullptr)!=(slots_gpu==nullptr))
-            throw std::runtime_error("nível quente: tabela do passo com só um dos destinos");
+            throw std::runtime_error("hot tier: step table with only one of the destinations");
         if(p.indice_staging>=anel_.size())
-            throw std::runtime_error("nível quente: preparo com índice de staging inválido");
+            throw std::runtime_error("hot tier: preparation with invalid staging index");
         EntradaStaging& slotSt=anel_[p.indice_staging];
         if(p.ids!=ids || p.n!=n || p.com_tabela!=(ids_gpu!=nullptr) || p.passo!=passo_atual_ ||
            p.geracao_staging!=slotSt.geracao)
-            throw std::runtime_error("nível quente: preparo de outra identidade ou com outro resolver no meio");
+            throw std::runtime_error("hot tier: preparation of another identity or with another resolver in between");
         if(noFluxo) {
             bool algum_pendente=false;
             for(const auto& s : anel_) if(s.pendente) { algum_pendente=true; break; }
             if(algum_pendente && tem_fluxo_pendente_ && ultimo_fluxo_pendente_!=fluxo)
-                throw std::runtime_error("NivelQuente multi-staging exige o mesmo stream entre gravações pendentes");
+                throw std::runtime_error("NivelQuente multi-staging requires the same stream across pending writes");
             concluir_slot(p.indice_staging);
         } else {
             aguardar_todos_slots();
@@ -1429,10 +1531,10 @@ private:
         if(gravar && !noFluxo)
             verificar(prefill_grande::medir_HOST_prefill("Engram_cerca_device_existente", [&] {
                 return hipDeviceSynchronize();
-            }),"hipDeviceSynchronize antes de escrever o nível quente");
+            }),"hipDeviceSynchronize before writing the hot tier");
         if(gravar && noFluxo && !slotSt.evento)
             verificar(hipEventCreateWithFlags(&slotSt.evento,hipEventDisableTiming),
-                      "hipEventCreateWithFlags da gravação Engram no fluxo");
+                      "hipEventCreateWithFlags of the Engram write on the stream");
         // Fase 2: efetivar o diretório (nada lança daqui até a gravação).
         prefill_grande::MedicaoHOSTPrefill medicaoDiretorio("Engram_diretorio_e_tabela_staging", ids_gpu ? uint64_t(n)*12 : 0, "HOST_mapeado");
         ++passo_atual_;
@@ -1458,7 +1560,7 @@ private:
                 s=cauda_;
                 if(passo_[s]==passo_atual_) {  // impossível após a guarda de distintos; se ocorrer, o diretório já mudou
                     envenenado_=true;
-                    throw std::runtime_error("nível quente: cauda do passo atual após a guarda de distintos (envenenado)");
+                    throw std::runtime_error("hot tier: current step tail after the distinct guard (poisoned)");
                 }
                 mapa_[id_[s]]=SEM_SLOT; desligar(s); ++c.despejos;
             }
@@ -1487,11 +1589,11 @@ private:
                 return hipModuleLaunchKernel(gravar_,blocos,1,1,256,1,1,0,fluxoGravacao,args,nullptr);
             }, uint64_t(f)*LARGURA+(ids_gpu ? uint64_t(n)*12 : 0), "HOST_mapeado_para_device_por_kernel");
             if(r!=hipSuccess) envenenado_=true;
-            verificar(r,"hipModuleLaunchKernel da gravação do passo Engram");
+            verificar(r,"hipModuleLaunchKernel of the Engram step write");
             if(noFluxo) {
                 r=hipEventRecord(slotSt.evento,fluxo);
                 if(r!=hipSuccess) envenenado_=true;
-                verificar(r,"hipEventRecord da gravação do passo Engram no fluxo");
+                verificar(r,"hipEventRecord of the Engram step write on the stream");
                 slotSt.pendente=true;
                 ++slotSt.geracao;
                 tem_fluxo_pendente_=true;
@@ -1502,7 +1604,7 @@ private:
                     return hipStreamSynchronize(nullptr);
                 });
                 if(r!=hipSuccess) envenenado_=true;
-                verificar(r,"hipStreamSynchronize da gravação do passo Engram");
+                verificar(r,"hipStreamSynchronize of the Engram step write");
                 ++slotSt.geracao;
             }
             ++c.copias;
@@ -1547,14 +1649,14 @@ private:
         if(bytes<=s.bytes) return;
         concluir_slot(idx);
         const uint64_t novo=std::max<uint64_t>({bytes,2*s.bytes,64ull<<10});
-        if(s.host) verificar(hipHostFree(s.host),"hipHostFree do staging do nível quente");
+        if(s.host) verificar(hipHostFree(s.host),"hipHostFree of the hot tier staging");
         s.host=nullptr; s.gpu=nullptr; s.bytes=0;
         verificar(hipHostMalloc(reinterpret_cast<void**>(&s.host),novo,hipHostMallocMapped),
-                  "hipHostMalloc do staging do nível quente");
+                  "hipHostMalloc of the hot tier staging");
         s.bytes=novo;
         ++s.geracao;
         verificar(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.gpu),s.host,0),
-                  "hipHostGetDevicePointer do staging do nível quente");
+                  "hipHostGetDevicePointer of the hot tier staging");
     }
 
     /**
@@ -1623,12 +1725,12 @@ inline PassoEngram ids_do_passo(const TabelaPLE& tabela,const int64_t* tokens,si
                                 uint32_t requisicoes,const int64_t* contextos,int64_t eos,const int64_t* ids_gpu,
                                 const int32_t* slots_gpu) {
     PassoEngram p;
-    if(!requisicoes || requisicoes>8) throw std::runtime_error("preparar_passo: requisições fora de [1, 8]");
+    if(!requisicoes || requisicoes>8) throw std::runtime_error("preparar_passo: requests outside [1, 8]");
     if(inicios[0]!=0 || inicios[requisicoes]<1 || inicios[requisicoes]>int32_t(TOKENS_PASSO_MAX))
-        throw std::runtime_error("preparar_passo: inícios fora do contrato do PLE_HASH");
+        throw std::runtime_error("preparar_passo: starts outside the PLE_HASH contract");
     const size_t n=size_t(inicios[requisicoes])*CABECAS;
     p.ids.resize(n); p.slots.resize(n);
-    if(!ids_gpu || !slots_gpu) throw std::runtime_error("preparar_passo: destino da tabela do passo nulo");
+    if(!ids_gpu || !slots_gpu) throw std::runtime_error("preparar_passo: step table destination null");
     ids_ngram(tabela.constantes(),tokens,total_tokens,inicios,requisicoes,contextos,eos,p.ids.data());
     return p;
 }
@@ -1702,7 +1804,7 @@ inline PassoEngram preparar_passo_no_fluxo(const TabelaPLE& tabela,NivelQuente& 
  */
 inline uint32_t requisicoes_bloco_mtp(const std::vector<int64_t>& tokens,const std::vector<int64_t>& contextos) {
     if(tokens.empty() || tokens.size()>32 || tokens.size()%4 || contextos.size()!=tokens.size()/2)
-        throw std::runtime_error("bloco MTP: exige 1..8 requisições de quatro tokens e dois tokens de contexto");
+        throw std::runtime_error("MTP block: requires 1..8 requests of four tokens and two context tokens");
     return uint32_t(tokens.size()/4);
 }
 
@@ -1744,9 +1846,9 @@ inline PassoEngram preparar_bloco_mtp(const TabelaPLE& tabela,NivelQuente& quent
 inline std::vector<int64_t> contextos_apos_bloco_mtp(const std::vector<int64_t>& tokens,
     const std::vector<int64_t>& contextos,const std::vector<int32_t>& num_bonus) {
     const uint32_t r=requisicoes_bloco_mtp(tokens,contextos);
-    if(num_bonus.size()!=r) throw std::runtime_error("bloco MTP: exige um aceite por requisição");
+    if(num_bonus.size()!=r) throw std::runtime_error("MTP block: requires one acceptance per request");
     for(const int32_t a:num_bonus)
-        if(a<0 || a>3) throw std::runtime_error("bloco MTP: num_bonus fora de [0, 3]");
+        if(a<0 || a>3) throw std::runtime_error("MTP block: num_bonus outside [0, 3]");
     std::vector<int64_t> novos(contextos);
     for(uint32_t i=0;i<r;++i) {
         const uint32_t a=uint32_t(num_bonus[i]);

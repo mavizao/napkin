@@ -38,7 +38,7 @@ inline void validar_forma(const Forma &forma) {
       forma.linhas % (4LL * forma.linhas_C) || forma.reducao % 128 ||
       forma.colunas_unidade % 16 || forma.colunas % (8LL * forma.colunas_unidade) ||
       forma.passos_L2 < 0 || (forma.passos_L2 && forma.reducao % (128LL * forma.passos_L2)))
-    throw std::invalid_argument("forma fora do contrato E3 x1bf16/k128");
+    throw std::invalid_argument("shape outside the E3 x1bf16/k128 contract");
 }
 
 /** Confere passo e capacidade do preparo.
@@ -52,7 +52,7 @@ inline void validar_preparo(const Forma &forma, size_t passo_X, size_t bytes_A) 
   validar_forma(forma);
   if (passo_X < static_cast<size_t>(forma.reducao) ||
       bytes_A < static_cast<size_t>(forma.linhas) * forma.reducao / 8 * 9)
-    throw std::invalid_argument("passo X ou capacidade A insuficiente");
+    throw std::invalid_argument("insufficient X step or A capacity");
 }
 
 /** Confere os limites da faixa de consumo.
@@ -72,7 +72,7 @@ inline void validar_consumo(const Forma &forma, const void *C, int linhas_uteis,
       linhas_uteis > forma.linhas || colunas_uteis <= 0 ||
       colunas_uteis > forma.colunas || coluna_inicial < 0 ||
       static_cast<size_t>(coluna_inicial) + colunas_uteis > passo_Y)
-    throw std::invalid_argument("faixa, alinhamento ou passo Y inválido");
+    throw std::invalid_argument("invalid Y range, alignment or step");
 }
 
 /** Índice do bloco de nove bytes de A sem o eixo byte.

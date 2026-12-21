@@ -41,7 +41,7 @@ inline std::string carimbo_parede_HOST() {
 #endif
     char hora[32];
     if (!std::strftime(hora, sizeof(hora), "%d/%m/%Y %H:%M:%S", &local))
-        throw std::runtime_error("carimbo de parede HOST: strftime recusou a hora local");
+        throw std::runtime_error("HOST wall-clock stamp: strftime rejected the local time");
     const int milissegundos =
         int(std::chrono::duration_cast<std::chrono::milliseconds>(parede.time_since_epoch()).count() % 1000);
     const unsigned long long nanossegundos = static_cast<unsigned long long>(

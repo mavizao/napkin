@@ -128,9 +128,9 @@ body.lateral-recolhida .lateral { border-right: 0; visibility: hidden; }
 .estado-motor { display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 340px; margin-right: 4px; padding: 4px 10px; border: 1px solid var(--borda); border-radius: 999px; color: var(--texto-suave); font-size: .75rem; font-variant-numeric: tabular-nums; }
 .estado-motor #estado-texto { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ponto { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: currentColor; color: var(--texto-fraco); }
-[data-estado="ocioso"] .ponto { color: var(--sucesso); }
-[data-estado="lendo"] .ponto, [data-estado="fila"] .ponto, [data-estado="gerando"] .ponto { color: var(--aviso); animation: pulsar .9s ease-in-out infinite alternate; }
-[data-estado="erro"] .ponto, [data-estado="indisponivel"] .ponto { color: var(--perigo); }
+[data-estado="idle"] .ponto { color: var(--sucesso); }
+[data-estado="reading"] .ponto, [data-estado="queued"] .ponto, [data-estado="generating"] .ponto { color: var(--aviso); animation: pulsar .9s ease-in-out infinite alternate; }
+[data-estado="error"] .ponto, [data-estado="unavailable"] .ponto { color: var(--perigo); }
 
 .palco { position: relative; min-height: 0; }
 .rolagem { height: 100%; overflow-y: auto; scrollbar-gutter: stable both-edges; }

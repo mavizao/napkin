@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
-#include "programa_mkg1.h"
+#include "estado_vaga_qwen_hip.h"
 
 namespace megakernel::host_win {
 /** @llmdoc Identidades exatas dos quatro caches persistentes QSA do draft. */
@@ -37,28 +37,28 @@ inline size_t conferir_manifestos_draft_sem_cabeca(const std::vector<BufferManif
             buffer.nome=="global.draft.d1.mtp.logits" ||
             buffer.nome.rfind("global.draft.d1.mtp.argmax.",0)==0;
         if(!removido && !esperados.emplace(buffer.nome,&buffer).second)
-            throw std::runtime_error("nome duplicado no corpo draft completo: "+buffer.nome);
+            throw std::runtime_error("duplicate name in the full draft body: "+buffer.nome);
     }
     for(const auto& buffer:sem_cabeca)
         if(!recebidos.emplace(buffer.nome,&buffer).second)
-            throw std::runtime_error("nome duplicado no draft sem cabeça: "+buffer.nome);
+            throw std::runtime_error("duplicate name in the headless draft: "+buffer.nome);
     if(esperados.size()!=recebidos.size())
-        throw std::runtime_error("draft sem cabeça não preserva cardinalidade do corpo completo");
+        throw std::runtime_error("headless draft does not preserve the cardinality of the full body");
     size_t estados=0;
     for(const auto& [nome,esperado]:esperados) {
         const auto it=recebidos.find(nome);
         if(it==recebidos.end() || esperado->dtype!=it->second->dtype ||
            esperado->categoria!=it->second->categoria || esperado->elementos!=it->second->elementos)
-            throw std::runtime_error("draft sem cabeça altera metadado do corpo: "+nome);
+            throw std::runtime_error("headless draft changes body metadata: "+nome);
         if(esperado->categoria=="estado") ++estados;
     }
     for(const auto* nome:NOMES_CACHES_QSA_DRAFT) {
         const auto it=recebidos.find(nome);
         if(it==recebidos.end() || it->second->categoria!="estado" || it->second->dtype!="bf16")
-            throw std::runtime_error("draft sem cabeça não preserva cache QSA BF16: "+std::string(nome));
+            throw std::runtime_error("headless draft does not preserve the BF16 QSA cache: "+std::string(nome));
     }
     if(estados<NOMES_CACHES_QSA_DRAFT.size())
-        throw std::runtime_error("draft sem cabeça não preserva conjunto completo de estados");
+        throw std::runtime_error("headless draft does not preserve the full set of states");
     return estados;
 }
 } // namespace megakernel::host_win

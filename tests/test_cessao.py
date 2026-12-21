@@ -125,7 +125,7 @@ class TestesSondaFila(unittest.TestCase):
         self.processo(os.getpid())
         (self.tmp / "mk395-pedido-bancada").write_text("recuperação\n", encoding="utf-8")
         (self.tmp / ("mk395-execucao-esperando.%d" % os.getpid())).touch()
-        self.assertIn("pedido manual da bancada", self.motivo())
+        self.assertIn("manual bench request", self.motivo())
 
     def test_admissao_esperando_conta_so_com_pid_vivo(self):
         """Marca de espera com PID vivo pede, sem exigir escopo nem mtime; com PID morto ou sufixo não numérico não."""
@@ -137,7 +137,7 @@ class TestesSondaFila(unittest.TestCase):
         marca = self.tmp / ("mk395-execucao-esperando.%d" % os.getpid())
         marca.touch()
         os.utime(marca, (1, 1))
-        self.assertEqual(self.motivo(), "admissão com GPU esperando as travas (PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU admission waiting for the locks (PID %d)" % os.getpid())
 
     def rodada_encadeada(self, anterior: int) -> subprocess.Popen:
         """Lança um processo que faz o papel do fila_*.sh encadeado: dorme com o PID anterior por último no argv.
@@ -154,10 +154,10 @@ class TestesSondaFila(unittest.TestCase):
     def test_rodada_direta_a_frente_cede(self):
         """Rodada viva à frente, no escopo dela e sem marca de cliente, pede a bancada, por mais velho que seja o pid-*.txt."""
         arquivo = self.rodada("PROVA-R1", os.getpid())
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (PROVA-R1, PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU queue run ahead (PROVA-R1, PID %d)" % os.getpid())
         self.assertEqual(SondaFilaGPU(str(self.tmp), str(self.fila))(), self.motivo())
         os.utime(arquivo, (1, 1))
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (PROVA-R1, PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU queue run ahead (PROVA-R1, PID %d)" % os.getpid())
 
     def test_pid_vivo_sem_o_escopo_da_fila_nao_conta(self):
         """pid-*.txt com PID vivo fora do escopo da rodada (reaproveitado ou de outra rodada) não pede; PID morto também não."""
@@ -177,7 +177,7 @@ class TestesSondaFila(unittest.TestCase):
         self.assertIsNone(self.motivo())
         (self.tmp / ("mk395-cliente-http.%d" % os.getpid())).unlink()
         (self.tmp / ("mk395-cliente-http.%d" % PID_MORTO)).touch()
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (E13-R1, PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU queue run ahead (E13-R1, PID %d)" % os.getpid())
 
     def test_marca_de_cliente_mais_velha_que_o_pid_nao_vale(self):
         """Marca de cliente gravada antes do pid-*.txt (além da folga) é de rodada anterior com o mesmo PID e não vale."""
@@ -188,7 +188,7 @@ class TestesSondaFila(unittest.TestCase):
         os.utime(marca, (gravado - cessao.FOLGA_PID_S + 1, gravado - cessao.FOLGA_PID_S + 1))
         self.assertIsNone(self.motivo())
         os.utime(marca, (gravado - 3600, gravado - 3600))
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (E13-R2, PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU queue run ahead (E13-R2, PID %d)" % os.getpid())
 
     def test_rodada_cliente_nao_esconde_admissao_com_GPU(self):
         """A marca de cliente não apaga a admissão com GPU esperando: essa vai segurar a trava e pede a bancada."""
@@ -196,24 +196,24 @@ class TestesSondaFila(unittest.TestCase):
         (self.tmp / ("mk395-cliente-http.%d" % os.getpid())).touch()
         self.assertIsNone(self.motivo())
         (self.tmp / ("mk395-execucao-esperando.%d" % os.getpid())).touch()
-        self.assertEqual(self.motivo(), "admissão com GPU esperando as travas (PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU admission waiting for the locks (PID %d)" % os.getpid())
 
     def test_rodada_encadeada_so_conta_quando_a_anterior_sai(self):
         """A encadeada atrás de rodada viva não pede, mesmo com a anterior cliente; sem a anterior viva, passa a pedir."""
         filho = self.rodada_encadeada(os.getpid())
         self.rodada("A-CLIENTE", os.getpid())
         self.rodada("B-DIRETA", filho.pid)
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (A-CLIENTE, PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU queue run ahead (A-CLIENTE, PID %d)" % os.getpid())
         (self.tmp / ("mk395-cliente-http.%d" % os.getpid())).touch()
         self.assertIsNone(self.motivo())
         shutil.rmtree(self.proc / str(os.getpid()))
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (B-DIRETA, PID %d)" % filho.pid)
+        self.assertEqual(self.motivo(), "GPU queue run ahead (B-DIRETA, PID %d)" % filho.pid)
 
     def test_ultimo_argumento_numerico_fora_da_fila_nao_encadeia(self):
         """Último argumento numérico que não é PID de rodada viva da fila não torna a rodada encadeada."""
         filho = self.rodada_encadeada(PID_MORTO)
         self.rodada("C-DIRETA", filho.pid)
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (C-DIRETA, PID %d)" % filho.pid)
+        self.assertEqual(self.motivo(), "GPU queue run ahead (C-DIRETA, PID %d)" % filho.pid)
 
     def test_escopo_da_fila_escapa_como_o_systemd(self):
         """O nome do escopo segue o escape do `systemd-escape --mangle` (conferido no systemd 257)."""
@@ -223,7 +223,7 @@ class TestesSondaFila(unittest.TestCase):
         self.assertEqual(escopo_da_fila("ação*"), "mk395-fila-a\\xc3\\xa7\\xc3\\xa3o\\x2a.scope")
         self.processo(os.getpid(), "a b")
         (self.fila / "pid-a b.txt").write_text("%d\n" % os.getpid(), encoding="ascii")
-        self.assertEqual(self.motivo(), "rodada da fila da GPU à frente (a b, PID %d)" % os.getpid())
+        self.assertEqual(self.motivo(), "GPU queue run ahead (a b, PID %d)" % os.getpid())
 
     def test_caminho_no_wsl(self):
         """UNC do WSL vira caminho Linux; outro caminho é recusado."""
@@ -244,7 +244,7 @@ class TestesSondaFila(unittest.TestCase):
         saida = io.StringIO()
         with redirect_stdout(saida):
             cessao.principal([str(self.tmp), str(self.fila)])
-        self.assertIn("pedido manual", json.loads(saida.getvalue())["motivo"])
+        self.assertIn("manual bench request", json.loads(saida.getvalue())["motivo"])
 
     def test_sonda_no_linux_e_falha_explicita_no_windows(self):
         """No Linux a sonda lê direto; no Windows simulado, falha do wsl.exe vira ErroSonda (nunca None)."""
@@ -252,7 +252,7 @@ class TestesSondaFila(unittest.TestCase):
         self.assertIsNone(sonda())
         with mock.patch.object(cessao.os, "name", "nt"), \
                 mock.patch.object(cessao, "caminho_no_wsl", return_value="/x/cessao.py"), \
-                mock.patch.object(cessao.subprocess, "run", side_effect=OSError("wsl.exe ausente")):
+                mock.patch.object(cessao.subprocess, "run", side_effect=OSError("wsl.exe missing")):
             with self.assertRaises(ErroSonda):
                 sonda()
         falso = mock.Mock(returncode=0, stdout=b'{"motivo": 3}\n', stderr=b"")
@@ -271,7 +271,7 @@ class TestesSondaFila(unittest.TestCase):
     def test_esgotamento_marca_retentativas_so_com_mais_de_uma_tentativa(self):
         """Com 3 tentativas o esgotamento é ErroSondaAposRetentativas; código 2 e esgotamento com 1 tentativa não são."""
         erro_transporte = subprocess.TimeoutExpired("wsl.exe", 15.0)
-        codigo2 = subprocess.CompletedProcess([], 2, stdout=b"", stderr=b"ErroSonda: /proc ilegivel")
+        codigo2 = subprocess.CompletedProcess([], 2, stdout=b"", stderr=b"ErroSonda: /proc unreadable")
         casos = ((3, erro_transporte, True, 3), (1, erro_transporte, False, 1), (3, codigo2, False, 1))
         for tentativas, efeito, marcado, chamadas in casos:
             sonda = SondaFilaGPU(str(self.tmp), str(self.fila), tentativas=tentativas, espera_entre_tentativas_s=0.0)
@@ -362,14 +362,14 @@ class TestesSondaFila(unittest.TestCase):
 
     def test_persistente_saida_fora_do_contrato_e_erro_simples(self):
         """Linha que não é JSON no modo persistente: ErroSonda simples na hora, sem retentativa, ajudante fechado."""
-        banner = "import sys, time\nsys.stdin.readline()\nprint('aviso que nao e JSON', flush=True)\ntime.sleep(120)"
+        banner = "import sys, time\nsys.stdin.readline()\nprint('notice that is not JSON', flush=True)\ntime.sleep(120)"
         criar, criados = self.ajudantes_falsos([banner])
         sonda = self.sonda_persistente(tentativas=3)
         with self.no_windows(criar):
             with self.assertRaises(ErroSonda) as capturado:
                 sonda()
         self.assertNotIsInstance(capturado.exception, cessao.ErroSondaAposRetentativas)
-        self.assertIn("fora do contrato", str(capturado.exception))
+        self.assertIn("outside the contract", str(capturado.exception))
         self.assertEqual((len(criados), sonda.falhas_transitorias), (1, 0))
         self.assertIsNotNone(criados[0].poll())
         self.assertIsNone(sonda._processo_persistente)
@@ -456,7 +456,7 @@ class TestesSondaFila(unittest.TestCase):
         fechamento = threading.Thread(target=sonda.fechar, name="teste-fechar-sonda", daemon=True)
         fechamento.start()
         fechamento.join(timeout=10.0)
-        self.assertFalse(fechamento.is_alive(), "fechar() travou com o readline preso no stdout")
+        self.assertFalse(fechamento.is_alive(), "fechar() hung with readline stuck on stdout")
         self.assertIsNotNone(filho.poll())
         self.assertTrue(filho.stdout.closed)
         self.assertIsNone(sonda._processo_persistente)

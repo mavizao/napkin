@@ -142,7 +142,7 @@
    */
   function criar(conteiner, config = {}) {
     if (!conteiner || !(conteiner instanceof HTMLElement)) {
-      throw new Error('Conteiner inválido para SeletorNapkin.criar');
+      throw new Error('Invalid container for SeletorNapkin.criar');
     }
     contadorMenu += 1;
     const idMenu = `seletor-napkin-menu-${contadorMenu}`;

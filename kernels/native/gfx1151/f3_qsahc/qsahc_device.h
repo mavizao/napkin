@@ -85,8 +85,8 @@ constexpr int LINHAS_ENTRADA = DESL_IDX + (CAB_IDX + 1) * DIM_IDX;
 constexpr int DIM_ATENCAO = CAB_Q * DIM;
 constexpr int TOKENS_MAX = ORCAMENTO + COMPRESSAO - 1;
 constexpr int GRUPOS_SELECAO_MAX = 12288;
-/** @llmdoc Teto de grupos completos das seleções com chaves fora de uma LDS só: 262144 tokens de contexto / 4. */
-constexpr int GRUPOS_CONTEXTO_MAX = 65536;
+/** @llmdoc Teto de grupos completos das seleções com chaves fora de uma LDS só: 1.048.576 tokens de contexto / 4. */
+constexpr int GRUPOS_CONTEXTO_MAX = 262144;
 constexpr int LINHAS_HC_BAIXO = LOWRANK + HC;
 constexpr int LINHAS_HC_CIMA = HC * HIDDEN;
 constexpr int TILE = 16;
@@ -96,8 +96,8 @@ constexpr int ANEL_RAW_MASCARA = dimensoes_modelo::QSA_ANEL_RAW_MASCARA;
 constexpr size_t ELEMENTOS_ANEL_RAW = size_t(dimensoes_modelo::QSA_ANEL_RAW_ELEMENTOS);
 constexpr size_t BYTES_ANEL_RAW = size_t(dimensoes_modelo::QSA_ANEL_RAW_BYTES);
 
-static_assert(Q_POR_KV <= TILE, "as cabeças Q de uma cabeça KV cabem nas 16 colunas do WMMA");
-static_assert(PAGINA % COMPRESSAO == 0, "página múltipla da compressão");
+static_assert(Q_POR_KV <= TILE, "the Q heads of one KV head fit in the 16 WMMA columns");
+static_assert(PAGINA % COMPRESSAO == 0, "compression multiple page");
 
 /** Epílogos do GEMV W8A16. */
 enum ModoGemv : int {
@@ -164,7 +164,7 @@ __device__ __forceinline__ float outra_linha16(float v) {
  */
 template <int D>
 __device__ __forceinline__ float trocar_xor(float v) {
-    static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16, "xor de wave32");
+    static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16, "wave32 xor");
     if constexpr (D < 16)
         return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 + D, 0xf, 0xf, false));
     else
@@ -334,7 +334,7 @@ __device__ __forceinline__ void gemv_w8a16_epilogo(const ParamGemv& p, int linha
             }
         }
     } else {
-        static_assert(MODO != GEMV_HC_CIMA || R % HC == 0, "o epílogo da mistura fecha 4 ramos por wave");
+        static_assert(MODO != GEMV_HC_CIMA || R % HC == 0, "the mix epilogue closes 4 branches per wave");
 #pragma unroll
         for (int q = 0; q < R / HC; ++q) {
             const int d = (linha0 >> 2) + q;
@@ -395,7 +395,7 @@ __device__ __forceinline__ void gemv_w8a16_onda(const ParamGemv& p, int linha0, 
     // NA cadeias independentes por (linha, m) até haver 4 no total: com R·M < 4 a cadeia única de FMAs prende a
     // wave; com R·M ≥ 4 as cadeias extras pioraram o M = 4 no Windows (o_proj +12,6%, HC baixo +37%).
     // Em B7.3/B7.4, NA_EXPLICITO permite fixar o número de cadeias por template sem alterar o padrão da F2.
-    static_assert(NA_EXPLICITO >= 1, "número de cadeias de acumulação deve ser positivo");
+    static_assert(NA_EXPLICITO >= 1, "number of accumulation chains must be positive");
     constexpr int NA = NA_EXPLICITO;
     float acc4[R][M][NA];
 #pragma unroll
@@ -723,6 +723,10 @@ struct ParamPreparar {
     /// nulos no modo padrão BF16 (δ = 0).
     float* escala_k = nullptr;
     float* escala_v = nullptr;
+    /// Só na DLL: fator de atenção YaRN (`attention_factor = 0.1 * ln(factor) + 1.0`) aplicado exclusivamente a
+    /// `cos`/`sin` das dimensões rotacionadas `[0, ROTARY)` em Q/K/IQ/IK (padrão Qwen/HF com partial_rotary_factor);
+    /// `1.0f` mantém o caminho nativo bit a bit (`δ = 0`).
+    float mscale_yarn = 1.0f;
 #endif  // MK395_MOTOR_DLL
 };
 
@@ -738,12 +742,15 @@ struct ParamPreparar {
  * @param peso peso Gemma [D] (aplicado como 1+w)
  * @param frequencias [ROTARY/2]
  * @param posicao posição de cada frequência
+ * @param mscale fator de atenção YaRN (`1.0f` = nativo `δ = 0`) multiplicado sobre `cos`/`sin` das dims rotacionadas
  * @return void
  * @throws Nenhuma.
  * @llmdoc Corpo da DLL de normar_rope (o texto de antes, com float(posicao) trocado por float(posicao(i))), comum ao
  *     RoPE 1D (a mesma posição em toda frequência) e ao M-RoPE por eixos (normar_rope_eixos). Igual a
  *     operacoes.norm(gemma=True) seguido de operacoes.rope: metades [0,32) e [32,64), a parceira da dim i está 32/E
- *     lanes adiante (trocar_xor, DPP row_xmask). cos/sin em FP32 sobre posição·frequência arredondada em FP32.
+ *     lanes adiante (trocar_xor, DPP row_xmask). cos/sin em FP32 sobre posição·frequência arredondada em FP32,
+ *     escalados por `mscale` apenas nas `ROTARY` (64) dimensões rotacionadas (preservando as dimensões sem RoPE
+ *     intactas, como em `Qwen3NextRotaryEmbedding` do HuggingFace; quando `mscale == 1.0f`, `x * 1.0f == x` bit a bit).
  *     Com ANGULOS_POR_ONDA a lane i (0..31) faz cosf e sinf de float(posicao(i))·frequencias[i], a mesma expressão do
  *     caminho por elemento, e cada lane rotativa busca o par do seu índice i = dim & 31 por ds_bpermute (só move
  *     bits). No caminho por elemento cada índice é calculado 2 vezes por chamada, e a onda executa E avaliações de
@@ -752,7 +759,7 @@ struct ParamPreparar {
  */
 template <int E, bool ANGULOS_POR_ONDA, class PosicaoFrequencia>
 __device__ __forceinline__ void normar_rope_frequencias(float* v, const float* peso, const float* frequencias,
-                                                        PosicaoFrequencia posicao) {
+                                                        PosicaoFrequencia posicao, float mscale = 1.0f) {
     const int lane = threadIdx.x & 31;
     float s = 0.0f;
 #pragma unroll
@@ -764,9 +771,9 @@ __device__ __forceinline__ void normar_rope_frequencias(float* v, const float* p
     constexpr int PARCEIRA = 32 / E;
     constexpr int LANES_ROT = ROTARY / E;
     if constexpr (ANGULOS_POR_ONDA) {
-        static_assert(ROTARY / 2 == 32, "um ângulo por lane da wave32");
+        static_assert(ROTARY / 2 == 32, "one angle per wave32 lane");
         const float ang_lane = float(posicao(lane)) * frequencias[lane];
-        const float c_lane = cosf(ang_lane), sn_lane = sinf(ang_lane);
+        const float c_lane = cosf(ang_lane) * mscale, sn_lane = sinf(ang_lane) * mscale;
 #pragma unroll
         for (int e = 0; e < E; ++e) {
             const float outro = trocar_xor<PARCEIRA>(v[e]);
@@ -786,7 +793,7 @@ __device__ __forceinline__ void normar_rope_frequencias(float* v, const float* p
                 const int dim = lane * E + e;
                 const int i = dim & (ROTARY / 2 - 1);
                 const float ang = float(posicao(i)) * frequencias[i];
-                const float c = cosf(ang), sn = sinf(ang);
+                const float c = cosf(ang) * mscale, sn = sinf(ang) * mscale;
                 v[e] = dim < ROTARY / 2 ? v[e] * c - outro * sn : v[e] * c + outro * sn;
             }
         }
@@ -801,13 +808,15 @@ __device__ __forceinline__ void normar_rope_frequencias(float* v, const float* p
  * @param peso peso Gemma [D]
  * @param frequencias [ROTARY/2]
  * @param posicao posição do RoPE
+ * @param mscale fator de atenção YaRN (`1.0f` = nativo)
  * @return void
  * @throws Nenhuma.
  * @llmdoc Na DLL, o normar_rope de sempre sobre normar_rope_frequencias (float(posicao) em toda frequência).
  */
 template <int E, bool ANGULOS_POR_ONDA = false>
-__device__ __forceinline__ void normar_rope(float* v, const float* peso, const float* frequencias, int posicao) {
-    normar_rope_frequencias<E, ANGULOS_POR_ONDA>(v, peso, frequencias, [posicao](int) { return posicao; });
+__device__ __forceinline__ void normar_rope(float* v, const float* peso, const float* frequencias, int posicao,
+                                            float mscale = 1.0f) {
+    normar_rope_frequencias<E, ANGULOS_POR_ONDA>(v, peso, frequencias, [posicao](int) { return posicao; }, mscale);
 }
 
 /**
@@ -818,6 +827,7 @@ __device__ __forceinline__ void normar_rope(float* v, const float* peso, const f
  * @param peso peso Gemma [D]
  * @param frequencias [ROTARY/2]
  * @param eixos posições T, H e W do slot (três I32 consecutivos de rope_por_slot)
+ * @param mscale fator de atenção YaRN (`1.0f` = nativo)
  * @return void
  * @throws Nenhuma.
  * @llmdoc O eixo de cada frequência vem de prefill_grande::eixo_mrope. Com T = H = W = p o ângulo de toda frequência
@@ -825,9 +835,9 @@ __device__ __forceinline__ void normar_rope(float* v, const float* peso, const f
  */
 template <int E, bool ANGULOS_POR_ONDA = false>
 __device__ __forceinline__ void normar_rope_eixos(float* v, const float* peso, const float* frequencias,
-                                                  const int* eixos) {
+                                                  const int* eixos, float mscale = 1.0f) {
     normar_rope_frequencias<E, ANGULOS_POR_ONDA>(v, peso, frequencias,
-        [eixos](int i) { return eixos[prefill_grande::eixo_mrope(i)]; });
+        [eixos](int i) { return eixos[prefill_grande::eixo_mrope(i)]; }, mscale);
 }
 
 /**
@@ -836,7 +846,7 @@ __device__ __forceinline__ void normar_rope_eixos(float* v, const float* peso, c
  * @tparam ANGULOS_POR_ONDA ver normar_rope_frequencias
  * @param v elementos da lane, alterados no lugar
  * @param peso peso Gemma [D]
- * @param p parâmetros da preparação (frequências e rope_por_slot)
+ * @param p parâmetros da preparação (frequências, rope_por_slot e mscale_yarn)
  * @param posicaoRope posição + deslocamento_rope (o índice do slot cujo eixo gira)
  * @return void
  * @throws Nenhuma.
@@ -845,9 +855,9 @@ __device__ __forceinline__ void normar_rope_eixos(float* v, const float* peso, c
 template <int E, bool ANGULOS_POR_ONDA>
 __device__ __forceinline__ void normar_rope_slot(float* v, const float* peso, const ParamPreparar& p, int posicaoRope) {
     if (p.rope_por_slot)
-        normar_rope_eixos<E, ANGULOS_POR_ONDA>(v, peso, p.frequencias, p.rope_por_slot + 3 * posicaoRope);
+        normar_rope_eixos<E, ANGULOS_POR_ONDA>(v, peso, p.frequencias, p.rope_por_slot + 3 * posicaoRope, p.mscale_yarn);
     else
-        normar_rope<E, ANGULOS_POR_ONDA>(v, peso, p.frequencias, posicaoRope);
+        normar_rope<E, ANGULOS_POR_ONDA>(v, peso, p.frequencias, posicaoRope, p.mscale_yarn);
 }
 #else   // persistente (hsaco)
 /**
@@ -1300,7 +1310,7 @@ template <int ONDAS = 32>
 #endif  // MK395_MOTOR_DLL
 __device__ __forceinline__ int prefixo_bloco(int v, int* lds, int& total) {
 #if defined(MK395_MOTOR_DLL)
-    static_assert(ONDAS >= 1 && ONDAS <= 32, "prefixo_bloco cobre de 1 a 32 waves");
+    static_assert(ONDAS >= 1 && ONDAS <= 32, "prefixo_bloco covers 1 to 32 waves");
 #endif  // MK395_MOTOR_DLL
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int inc = prefixo_wave32(v);
@@ -1359,8 +1369,8 @@ struct TrabalhoSelecaoQSA {
 template <bool PONTUAR, int ONDAS = 32, bool IQ_ALINHADO = false>
 __device__ __forceinline__ void selecionar_QSA_linha(const ParamIndexador& p, uint32_t* chaves,
                                                      TrabalhoSelecaoQSA& area, float* iq) {
-    static_assert(ONDAS >= 8 && ONDAS <= 32, "o histograma de 256 baldes é zerado por 256 threads do CTA");
-    static_assert(PONTUAR || !IQ_ALINHADO, "IQ alinhado só existe na pontuação fundida");
+    static_assert(ONDAS >= 8 && ONDAS <= 32, "the 256-bucket histogram is zeroed by 256 CTA threads");
+    static_assert(PONTUAR || !IQ_ALINHADO, "Aligned IQ only exists in fused scoring");
     auto& [hist, trabalho, prefixo_s, mascara_s, restante_s] = area;
 #else   // persistente (hsaco)
 /**
@@ -1623,7 +1633,7 @@ __device__ __forceinline__ void qsa_atencao_onda(const ParamAtencao& p, uint16_t
     const int tile_fim = parte < p.partes ? min(tiles, tile_ini + p.tiles_por_parte) : tile_ini;
     const int* tabela = p.tabela + m * p.passo_tabela;
     const int* ids = p.ids + size_t(m) * TOKENS_MAX;
-    const float escala = 1.4426950408889634f / 16.0f;
+    constexpr float escala = 1.4426950408889634f / 16.0f;
     float m_run = -INFINITY, l_run = 0.0f;
     float o[Q_POR_KV][8];
 #pragma unroll
@@ -1777,7 +1787,7 @@ __global__ void __launch_bounds__(32 * ONDAS_ATENCAO, 1) qsa_atencao_parcial(con
 template <int NT>
 __device__ __forceinline__ void qsa_combinar_cabeca(const ParamAtencao& p, float* peso_s, float* den_waves, int h, int m,
                                                     int t) {
-    static_assert(DIM % NT == 0 && NT % 32 == 0, "threads virtuais inteiras e waves inteiras");
+    static_assert(DIM % NT == 0 && NT % 32 == 0, "whole virtual threads and whole waves");
     constexpr int V = DIM / NT;
     const int g = h / Q_POR_KV, hl = h % Q_POR_KV;
     const size_t base = (size_t(m) * CAB_KV + g) * p.partes;
@@ -1920,7 +1930,7 @@ template <bool COMBINAR, int NT, bool PESOS_ANTECIPADOS = false>
 template <bool COMBINAR, int NT, bool ANTECIPAR = false>
 #endif  // MK395_MOTOR_DLL
 __device__ __forceinline__ void hc_normar_ramo(const ParamHCNorma& p, float* parciais, int r, int m) {
-    static_assert(256 % NT == 0 && NT % 32 == 0, "threads virtuais inteiras e waves inteiras");
+    static_assert(256 % NT == 0 && NT % 32 == 0, "whole virtual threads and whole waves");
     constexpr int V = 256 / NT;
     const int t = threadIdx.x;
     constexpr int POR = HIDDEN / 256;

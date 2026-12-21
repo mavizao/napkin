@@ -33,7 +33,7 @@ PRAZO_FIM_ACOMPANHAMENTO_S = 5.0
 """Espera máxima, depois de admitido o fechamento, para os fluxos de acompanhamento mandarem o `fim` e saírem. Cada
 fluxo acorda do intervalo entre eventos assim que o fechamento é sinalizado e escreve um bloco só."""
 
-BLOCO_FIM_ACOMPANHAMENTO = 'event: fim\ndata: {"motivo": "server shutting down"}\n\n'
+BLOCO_FIM_ACOMPANHAMENTO = 'event: fim\ndata: {"reason": "server shutting down"}\n\n'
 """Último bloco de um fluxo de acompanhamento quando o servidor fecha; o painel trata o fim do fluxo como queda e
 reconecta com a espera crescente dele."""
 
@@ -104,7 +104,7 @@ class FluxosAcompanhamento:
                 quem chama publica a contagem na resposta do fechamento. A conexão dele cai com o processo.
         """
         if not prazo_s > 0:
-            raise ValueError(f"prazo de fim dos acompanhamentos inválido: {prazo_s!r}")
+            raise ValueError(f"invalid deadline for ending the follow streams: {prazo_s!r}")
         inicio = time.monotonic()
         with self._condicao:
             sinalizados = self._inscritos.total()
@@ -112,7 +112,7 @@ class FluxosAcompanhamento:
             self._condicao.wait_for(lambda: not self._inscritos, timeout=prazo_s)
             pendentes = self._inscritos.total()
         if pendentes:
-            print(f"admissao: {pendentes} fluxo(s) SSE de acompanhamento sem fim em {prazo_s} s", file=sys.stderr,
+            print(f"admissao: {pendentes} SSE follow stream(s) did not end within {prazo_s} s", file=sys.stderr,
                   flush=True)
         return {"sinalizados": sinalizados, "sem_fim_no_prazo": pendentes,
                 "espera_ms": round((time.monotonic() - inicio) * 1000.0, 1)}
@@ -147,7 +147,7 @@ class Admissao:
         """
         with self.trava:
             if self.fechando:
-                raise RuntimeError("a admissão não reabre depois do fechamento")
+                raise RuntimeError("admission does not reopen after closing")
             self.aberta = True
 
     def entrar(self) -> bool:
@@ -173,7 +173,7 @@ class Admissao:
         thread = threading.get_ident()
         with self.trava:
             if not self.admitidas[thread]:
-                raise RuntimeError("saída sem admissão registrada nesta thread")
+                raise RuntimeError("exit without an admission recorded on this thread")
             self.admitidas[thread] -= 1
             if not self.admitidas[thread]:
                 del self.admitidas[thread]
@@ -201,15 +201,15 @@ class Admissao:
         """
         with self.trava:
             if not self.aberta:
-                return "prontidão autenticada ainda não ocorreu", None
+                return "authenticated readiness has not happened yet", None
             if self.fechando:
-                return "fechamento já admitido", None
+                return "closing already admitted", None
             inscritos = self.acompanhamentos.inscritos_por_thread()
             admitidas = self.admitidas.total()
             acompanhamento = sum(min(quantas, inscritos[thread]) for thread, quantas in self.admitidas.items())
             if admitidas != acompanhamento:
-                return (f"há requisição ativa além do acompanhamento SSE "
-                        f"(admitidas {admitidas}, acompanhamento {acompanhamento})"), None
+                return (f"there is an active request besides the SSE follow stream "
+                        f"(admitted {admitidas}, follow streams {acompanhamento})"), None
             motivo, prova = conferir()
             if motivo is None:
                 self.fechando = True
@@ -230,7 +230,7 @@ class Admissao:
         """
         with self.trava:
             if not self.fechando:
-                raise RuntimeError("encerrar_e_parar sem fechamento aprovado por fechar")
+                raise RuntimeError("encerrar_e_parar without a closing approved by fechar")
         resultado = self.acompanhamentos.encerrar(prazo_s)
         parar()
         return resultado
@@ -263,7 +263,7 @@ def instalar_admissao(servidor) -> Admissao:
             """
             if not admissao.entrar():
                 self.close_connection = True
-                self._escrever_json(503, {"Connection": "close"}, {"erro": "admission closed"})
+                self._escrever_json(503, {"Connection": "close"}, {"error": "admission closed"})
                 return
             try:
                 funcao()

@@ -56,15 +56,15 @@ namespace megakernel::host_win {
  */
 inline std::vector<uint8_t> ler_arquivo_cabeca(const std::filesystem::path& caminho,uint64_t limite) {
     std::ifstream arquivo(caminho,std::ios::binary|std::ios::ate);
-    if(!arquivo) throw std::runtime_error("cabeça draft: arquivo ausente ou ilegível");
+    if(!arquivo) throw std::runtime_error("draft head: file missing or unreadable");
     const auto tamanho=arquivo.tellg();
     if(tamanho<=0 || uint64_t(tamanho)>limite)
-        throw std::runtime_error("cabeça draft: tamanho de arquivo inválido");
+        throw std::runtime_error("draft head: invalid file size");
     std::vector<uint8_t> dados(static_cast<size_t>(tamanho));
     arquivo.seekg(0);
     arquivo.read(reinterpret_cast<char*>(dados.data()),std::streamsize(dados.size()));
     if(!arquivo || arquivo.gcount()!=std::streamsize(dados.size()))
-        throw std::runtime_error("cabeça draft: leitura truncada");
+        throw std::runtime_error("draft head: truncated read");
     return dados;
 }
 
@@ -81,16 +81,16 @@ inline std::string calcular_SHA256_cabeca(const std::vector<uint8_t>& dados) {
 #ifdef _WIN32
     BCRYPT_ALG_HANDLE algoritmo=nullptr;
     const NTSTATUS abertura=BCryptOpenAlgorithmProvider(&algoritmo,BCRYPT_SHA256_ALGORITHM,nullptr,0);
-    if(abertura<0 || !algoritmo) throw std::runtime_error("cabeça draft: BCrypt não abriu SHA256");
+    if(abertura<0 || !algoritmo) throw std::runtime_error("draft head: BCrypt did not open SHA256");
     const NTSTATUS resultado=BCryptHash(algoritmo,nullptr,0,
         const_cast<PUCHAR>(reinterpret_cast<const UCHAR*>(dados.data())),ULONG(dados.size()),
         reinterpret_cast<PUCHAR>(resumo.data()),ULONG(resumo.size()));
     const NTSTATUS fechamento=BCryptCloseAlgorithmProvider(algoritmo,0);
-    if(resultado<0 || fechamento<0) throw std::runtime_error("cabeça draft: BCrypt recusou SHA256");
+    if(resultado<0 || fechamento<0) throw std::runtime_error("draft head: BCrypt rejected SHA256");
 #else
     unsigned int quantidade=0;
     if(EVP_Digest(dados.data(),dados.size(),resumo.data(),&quantidade,EVP_sha256(),nullptr)!=1 || quantidade!=32)
-        throw std::runtime_error("cabeça draft: OpenSSL recusou SHA256");
+        throw std::runtime_error("draft head: OpenSSL rejected SHA256");
 #endif
     constexpr char hexadecimal[]="0123456789abcdef";
     std::string texto;
@@ -126,7 +126,7 @@ inline SelecaoCabecaDraft carregar_selecao_cabeca_draft(const std::filesystem::p
                                                        uint64_t capacidade=32768) {
     const auto dados=ler_arquivo_cabeca(caminho_ids,capacidade*4);
     if(dados.size()!=capacidade*4)
-        throw std::runtime_error("cabeça draft: mapa com "+std::to_string(dados.size())+" bytes; as cópias leem "+
+        throw std::runtime_error("draft head: map with "+std::to_string(dados.size())+" bytes; the copies read "+
                                  std::to_string(capacidade*4)+" (estouro)");
     SelecaoCabecaDraft selecao;
     selecao.SHA256=calcular_SHA256_cabeca(dados);
@@ -135,9 +135,9 @@ inline SelecaoCabecaDraft carregar_selecao_cabeca_draft(const std::filesystem::p
         const uint32_t identificador=uint32_t(dados[indice]) | (uint32_t(dados[indice+1])<<8) |
             (uint32_t(dados[indice+2])<<16) | (uint32_t(dados[indice+3])<<24);
         if(identificador>=uint32_t(dimensoes_modelo::VOCABULARIO))
-            throw std::runtime_error("cabeça draft: ID além das linhas físicas da cabeça");
+            throw std::runtime_error("draft head: ID beyond the physical rows of the head");
         if(!selecao.ids.empty() && identificador<=uint32_t(selecao.ids.back()))
-            throw std::runtime_error("cabeça draft: ID repetido ou fora de ordem");
+            throw std::runtime_error("draft head: repeated or out-of-order ID");
         selecao.ids.push_back(int32_t(identificador));
     }
     return selecao;
@@ -154,7 +154,7 @@ inline SelecaoCabecaDraft carregar_selecao_cabeca_draft(const std::filesystem::p
  */
 inline void exigir_HIP_cabeca(hipError_t resultado,const char* operacao) {
     if(resultado!=hipSuccess)
-        throw std::runtime_error(std::string("cabeça draft: ")+operacao+": "+hipGetErrorString(resultado));
+        throw std::runtime_error(std::string("draft head: ")+operacao+": "+hipGetErrorString(resultado));
 }
 
 /**
@@ -202,7 +202,7 @@ class CabecaDraftHIP {
      */
     Estado& disponivel() {
         if(!estado_ || estado_->falhou || estado_->pendente)
-            throw std::runtime_error("cabeça draft: estado indisponível após falha/trabalho pendente");
+            throw std::runtime_error("draft head: state unavailable after failure/pending work");
         return *estado_;
     }
 
@@ -216,7 +216,7 @@ class CabecaDraftHIP {
      */
     static void conferir_intervalo(uint64_t endereco,uint64_t quantidade) {
         if(!endereco || endereco%4 || !quantidade || quantidade>std::numeric_limits<uint64_t>::max()-endereco)
-            throw std::runtime_error("cabeça draft: intervalo de device inválido");
+            throw std::runtime_error("draft head: invalid device range");
     }
 
     /**
@@ -231,7 +231,7 @@ class CabecaDraftHIP {
         conferir_intervalo(endereco,quantidade);
         for(const auto& reserva:estado_->reservas)
             if(endereco<reserva.first+reserva.second && reserva.first<endereco+quantidade)
-                throw std::runtime_error("cabeça draft: alias entre origem/saída e reserva compacta");
+                throw std::runtime_error("draft head: alias between source/output and compact reservation");
     }
 
 public:
@@ -249,14 +249,14 @@ public:
                   uint32_t blocos=80)
         :estado_(std::make_unique<Estado>()) {
         if(!alocar || !blocos || blocos>65535)
-            throw std::runtime_error("cabeça draft: callback/grade inválido");
+            throw std::runtime_error("draft head: invalid callback/grid");
         auto& estado=*estado_;
         estado.selecao=carregar_selecao_cabeca_draft(caminho_ids);
         draft_podado::validar_selecao(estado.selecao.ids,dimensoes_modelo::VOCABULARIO);
         estado.blocos=blocos;
-        exigir_HIP_cabeca(hipStreamCreateWithFlags(&estado.fluxo,hipStreamNonBlocking),"criar stream");
-        exigir_HIP_cabeca(hipEventCreate(&estado.inicio),"criar evento inicial");
-        exigir_HIP_cabeca(hipEventCreate(&estado.fim),"criar evento final");
+        exigir_HIP_cabeca(hipStreamCreateWithFlags(&estado.fluxo,hipStreamNonBlocking),"create stream");
+        exigir_HIP_cabeca(hipEventCreate(&estado.inicio),"create start event");
+        exigir_HIP_cabeca(hipEventCreate(&estado.fim),"create end event");
         const std::array<uint64_t,7> tamanhos={32768ull*dimensoes_modelo::OCULTO,32768ull*4,32768ull*4,
             uint64_t(blocos)*sizeof(f3s::ResultadoCabeca),sizeof(unsigned int),sizeof(f3s::ResultadoCabeca),4};
         std::array<uint64_t*,7> destinos={&estado.pesos,&estado.escalas,&estado.mapa,&estado.parciais,
@@ -296,7 +296,7 @@ public:
      */
     ~CabecaDraftHIP() {
         if(estado_ && estado_->pendente) {
-            std::fprintf(stderr,"cabeça draft: recursos preservados, conclusão HIP não comprovada\n");
+            std::fprintf(stderr,"draft head: resources preserved, HIP completion not confirmed\n");
             (void)estado_.release();
         }
     }
@@ -313,7 +313,7 @@ public:
      */
     void preparar_com_pesos(uint64_t pesos_completos,uint64_t escalas_completas) {
         auto& estado=disponivel();
-        if(estado.preparado) throw std::runtime_error("cabeça draft: preparo duplicado");
+        if(estado.preparado) throw std::runtime_error("draft head: duplicate preparation");
         conferir_sem_alias(pesos_completos,uint64_t(dimensoes_modelo::VOCABULARIO)*dimensoes_modelo::OCULTO);
         conferir_sem_alias(escalas_completas,uint64_t(dimensoes_modelo::VOCABULARIO)*4);
         estado.pesos_originais=pesos_completos;
@@ -321,13 +321,13 @@ public:
         try {
             estado.pendente=true;
             exigir_HIP_cabeca(hipMemcpyAsync(reinterpret_cast<void*>(estado.mapa),estado.selecao.ids.data(),
-                32768ull*4,hipMemcpyHostToDevice,estado.fluxo),"copiar mapa");
+                32768ull*4,hipMemcpyHostToDevice,estado.fluxo),"copy map");
             hipLaunchKernelGGL(draft_podado::preparar_pesos,dim3(estado.blocos),dim3(256),0,estado.fluxo,
                 reinterpret_cast<const uint8_t*>(pesos_completos),reinterpret_cast<const float*>(escalas_completas),
                 reinterpret_cast<const int32_t*>(estado.mapa),reinterpret_cast<uint8_t*>(estado.pesos),
                 reinterpret_cast<float*>(estado.escalas));
-            exigir_HIP_cabeca(hipGetLastError(),"lançar compactação");
-            exigir_HIP_cabeca(hipStreamSynchronize(estado.fluxo),"concluir preparo");
+            exigir_HIP_cabeca(hipGetLastError(),"launch compaction");
+            exigir_HIP_cabeca(hipStreamSynchronize(estado.fluxo),"complete preparation");
             estado.pendente=false;
             estado.preparado=true;
         } catch(...) { estado.falhou=true;throw; }
@@ -344,34 +344,34 @@ public:
      */
     double executar(uint64_t ativacao_BF16,uint64_t saida_ID_original) {
         auto& estado=disponivel();
-        if(!estado.preparado) throw std::runtime_error("cabeça draft: execução antes de preparar");
+        if(!estado.preparado) throw std::runtime_error("draft head: execution before preparation");
         conferir_sem_alias(ativacao_BF16,uint64_t(dimensoes_modelo::OCULTO)*2);
         conferir_sem_alias(saida_ID_original,4);
         if((saida_ID_original<estado.pesos_originais+uint64_t(dimensoes_modelo::VOCABULARIO)*dimensoes_modelo::OCULTO &&
             estado.pesos_originais<saida_ID_original+4) ||
            (saida_ID_original<estado.escalas_originais+uint64_t(dimensoes_modelo::VOCABULARIO)*4 &&
             estado.escalas_originais<saida_ID_original+4))
-            throw std::runtime_error("cabeça draft: saída sobre banco original completo");
+            throw std::runtime_error("draft head: output over the full original bank");
         if(ativacao_BF16<saida_ID_original+4 && saida_ID_original<ativacao_BF16+uint64_t(dimensoes_modelo::OCULTO)*2)
-            throw std::runtime_error("cabeça draft: alias ativação/saída");
+            throw std::runtime_error("draft head: activation/output alias");
         try {
             estado.pendente=true;
-            exigir_HIP_cabeca(hipEventRecord(estado.inicio,estado.fluxo),"registrar início");
+            exigir_HIP_cabeca(hipEventRecord(estado.inicio,estado.fluxo),"record start");
             draft_podado::lancar_cabeca(reinterpret_cast<const uint8_t*>(estado.pesos),
                 reinterpret_cast<const float*>(estado.escalas),reinterpret_cast<const uint16_t*>(ativacao_BF16),
                 reinterpret_cast<const int32_t*>(estado.mapa),reinterpret_cast<f3s::ResultadoCabeca*>(estado.parciais),
                 reinterpret_cast<unsigned int*>(estado.ticket),reinterpret_cast<f3s::ResultadoCabeca*>(estado.resultado),
                 reinterpret_cast<int32_t*>(saida_ID_original),reinterpret_cast<uint32_t*>(estado.erro),
                 estado.blocos,estado.fluxo);
-            exigir_HIP_cabeca(hipEventRecord(estado.fim,estado.fluxo),"registrar fim");
+            exigir_HIP_cabeca(hipEventRecord(estado.fim,estado.fluxo),"record end");
             exigir_HIP_cabeca(hipMemcpyAsync(&estado.erro_HOST,reinterpret_cast<const void*>(estado.erro),4,
-                hipMemcpyDeviceToHost,estado.fluxo),"copiar erro da cabeça");
-            exigir_HIP_cabeca(hipStreamSynchronize(estado.fluxo),"concluir cabeça e cópia de erro");
+                hipMemcpyDeviceToHost,estado.fluxo),"copy head error");
+            exigir_HIP_cabeca(hipStreamSynchronize(estado.fluxo),"complete head and error copy");
             estado.pendente=false;
-            if(estado.erro_HOST) throw std::runtime_error("cabeça draft: remapeamento retornou ID inválido");
+            if(estado.erro_HOST) throw std::runtime_error("draft head: remapping returned an invalid ID");
             float tempo=0;
-            exigir_HIP_cabeca(hipEventElapsedTime(&tempo,estado.inicio,estado.fim),"ler tempo HIP");
-            if(!std::isfinite(tempo) || tempo<0) throw std::runtime_error("cabeça draft: tempo HIP inválido");
+            exigir_HIP_cabeca(hipEventElapsedTime(&tempo,estado.inicio,estado.fim),"read HIP time");
+            if(!std::isfinite(tempo) || tempo<0) throw std::runtime_error("draft head: invalid HIP time");
             return double(tempo);
         } catch(...) { estado.falhou=true;throw; }
     }

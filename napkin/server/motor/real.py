@@ -24,8 +24,8 @@ Responsabilidades:
   não traz `pesos=`. Esse `pesos=` tem de ser a pasta carregada pelo residente: nada compara as duas, e um plano que
   pede banco maior que o do residente falha como estouro na DLL (adotar_bancos_residentes).
 - Recusar como pedido inválido (`PedidoInvalido`, 400 nos tradutores), antes do `inicio` e de abrir a troca, o
-  pedido com `max_tokens` acima da saída máxima ou cujo prompt mais `max_tokens` passe do contexto carregado
-  (`orcamento_saida` de motor/base.py); a mesma preparação
+  pedido cujo prompt mais `min(max_tokens, SAIDA_MAXIMA)` passe do contexto carregado (com clamp monotônico de
+  `max_tokens` em `SAIDA_MAXIMA` por `orcamento_saida` de motor/base.py); a mesma preparação
   (`_preparar_prompt`) serve à conferência prévia (`conferir_pedido`), que os tradutores chamam antes de abrir a
   resposta, inclusive em fluxo. O prompt preparado na conferência fica guardado pela forma exata do pedido e a geração
   do mesmo pedido o reaproveita (`_prompt_do_pedido`): um render do template e uma tokenização por pedido.
@@ -102,12 +102,10 @@ passa pelo próprio `interpretar_eventos`, com interpretador e diagnóstico cria
 fica no motor, no condutor ou no protocolo, e o HOST só vê IDs, como sem ferramentas.
 
 Subir o residente em modo serve (documentado, não executado por este módulo): o residente nasce uma única vez pelo
-dono da bancada com `rodada_residente.py --plano <plano> --compartilhado <registro> --iniciar-compartilhado`
-(Python do Windows), que roda `residente_pesos.exe controle=<nome> pesos=C:\\mk395\\pesos hsaco=<persistente.hsaco>
-contexto=<contexto da carga, 262144 por padrão> manter_vivo=1` e grava o registro com o nome do controle e a
-identidade do processo. Este adaptador só precisa do caminho desse registro, da DLL do motor compilada pela receita
-no mesmo commit do residente e de um argv de serve. A sessão aberta com o
-contexto de 262144 exige a DLL da SESSAO-262K (junção KV+sessão portada para a árvore do 262k, E17-262K-SESSAO).
+dono da bancada rodando `napkin-resident controle=<nome> pesos=<dir> contexto=<contexto da carga, 262144 por padrão>
+manter_vivo=1` (100% sem HSACO externo) e grava o registro com o nome do controle e a identidade do processo. Este
+adaptador só precisa do caminho desse registro, da biblioteca compartilhada do motor compilada no mesmo commit do
+residente e de um argv de serve (`[biblioteca, chave=valor, ...]`).
 
 @package napkin.server.motor
 @llmdoc MotorReal: adaptador do residente (canal de controle por pipe nomeado, troca da DLL, protocolo de linha do
@@ -121,6 +119,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -130,7 +129,7 @@ from typing import Callable, Iterator
 from .base import (MODELO_PADRAO, PAPEIS, RECUSA_CONTEXTO_EXCEDIDO, RECUSA_IMAGEM_EXCEDIDA, RECUSA_MOTOR,
                    RECUSA_VISAO_AUSENTE, Motor, PedidoInvalido, id_no_modo_gdn, interpretar_modo_gdn_mxfp4,
                    orcamento_saida)
-from .bancada_windows import NOME_GPU, PosseWindows, SondaWindows
+from .bancada_windows import NOME_GPU, PossePOSIX, PosseWindows, SondaPOSIX, SondaWindows
 from .cessao import ErroSonda, ErroSondaAposRetentativas, ErroSondaFechada, SondaFilaGPU
 from .condutor_lote import (POLITICA_LOTE_NPU_PADRAO, CondutorLote, ErroLote, ErroSequenciaLote, conduzir_sequencia,
                             estado_de_lote, validar_politica_lote_npu)
@@ -140,8 +139,8 @@ from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisica
 from .prefixo_kv import CachePrefixoSessao, plano_prefill_reaproveitado
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, ROTAS_LOTE,
                              ErroProtocoloLote, ImagemLinha, RecusaLinha, RecusaSequencia, argv_troca_lote,
-                             conferir_prontidao_lote, ler_programas_justapostos, ler_suporte_subbloco_prefill,
-                             linhas_imagem_max, pedaco_M8B)
+                             conferir_prontidao_lote, ler_kv_pool_paginas, ler_programas_justapostos,
+                             ler_suporte_subbloco_prefill, linhas_imagem_max, pedaco_M8B)
 from .visao import (IdsVisao, ImagemPreparada, PromptTokenizado, carregar_tokenizador_texto_comum, chave_identidade,
                     ids_visao_do_tokenizador, montar_ids_prompt)
 
@@ -159,7 +158,7 @@ CHAVES_MTP = ("programa_mtp", "manifesto_mtp", "programa_draft", "manifesto_draf
 CHAVES_SONDA_WSL = frozenset({"sonda_wsl_tentativas", "sonda_wsl_prazo_s", "sonda_wsl_espera_s", "sonda_wsl_modo"})
 INTERVALO_SINAL_PREPARO_S = 5.0
 # @llmdoc Saída do motor fora do protocolo. Antes de `separar_protocolo` (mk395_host.cpp), todo printf do motor vai ao
-#   pipe de saída da troca: é ali que sai `RESULTADO host falhou excecao: ...` quando a carga falha, com o stderr da
+#   pipe de saída da troca: é ali que sai `RESULTADO host failed with exception: ...` quando a carga falha, com o stderr da
 #   troca ainda vazio. Nenhuma resposta do protocolo começa por `RESULTADO ` (nenhum `return` de resposta em
 #   `modo_serve.h` nem escrita no fluxo do protocolo do `mk395_host.cpp` usa esse prefixo). A sessão grava todas
 #   essas linhas em ARQUIVO_FORA_PROTOCOLO na pasta da troca e cita no erro só as do intervalo da falha, no máximo
@@ -204,18 +203,15 @@ PREPARADOS_MAXIMO = 8
 #   (Flash-Next), o Qwen4 serve B4 a 131072 e mediu B2 a 262144 na bancada (Frente 2 de 08/12, troca
 #   5_OTIM_B2_262K), e o perfil de uma vaga do `-fast` roda a 262144; o formato aceita os três para qualquer N, e nada
 #   os compara com o contexto da carga. Se um perfil cabe na memória, quem diz é a prova física dele, não esta lista.
-CONTEXTOS_PERFIL_LOTE = (262144, 131072, 65536)
-# @llmdoc Maior contexto por vaga aceito com mais de uma vaga (regra do usuário de 10/12/2026, perfil 1 × 1.048.576 do
-#   Qwen4): acima dele o perfil só existe com `vagas == 1` e até o `max_position_embeddings` do `config.json` dos pesos
-#   (`conferir_contexto_do_perfil`). Recusa explícita, nunca truncamento nem valor padrão.
+CONTEXTOS_PERFIL_LOTE = (1048576, 524288, 262144, 131072, 65536)
+# @llmdoc Maior contexto por vaga aceito com mais de uma vaga sem pool compartilhado: com pool KV paginado
+#   compartilhado (`pool_compartilhado=True`, padrão em lote Qwen), várias vagas podem operar até `1.048.576` tokens
+#   (respeitando `max_position_embeddings * yarn_fator`).
 CONTEXTO_MAXIMO_VARIAS_VAGAS = 262144
-CHAVES_PERFIL_VAGAS =("motor_dll", "manifesto_referencia", "lote_programas", "lote_rota", "lote_pedaco_M8B")
-# @llmdoc Chaves opcionais de `perfis_vagas.<N>`: `lote_prefixo_reaproveitado` aceita só "vaga" (PREFIXO_POR_VAGA) e
-#   liga o prefixo reaproveitado por vaga no HOST em lote; ausente, o perfil é o de antes, byte a byte. No perfil "1"
-#   (PERFIL_LOTE_UMA_VAGA), `lote_programas` também é opcional: não existe programa justaposto `-j1`, e sem a chave o
-#   argv da troca sai sem `lote_programas=`.
-CHAVES_OPCIONAIS_PERFIL_VAGAS = (OPCAO_PREFIXO_LOTE, "dflash2_pesos", "dflash2_al_min",
-                                 "lote_radix_slots", "lote_quente_linhas", "lote_kv_paginas", "kv_cache")
+CHAVES_PERFIL_VAGAS = ("motor_dll", "manifesto_referencia", "lote_rota", "lote_pedaco_M8B")
+CHAVES_OPCIONAIS_PERFIL_VAGAS = (OPCAO_PREFIXO_LOTE, "lote_programas", "dflash2_pesos", "dflash2_al_min",
+                                 "lote_radix_slots", "lote_quente_linhas", "lote_kv_paginas", "kv_cache",
+                                 "motor_nativo", "yarn_fator")
 # @llmdoc Chaves de SHA-256 que as configurações do catálogo de produção ainda trazem em `perfis_vagas.<N>`
 #   (`SHA256_motor_dll` e `SHA256_manifesto`): aceitas na forma e nunca lidas, porque nenhum SHA-256 decide o fluxo do
 #   servidor (decisão do usuário de 08/12/2026). Saem desta tupla quando as configurações forem regravadas sem elas.
@@ -336,11 +332,11 @@ class ContextoForaDaRegra(ValueError):
         @llmdoc A mensagem (em português, como as demais recusas do construtor) diz a regra inteira.
         """
         if limite_pesos is None:
-            mensagem = ("contexto=%d por vaga com vagas=%d: acima de %d tokens o perfil só é aceito com vagas=1"
+            mensagem = ("contexto=%d per slot with vagas=%d: above %d tokens the profile is accepted only with vagas=1"
                         % (contexto, vagas, CONTEXTO_MAXIMO_VARIAS_VAGAS))
         else:
-            mensagem = ("contexto=%d acima do max_position_embeddings=%d dos pesos: o contexto do perfil não pode "
-                        "passar do limite de posições do modelo" % (contexto, limite_pesos))
+            mensagem = ("contexto=%d above the weights' max_position_embeddings=%d: the profile context cannot "
+                        "exceed the model's position limit" % (contexto, limite_pesos))
         super().__init__(mensagem)
         self.vagas = vagas
         self.contexto = contexto
@@ -373,44 +369,44 @@ def max_posicoes_dos_pesos(pasta_pesos: str) -> int:
     try:
         configuracao = json.loads(caminho.read_text(encoding="utf-8"))
     except OSError as erro:
-        raise LimiteDosPesosIlegivel("config.json dos pesos ilegível: %s (%s)" % (caminho, erro)) from erro
+        raise LimiteDosPesosIlegivel("weights config.json unreadable: %s (%s)" % (caminho, erro)) from erro
     except json.JSONDecodeError as erro:
-        raise LimiteDosPesosIlegivel("config.json dos pesos ilegível como JSON: %s (%s)" % (caminho, erro)) from erro
+        raise LimiteDosPesosIlegivel("weights config.json unreadable as JSON: %s (%s)" % (caminho, erro)) from erro
     texto = configuracao.get("text_config") if isinstance(configuracao, dict) else None
     origem = texto if isinstance(texto, dict) else configuracao
     limite = origem.get("max_position_embeddings") if isinstance(origem, dict) else None
     if isinstance(limite, bool) or not isinstance(limite, int) or limite < 1:
-        raise LimiteDosPesosIlegivel("config.json dos pesos sem max_position_embeddings inteiro positivo: %s (%r)"
+        raise LimiteDosPesosIlegivel("weights config.json without a positive integer max_position_embeddings: %s (%r)"
                                      % (caminho, limite))
     return limite
 
 
-def conferir_contexto_do_perfil(vagas: int, contexto: int, pasta_pesos: str | None) -> None:
+def conferir_contexto_do_perfil(vagas: int, contexto: int, pasta_pesos: str | None, *,
+                                pool_compartilhado: bool = False, yarn_fator: float = 1.0) -> None:
     """Aplica a regra do contexto acima de CONTEXTO_MAXIMO_VARIAS_VAGAS a um perfil de vagas.
 
     @param vagas número de vagas do perfil.
     @param contexto contexto por vaga, em tokens (o `contexto=` do argv da troca).
     @param pasta_pesos pasta dos pesos do perfil, o `pesos=` do argv da troca, ou None quando o argv não o traz.
+    @param pool_compartilhado verdadeiro quando o lote opera sobre o pool KV paginado compartilhado (desbloqueia
+           múltiplas vagas acima de 262.144 tokens até `max_position_embeddings * yarn_fator`).
+    @param yarn_fator fator YaRN explícito (`1.0` = nativo; `> 1.0` = extensão opt-in).
     @return None com o perfil dentro da regra.
-    @throws ContextoForaDaRegra contexto acima de 262.144 com mais de uma vaga, ou acima do `max_position_embeddings`
-            dos pesos; LimiteDosPesosIlegivel contexto acima de 262.144 sem pasta dos pesos, ou `config.json` ilegível
-            ou sem o limite (`max_posicoes_dos_pesos`).
-    @llmdoc Fonte única da regra, com a mesma pasta nos dois lados: o construtor do `MotorReal` (o perfil que sobe) e
-            o catálogo de perfis do seletor (`catalogo_modelos.ler_perfil_e_dll_configuracao`, o perfil oferecido)
-            passam o `pesos=` do argv da troca (o do argv mais as opções acrescentadas com uma vaga). O catálogo só a
-            chama fora do lote: no lote vale antes a lista CONTEXTOS_PERFIL_LOTE, que não passa de 262.144. Até
-            262.144 não lê nada e nunca recusa.
+    @throws ContextoForaDaRegra contexto acima de 262.144 com mais de uma vaga sem pool compartilhado, ou acima do
+            `max_position_embeddings * yarn_fator` dos pesos; LimiteDosPesosIlegivel sem pasta dos pesos ou
+            `config.json` ilegível.
     """
     if contexto <= CONTEXTO_MAXIMO_VARIAS_VAGAS:
         return
-    if vagas != 1:
+    if vagas != 1 and not pool_compartilhado:
         raise ContextoForaDaRegra(vagas, contexto)
     if not pasta_pesos:
-        raise LimiteDosPesosIlegivel("contexto=%d acima de %d exige pesos= no argv da troca para ler o "
+        raise LimiteDosPesosIlegivel("contexto=%d above %d requires pesos= in the session argv to read "
                                      "max_position_embeddings" % (contexto, CONTEXTO_MAXIMO_VARIAS_VAGAS))
     limite = max_posicoes_dos_pesos(pasta_pesos)
-    if contexto > limite:
-        raise ContextoForaDaRegra(vagas, contexto, limite)
+    limite_efetivo = int(limite * float(yarn_fator))
+    if contexto > limite_efetivo:
+        raise ContextoForaDaRegra(vagas, contexto, limite_efetivo)
 
 
 def texto_falha(erro: BaseException) -> str:
@@ -438,7 +434,7 @@ def escrever_tudo(arquivo, dados: bytes) -> None:
     while vista:
         escritos = arquivo.write(vista)
         if not escritos:
-            raise ErroResidente("escrita no residente não avançou")
+            raise ErroResidente("write to the resident made no progress")
         vista = vista[escritos:]
 
 
@@ -447,7 +443,7 @@ def ler_registro_compartilhado(caminho: str | os.PathLike) -> dict:
 
     @param caminho caminho do `compartilhado.json` (por exemplo C:\\mk395\\campanha\\<carga>\\compartilhado.json).
     @return dict registro com `controle`, `identidade_servidor_controle` ({PID, criacao_FILETIME}) e, quando houver,
-            `contrato_carga` ({pesos, hsaco, contexto}) e `motor_dll`.
+            `contrato_carga` ({pesos, contexto}) e `motor_dll`.
     @throws OSError arquivo ilegível; ValueError JSON sem o nome do controle ou sem PID e criação do servidor dele.
     @llmdoc Só leitura de arquivo: não abre o canal nem toca no processo. O nome do controle e o par PID mais FILETIME
             são usados para abrir o canal certo; o `contrato_carga` só dá padrões (pasta dos pesos e contexto) e não
@@ -456,9 +452,9 @@ def ler_registro_compartilhado(caminho: str | os.PathLike) -> dict:
     dados = json.loads(Path(caminho).read_text(encoding="utf-8"))
     identidade = dados.get("identidade_servidor_controle") or {}
     if not isinstance(dados.get("controle"), str) or not dados["controle"]:
-        raise ValueError("registro compartilhado sem nome de controle: %s" % caminho)
+        raise ValueError("shared registry without a control name: %s" % caminho)
     if not isinstance(identidade.get("PID"), int) or not isinstance(identidade.get("criacao_FILETIME"), int):
-        raise ValueError("registro compartilhado sem PID e criação do servidor do controle: %s" % caminho)
+        raise ValueError("shared registry without the control server PID and creation time: %s" % caminho)
     return dados
 
 
@@ -474,25 +470,26 @@ def argv_de_manifesto(caminho: str | os.PathLike) -> list[str]:
     dados = json.loads(Path(caminho).read_text(encoding="utf-8"))
     argv = dados.get("argumentos_HOST")
     if not isinstance(argv, list) or len(argv) < 2:
-        raise ValueError("manifesto sem argumentos_HOST: %s" % caminho)
+        raise ValueError("manifest without argumentos_HOST: %s" % caminho)
     return [a for a in argv if not a.startswith("prefill_prompt_tokens=")]
 
 
 def opcoes_argv(argv: list[str]) -> dict:
-    """Mapa chave=valor das opções do argv do serve (do terceiro argumento em diante).
+    """Mapa chave=valor das opções do argv do serve (a partir de `argv[1]`, 100% sem HSACO posicional).
 
-    @param argv argv completo (executável, hsaco e opções chave=valor).
+    @param argv argv completo (`[biblioteca, chave=valor, ...]`).
     @return dict chave -> valor.
-    @throws ValueError argumento sem `=` ou chave repetida.
-    @llmdoc Mesma leitura do HOST: chave repetida seria ambígua e é recusada.
+    @throws ValueError argumento sem `=` (incluindo eventual caminho `.hsaco` legado) ou chave repetida.
+    @llmdoc Mesma leitura do HOST (`ler_opcoes`): recusa fail-loud qualquer argumento posicional sem `=` em `argv[1:]`,
+            impedindo reabertura silenciosa de módulo HSACO. Chave repetida seria ambígua e é recusada.
     """
     opcoes = {}
-    for argumento in argv[2:]:
+    for argumento in argv[1:]:
         chave, separador, valor = argumento.partition("=")
         if not separador or not chave:
-            raise ValueError("argumento do serve sem chave=valor: %r" % argumento)
+            raise ValueError("serve argument without key=value: %r" % argumento)
         if chave in opcoes:
-            raise ValueError("opção do serve repetida: %s" % chave)
+            raise ValueError("repeated serve option: %s" % chave)
         opcoes[chave] = valor
     return opcoes
 
@@ -500,27 +497,27 @@ def opcoes_argv(argv: list[str]) -> dict:
 def opcoes_argv_serve(argv: list[str]) -> dict:
     """Lê as opções do argv do serve e recusa as que o próprio servidor não sabe conduzir.
 
-    @param argv argv do serve (o [0] o residente troca pela DLL; o [1] é o hsaco).
+    @param argv argv do serve (o [0] o residente troca pela biblioteca do motor; o [1..] são estritamente `chave=valor`).
     @return dict opções do argv.
-    @throws ValueError argv sem executável e hsaco, modo diferente de serve, plano textual já presente,
-            `prefill_sessao` diferente de `aberta`, `prefill_prefixo_reaproveitado` diferente de `sessao` ou sem a
-            sessão aberta, ou opção malformada.
-    @llmdoc Só a forma que o servidor usa para montar as linhas de cada requisição. O hsaco, os pesos e o contexto
-            não são comparados com o registro da carga. A DLL usa o hsaco e o contexto do argv; os pesos são os
-            bancos do residente, e o `pesos=` do argv só monta o plano do motor (ver o cabeçalho do módulo).
+    @throws ValueError argv sem executável/opções, argumento posicional sem `=`, modo diferente de serve, plano textual
+            já presente, `prefill_sessao` diferente de `aberta`, `prefill_prefixo_reaproveitado` diferente de `sessao`
+            ou sem a sessão aberta, ou opção malformada.
+    @llmdoc Só a forma que o servidor usa para montar as linhas de cada requisição. Os pesos e o contexto não são
+            comparados com o registro da carga; os pesos vêm dos bancos do residente e o `pesos=` do argv só monta
+            o plano do motor.
     """
     if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) and a for a in argv):
-        raise ValueError("argv do serve exige lista de textos não vazios com executável e hsaco")
+        raise ValueError("serve argv requires a list of non-empty strings with executable and options")
     opcoes = opcoes_argv(argv)
     if opcoes.get("modo") != "serve":
-        raise ValueError("argv do motor real exige modo=serve")
+        raise ValueError("real engine argv requires modo=serve")
     if "prefill_prompt_tokens" in opcoes:
-        raise ValueError("prefill_prompt_tokens é acrescentado por requisição; retire-o do argv base")
+        raise ValueError("prefill_prompt_tokens is added per request; remove it from the base argv")
     if opcoes.get("prefill_sessao", "aberta") != "aberta":
-        raise ValueError("prefill_sessao aceita somente aberta")
+        raise ValueError("prefill_sessao accepts only aberta")
     if opcoes.get("prefill_prefixo_reaproveitado", "sessao") != "sessao" or (
             "prefill_prefixo_reaproveitado" in opcoes and "prefill_sessao" not in opcoes):
-        raise ValueError("prefill_prefixo_reaproveitado aceita somente sessao, junto de prefill_sessao=aberta")
+        raise ValueError("prefill_prefixo_reaproveitado accepts only sessao, together with prefill_sessao=aberta")
     return opcoes
 
 
@@ -535,7 +532,7 @@ def prefixo_grande_texto(total: int) -> int:
             devolve 0.
     """
     if total < 0:
-        raise ValueError("prefixo do prefill grande exige total não negativo")
+        raise ValueError("large prefill prefix requires a non-negative total")
     cauda = total % BLOCO_EXTERNO
     return total - cauda + (cauda if cauda >= CAUDA_EXTERNA_MINIMA else 0)
 
@@ -564,7 +561,7 @@ def tamanho_bloco_unico(restante: int) -> int:
             linha ao pedaço.
     """
     if restante < 1:
-        raise ValueError("bloco único exige ao menos um token restante")
+        raise ValueError("single block requires at least one remaining token")
     if restante < CAUDA_EXTERNA_MINIMA:
         return 1
     return prefixo_grande_texto(restante)
@@ -594,11 +591,11 @@ def plano_prefill(total: int, prefill_m: int, bloco_unico: bool = False, pedaco:
             maior entre 64/32/16 que caiba, senão M1.
     """
     if prefill_m not in (1, BLOCO_EXTERNO) + BLOCOS_MKG1 or total < 1:
-        raise ValueError("plano de prefill inválido: total=%r prefill_m=%r" % (total, prefill_m))
+        raise ValueError("invalid prefill plan: total=%r prefill_m=%r" % (total, prefill_m))
     if bloco_unico and prefill_m != BLOCO_EXTERNO:
-        raise ValueError("bloco único do M8B exige a rota 2048: prefill_m=%r" % prefill_m)
+        raise ValueError("M8B single block requires the 2048 route: prefill_m=%r" % prefill_m)
     if pedaco and (not bloco_unico or pedaco < 2 * BLOCO_EXTERNO or pedaco > 32768 or pedaco % BLOCO_EXTERNO):
-        raise ValueError("pedaço do M8B exige bloco único e múltiplo de 2048 de 4096 a 32768: %r" % pedaco)
+        raise ValueError("M8B chunk requires a single block and a multiple of 2048 from 4096 to 32768: %r" % pedaco)
     if bloco_unico and not pedaco and usa_pedacos_M8B(total):
         pedaco = PEDACO_M8B
     plano, restante = [], total
@@ -684,56 +681,71 @@ def conferir_perfis_vagas(perfis) -> dict:
             nem comparado, e o `contexto` do perfil não decide nada.
     """
     if not isinstance(perfis, dict) or not perfis or not set(perfis) <= {PERFIL_LOTE_UMA_VAGA, "2", "4"}:
-        raise ValueError("perfis_vagas exige um objeto com as chaves \"1\", \"2\" e/ou \"4\": %r" % (perfis,))
+        raise ValueError("perfis_vagas requires an object with the keys \"1\", \"2\" and/or \"4\": %r" % (perfis,))
     aceitas = set(CHAVES_PERFIL_VAGAS) | set(CHAVES_OPCIONAIS_PERFIL_VAGAS) | set(CHAVES_IGNORADAS_PERFIL_VAGAS)
     for chave, perfil in perfis.items():
-        exigidas = set(CHAVES_PERFIL_VAGAS) - ({"lote_programas"} if chave == PERFIL_LOTE_UMA_VAGA else set())
+        eh_mistral5 = isinstance(perfil, dict) and perfil.get("motor_nativo") == "mistral5"
+        opcionais_chave = set()
+        if chave == PERFIL_LOTE_UMA_VAGA or eh_mistral5:
+            opcionais_chave.add("lote_programas")
+        if eh_mistral5:
+            opcionais_chave.add("lote_pedaco_M8B")
+        exigidas = set(CHAVES_PERFIL_VAGAS) - opcionais_chave
         if not isinstance(perfil, dict) or not exigidas <= set(perfil) or not set(perfil) <= aceitas:
-            raise ValueError("perfis_vagas.%s exige as chaves %s e aceita além delas só %s (opcional) e %s (registro, "
-                             "não lidas)"
+            raise ValueError("perfis_vagas.%s requires the keys %s and besides them accepts only %s (optional) and %s (record, "
+                             "not read)"
                              % (chave, ", ".join(c for c in CHAVES_PERFIL_VAGAS if c in exigidas),
                                 ", ".join(CHAVES_OPCIONAIS_PERFIL_VAGAS + tuple(set(CHAVES_PERFIL_VAGAS) - exigidas)),
                                 ", ".join(CHAVES_IGNORADAS_PERFIL_VAGAS)))
+        if "motor_nativo" in perfil and perfil["motor_nativo"] not in ("mistral5",):
+            raise ValueError("perfis_vagas.%s.motor_nativo accepts only 'mistral5': %r" % (chave, perfil["motor_nativo"]))
         if OPCAO_PREFIXO_LOTE in perfil and perfil[OPCAO_PREFIXO_LOTE] != PREFIXO_POR_VAGA:
-            raise ValueError("perfis_vagas.%s.%s aceita só %r: %r"
+            raise ValueError("perfis_vagas.%s.%s accepts only %r: %r"
                              % (chave, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, perfil[OPCAO_PREFIXO_LOTE]))
         for nome in ("motor_dll", "manifesto_referencia", "lote_programas", "dflash2_pesos"):
             if nome in perfil and (not isinstance(perfil[nome], str) or not perfil[nome]):
-                raise ValueError("perfis_vagas.%s.%s exige um caminho não vazio" % (chave, nome))
+                raise ValueError("perfis_vagas.%s.%s requires a non-empty path" % (chave, nome))
         if "dflash2_al_min" in perfil:
             al_min = perfil["dflash2_al_min"]
             if isinstance(al_min, bool) or not isinstance(al_min, (int, float)) or not (1.0 <= float(al_min) <= 8.0):
-                raise ValueError("perfis_vagas.%s.dflash2_al_min deve estar entre 1.0 e 8.0: %r" % (chave, al_min))
+                raise ValueError("perfis_vagas.%s.dflash2_al_min must be between 1.0 and 8.0: %r" % (chave, al_min))
         if "lote_radix_slots" in perfil:
             r_slots = perfil["lote_radix_slots"]
             if perfil.get(OPCAO_PREFIXO_LOTE) != PREFIXO_POR_VAGA:
-                raise ValueError("perfis_vagas.%s.lote_radix_slots exige %s=%r"
+                raise ValueError("perfis_vagas.%s.lote_radix_slots requires %s=%r"
                                  % (chave, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA))
             if isinstance(r_slots, bool) or not isinstance(r_slots, int) or not (0 <= r_slots <= 32):
-                raise ValueError("perfis_vagas.%s.lote_radix_slots deve ser inteiro de 0 a 32: %r" % (chave, r_slots))
+                raise ValueError("perfis_vagas.%s.lote_radix_slots must be an integer from 0 to 32: %r" % (chave, r_slots))
         if "lote_quente_linhas" in perfil:
             q_lin = perfil["lote_quente_linhas"]
             if isinstance(q_lin, bool) or not isinstance(q_lin, int) or not (1 <= q_lin <= 100000000):
-                raise ValueError("perfis_vagas.%s.lote_quente_linhas deve ser inteiro de 1 a 100000000: %r"
+                raise ValueError("perfis_vagas.%s.lote_quente_linhas must be an integer from 1 to 100000000: %r"
                                  % (chave, q_lin))
         if "lote_kv_paginas" in perfil:
             kv_pag = perfil["lote_kv_paginas"]
             if (isinstance(kv_pag, bool) or not isinstance(kv_pag, int) or
-                    (kv_pag != 0 and not (256 <= kv_pag <= 262144))):
-                raise ValueError("perfis_vagas.%s.lote_kv_paginas deve ser 0 ou inteiro de 256 a 262144: %r"
+                    (kv_pag != 0 and not (256 <= kv_pag <= 262143))):
+                raise ValueError("perfis_vagas.%s.lote_kv_paginas must be 0 or an integer from 256 to 262143: %r"
                                  % (chave, kv_pag))
+        if "yarn_fator" in perfil:
+            yf = perfil["yarn_fator"]
+            if isinstance(yf, bool) or not isinstance(yf, (int, float)) or not (1.0 <= float(yf) <= 16.0):
+                raise ValueError("perfis_vagas.%s.yarn_fator must be between 1.0 and 16.0: %r" % (chave, yf))
         if "kv_cache" in perfil:
             kv_fmt = perfil["kv_cache"]
             if kv_fmt not in ("bf16", "fp8"):
-                raise ValueError("perfis_vagas.%s.kv_cache aceita somente 'bf16' ou 'fp8': %r" % (chave, kv_fmt))
+                raise ValueError("perfis_vagas.%s.kv_cache accepts only 'bf16' or 'fp8': %r" % (chave, kv_fmt))
             if kv_fmt == "fp8" and perfil.get("lote_kv_paginas") == 0:
-                raise ValueError("perfis_vagas.%s.kv_cache='fp8' é incompatível com lote_kv_paginas=0" % chave)
+                raise ValueError("perfis_vagas.%s.kv_cache='fp8' is incompatible with lote_kv_paginas=0" % chave)
         if perfil["lote_rota"] not in ROTAS_LOTE:
-            raise ValueError("perfis_vagas.%s.lote_rota aceita só %s" % (chave, ", ".join(ROTAS_LOTE)))
-        pedaco = perfil["lote_pedaco_M8B"]
-        if isinstance(pedaco, bool) or not isinstance(pedaco, int):
-            raise ValueError("perfis_vagas.%s.lote_pedaco_M8B tem de ser inteiro: %r" % (chave, pedaco))
-        pedaco_M8B({"prefill_pedaco_M8B": str(pedaco)})
+            raise ValueError("perfis_vagas.%s.lote_rota accepts only %s" % (chave, ", ".join(ROTAS_LOTE)))
+        if "lote_pedaco_M8B" in perfil:
+            pedaco = perfil["lote_pedaco_M8B"]
+            if isinstance(pedaco, bool) or not isinstance(pedaco, int):
+                raise ValueError("perfis_vagas.%s.lote_pedaco_M8B must be an integer: %r" % (chave, pedaco))
+            pedaco_M8B({"prefill_pedaco_M8B": str(pedaco)})
+        if eh_mistral5 and perfil.get("kv_cache") != "fp8":
+            raise ValueError("perfis_vagas.%s with motor_nativo='mistral5' requires kv_cache='fp8'" % chave)
     return perfis
 
 
@@ -743,10 +755,9 @@ def usa_perfil_lote(vagas: int, perfis) -> bool:
     @param vagas número de vagas da configuração (1, 2 ou 4).
     @param perfis valor de `perfis_vagas` (dict) ou None sem a chave.
     @return bool True com 2 ou mais vagas, e com 1 vaga quando o bloco traz o perfil "1" (PERFIL_LOTE_UMA_VAGA).
-    @llmdoc Regra única do MotorReal e do catálogo de modelos (`catalogo_modelos._vagas_argv_e_dll_da_configuracao`):
-            é por ela que o servidor escolhe o argv, a DLL e o contexto da troca, e que o catálogo reconhece a mesma
-            DLL no motor vivo. Com 2 ou mais vagas o perfil é obrigatório (o construtor recusa sem ele); com 1, só a
-            presença da chave "1" muda o caminho.
+    @llmdoc Regra única do MotorReal: é por ela que o servidor escolhe o argv, a DLL e o contexto da troca. Com 2 ou
+            mais vagas o perfil é obrigatório (o construtor recusa sem ele); com 1, só a presença da chave "1" muda o
+            caminho.
     """
     return vagas > 1 or (isinstance(perfis, dict) and PERFIL_LOTE_UMA_VAGA in perfis)
 
@@ -766,7 +777,7 @@ def _conteudo_template(papel: str, conteudo) -> str | list[dict]:
     if isinstance(conteudo, str):
         return conteudo
     if not isinstance(conteudo, list) or not conteudo:
-        raise ValueError("mensagem inválida: papel %r, conteúdo %s" % (papel, type(conteudo).__name__))
+        raise ValueError("invalid message: role %r, content %s" % (papel, type(conteudo).__name__))
     itens = []
     for parte in conteudo:
         tipo = parte.get("tipo") if isinstance(parte, dict) else None
@@ -777,7 +788,7 @@ def _conteudo_template(papel: str, conteudo) -> str | list[dict]:
                 raise ValueError("images are only accepted in user and tool messages (got %s)" % papel)
             itens.append({"type": "image", "imagem": parte["imagem"]})
         else:
-            raise ValueError("parte de conteúdo inválida na mensagem %s: %r" % (papel, parte))
+            raise ValueError("invalid content part in message %s: %r" % (papel, parte))
     return itens
 
 
@@ -794,18 +805,31 @@ def tem_imagens(pedido: dict) -> bool:
                for m in pedido.get("mensagens") or [])
 
 
-def tokens_imagem_do_pedido(pedido: dict) -> int:
-    """Soma dos tokens `<|image_pad|>` das imagens do pedido.
+def tokens_imagem_do_pedido(pedido: dict, formato: str = "qwen") -> int:
+    """Soma dos tokens visuais das imagens do pedido conforme a regra do modelo servido.
 
     @param pedido dict do contrato (só `mensagens` é lido).
-    @return int soma de `ImagemPreparada.tokens` de cada parte de imagem; 0 sem imagem.
-    @llmdoc O chat template expande toda parte de imagem (`montar_ids_prompt` confere que cada uma virou um trio),
-            então a soma é a do prompt tokenizado, sem precisar renderizar: `_exigir_visao` recusa antes de tokenizar,
-            na geração e na contagem.
+    @param formato `"qwen"` (padrão) ou `"pixtral"`: quando `"pixtral"` e uma imagem chegou em formato `"qwen"`,
+           calcula os tokens reais pelo tamanho original via `visao.tokens_da_imagem(..., formato="pixtral")`.
+    @return int soma de tokens de imagem do prompt; 0 sem imagem.
+    @llmdoc Garante que `_exigir_visao` use sempre a régua do modelo servido (nunca recusando imagens Pixtral válidas
+            pelo `smart_resize` do Qwen).
     """
-    return sum(parte["imagem"].tokens for mensagem in pedido.get("mensagens") or []
-               if isinstance(mensagem, dict) and isinstance(mensagem.get("conteudo"), list)
-               for parte in mensagem["conteudo"] if isinstance(parte, dict) and parte.get("tipo") == "imagem")
+    from .visao import tokens_da_imagem as _tokens_da_imagem
+
+    total = 0
+    for mensagem in pedido.get("mensagens") or []:
+        if not isinstance(mensagem, dict) or not isinstance(mensagem.get("conteudo"), list):
+            continue
+        for parte in mensagem["conteudo"]:
+            if not isinstance(parte, dict) or parte.get("tipo") != "imagem":
+                continue
+            img = parte["imagem"]
+            if formato == "pixtral" and getattr(img, "formato", "qwen") != "pixtral":
+                total += _tokens_da_imagem(img.altura_original, img.largura_original, formato="pixtral")
+            else:
+                total += img.tokens
+    return total
 
 
 def mensagens_chatml(pedido: dict) -> list[dict]:
@@ -824,17 +848,17 @@ def mensagens_chatml(pedido: dict) -> list[dict]:
     """
     mensagens = pedido.get("mensagens")
     if not isinstance(mensagens, list) or not mensagens:
-        raise ValueError("pedido sem mensagens")
+        raise ValueError("request without messages")
     saida = []
     sistema = pedido.get("sistema") or ""
     if not isinstance(sistema, str):
-        raise ValueError("sistema tem de ser texto")
+        raise ValueError("sistema must be a string")
     if sistema:
         saida.append({"role": "system", "content": sistema})
     for mensagem in mensagens:
         papel = mensagem.get("papel")
         if papel not in PAPEIS:
-            raise ValueError("mensagem inválida: papel %r" % (papel,))
+            raise ValueError("invalid message: role %r" % (papel,))
         _conteudo_template(papel, mensagem.get("conteudo"))
     validar_historico(mensagens)
     for mensagem in mensagens:
@@ -892,7 +916,7 @@ class TokenizadorCheckpoint:
         self.variaveis = serve_395.variaveis_template(variaveis.pop("enable_thinking", None),
                                                       variaveis.pop("reasoning_effort", None))
         if variaveis:
-            raise ValueError("variáveis de template desconhecidas: %s" % ", ".join(sorted(variaveis)))
+            raise ValueError("unknown template variables: %s" % ", ".join(sorted(variaveis)))
         self._tokenizador = serve_395.carregar_tokenizador(pasta_pesos)
         self._tokenizador_texto_comum = carregar_tokenizador_texto_comum(pasta_pesos)
         self._ids_visao: IdsVisao | None = None
@@ -1002,6 +1026,126 @@ class TokenizadorCheckpoint:
         return self._tokenizador.decode(ids, skip_special_tokens=False)
 
 
+class TokenizadorTekkenCheckpoint:
+    """Adaptador do `TokenizadorTekken` (Tekken v15 puro Python) para o contrato de tokenizador do `MotorReal`.
+
+    @llmdoc Carrega `tekken.json` sem PyTorch nem `tokenizers`/`jinja2`. Expõe `eos = {ID_EOS}`,
+            `formato_ferramentas = "mistral"`, `raciocinio_ligado`, `preparar_prompt`, `ids_prompt` e `decodificar`,
+            com a mesma interface de `TokenizadorCheckpoint`.
+    """
+
+    formato_ferramentas = "mistral"
+
+    def __init__(self, pasta_pesos: str, variaveis_template: dict | None = None):
+        """Abre `tekken.json` e valida as variáveis de raciocínio do servidor.
+
+        @param pasta_pesos pasta do checkpoint contendo `tekken.json`.
+        @param variaveis_template preferências padrão (`enable_thinking`, `reasoning_effort`), ou None.
+        @return None
+        @throws FileNotFoundError `tekken.json` ausente; ValueError variáveis desconhecidas ou inválidas.
+        """
+        from .tokenizador_tekken import ID_EOS, TokenizadorTekken
+
+        self.pasta_pesos = pasta_pesos
+        variaveis = dict(variaveis_template or {})
+        self.variaveis: dict = {}
+        if "enable_thinking" in variaveis:
+            val = variaveis.pop("enable_thinking")
+            if val is not None:
+                if not isinstance(val, bool):
+                    raise ValueError(f"enable_thinking must be a boolean: {val!r}")
+                self.variaveis["enable_thinking"] = val
+        if "reasoning_effort" in variaveis:
+            esf = variaveis.pop("reasoning_effort")
+            if esf is not None:
+                if not isinstance(esf, str) or esf not in ("none", "low", "medium", "high"):
+                    raise ValueError(f"invalid reasoning_effort for Tekken v15: {esf!r}")
+                self.variaveis["reasoning_effort"] = esf
+        if variaveis:
+            raise ValueError("unknown template variables: %s" % ", ".join(sorted(variaveis)))
+        self._tekken = TokenizadorTekken(Path(pasta_pesos) / "tekken.json")
+        self.eos = {ID_EOS}
+
+    def _variaveis_efetivas(self, variaveis_template: dict | None) -> dict:
+        """Mescla variáveis padrão do servidor com as da requisição.
+
+        @param variaveis_template preferências da requisição, ou None.
+        @return dict variáveis efetivas.
+        """
+        variaveis = dict(self.variaveis)
+        if variaveis_template:
+            variaveis |= variaveis_template
+            if variaveis_template.get("enable_thinking") is False:
+                variaveis.pop("reasoning_effort", None)
+            elif "reasoning_effort" in variaveis_template and variaveis.get("enable_thinking") is False:
+                variaveis["enable_thinking"] = True
+        return variaveis
+
+    def raciocinio_ligado(self, variaveis_template: dict | None) -> bool:
+        """Diz se o prompt desta requisição abre `[THINK]` (`ID_PENSAR`).
+
+        @param variaveis_template preferências da requisição, ou None.
+        @return bool falso quando `enable_thinking` efetivo é falso.
+        """
+        return self._variaveis_efetivas(variaveis_template).get("enable_thinking") is not False
+
+    def ids_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
+                   ferramentas: list | None = None, prefixo_resposta: str = "") -> list[int]:
+        """Codifica a conversa em IDs Tekken v15 imunes a injeção de controle.
+
+        @param mensagens lista do formato chat (`role`/`content`/`tool_calls`/`tool_call_id`).
+        @param variaveis_template preferências da requisição, ou None.
+        @param ferramentas lista `tools`, ou None.
+        @param prefixo_resposta prefixo estrutural forçado (`"[TOOL_CALLS]"` ou `"[TOOL_CALLS]<nome>[ARGS]"`).
+        @return list[int] sequência de IDs para o motor.
+        """
+        variaveis = self._variaveis_efetivas(variaveis_template)
+        pensar = variaveis.get("enable_thinking") is not False
+        esforco = variaveis.get("reasoning_effort") if pensar else None
+        if esforco not in (None, "none", "low", "medium", "high"):
+            esforco = "high"
+        return self._tekken.codificar_conversa(
+            mensagens,
+            ferramentas=ferramentas,
+            habilitar_pensamento=pensar,
+            esforco_raciocinio=esforco,
+            prefixo_forcado=prefixo_resposta,
+        )
+
+    def preparar_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
+                        ferramentas: list | None = None, prefixo_resposta: str = "") -> PromptTokenizado:
+        """Retorna `PromptTokenizado` com os IDs Tekken v15 e as imagens Pixtral expandidas.
+
+        @param mensagens lista do formato chat (podendo conter itens `{"type": "image", "imagem": ImagemPreparada}`).
+        @param variaveis_template preferências da requisição, ou None.
+        @param ferramentas lista `tools`, ou None.
+        @param prefixo_resposta prefixo estrutural forçado.
+        @return PromptTokenizado com `imagens` convertidas para formato `"pixtral"` e `deslocamento_rope=0`.
+        """
+        variaveis = self._variaveis_efetivas(variaveis_template)
+        pensar = variaveis.get("enable_thinking") is not False
+        esforco = variaveis.get("reasoning_effort") if pensar else None
+        if esforco not in (None, "none", "low", "medium", "high"):
+            esforco = "high"
+        ids, imagens = self._tekken.codificar_conversa_multimodal(
+            mensagens,
+            ferramentas=ferramentas,
+            habilitar_pensamento=pensar,
+            esforco_raciocinio=esforco,
+            prefixo_forcado=prefixo_resposta,
+            permitir_imagens=True,
+        )
+        return PromptTokenizado(ids=ids, imagens=tuple(imagens), deslocamento_rope=0)
+
+    def decodificar(self, ids: list[int]) -> str:
+        """Decodifica IDs gerados mantendo tokens especiais (`[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`).
+
+        @param ids IDs gerados (sem EOS).
+        @return str texto UTF-8 acumulado.
+        """
+        return self._tekken.decode(ids, pular_especiais=False)
+
+
 ALINHAMENTO_SECAO = 64
 """Alinhamento, em bytes, do começo de cada imagem na seção de memória dos pixels."""
 
@@ -1016,7 +1160,7 @@ def deslocamentos_alinhados(tamanhos: list[int]) -> tuple[list[int], int]:
             `pixels <seção> <deslocamento> <bytes>` de cada linha `imagem` serem os mesmos nos dois.
     """
     if not tamanhos or any(tamanho < 1 for tamanho in tamanhos):
-        raise ValueError("seção de imagens sem partes ou com parte vazia: %r" % (tamanhos,))
+        raise ValueError("image section without parts or with an empty part: %r" % (tamanhos,))
     deslocamentos, atual = [], 0
     for tamanho in tamanhos:
         deslocamentos.append(atual)
@@ -1074,7 +1218,7 @@ class TransporteWin32:
         @llmdoc HANDLE de 64 bits declarado explicitamente em todas as assinaturas.
         """
         if os.name != "nt":
-            raise RuntimeError("TransporteWin32 exige o Python do Windows")
+            raise RuntimeError("TransporteWin32 requires the Windows Python")
         import ctypes
         from ctypes import wintypes
 
@@ -1112,7 +1256,7 @@ class TransporteWin32:
         @llmdoc Chamar logo depois da falha, antes de outra chamada Win32.
         """
         codigo = self._ctypes.get_last_error()
-        raise OSError(codigo, "%s falhou (Win32=%d)" % (operacao, codigo))
+        raise OSError(codigo, "%s failed (Win32=%d)" % (operacao, codigo))
 
     def _identidade(self, identificador) -> tuple[int, int]:
         """PID e FILETIME de criação de um processo pelo HANDLE.
@@ -1145,25 +1289,25 @@ class TransporteWin32:
         esperado = (identidade["PID"], identidade["criacao_FILETIME"])
         processo = api.OpenProcess(self.PROCESSO_CONSULTA_LIMITADA, False, esperado[0])
         if not processo:
-            self._falhar("OpenProcess do residente registrado")
+            self._falhar("OpenProcess of the registered resident")
         try:
             if self._identidade(processo) != esperado:
-                raise RuntimeError("PID/criação do residente divergem do registro: o registro é de outra carga")
+                raise RuntimeError("resident PID/creation time differ from the registry: the registry belongs to another load")
             caminho = "\\\\.\\pipe\\" + nome
             limite = time.monotonic() + prazo
             while True:
                 codigo = wt.DWORD()
                 if not api.GetExitCodeProcess(processo, ct.byref(codigo)):
-                    self._falhar("GetExitCodeProcess do residente")
+                    self._falhar("GetExitCodeProcess of the resident")
                 if codigo.value != self.AINDA_ATIVO:
-                    raise RuntimeError("residente registrado saiu com código %s" % codigo.value)
+                    raise RuntimeError("registered resident exited with code %s" % codigo.value)
                 if time.monotonic() >= limite:
-                    raise RuntimeError("canal do residente ocupado ou ausente por %.0f s (outro cliente, por "
-                                       "exemplo a triagem, está conectado)" % prazo)
+                    raise RuntimeError("resident channel busy or missing for %.0f s (another client, for "
+                                       "example the triage, is connected)" % prazo)
                 if not api.WaitNamedPipeW(caminho, 1):
                     erro = ct.get_last_error()
                     if erro not in (self.ERRO_ARQUIVO_AUSENTE, self.ERRO_TEMPO, self.ERRO_OCUPADO):
-                        raise OSError(erro, "WaitNamedPipeW falhou (Win32=%d)" % erro)
+                        raise OSError(erro, "WaitNamedPipeW failed (Win32=%d)" % erro)
                     time.sleep(min(0.1, max(0.0, limite - time.monotonic())))
                     continue
                 identificador = api.CreateFileW(caminho, 0xC0000000, 0, None, 3, 0, None)
@@ -1171,15 +1315,15 @@ class TransporteWin32:
                     erro = ct.get_last_error()
                     if erro in (self.ERRO_ARQUIVO_AUSENTE, self.ERRO_OCUPADO):
                         continue
-                    raise OSError(erro, "CreateFileW falhou (Win32=%d)" % erro)
+                    raise OSError(erro, "CreateFileW failed (Win32=%d)" % erro)
                 try:
                     pid_servidor = wt.ULONG()
                     if not api.GetNamedPipeServerProcessId(identificador, ct.byref(pid_servidor)):
                         self._falhar("GetNamedPipeServerProcessId")
                     if pid_servidor.value != esperado[0]:
-                        raise RuntimeError("servidor do pipe de controle não é o residente registrado")
+                        raise RuntimeError("control pipe server is not the registered resident")
                     if self._identidade(processo) != esperado:
-                        raise RuntimeError("criação do residente mudou durante a conexão")
+                        raise RuntimeError("resident creation time changed during the connection")
                     import msvcrt
 
                     descritor = msvcrt.open_osfhandle(identificador, os.O_RDWR | os.O_BINARY)
@@ -1189,7 +1333,7 @@ class TransporteWin32:
                 return os.fdopen(descritor, "r+b", buffering=0)
         finally:
             if not api.CloseHandle(processo):
-                self._falhar("CloseHandle do residente")
+                self._falhar("CloseHandle of the resident")
 
     def abrir_pipes_troca(self, entrada: str, saida: str):
         """Conecta os dois pipes da troca na ordem em que o residente os aceita (entrada, depois saída).
@@ -1255,7 +1399,7 @@ class TransporteWin32:
             self._falhar("CreateFileMappingW")
         if ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS: a seção é de outro dono
             self._api.CloseHandle(identificador)
-            raise OSError(183, "seção de memória %s já existe" % nome)
+            raise OSError(183, "memory section %s already exists" % nome)
         try:
             vista = self._api.MapViewOfFile(identificador, self.MAPA_ESCRITA, 0, 0, tamanho)
             if not vista:
@@ -1272,28 +1416,256 @@ class TransporteWin32:
         return SecaoMemoria(nome, deslocamentos, lambda: self._api.CloseHandle(identificador))
 
 
-class TravaGPU:
-    """Trava exclusiva do HTTP, sem espera.
+class _ArquivoSocketPOSIX:
+    """Envoltório de socket AF_UNIX duplex cujo `close()` força `shutdown(SHUT_RDWR)` antes de fechar o fd.
 
-    @llmdoc Usa a mesma posse Win32 da bancada. Fora do Windows, apenas arquivos explícitos de testes.
+    @llmdoc Garante que qualquer thread bloqueada em `read`/`recv_into` acorde imediatamente quando `CanalResidente.fechar`
+            é chamado, entregando EOF ao residente sem vazar descritor.
+    """
+
+    def __init__(self, sock, arquivo) -> None:
+        """Guarda o socket original e seu `makefile` sem buffer.
+
+        @param sock `socket.socket` conectado ao canal de controle.
+        @param arquivo objeto retornado por `sock.makefile("rwb", buffering=0)`.
+        @return None
+        """
+        self._sock = sock
+        self._arquivo = arquivo
+        self._fechado = False
+
+    def __enter__(self):
+        """Suporta uso em bloco `with tr.abrir_controle(...) as canal:`.
+
+        @return _ArquivoSocketPOSIX a própria instância.
+        """
+        return self
+
+    def __exit__(self, tipo, valor, tb) -> None:
+        """Fecha o socket ao sair do bloco `with`.
+
+        @param tipo tipo da exceção (ou None).
+        @param valor instância da exceção (ou None).
+        @param tb traceback (ou None).
+        @return None
+        """
+        self.close()
+
+    def __getattr__(self, nome: str):
+        """Encaminha métodos de leitura/escrita ao `makefile` subjacente.
+
+        @param nome atributo solicitado.
+        @return Any atributo do `makefile`.
+        """
+        return getattr(self._arquivo, nome)
+
+    def close(self) -> None:
+        """Faz shutdown no socket (acordando leitores pendentes) e fecha `makefile` e `sock`.
+
+        @return None
+        @llmdoc Idempotente e sem propagar `OSError` do `shutdown` em socket já encerrado pelo par.
+        """
+        if self._fechado:
+            return
+        self._fechado = True
+        try:
+            import socket
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._arquivo.close()
+        finally:
+            self._sock.close()
+
+
+class TransportePOSIX:
+    """Transporte nativo POSIX/Linux do residente: sockets AF_UNIX, SO_PEERCRED, `/proc` e SharedMemory (`/dev/shm`).
+
+    @llmdoc Espelho de `TransporteWin32` com a mesma interface (`abrir_controle`, `abrir_pipes_troca`,
+            `saida_disponivel`, `criar_secao_memoria`).
+    """
+
+    def __init__(self):
+        """Confirma plataforma POSIX.
+
+        @return None
+        @throws RuntimeError No Windows.
+        """
+        if os.name == "nt":
+            raise RuntimeError("TransportePOSIX requires a POSIX/Linux environment")
+
+    def abrir_controle(self, nome: str, identidade: dict, prazo: float):
+        """Conecta ao socket AF_UNIX de controle do residente e autentica `(PID, starttime)` via `SO_PEERCRED`.
+
+        @param nome Nome lógico do canal (ou caminho absoluto do socket).
+        @param identidade `{"PID": int, "criacao_FILETIME": int}` (starttime de `/proc/<pid>/stat`).
+        @param prazo Tempo máximo de espera em segundos.
+        @return io.BufferedRWPair | io.FileIO Fluxo binário duplex sem buffer.
+        @throws RuntimeError Residente saiu, identidade divergente ou timeout; OSError em falha de socket.
+        """
+        import socket
+        import struct
+        from napkin.plataforma import caminho_canal_controle, identidade_processo_posix
+
+        esperado = (int(identidade["PID"]), int(identidade["criacao_FILETIME"]))
+        try:
+            atual = identidade_processo_posix(esperado[0])
+        except OSError as erro:
+            raise RuntimeError("registered resident (PID %d) is not active: %s" % (esperado[0], erro)) from erro
+        if (atual["PID"], atual["criacao_FILETIME"]) != esperado:
+            raise RuntimeError("resident PID/creation time differ from the registry: the registry belongs to another load")
+        caminho = caminho_canal_controle(nome)
+        limite = time.monotonic() + prazo
+        while True:
+            try:
+                atual = identidade_processo_posix(esperado[0])
+            except OSError:
+                raise RuntimeError("registered resident exited while waiting for the control channel") from None
+            if (atual["PID"], atual["criacao_FILETIME"]) != esperado:
+                raise RuntimeError("resident creation time changed while waiting for the control channel")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(max(0.1, min(1.0, limite - time.monotonic())))
+                sock.connect(caminho)
+                sock.settimeout(None)
+                if hasattr(socket, "SO_PEERCRED"):
+                    cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                    peer_pid, _peer_uid, _peer_gid = struct.unpack("3i", cred)
+                    if peer_pid != esperado[0]:
+                        raise RuntimeError("control socket server (PID %d) is not the registered resident (%d)"
+                                           % (peer_pid, esperado[0]))
+                atual2 = identidade_processo_posix(esperado[0])
+                if (atual2["PID"], atual2["criacao_FILETIME"]) != esperado:
+                    raise RuntimeError("resident creation time changed during the connection")
+                return _ArquivoSocketPOSIX(sock, sock.makefile("rwb", buffering=0))
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError, socket.timeout):
+                sock.close()
+                if time.monotonic() >= limite:
+                    raise RuntimeError("resident channel busy or missing for %.0f s" % prazo) from None
+                time.sleep(min(0.1, max(0.0, limite - time.monotonic())))
+            except BaseException:
+                sock.close()
+                raise
+
+    def abrir_pipes_troca(self, entrada: str, saida: str):
+        """Conecta os dois sockets AF_UNIX da troca na ordem `(entrada, saida)`.
+
+        @param entrada Caminho do socket de entrada do protocolo (o motor lê).
+        @param saida Caminho do socket de saída do protocolo (o motor escreve).
+        @return tuple (arquivo binário de escrita sem buffer, arquivo binário de leitura com buffer).
+        @throws OSError Socket recusado.
+        """
+        import socket
+
+        sock_ent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock_ent.connect(entrada)
+            escrita = sock_ent.makefile("wb", buffering=0)
+        except BaseException:
+            sock_ent.close()
+            raise
+        sock_ent.close()
+        sock_sai = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock_sai.connect(saida)
+            leitura = sock_sai.makefile("rb")
+        except BaseException:
+            sock_sai.close()
+            escrita.close()
+            raise
+        sock_sai.close()
+        return escrita, leitura
+
+    def saida_disponivel(self, leitura) -> int | None:
+        """Verifica sem bloquear se há bytes prontos no socket de saída da troca.
+
+        @param leitura Arquivo retornado por `abrir_pipes_troca`.
+        @return int | None `>0` com bytes prontos, `0` se vazio e aberto, `None` em EOF/fechado.
+        @throws OSError Erro de socket inesperado.
+        @llmdoc Usa `select.select` + `MSG_PEEK | MSG_DONTWAIT` no `SocketIO._sock` (ou `FIONREAD` como fallback).
+        """
+        import select
+        import socket
+
+        pronto, _, _ = select.select([leitura.fileno()], [], [], 0.0)
+        if not pronto:
+            return 0
+        bruto = getattr(leitura, "raw", leitura)
+        sock = getattr(bruto, "_sock", None)
+        if sock is not None:
+            try:
+                amostra = sock.recv(4096, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return 0
+            except (ConnectionResetError, BrokenPipeError):
+                return None
+            return len(amostra) if amostra else None
+        import fcntl
+        import struct
+        buf = struct.pack("I", 0)
+        qtd = struct.unpack("I", fcntl.ioctl(leitura.fileno(), 0x541B, buf))[0]
+        return qtd if qtd > 0 else None
+
+    def criar_secao_memoria(self, nome: str, partes: list[bytes]) -> "SecaoMemoria":
+        """Cria um objeto de memória compartilhada POSIX (`/dev/shm/<nome>`) com os pixels BF16 alinhados a 64 B.
+
+        @param nome Nome da seção (ASCII sem barras internas, ex.: `mk395-visao-<pid>-<n>`).
+        @param partes Lista de buffers BF16 das imagens.
+        @return SecaoMemoria Com `nome`, `deslocamentos` e callback `fechar()` que executa `close()` + `unlink()`.
+        @throws OSError Se a criação em `/dev/shm` falhar ou o nome já existir.
+        """
+        from multiprocessing import shared_memory
+
+        limpo = nome.lstrip("/").replace("\\", "-")
+        deslocamentos, tamanho = deslocamentos_alinhados([len(parte) for parte in partes])
+        shm = shared_memory.SharedMemory(name=limpo, create=True, size=tamanho)
+        try:
+            for deslocamento, parte in zip(deslocamentos, partes):
+                shm.buf[deslocamento:deslocamento + len(parte)] = parte
+        except BaseException:
+            try:
+                shm.close()
+            finally:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+
+        def fechar() -> None:
+            try:
+                shm.close()
+            finally:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+        return SecaoMemoria(limpo, deslocamentos, fechar)
+
+
+class TravaGPU:
+    """Trava exclusiva do HTTP, sem espera (Windows `PosseWindows` ou POSIX `PossePOSIX`/`flock`).
+
+    @llmdoc Usa `PosseWindows` no Windows e `PossePOSIX` (ou arquivo explícito em testes) no POSIX.
     """
 
     def __init__(self, caminho: str | None = None):
         """Prepara a posse sem abrir o recurso.
 
-        @param caminho caminho opcional de isolamento dos testes.
+        @param caminho Caminho opcional de isolamento dos testes (None usa a trava global da GPU).
         @return None
-        @throws OSError se a bancada real for solicitada fora do Windows.
-        @llmdoc Caminhos de teste identificam eventos próprios, nunca o da produção.
+        @llmdoc No POSIX, `caminho=None` usa `PossePOSIX(NOME_GPU)` em `$XDG_RUNTIME_DIR/napkin/`.
         """
-        if caminho is None and os.name != 'nt':
-            raise OSError('MK395 GPU control requires native Windows')
         self.caminho = caminho if caminho is not None else NOME_GPU
         self._arquivo = None
         self._posse = None
         if os.name == 'nt':
             nome = NOME_GPU if caminho is None else NOME_GPU + '.' + os.path.normcase(os.path.abspath(caminho)).replace('\\', '/')
             self._posse = PosseWindows(nome)
+        elif caminho is None:
+            self._posse = PossePOSIX(NOME_GPU)
 
     @property
     def tomada(self) -> bool:
@@ -1315,9 +1687,9 @@ class TravaGPU:
             try:
                 tomada = self._posse.tentar()
             except OSError as erro:
-                raise ErroResidente(f'falha na trava nativa da GPU: {erro}') from erro
+                raise ErroResidente(f'native GPU lock failure: {erro}') from erro
             if not tomada:
-                raise BancadaOcupada(f'bancada ocupada: {self.caminho} está tomada; motor real recusado')
+                raise BancadaOcupada(f'bench busy: {self.caminho} is taken; real engine refused')
             return
         if self.tomada:
             return
@@ -1328,7 +1700,7 @@ class TravaGPU:
             fcntl.flock(arquivo.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             arquivo.close()
-            raise BancadaOcupada("bancada ocupada: %s está tomada (triagem ou captura); motor real recusado"
+            raise BancadaOcupada("bench busy: %s is taken (triage or capture); real engine refused"
                                 % self.caminho) from None
         except BaseException:
             arquivo.close()
@@ -1383,7 +1755,7 @@ class CanalResidente:
         """
         linha = self._arquivo.readline()
         if not linha.endswith(b"\n"):
-            raise ErroResidente("canal do residente fechado no meio da conversa")
+            raise ErroResidente("resident channel closed mid-conversation")
         return json.loads(linha)
 
     def fechar(self) -> None:
@@ -1542,10 +1914,10 @@ class SessaoTroca:
                 na DLL; se vier, trava a troca como fora da sessão.
         """
         if self.recusa is not None:
-            raise ErroResidente("troca recusada pelo motor (%s): só o EOF da entrada é aceito" % self.recusa)
+            raise ErroResidente("session refused by the engine (%s): only EOF on the input is accepted" % self.recusa)
         texto = self.comando_bruto(linha)
         if texto == "recusado" or texto.startswith("recusado "):
-            motivo = texto[len("recusado "):] or "sem motivo"
+            motivo = texto[len("recusado "):] or "no reason"
             if self.sessao_aberta and (not self.em_requisicao or not self.linhas_aceitas):
                 self.em_requisicao = False
                 raise RecusaMotor(motivo, por_requisicao=True)
@@ -1575,7 +1947,7 @@ class SessaoTroca:
                 if resposta:
                     self._guardar_fora_protocolo(resposta, desta_chamada)
                 raise ErroResidente(self.com_saida_fora_protocolo(
-                    "motor fechou o protocolo (resposta final: %r)" % self.final, desta_chamada))
+                    "engine closed the protocol (final response: %r)" % self.final, desta_chamada))
             if not resposta.startswith(PREFIXO_FORA_PROTOCOLO):
                 return resposta.decode("ascii").strip()
             self._guardar_fora_protocolo(resposta, desta_chamada)
@@ -1678,7 +2050,7 @@ class SessaoTroca:
         for linha in dados[:dados.rfind(b"\n") + 1].splitlines():
             if MARCA_PRONTO in linha:
                 return linha.decode("ascii", errors="replace").strip()
-        raise ErroResidente("linha de prontidão ainda não escrita no stderr da troca")
+        raise ErroResidente("readiness line not yet written to the session stderr")
 
     def abrir_requisicao(self, total: int, reaproveitar: int = 0, fnv: int | None = None) -> int:
         """Cabeçalho `requisicao <total> [reaproveitar=<base> fnv=<hex>]` da sessão aberta (`requisicao <ordinal>`).
@@ -1695,15 +2067,15 @@ class SessaoTroca:
                 ainda no cabeçalho, sem mudar estado (JUNCAO-KV-SESSAO).
         """
         if not self.sessao_aberta or self.em_requisicao:
-            raise ErroResidente("cabeçalho de requisição fora da sessão aberta ou com requisição aberta")
+            raise ErroResidente("request header outside the open session or with a request already open")
         if reaproveitar < 0 or bool(reaproveitar) != (fnv is not None) or reaproveitar >= total:
-            raise ErroResidente("cabeçalho com reaproveitar=%r e fnv=%r fora do contrato" % (reaproveitar, fnv))
+            raise ErroResidente("header with reaproveitar=%r and fnv=%r outside the contract" % (reaproveitar, fnv))
         cabecalho = "requisicao %d" % total
         if reaproveitar:
             cabecalho += " reaproveitar=%d fnv=%016x" % (reaproveitar, fnv)
         partes = self.comando(cabecalho).split()
         if len(partes) != 2 or partes[0] != "requisicao" or partes[1] != str(self.requisicoes):
-            self.recusa = "resposta fora do protocolo ao cabeçalho: %r" % " ".join(partes)
+            self.recusa = "out-of-protocol response to the header: %r" % " ".join(partes)
             raise ErroResidente(self.recusa)
         self.em_requisicao, self.linhas_aceitas = True, 0
         return self.requisicoes
@@ -1718,7 +2090,7 @@ class SessaoTroca:
         """
         partes = self.comando(linha).split()
         if len(partes) != 2 or partes[0] != "argmax" or not partes[1].isdecimal():
-            raise ErroResidente("resposta fora do protocolo do serve: %r" % " ".join(partes))
+            raise ErroResidente("out-of-protocol serve response: %r" % " ".join(partes))
         return int(partes[1])
 
     def mtp(self, ancora: int, posicao: int, limite: int) -> list[int]:
@@ -1732,13 +2104,13 @@ class SessaoTroca:
         @llmdoc O motor consome n entradas; a próxima chamada usa o último ID e posicao + n.
         """
         if not 1 <= limite <= LIMITE_MTP:
-            raise ValueError("limite do MTP fora de 1..4: %r" % limite)
+            raise ValueError("MTP limit outside 1..4: %r" % limite)
         partes = self.comando("mtp %d %d %d" % (ancora, posicao, limite)).split()
         if len(partes) < 3 or partes[0] != "aceitos" or not all(p.isdecimal() for p in partes[1:]):
-            raise ErroResidente("resposta fora do protocolo MTP: %r" % " ".join(partes))
+            raise ErroResidente("out-of-protocol MTP response: %r" % " ".join(partes))
         n, *tokens = map(int, partes[1:])
         if not 1 <= n <= limite or len(tokens) != n:
-            raise ErroResidente("contagem fora do protocolo MTP: %r" % " ".join(partes))
+            raise ErroResidente("out-of-protocol MTP count: %r" % " ".join(partes))
         return tokens
 
     def fim_requisicao(self) -> None:
@@ -1751,7 +2123,7 @@ class SessaoTroca:
         """
         resposta = self.comando("fim")
         if resposta != "fim":
-            raise ErroResidente("motor não confirmou o fim da requisição: %r" % resposta)
+            raise ErroResidente("engine did not confirm the end of the request: %r" % resposta)
         if self.sessao_aberta:
             self.em_requisicao, self.linhas_aceitas = False, 0
             self.requisicoes += 1
@@ -1774,7 +2146,7 @@ class SessaoTroca:
                 arquivo.seek(inicio)
                 bloco = arquivo.read(fim - inicio)
                 if len(bloco) != fim - inicio:
-                    raise ErroResidente("stderr da troca encolheu durante a leitura: %s" % self.caminho_stderr)
+                    raise ErroResidente("session stderr shrank while being read: %s" % self.caminho_stderr)
                 quebra = bloco.rfind(b"\n")
                 if quebra >= 0:
                     return inicio + quebra + 1
@@ -1812,10 +2184,10 @@ class SessaoTroca:
             if self._fio is not None:
                 self._fio.join(prazo)
                 if self._fio.is_alive():
-                    raise ErroResidente("residente não respondeu ao fim da troca em %s s" % prazo)
+                    raise ErroResidente("resident did not answer the end of the session in %s s" % prazo)
             final = self.final or {}
             if final.get("etapa") != "fim" or final.get("codigo") != 0 or final.get("contaminado") is not False:
-                raise ErroResidente(self.com_saida_fora_protocolo("troca terminou fora do contrato: %r" % final,
+                raise ErroResidente(self.com_saida_fora_protocolo("session ended outside the contract: %r" % final,
                                                                   self.drenar_saida()))
             return final
         finally:
@@ -1859,6 +2231,8 @@ class _PromptPreparado:
     imagens: tuple = ()
     deslocamento_rope: int = 0
     chave: list | None = None
+    anti_loop: bool = False
+    thinking_budget: int | None = None
 
 
 def _chave_pedido(pedido: dict) -> str:
@@ -2189,7 +2563,7 @@ class MotorReal(Motor):
                explícitos prevalecem); aceita ainda `preaquecer_engram` (booleano, desligado por padrão, só no lote
                ou na sessão aberta M8B de uma vaga).
         @param compartilhado caminho do registro `compartilhado.json` da carga (obrigatório).
-        @param argv argv do serve (executável, hsaco, opções); alternativa: `manifesto_referencia`.
+        @param argv argv do serve (`[biblioteca, chave=valor, ...]`, sem HSACO); alternativa: `manifesto_referencia`.
         @param manifesto_referencia manifesto.json de uma captura cujo `argumentos_HOST` vira o argv.
         @param motor_dll DLL do motor; padrão: a `motor_dll` do registro.
         @param diretorio_trocas pasta onde cada troca ganha seu stderr (tem de ser visível ao residente no Windows).
@@ -2254,7 +2628,7 @@ class MotorReal(Motor):
         elif isinstance(configuracao, dict):
             campos = dict(configuracao)
         elif configuracao is not None:
-            raise ValueError("configuracao tem de ser caminho de JSON ou dict")
+            raise ValueError("configuracao must be a JSON path or a dict")
         explicitos = {"compartilhado": compartilhado, "argv": argv, "manifesto_referencia": manifesto_referencia,
                       "motor_dll": motor_dll, "variaveis_template": variaveis_template,
                       "vagas": vagas, "perfis_vagas": perfis_vagas}
@@ -2265,27 +2639,27 @@ class MotorReal(Motor):
         conhecidos |= CHAVES_SONDA_WSL
         desconhecidos = set(campos) - conhecidos
         if desconhecidos:
-            raise ValueError("campos de configuração desconhecidos: %s" % ", ".join(sorted(desconhecidos)))
+            raise ValueError("unknown configuration fields: %s" % ", ".join(sorted(desconhecidos)))
         if not campos.get("compartilhado"):
-            raise ValueError("MotorReal exige `compartilhado` (registro da carga do residente)")
+            raise ValueError("MotorReal requires `compartilhado` (the resident load registry)")
         self.registro = ler_registro_compartilhado(campos["compartilhado"])
         if campos.get("argv") is not None and campos.get("manifesto_referencia") is not None:
-            raise ValueError("informe argv ou manifesto_referencia, não os dois")
+            raise ValueError("give argv or manifesto_referencia, not both")
         if campos.get("manifesto_referencia") is not None:
             self.argv = argv_de_manifesto(campos["manifesto_referencia"])
         elif campos.get("argv") is not None:
             self.argv = list(campos["argv"])
         else:
-            raise ValueError("MotorReal exige argv ou manifesto_referencia")
+            raise ValueError("MotorReal requires argv or manifesto_referencia")
         acrescentadas = campos.get("opcoes_acrescentadas", opcoes_acrescentadas) or []
         if not isinstance(acrescentadas, list) or not all(isinstance(a, str) and "=" in a for a in acrescentadas):
-            raise ValueError("opcoes_acrescentadas exige lista de textos chave=valor")
+            raise ValueError("opcoes_acrescentadas requires a list of key=value strings")
         self.argv += acrescentadas  # chave repetida com o argv base cai em opcoes_argv (ValueError)
         contrato = self.registro.get("contrato_carga") or {}
         self.opcoes = opcoes_argv_serve(self.argv)
         self.motor_dll = campos.get("motor_dll") or self.registro.get("motor_dll")
         if not self.motor_dll:
-            raise ValueError("motor_dll ausente na configuração e no registro")
+            raise ValueError("motor_dll missing from the configuration and the registry")
         self.diretorio_trocas = Path(campos.get("diretorio_trocas", diretorio_trocas)).resolve()
         self.prontidao_segundos = float(campos.get("prontidao_segundos", prontidao_segundos))
         self.prazo_controle_s = float(campos.get("prazo_controle_s", prazo_controle_s))
@@ -2295,13 +2669,13 @@ class MotorReal(Motor):
         cessao = campos.get("intervalo_cessao_s", intervalo_cessao_s)
         self.intervalo_cessao_s = None if cessao is None else float(cessao)
         if self.intervalo_cessao_s is not None and self.intervalo_cessao_s <= 0:
-            raise ValueError("intervalo_cessao_s tem de ser positivo ou None")
+            raise ValueError("intervalo_cessao_s must be positive or None")
         chaves_sonda = sorted(c for c in CHAVES_SONDA_WSL if c in campos)
         if chaves_sonda and self.intervalo_cessao_s is None:
-            raise ValueError("%s sem intervalo_cessao_s: a sonda da fila está desligada e essas chaves não valeriam"
+            raise ValueError("%s without intervalo_cessao_s: the queue probe is off and these keys would have no effect"
                              % ", ".join(chaves_sonda))
         if chaves_sonda and sonda_fila is not None:
-            raise ValueError("%s com sonda_fila injetada: a sonda injetada não lê essas chaves"
+            raise ValueError("%s with an injected sonda_fila: the injected probe does not read these keys"
                              % ", ".join(chaves_sonda))
         self.modelo = campos.get("modelo", modelo)
         var_cfg = campos.get("variaveis_template")
@@ -2313,40 +2687,40 @@ class MotorReal(Motor):
             self.variaveis_template = var_cfg
         contexto = self.opcoes.get("contexto", contrato.get("contexto"))
         if contexto is None:
-            raise ValueError("contexto ausente: sem contexto= no argv e sem contrato_carga.contexto no registro")
+            raise ValueError("context missing: no contexto= in the argv and no contrato_carga.contexto in the registry")
         self.contexto_max = int(contexto)
         self.mtp = all(self.opcoes.get(chave) for chave in CHAVES_MTP)
         if self.opcoes.get("prefill_grande") == str(BLOCO_EXTERNO):
             self.modo = "sessao_aberta" if "prefill_sessao" in self.opcoes else "troca_por_requisicao"
             self.prefill_m = BLOCO_EXTERNO
             if not self.mtp:
-                raise ValueError("rota textual prefill_grande=2048 do serve exige os três pares MTP no argv")
+                raise ValueError("serve text route prefill_grande=2048 requires the three MTP pairs in the argv")
         elif "prefill_grande" in self.opcoes:
-            raise ValueError("prefill_grande só é aceito com 2048 (rota textual)")
+            raise ValueError("prefill_grande is accepted only with 2048 (text route)")
         elif "prefill_sessao" in self.opcoes:
-            raise ValueError("prefill_sessao=aberta exige prefill_grande=2048 (rota textual)")
+            raise ValueError("prefill_sessao=aberta requires prefill_grande=2048 (text route)")
         else:
             self.modo = "sessao_continua"
             formas = [m for m in BLOCOS_MKG1 if self.opcoes.get("prefill%d" % m) and self.opcoes.get("manifesto%d" % m)]
             self.prefill_m = max(formas) if formas else 1
         self.bloco_unico = "prefill_M8B" in self.opcoes
         if self.bloco_unico and (self.opcoes["prefill_M8B"] != "sim" or self.modo == "sessao_continua"):
-            raise ValueError("prefill_M8B aceita só sim, com prefill_grande=2048 (rota textual)")
+            raise ValueError("prefill_M8B accepts only sim, with prefill_grande=2048 (text route)")
         self.pedaco = 0
         if "prefill_pedaco_M8B" in self.opcoes:
             if not self.bloco_unico or not self.opcoes["prefill_pedaco_M8B"].isdecimal():
-                raise ValueError("prefill_pedaco_M8B exige prefill_M8B=sim e um decimal")
+                raise ValueError("prefill_pedaco_M8B requires prefill_M8B=sim and a decimal")
             self.pedaco = int(self.opcoes["prefill_pedaco_M8B"])
             plano_prefill(1, BLOCO_EXTERNO, True, self.pedaco)  # confere a forma do pedaço antes da trava
         if self.modo == "sessao_aberta" and self.bloco_unico and not self.pedaco:
-            raise ValueError("sessão aberta com prefill_M8B=sim exige prefill_pedaco_M8B (arena fixa no pedaço)")
+            raise ValueError("open session with prefill_M8B=sim requires prefill_pedaco_M8B (arena fixed at the chunk)")
         # JUNCAO-KV-SESSAO: reaproveitamento do KV do prefixo só na sessão aberta (opcoes_argv_serve já exige).
         self.reaproveitar_prefixo = self.opcoes.get("prefill_prefixo_reaproveitado") == "sessao"
         self._cache_prefixo = CachePrefixoSessao()
         self.capacidade = campos.get("vagas", 1)
         if (isinstance(self.capacidade, bool) or not isinstance(self.capacidade, int)
                 or self.capacidade not in VAGAS_ACEITAS):
-            raise ValueError("vagas aceita só %s: %r" % (", ".join(map(str, VAGAS_ACEITAS)), self.capacidade))
+            raise ValueError("vagas accepts only %s: %r" % (", ".join(map(str, VAGAS_ACEITAS)), self.capacidade))
         perfis = conferir_perfis_vagas(campos["perfis_vagas"]) if "perfis_vagas" in campos else None
         self.argv_lote = self.motor_dll_lote = self.rota_lote = None
         # Tokens de imagem por requisição que a troca em lote aceita (`imagem_linhas_max=<N>`); None = sem imagem.
@@ -2356,19 +2730,27 @@ class MotorReal(Motor):
         self._opcoes_retiradas_lote = []
         if usa_perfil_lote(self.capacidade, perfis):
             self._iniciar_perfil_lote(perfis)
+        elif transporte is None:
+            raise ValueError(
+                f"real engine without HSACO requires batch mode (`perfis_vagas` with `serve_lote`); "
+                f"the legacy mode {self.modo!r} without batch is refused by the HOST"
+            )
         # Fonte única da pasta dos pesos (tokenizador, modelo ativo e pré-aquecimento do Engram): o pesos= do argv que
         # vai à troca (o do perfil de lote); sem pesos= no argv, o `contrato_carga.pesos` do registro.
         opcoes_troca = opcoes_argv(self.argv_lote) if self.modo == "lote" else self.opcoes
         self.pasta_pesos = opcoes_troca.get("pesos") or contrato.get("pesos")
         if not self.pasta_pesos:
-            raise ValueError("pasta dos pesos ausente: sem pesos= no argv da troca e sem contrato_carga.pesos no registro")
+            raise ValueError("weights folder missing: no pesos= in the session argv and no contrato_carga.pesos in the registry")
         # Regra do contexto com a mesma pasta que o catálogo lê (o `pesos=` do argv da troca), sem o contrato da carga.
-        conferir_contexto_do_perfil(self.capacidade, self.contexto_max, opcoes_troca.get("pesos"))
+        usa_pool = self.modo == "lote" and opcoes_troca.get("lote_kv_paginas") != "0" and self._motor_nativo != "mistral5"
+        yarn_fator = float(opcoes_troca.get("yarn_fator", "1.0"))
+        conferir_contexto_do_perfil(self.capacidade, self.contexto_max, opcoes_troca.get("pesos"),
+                                    pool_compartilhado=usa_pool, yarn_fator=yarn_fator)
         self.preaquecer_engram =campos.get("preaquecer_engram", False)
         if type(self.preaquecer_engram) is not bool:
-            raise ValueError("preaquecer_engram exige booleano")
+            raise ValueError("preaquecer_engram requires a boolean")
         if self.preaquecer_engram and self.modo != "lote" and (self.modo != "sessao_aberta" or not self.bloco_unico):
-            raise ValueError("preaquecer_engram exige o lote ou a sessão aberta M8B")
+            raise ValueError("preaquecer_engram requires the batch or the M8B open session")
         self._preaquecimento_engram: PreaquecimentoEngram | None = None
         self._trava_preaquecimento = threading.Lock()
         self._trava_lote = threading.Lock()
@@ -2393,13 +2775,15 @@ class MotorReal(Motor):
             self._sonda_fila = sonda_fila
         elif self.intervalo_cessao_s is not None and os.name == 'nt':
             self._sonda_fila = SondaWindows()
-        elif self.intervalo_cessao_s is not None:
+        elif self.intervalo_cessao_s is not None and any(k.startswith("sonda_wsl_") for k in campos):
             self._sonda_fila = SondaFilaGPU(
                 prazo_s=campos.get("sonda_wsl_prazo_s", 15.0),
                 tentativas=campos.get("sonda_wsl_tentativas", 3),
                 espera_entre_tentativas_s=campos.get("sonda_wsl_espera_s", 0.5),
                 modo=campos.get("sonda_wsl_modo", "processo"),
             )
+        elif self.intervalo_cessao_s is not None:
+            self._sonda_fila = SondaPOSIX()
         else:
             self._sonda_fila = None
         self._vigia = None
@@ -2493,20 +2877,28 @@ class MotorReal(Motor):
                 geração recusaria por falta de visão ou por excesso de tokens de imagem.
         """
         pedido = {"sistema": sistema, "mensagens": mensagens}
+        preparo = preparar_ferramentas({"ferramentas": ferramentas, "escolha_ferramenta": escolha_ferramenta},
+                                       formato=self._formato_modelo())
+        variaveis = variaveis_da_geracao(variaveis_template, preparo)
         if tem_imagens(pedido):
-            self._exigir_visao(tokens_imagem_do_pedido(pedido))
-        preparo = preparar_ferramentas({"ferramentas": ferramentas, "escolha_ferramenta": escolha_ferramenta})
+            self._exigir_visao(tokens_imagem_do_pedido(pedido, formato=self.formato_visao()))
+            tokenizado = self._obter_tokenizador().preparar_prompt(
+                mensagens_chatml(pedido),
+                variaveis_template=variaveis, ferramentas=preparo.ferramentas, prefixo_resposta=preparo.prefixo)
+            if tokenizado.imagens:
+                self._exigir_visao(sum(item.imagem.tokens for item in tokenizado.imagens))
+            return len(tokenizado.ids)
         return len(self._obter_tokenizador().ids_prompt(
             mensagens_chatml(pedido),
-            variaveis_template=variaveis_da_geracao(variaveis_template, preparo), ferramentas=preparo.ferramentas,
+            variaveis_template=variaveis, ferramentas=preparo.ferramentas,
             prefixo_resposta=preparo.prefixo))
 
     def conferir_pedido(self, pedido: dict) -> None:
-        """Confere saída máxima e contexto pela mesma preparação da geração, sem trava, troca nem residente.
+        """Confere orçamento de saída (clamp monotônico em `SAIDA_MAXIMA`) e contexto pela mesma preparação da geração, sem trava, troca nem residente.
 
         @param pedido dict do contrato.
         @return None quando o pedido cabe no motor.
-        @throws PedidoInvalido `max_tokens` acima da saída máxima ou prompt mais `max_tokens` acima do contexto;
+        @throws PedidoInvalido prompt mais `min(max_tokens, SAIDA_MAXIMA)` acima do contexto (`contexto_excedido`);
                 ValueError pedido malformado, ferramentas, escolha ou histórico inválidos, ou erro do template.
         @llmdoc É `_preparar_prompt` com o resultado guardado pela chave do pedido (`_chave_pedido`), para a geração
                 do mesmo pedido não renderizar nem tokenizar de novo (`_prompt_do_pedido`); a recusa não guarda nada.
@@ -2548,7 +2940,8 @@ class MotorReal(Motor):
             self._cancelar_temporizador()
             try:
                 prompt = self._prompt_do_pedido(pedido)
-                yield from interpretar_eventos(self._conduzir(prompt, conducao), prompt.preparo, prompt.raciocinio)
+                yield from interpretar_eventos(self._conduzir(prompt, conducao), prompt.preparo, prompt.raciocinio,
+                                               formato=self._formato_modelo())
             except GeneratorExit:
                 self._concluir_apos_interrupcao(conducao)
                 raise
@@ -2693,22 +3086,42 @@ class MotorReal(Motor):
         """Tokenizador injetado ou o real do checkpoint, criado uma vez.
 
         @return objeto com ids_prompt, decodificar e eos.
-        @throws os de TokenizadorCheckpoint.
-        @llmdoc Criação tardia para o servidor subir sem `tokenizers` até o primeiro uso.
+        @throws os de TokenizadorCheckpoint ou TokenizadorTekkenCheckpoint.
+        @llmdoc Criação tardia para o servidor subir sem `tokenizers` até o primeiro uso; detecta automaticamente
+                checkpoints Mistral Tekken v15 (`tekken.json` sem `tokenizer.json`).
         """
         if self._tokenizador is None:
-            self._tokenizador = TokenizadorCheckpoint(self.pasta_pesos, self.variaveis_template)
+            pasta = Path(self.pasta_pesos)
+            if (pasta / "tekken.json").is_file() and not (pasta / "tokenizer.json").is_file():
+                self._tokenizador = TokenizadorTekkenCheckpoint(self.pasta_pesos, self.variaveis_template)
+            else:
+                self._tokenizador = TokenizadorCheckpoint(self.pasta_pesos, self.variaveis_template)
         return self._tokenizador
 
-    def _obter_transporte(self):
-        """Transporte injetado ou o Win32, criado uma vez.
+    def _formato_modelo(self) -> str:
+        """Formato de tags de raciocínio e chamadas de ferramenta do modelo (`"qwen"` ou `"mistral"`).
 
-        @return objeto com abrir_controle e abrir_pipes_troca.
-        @throws RuntimeError fora do Windows sem transporte injetado.
+        @return str `"mistral"` para checkpoints Tekken v15 / motor nativo Mistral 5; `"qwen"` nos demais.
+        """
+        tok = self._tokenizador
+        if tok is not None and getattr(tok, "formato_ferramentas", None) in ("qwen", "mistral"):
+            return str(tok.formato_ferramentas)
+        if getattr(self, "_motor_nativo", None) == "mistral5":
+            return "mistral"
+        if self.pasta_pesos and (Path(self.pasta_pesos) / "tekken.json").is_file() and not (
+            Path(self.pasta_pesos) / "tokenizer.json"
+        ).is_file():
+            return "mistral"
+        return "qwen"
+
+    def _obter_transporte(self):
+        """Transporte injetado ou o nativo do SO (`TransporteWin32` no Windows, `TransportePOSIX` no Linux).
+
+        @return objeto com abrir_controle, abrir_pipes_troca, saida_disponivel e criar_secao_memoria.
         @llmdoc Criação tardia: o construtor não toca no residente.
         """
         if self._transporte is None:
-            self._transporte = TransporteWin32()
+            self._transporte = TransporteWin32() if os.name == "nt" else TransportePOSIX()
         return self._transporte
 
     def _atualizar(self, **campos) -> None:
@@ -2728,15 +3141,21 @@ class MotorReal(Motor):
                 self._detalhe.update(detalhe)
 
     def _marcar_erro(self, mensagem: str) -> None:
-        """Põe o motor em `erro` com a mensagem.
+        """Põe o motor em `erro` com a mensagem e ecoa a falha fatal no stderr do console.
 
         @param mensagem texto do erro.
         @return None
         @llmdoc O próximo pedido tenta de novo; a conferência de `estado` do residente recusa se ele contaminou. O
-                prefixo guardado é esquecido: depois de um erro o estado da troca não é confiável.
+                prefixo guardado é esquecido: depois de um erro o estado da troca não é confiável. O eco em
+                `sys.stderr` garante visibilidade imediata no console do `napkin serve` sem exigir inspeção manual
+                dos logs em `dados/motor/trocas`.
         """
         self._cache_prefixo.invalidar("erro")
         self._atualizar(estado="erro", requisicao_atual=None, contexto_usado=0, detalhe={"ultimo_erro": mensagem})
+        try:
+            print(f"napkin: engine exchange error: {mensagem}", file=sys.stderr, flush=True)
+        except OSError:
+            pass
 
     def _nova_sessao(self, argv: list[str], motor_dll: str) -> SessaoTroca:
         """Cria e abre uma troca.
@@ -2754,7 +3173,7 @@ class MotorReal(Motor):
         if self._sonda_fila is not None:
             motivo = self._consultar_sonda()
             if motivo is not None:
-                raise BancadaOcupada("bancada cedida à fila da GPU: %s; motor real recusado" % motivo)
+                raise BancadaOcupada("bench yielded to the GPU queue: %s; real engine refused" % motivo)
             self._atualizar(detalhe={"cessao": None})
         self._garantir_trava()
         self._trocas += 1
@@ -2799,7 +3218,7 @@ class MotorReal(Motor):
 
         argv, bloco, _rota = serve_395.preparar_comando_texto(self.argv, total, maximo, BLOCO_EXTERNO, True)
         if bloco != BLOCO_EXTERNO:
-            raise ErroResidente("preparação textual não selecionou a rota 2048")
+            raise ErroResidente("text preparation did not select the 2048 route")
         opcoes_incompativeis = set()
         if total < BLOCO_EXTERNO:
             opcoes_incompativeis.add("prefill_preparo_B")
@@ -2813,13 +3232,13 @@ class MotorReal(Motor):
         return self._nova_sessao(argv, self.motor_dll)
 
     def _preparar_prompt(self, pedido: dict) -> _PromptPreparado:
-        """Valida o pedido, tokeniza o prompt e confere saída máxima e contexto, sem tocar no residente.
+        """Valida o pedido, tokeniza o prompt e confere orçamento de saída e contexto, sem tocar no residente.
 
         @param pedido dict do contrato.
         @return _PromptPreparado ids, limite de saída, plano de prefill, paradas, raciocínio aberto e ferramentas.
         @throws ValueError pedido malformado, ferramentas, escolha ou histórico inválidos, prompt vazio ou erro do
-                template; PedidoInvalido `max_tokens` acima da saída máxima ou prompt mais `max_tokens` acima do
-                contexto (`orcamento_saida`).
+                template; PedidoInvalido prompt mais `min(max_tokens, SAIDA_MAXIMA)` acima do contexto
+                (`contexto_excedido` em `orcamento_saida`).
         @llmdoc Ponto único das recusas que só dependem do tamanho do prompt: usado por `conferir_pedido` (antes da
                 fila e da resposta HTTP) e por `gerar` (antes do `inicio`, pelo `_prompt_do_pedido`, só quando a
                 conferência não guardou o prompt do mesmo pedido). Preferências de raciocínio, se presentes,
@@ -2839,13 +3258,15 @@ class MotorReal(Motor):
         if not isinstance(paradas, list) or not all(isinstance(p, str) for p in paradas):
             raise ValueError("stop sequences must be a list of strings")
         tokenizador = self._obter_tokenizador()
-        preparo = preparar_ferramentas(pedido)
+        preparo = preparar_ferramentas(pedido, formato=self._formato_modelo())
         variaveis = variaveis_da_geracao(pedido.get("variaveis_template"), preparo)
         tokenizado = None
         if tem_imagens(pedido):
-            self._exigir_visao(tokens_imagem_do_pedido(pedido))
+            self._exigir_visao(tokens_imagem_do_pedido(pedido, formato=self.formato_visao()))
             tokenizado = tokenizador.preparar_prompt(mensagens_chatml(pedido), variaveis_template=variaveis,
                                                      ferramentas=preparo.ferramentas, prefixo_resposta=preparo.prefixo)
+            if tokenizado.imagens:
+                self._exigir_visao(sum(item.imagem.tokens for item in tokenizado.imagens))
             ids = tokenizado.ids
         else:
             ids = tokenizador.ids_prompt(mensagens_chatml(pedido), variaveis_template=variaveis,
@@ -2867,13 +3288,18 @@ class MotorReal(Motor):
             raise PedidoInvalido(RECUSA_CONTEXTO_EXCEDIDO, "%s (per-slot context of %d tokens with %d slots)"
                                  % (recusa, self.contexto_max, self.capacidade),
                                  tokens_necessarios=recusa.tokens_necessarios) from recusa
+        anti_loop = pedido.get("anti_loop") is not False
+        tb = pedido.get("thinking_budget")
+        thinking_budget = int(tb) if isinstance(tb, int) and not isinstance(tb, bool) and tb > 0 else None
         if tokenizado is not None:
             return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
                                     raciocinio=tokenizador.raciocinio_ligado(variaveis), preparo=preparo,
                                     imagens=tokenizado.imagens, deslocamento_rope=tokenizado.deslocamento_rope,
-                                    chave=chave_identidade(ids, tokenizado.imagens))
+                                    chave=chave_identidade(ids, tokenizado.imagens),
+                                    anti_loop=anti_loop, thinking_budget=thinking_budget)
         return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
-                                raciocinio=tokenizador.raciocinio_ligado(variaveis), preparo=preparo)
+                                raciocinio=tokenizador.raciocinio_ligado(variaveis), preparo=preparo,
+                                anti_loop=anti_loop, thinking_budget=thinking_budget)
 
     def _exigir_visao(self, tokens_imagem: int) -> None:
         """Recusa o pedido com imagem quando esta configuração do motor não lê imagem ou não cabe tantas.
@@ -2908,6 +3334,14 @@ class MotorReal(Motor):
         self._exigir_visao(0)
         return self.imagem_linhas_max, self.contexto_max
 
+    def formato_visao(self) -> str:
+        """Formato de pré-processamento de imagem do modelo servido (`"pixtral"` para Mistral 5; `"qwen"` nos demais).
+
+        @return str `"pixtral"` ou `"qwen"`.
+        @llmdoc Consultado por `OrcamentoImagens` nos tradutores e por `_preparar_prompt`/`contar_tokens`.
+        """
+        return "pixtral" if self._formato_modelo() == "mistral" else "qwen"
+
     def _publicar_imagens(self, prompt: _PromptPreparado, base: int) -> tuple[SecaoMemoria | None, tuple]:
         """Põe os pixels das imagens fora da base numa seção de memória compartilhada e monta as linhas `imagem`.
 
@@ -2933,8 +3367,9 @@ class MotorReal(Motor):
                 with self._trava_lote:
                     self._secoes_imagem += 1
                     ordinal = self._secoes_imagem
+                prefixo_secao = "Local\\mk395-visao" if os.name == "nt" else "mk395-visao"
                 secao = self._obter_transporte().criar_secao_memoria(
-                    "Local\\mk395-visao-%d-%d" % (os.getpid(), ordinal), partes)
+                    "%s-%d-%d" % (prefixo_secao, os.getpid(), ordinal), partes)
         except Exception as erro:
             raise ErroPublicacaoImagens("could not publish the image pixels for the engine: %s"
                                         % texto_falha(erro)) from erro
@@ -3391,14 +3826,14 @@ class MotorReal(Motor):
         try:
             return self._sonda_fila()
         except ErroSondaAposRetentativas as esgotada:
-            return "sonda da fila falhou após retentativas (%s)" % (esgotada,)
+            return "queue probe failed after retries (%s)" % (esgotada,)
         except ErroSondaFechada as fechada:
-            return "sonda da fila fechada (%s)" % (fechada,)
+            return "queue probe closed (%s)" % (fechada,)
         except ErroSonda as primeira:
             try:
                 return self._sonda_fila()
             except ErroSonda as releitura:
-                return "sonda da fila falhou duas vezes seguidas (%s; releitura: %s)" % (primeira, releitura)
+                return "queue probe failed twice in a row (%s; reread: %s)" % (primeira, releitura)
 
     def _iniciar_vigia(self) -> None:
         """Liga o vigia da cessão, se configurado e ainda não ligado.
@@ -3434,11 +3869,11 @@ class MotorReal(Motor):
         try:
             return self._ceder_se_preciso()
         except Exception as erro:
-            descricao = "vigia da cessão falhou (%s: %s)" % (type(erro).__name__, erro)
+            descricao = "yield watcher failed (%s: %s)" % (type(erro).__name__, erro)
         try:
             motivo = self._ceder_se_preciso(motivo_imposto=descricao)
         except Exception as segunda:
-            self._atualizar(detalhe={"ultimo_erro": "%s; cessão forçada falhou (%s: %s)"
+            self._atualizar(detalhe={"ultimo_erro": "%s; forced yield failed (%s: %s)"
                                                     % (descricao, type(segunda).__name__, segunda)})
             return None
         self._atualizar(detalhe={"ultimo_erro": descricao})
@@ -3464,7 +3899,7 @@ class MotorReal(Motor):
             return None
         motivo = motivo_imposto
         if motivo is None and sessao is not None and sessao.motor_saiu():
-            motivo = "motor saiu entre requisições"
+            motivo = "engine exited between requests"
         if motivo is None:
             motivo = self._consultar_sonda()
         if motivo is None or not self._trava_geracao.acquire(blocking=False):
@@ -3473,7 +3908,7 @@ class MotorReal(Motor):
             self._cancelar_temporizador()
             self._liberar_sessao()
             self._soltar_trava()
-            self._atualizar(detalhe={"cessao": {"motivo": motivo, "instante": time.strftime("%d/%m/%Y %H:%M:%S")}})
+            self._atualizar(detalhe={"cessao": {"motivo": motivo, "instante": time.strftime("%Y-%m-%d %H:%M:%S")}})
             return motivo
         except ErroResidente:
             return None
@@ -3494,7 +3929,7 @@ class MotorReal(Motor):
             return None
         motivo = motivo_imposto
         if motivo is None and sessao is not None and sessao.motor_saiu():
-            motivo = "motor saiu entre requisições"
+            motivo = "engine exited between requests"
         if motivo is None:
             motivo = self._consultar_sonda()
         if motivo is None:
@@ -3509,7 +3944,7 @@ class MotorReal(Motor):
                 self._soltar_trava()
             except ErroResidente:
                 return None
-        self._atualizar(detalhe={"cessao": {"motivo": motivo, "instante": time.strftime("%d/%m/%Y %H:%M:%S")}})
+        self._atualizar(detalhe={"cessao": {"motivo": motivo, "instante": time.strftime("%Y-%m-%d %H:%M:%S")}})
         return motivo
 
     # ------------------------------------------------------------------ lote (vagas 2 e 4, e 1 com o perfil "1")
@@ -3533,38 +3968,47 @@ class MotorReal(Motor):
                 sai sem `lote_programas=` (o HOST roda a vaga única pelo B1 alias, sem programa justaposto).
         """
         if perfis is None or str(self.capacidade) not in perfis:
-            raise ValueError("vagas=%d exige o perfil \"%d\" em perfis_vagas" % (self.capacidade, self.capacidade))
+            raise ValueError("vagas=%d requires the profile \"%d\" in perfis_vagas" % (self.capacidade, self.capacidade))
         perfil = perfis[str(self.capacidade)]
         if not Path(perfil["motor_dll"]).is_file():
-            raise OSError("motor_dll do perfil \"%d\" ausente: %s" % (self.capacidade, perfil["motor_dll"]))
+            raise OSError("motor_dll of profile \"%d\" missing: %s" % (self.capacidade, perfil["motor_dll"]))
         base = argv_de_manifesto(perfil["manifesto_referencia"])
         opcoes = opcoes_argv_serve(base)
-        if opcoes.get("prefill_grande") != str(BLOCO_EXTERNO) or not all(opcoes.get(c) for c in CHAVES_MTP):
-            raise ValueError("manifesto do perfil de lote exige a rota prefill_grande=2048 com os três pares MTP")
-        if "prefill_sessao" in opcoes or "prefill_prefixo_reaproveitado" in opcoes:
-            raise ValueError("o lote não tem sessão aberta nem reaproveitamento do prefixo: retire prefill_sessao e "
-                             "prefill_prefixo_reaproveitado do manifesto do perfil")
-        prefixo = perfil.get(OPCAO_PREFIXO_LOTE)
-        self.argv_lote = argv_troca_lote(base, self.capacidade, perfil.get("lote_programas"), perfil["lote_rota"],
-                                         perfil["lote_pedaco_M8B"], prefixo,
-                                         dflash2_pesos=perfil.get("dflash2_pesos"),
-                                         dflash2_al_min=perfil.get("dflash2_al_min"),
-                                         lote_radix_slots=perfil.get("lote_radix_slots"),
-                                         lote_quente_linhas=perfil.get("lote_quente_linhas"),
-                                         lote_kv_paginas=perfil.get("lote_kv_paginas"),
-                                         kv_cache=perfil.get("kv_cache"))
-        self.pedaco_lote = pedaco_M8B(opcoes_argv(self.argv_lote))
+        motor_nativo = perfil.get("motor_nativo")
+        self._motor_nativo = motor_nativo
+        if motor_nativo == "mistral5":
+            self.argv_lote = argv_troca_lote(base, self.capacidade, None, perfil["lote_rota"],
+                                             None, None, kv_cache=perfil.get("kv_cache"))
+            self.pedaco_lote = int(perfil.get("lote_pedaco_M8B", PEDACO_M8B))
+            prefixo = None
+        else:
+            if opcoes.get("prefill_grande") != str(BLOCO_EXTERNO):
+                raise ValueError("batch profile manifest requires prefill_grande=2048")
+            if "prefill_sessao" in opcoes or "prefill_prefixo_reaproveitado" in opcoes:
+                raise ValueError("the batch has no open session nor prefix reuse: remove prefill_sessao and "
+                                 "prefill_prefixo_reaproveitado from the profile manifest")
+            prefixo = perfil.get(OPCAO_PREFIXO_LOTE)
+            self.argv_lote = argv_troca_lote(base, self.capacidade, perfil.get("lote_programas"), perfil["lote_rota"],
+                                             perfil["lote_pedaco_M8B"], prefixo,
+                                             dflash2_pesos=perfil.get("dflash2_pesos"),
+                                             dflash2_al_min=perfil.get("dflash2_al_min"),
+                                             lote_radix_slots=perfil.get("lote_radix_slots"),
+                                             lote_quente_linhas=perfil.get("lote_quente_linhas"),
+                                             lote_kv_paginas=perfil.get("lote_kv_paginas"),
+                                             kv_cache=perfil.get("kv_cache"),
+                                             yarn_fator=perfil.get("yarn_fator"))
+            self.pedaco_lote = pedaco_M8B(opcoes_argv(self.argv_lote))
         self.imagem_linhas_max = linhas_imagem_max(self.argv_lote)
         self.politica_lote_npu = validar_politica_lote_npu(
             opcoes_argv(self.argv_lote).get("prefill_NPU_politica_lote", POLITICA_LOTE_NPU_PADRAO))
         self.motor_dll_lote = perfil["motor_dll"]
         self.rota_lote = perfil["lote_rota"]
-        self._opcoes_retiradas_lote = [a for a in base[2:] if a not in self.argv_lote]
+        self._opcoes_retiradas_lote = [a for a in base[1:] if a not in self.argv_lote]
         contexto = opcoes_argv(self.argv_lote).get("contexto")
         if contexto is None:
-            raise ValueError("manifesto do perfil \"%d\" sem contexto=: o T por vaga sai só dele" % self.capacidade)
+            raise ValueError("profile \"%d\" manifest without contexto=: the per-slot T comes only from it" % self.capacidade)
         if not contexto.isdecimal() or int(contexto) not in CONTEXTOS_PERFIL_LOTE:
-            raise ValueError("contexto=%s do manifesto do perfil \"%d\" fora de %s"
+            raise ValueError("contexto=%s of profile \"%d\" manifest outside %s"
                              % (contexto, self.capacidade, ", ".join(map(str, CONTEXTOS_PERFIL_LOTE))))
         self.contexto_max = int(contexto)
         self.modo = "lote"
@@ -3713,14 +4157,20 @@ class MotorReal(Motor):
             with self._trava_lote:
                 condutor, sessao = self._condutor, self._sessao_lote
             if condutor is None or sessao is None:
-                raise ErroResidente("troca em lote liberada antes da admissão")
+                raise ErroResidente("batch session released before admission")
             desde_stderr = sessao.tamanho_stderr()
             publicar = (lambda base: self._publicar_imagens(prompt, base)) if prompt.imagens else None
             sequencia = condutor.admitir(id_requisicao, prompt.ids, prompt.plano, prompt.maximo,
                                          preaquecimento.admitir if preaquecimento is not None else None,
                                          chave=prompt.chave, publicar=publicar)
-            eventos = conduzir_sequencia(condutor, sequencia, self._obter_tokenizador(), prompt.paradas)
-            for evento in interpretar_eventos(eventos, prompt.preparo, prompt.raciocinio):
+            from .raciocinio import FIM_RACIOCINIO, FIM_RACIOCINIO_MISTRAL
+            fmt = self._formato_modelo()
+            fim_rac = FIM_RACIOCINIO_MISTRAL if fmt == "mistral" else FIM_RACIOCINIO
+            eventos = conduzir_sequencia(condutor, sequencia, self._obter_tokenizador(), prompt.paradas,
+                                         anti_loop=prompt.anti_loop, thinking_budget=prompt.thinking_budget,
+                                         raciocinio_aberto=prompt.raciocinio, fim_raciocinio=fim_rac)
+            for evento in interpretar_eventos(eventos, prompt.preparo, prompt.raciocinio,
+                                              formato=fmt):
                 if preaquecimento is not None and evento.get("tipo") == "fase" and evento.get("fase") == "gerando":
                     preaquecimento.encerrar()
                 if evento.get("tipo") == "fim":
@@ -3833,6 +4283,28 @@ class MotorReal(Motor):
             sessao.esperar_pronto(self.prontidao_segundos)
             try:
                 conferir_prontidao_lote(sessao.linha_pronto(), self.capacidade, self.reaproveitar_prefixo)
+                kv_pool_vivo = ler_kv_pool_paginas(sessao.linha_pronto())
+                lote_kv_pedido = None
+                kv_fp8_pedido = False
+                for arg in self.argv_lote:
+                    if arg.startswith("lote_kv_paginas="):
+                        try:
+                            lote_kv_pedido = int(arg.partition("=")[2])
+                        except ValueError:
+                            lote_kv_pedido = None
+                    elif arg == "kv_cache=fp8":
+                        kv_fp8_pedido = True
+                if lote_kv_pedido is not None and lote_kv_pedido > 0:
+                    if kv_pool_vivo != lote_kv_pedido:
+                        raise ErroProtocoloLote(
+                            f"readiness line kv_pool_paginas={kv_pool_vivo!r} does not match requested "
+                            f"lote_kv_paginas={lote_kv_pedido}"
+                        )
+                elif kv_fp8_pedido and self.motor_nativo != "mistral5":
+                    if kv_pool_vivo is None or kv_pool_vivo < 256:
+                        raise ErroProtocoloLote(
+                            f"kv_cache=fp8 requires readiness line kv_pool_paginas>=256 (got {kv_pool_vivo!r})"
+                        )
                 stderr_abertura = sessao.ler_stderr(0)
                 programas = ler_programas_justapostos(stderr_abertura, self.capacidade)
                 suporta_subbloco = ler_suporte_subbloco_prefill(stderr_abertura)
@@ -3849,7 +4321,8 @@ class MotorReal(Motor):
             with self._trava_lote:
                 self._sessao_lote, self._condutor = sessao, condutor
             self._atualizar(estado="ocioso", detalhe={"sessao": "pronta", "ultimo_erro": None,
-                                                      "programas_justapostos": programas})
+                                                      "programas_justapostos": programas,
+                                                      "kv_pool_paginas": kv_pool_vivo})
         except BaseException as erro:
             abertura["erro"] = erro
             if sessao is not None:
@@ -3906,7 +4379,7 @@ class MotorReal(Motor):
                 prefixos por vaga morrem com a troca (`fim_troca`) e os contadores do condutor somam-se aos anteriores.
         """
         if self._ativas_lote or (self._condutor is not None and self._condutor.ocupadas()):
-            raise ErroResidente("lote com requisição em curso: não é possível encerrar a troca agora")
+            raise ErroResidente("batch with a request in progress: the session cannot be closed now")
         condutor, sessao = self._condutor, self._sessao_lote
         self._condutor = self._sessao_lote = None
         self._acumular_prefixo_lote(condutor, "fim_troca")

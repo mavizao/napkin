@@ -59,6 +59,7 @@ struct BancoAdaptativoB1 {
     float* ple_conv_entrada_t8;                 ///< buffer device dedicado F32 [8][10240]
     float* hyper_input_t8;                      ///< buffer device dedicado F32 [8][10240]
     float* gdn_cauda_anel;                      ///< buffer device dedicado F32 [36][3][10240] (u = 5, 6, 7)
+    float mscale_yarn = 1.0f;                   ///< fator atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
 };
 
 /**
@@ -459,6 +460,7 @@ __global__ void __launch_bounds__(32) qsa_preparar_adaptativo_b1(BancoAdaptativo
     p.cache_v = banco.vaga.qsa_v_cache[camada_qsa];
     p.escala_k = banco.vaga.qsa_k_escala[camada_qsa];
     p.escala_v = banco.vaga.qsa_v_escala[camada_qsa];
+    p.mscale_yarn = banco.mscale_yarn;
     p.cache_raw = banco.vaga.qsa_raw_cache[camada_qsa];
     p.cache_comp = banco.vaga.qsa_comp_cache[camada_qsa];
     p.q = qsa_q;

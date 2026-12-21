@@ -95,8 +95,8 @@ inline constexpr uint64_t QSA_ANEL_RAW_ELEMENTOS = uint64_t(QSA_ANEL_RAW_TOKENS)
 /** @llmdoc Bytes físicos do anel de `raw_key_cache` por camada QSA (32.768 B, múltiplo de 256 B). */
 inline constexpr uint64_t QSA_ANEL_RAW_BYTES = QSA_ANEL_RAW_ELEMENTOS * 2ull;
 static_assert((QSA_ANEL_RAW_TOKENS & QSA_ANEL_RAW_MASCARA) == 0 && QSA_ANEL_RAW_TOKENS >= 128,
-              "anel raw_key_cache deve ser potência de dois >= 128 tokens");
-static_assert(QSA_ANEL_RAW_BYTES % 256ull == 0, "anel raw_key_cache alinhado a 256 B");
+              "raw_key_cache ring must be a power of two >= 128 tokens");
+static_assert(QSA_ANEL_RAW_BYTES % 256ull == 0, "raw_key_cache ring aligned to 256 B");
 
 /** @llmdoc Índice do expert compartilhado nos bancos (o seguinte ao último roteado). */
 inline constexpr int MOE_INDICE_COMPARTILHADO = EXPERTS;
@@ -123,12 +123,12 @@ inline constexpr int ENGRAM_LARGURA = PLE_DIM / ENGRAM_CABECAS;
 // Coerência
 // ---------------------------------------------------------------------------------------------------------------
 
-static_assert(CAMADAS % INTERVALO_ATENCAO == 0, "as camadas fecham em grupos do intervalo da atenção completa");
-static_assert(GDN_CABECAS_V % GDN_CABECAS_QK == 0, "as cabeças V da GDN repetem as QK por inteiro");
-static_assert(ATENCAO_CABECAS_Q % ATENCAO_CABECAS_KV == 0, "as cabeças Q da atenção repartem as KV por inteiro");
-static_assert(GDN_DIM_V == ATENCAO_DIM, "a saída da GDN e a da atenção dividem o banco e a densa de SAIDA_MISTURADOR");
-static_assert(GDN_LINHAS_ENTRADA >= ATENCAO_LINHAS_ENTRADA, "o banco PROJECAO_ENTRADA_LINHAS cobre as duas entradas");
-static_assert(PLE_DIM % ENGRAM_CABECAS == 0, "o embedding do PLE reparte-se por inteiro entre as cabeças do Engram");
-static_assert(MROPE_SECAO_T + MROPE_SECAO_H + MROPE_SECAO_W == ROPE_DIM / 2, "as seções do M-RoPE cobrem as frequências do RoPE");
+static_assert(CAMADAS % INTERVALO_ATENCAO == 0, "the layers close in groups of the full attention interval");
+static_assert(GDN_CABECAS_V % GDN_CABECAS_QK == 0, "the GDN V heads repeat the QK evenly");
+static_assert(ATENCAO_CABECAS_Q % ATENCAO_CABECAS_KV == 0, "the attention Q heads split the KV evenly");
+static_assert(GDN_DIM_V == ATENCAO_DIM, "the GDN output and the attention output share the bank and the dense of SAIDA_MISTURADOR");
+static_assert(GDN_LINHAS_ENTRADA >= ATENCAO_LINHAS_ENTRADA, "the PROJECAO_ENTRADA_LINHAS bank covers both inputs");
+static_assert(PLE_DIM % ENGRAM_CABECAS == 0, "the PLE embedding is split entirely across the Engram heads");
+static_assert(MROPE_SECAO_T + MROPE_SECAO_H + MROPE_SECAO_W == ROPE_DIM / 2, "the M-RoPE sections cover the RoPE frequencies");
 
 }  // namespace dimensoes_modelo

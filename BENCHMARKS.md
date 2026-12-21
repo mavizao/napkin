@@ -480,14 +480,14 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 
 ### Measurement Rules
 
-1. **Both Modes Measured on the Same Engine Commit (`Normal` & `--fast`):** Normal mode explicitly passes `gdn_mxfp4=0` (`MK395_GDN_MXFP4=0`) to both `residente_pesos.exe` and the `mk395_motor.dll` batch manifest so all GDN, QSA, and MTP dense projections run in standard `INT8`; `--fast` mode passes `gdn_mxfp4=6` (`MK395_GDN_MXFP4=6`, `W4A16` MXFP4 GDN `in_proj`/`out_proj`, QSA, and MTP dense projections, keeping GDN `b|a` gates and MTP MoE in `INT8`). Both modes run on a single clean `residente_pesos.exe` instance at a time.
+1. **Both Modes Measured on the Same Engine Commit (`Normal` & `--fast`):** Normal mode explicitly passes `gdn_mxfp4=0` (`MK395_GDN_MXFP4=0`) to both the resident and the engine batch manifest so all GDN, QSA, and MTP dense projections run in standard `INT8`; `--fast` mode passes `gdn_mxfp4=6` (`MK395_GDN_MXFP4=6`, `W4A16` MXFP4 GDN `in_proj`/`out_proj`, QSA, and MTP dense projections, keeping GDN `b|a` gates and MTP MoE in `INT8`). Both modes run on a single clean resident instance at a time (the published 144-cell campaign ran against the pre-packaging `C:\mk395` harness binaries `residente_pesos.exe` and `mk395_motor.dll`, now packaged as `napkin-resident.exe` and `napkin-engine.dll`).
 2. **After-Inference-Start Timing:** The GPU weight resident and the batch session (`POST /api/motor/iniciar`) are already open before timing begins (`preparo_ms = 0`). Prefill timing starts when the request enters the engine (`inicio`) and ends when the first output token is ready (`fase = gerando`); decode timing spans from the first token to completion.
 3. **Cold vs. Warm `Radix` Prefix Regimes (`--cache-modes cold,warm`):** In `cold` mode (default), every request prepends a unique deterministic session header at the opening of the user message (well within the first `2,048`-token Radix block) and selects a distinct passage offset so the first block hash never collides (`tokens_reaproveitados == 0` asserted fail-loud on actual `fim` reuse). In `warm` mode (`--warm-radix`, contexts `>= 2,560`), an untimed priming pass per `(mode, temperature, batch, context, workload)` cell populates the `2,048`-token Radix blocks of the shared prefix and every measured slot asserts effective `tokens_reaproveitados >= 2,048`.
 4. **Authentic Public-Domain Scientific Prose Corpus & Exact Token Verification (`0`, `4,096`, `8,192`, `32,768`+):** Contexts `>= 4,096` are padded with contiguous, unwrapped paragraphs from `benchmarks/corpus/public_domain_scientific_prose.txt` (`1,359` pure authorial paragraphs / `244,734` words; SHA-256 `6fe20035d766…`; worldwide Public Domain scientific works by Albert Einstein [1920], Nikola Tesla [1892], Michael Faraday [1861], and Charles Darwin [1859]; runtime-verified free of `SQL`, `B-Tree`, `Write-Ahead Logging`, `ACID`, and `Java` identifiers so `Prompt Lookup` never matches background text). Every measured request asserts `inicio.tokens_prompt == target_context` fail-loud.
 5. **Genuine `min / avg / max tok/s` Without Burst, Fencepost, or Single-Sample Fabrication:**
    - **Prefill:** `avg` is total prefilled tokens divided by elapsed prefill wall time; `min` and `max` are recorded across `>= 1,024`-token `B=1` (or `>= 2,048 × B`-token `B >= 2`) cold prefill progress intervals and across aggregate batch prefill trials (`tok_prefill_batch / dur_prefill_batch`). The `Samples` column shows the exact sample count `n` per cell; when a cell consists of a single aggregate batch measurement (`n = 1`), `min` and `max` are explicitly marked `— (n=1)` rather than repeating `avg` three times.
    - **Decode:** Suppressed empty streaming deltas are ignored, non-empty deltas are weighted proportionally by UTF-8 byte length summing exactly to `tokens_saida - 1`, and back-to-back speculative tokens emitted by the same GPU verification step (`<= 3 ms`) are coalesced into a single step completion before partitioning into `>= 500 ms` (`>= 16 × B` tokens) step-to-step windows. For `B=2` and `B=4`, `min / avg / max` are measured strictly inside the `B`-way concurrent overlap window `[max(t_first_token), min(t_last_token)]` anchored at the first step completion `> max(t_first_token)` (eliminating in-flight step fencepost inflation and failing loud if `B`-way overlap is absent unless `--allow-partial-overlap` is requested).
-6. **Power & Quiet-Machine Verification:** At suite startup, the runner inspects the Windows `High performance` power plan and G-Helper `85 W` package limit live via `napkin.cli` (`--require-85w` aborts if `85 W` is not verified; temperature is not read by sensor in the Python runner). Before and immediately after every trial, `verificar_maquina_quieta` asserts zero active games (`dota2.exe`, `cs2.exe`), zero Windows `LogonUI.exe` lock screen (Modern Standby), and a single clean `residente_pesos.exe`.
+6. **Power & Quiet-Machine Verification:** At suite startup, the runner inspects the Windows `High performance` power plan and G-Helper `85 W` package limit live via `napkin.cli` (`--require-85w` aborts if `85 W` is not verified; temperature is not read by sensor in the Python runner). Before and immediately after every trial, `verificar_maquina_quieta` asserts zero active games (`dota2.exe`, `cs2.exe`), zero Windows `LogonUI.exe` lock screen (Modern Standby), and a single clean resident process (`residente_pesos.exe` in the `C:\mk395` campaign harness).
 7. **Speculative Draft Acceptance (`Spec. Acceptance`):** Extracted directly from the native engine `stderr` per slot (`drafts_accepted / drafts_proposed`, summing `mtp verificado` `k=3` and `mtp adaptativo_t8` `T=8` steps). Under deterministic greedy decoding (`temperature = 0.0`), when the generated prefix of a task (such as refactoring an uploaded Java class header) is invariant across background context lengths, the exact integer fraction `accepted / proposed` reproduces deterministically across those cells.
 
 ---
@@ -499,14 +499,14 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Quantization & Scale Compression** | **Normal `INT8` Dense** & **Opt-in `MK395_GDN_MXFP4=6` (`--fast`)** + **Lossless `Delta-E8M0` v2.2** SMEM MoE scale compression | Cuts dense & MoE DRAM reads while shrinking 144 MoE scale banks by **−2.88 GiB** (`δ = 0` bit-exact) via `address_space(4)` scalar K$ prefetch in SGPRs. |
 | **Heterogeneous NPU + iGPU Prefill** | **XDNA 2 NPU E3 Bridge (`NPU_entrada`)** + **`128×256×64` WMMA (`Occ=8`)** + **`f4_moe_grande` VOPD (`Occ=8..10`)** + **`hipExtAnyOrderLaunch` GDN overlap** | Runs NPU prefill projections concurrently with RDNA 3.5 CUs; `pularCabeca` skips `finalHC + lm_head` on intermediate chunks; adaptive `2,048`-token slicing protects concurrent decode latency. |
 | **3-Tier Speculative Decoding (`B=1`)** | **Counter-Aware `Prompt Lookup`** (`n`-gram suffix disambiguation) + **`DFlash2 T=8` (`γ=7`)** 5-layer MXFP4 Split-K4 block-diffusion drafter + **`MTP k=3`** | Fills `8`-token WMMA verification tiles (`verify_t8`) in a single target forward pass; fused 5-tap target capture inside `densa_hc_cima` feeds `DFlash2` with zero extra launches. |
-| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across ~716 compiled `gfx1151` kernels (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes and amortizing MoE expert reads across concurrent slots. |
+| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `724` Flash-Next / `720` Qwen4 / `96` Mistral 5 Nano compiled `gfx1151` kernels (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes and amortizing MoE expert reads across concurrent slots. |
 | **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (`2,048`-token checkpoints) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
 
 ---
 
 ## 12. Platform Physical Limits & Secondary Catalog Reference (`Qwen4-35B-A3B` at `85 W`)
 
-> **Static Catalog Reference Note:** The 144-cell automated JSON suite above measures the primary production model `Qwen3.8-Flash-Next`. The tables below summarize dedicated `85 W` A-B-B-A validation runs for the secondary catalog model **`Qwen4-35B-A3B`** (`models/catalog.json`, `19.7 GiB` resident GPU weights before `Delta-E8M0`), separated into Prefill and Decode tables:
+> **Static Catalog Reference Note:** The 144-cell automated JSON suite above measures the primary production model `Qwen3.8-Flash-Next`. The tables below summarize dedicated `85 W` A-B-B-A validation runs for the secondary catalog model **`Qwen4-35B-A3B`** (`models/catalog.json`, `19.7 GiB` resident GPU weights), separated into Prefill and Decode tables:
 
 ### 12.1 `Qwen4-35B-A3B` Cold Prefill & Resident Weights (Reference)
 
@@ -522,16 +522,116 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Qwen4-35B-A3B** (`Normal`, `INT8` GDN) | `4 × 131,072` | **`58.2` / `67.2`** (up to `75.8` @ `8k`) | **`70.1`** | **`79.3`** (`87.1` @ `4×65k`) | **`6.22×`** (`4/4 δ=0`) |
 | **Qwen4-35B-A3B-fast** (`--fast`, `gdn_mxfp4=3`) | `4 × 131,072` | **`52.5–71.2`** (`verify −10.7%`) | **`65.4`** (`verify −7.0%`) | **`82.9`** (`verify −4.2%`) | `4/4 δ=0` |
 
+### 12.3 Experimental Catalog Model — `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B-Preview`) at `85 W`
+
+Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, `96` compiled `gfx1151` engine kernels + `4` resident kernels (`0 B/lane` spill audited on both Windows COFF and Linux ELF), Wave 4/5 decode optimizations (2-plane tile-contiguous `512 B` WMMA `lm_head` triage, fused `wide_pre+RMSNorm` / `wide_pos+out_proj`, fused GDP `w_in_proj`/`qkv_conv1d`, high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs, 1-wave32 warp-parallel top-10 router, GPU MoE expert deduplication for `M=2..4` verify, and CPU `Prompt Lookup` + hybrid `M=2 ↔ M=4` MTP), tiled WMMA `64×128×64` + grouped MoE + batched sparse DSA prefill (`512`-token macro-blocks), and the 30-layer **Pixtral WMMA Vision Tower** (`imagem_linhas_max=2048`):
+
+**Unified Memory Matrix (`DXCore` & Host Private RAM — Measured in `models/engines/mistral-5-nano.json`, Pixtral 30L active):**
+
+| Profile (`Slots × Context`) | Total Dedicated KV | Resident `--fast` / `Normal` (`GiB`) | GPU Delta Recorded (`GiB`) | Total DXCore `--fast` (`GiB`) | Host RAM Delta (`GiB`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`1 × 65,536`** | `64k` | `48.56` / `50.58` | `4.45` | `53.01` | `3.13` |
+| **`1 × 131,072`** | `128k` | `48.62` / `50.58` | `4.42` *(pre-Wave 4)* | `53.04` | `3.13` |
+| **`1 × 262,144`** | `256k` | `48.62` / `50.58` | `5.19` *(pre-Wave 4)* | `53.81` | `3.13` |
+| **`2 × 131,072`** | `256k` | `48.62` / `50.58` | `5.34` *(pre-Wave 4)* | `53.96` | `3.15` |
+| **`4 × 65,536`** | `256k` | `48.62` / `50.58` | `5.63` *(pre-Wave 4)* | `54.25` | `3.17` |
+| **`2 × 262,144`** | `512k` | `48.56` / `50.58` | **`7.12`** | **`55.68`** | `3.15` |
+| **`4 × 131,072`** | `512k` | `48.56` / `50.58` | **`7.42`** | **`55.98`** | `3.18` |
+| **`4 × 262,144`** | **`1M` (`1,048,576`)** | `48.56` / `50.58` | **`10.29`** | **`58.85`** | `3.18` |
+
+*(Because Mistral 5 Nano's native FP8 DSA MQA-1 KV + indexer costs only `5.73 KiB/token` across all 9 layers, `4 × 262,144` = `1M` total dedicated KV fits in **`58.85 GiB`** total DXCore in `--fast` with `contaminado=False`, leaving `~50+ GiB` free on 128 GB without requiring a shared overcommit pool. The `4×131k → 4×262k` measured delta is `2.87 GiB`, matching `512k × 5.73 KiB = 2.866 GiB`.)*
+
+**4-Shard Parallel Streaming Loader (`58.9 GiB` Checkpoint, `--fast`, `Delta-E8M0` `-2.140 GiB`, `contaminado=False`):**
+
+| Platform / Storage | Sequential 1-Thread Baseline | 4-Shard Parallel Loader | Speedup | Parity (`17 * 23`) |
+| :--- | :---: | :---: | :---: | :--- |
+| **Windows 11 (`G:` NVMe)** | — | **`86.7–88.0 s`** (`~670 MB/s`) | — | `tokens=[32536, 2]` (`391</s>`), `δ = 0` |
+| **WSL2 Linux (`/mnt/g`, 9p)** | `755.0 s` (`12m 35s`) | **`331.1 s`** (`5m 31s`) | **`2.28×` (`−7m 04s`)** | `tokens=[32536, 2]` (`391</s>`), `δ = 0` vs Windows |
+
+**Cold Text Prefill (`--fast`, `85 W`, `100%` Cold — Token-by-Token GEMV vs Tiled WMMA `64×128×64` + Batched Sparse DSA):**
+
+| Prompt Length | GEMV / Serial Sparse Baseline | WMMA + Grouped MoE + Batched Sparse DSA | Speedup | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`511` tokens** | `5,222.1 ms` (`97.9 tok/s`) | **`1,588.6 ms` (`321.7 tok/s`)** | **`3.29×`** | Dense causal WMMA attention (`<= 2048`), `lm_head` skipped on intermediate chunks |
+| **`4,096` tokens (cold)** | `46,500.1 ms` (`88.1 tok/s`, serial 1-CU sparse) | **`13,502.9 ms` (`303.3 tok/s`)** | **`3.44×`** | Batched 64-token sparse DSA saturating all 40 CUs (`16 MiB` fixed score arena) |
+| **`8,192` tokens (cold)** | `135,434.4 ms` (`60.5 tok/s`, serial 1-CU sparse) | **`27,991.0 ms` (`292.7 tok/s`)** | **`4.84×`** | Nearly flat throughput from `512` → `8,192` tokens (`321.7` → `292.7 tok/s`) |
+
+*(Precision note: `MTP M=4` vs `M=1` and `triagem=sim` vs `triagem=nao` are `100%` bit-exact `δ = 0`; WMMA `BF16` prefill vs GEMV `FP16` prefill produces semantically equivalent summaries with minor `BF16` vs `FP16` mantissa wording differences on long prompts.)*
+
+**Pixtral 30L WMMA Vision Tower Validation (`128×128×64` WMMA GEMM + `BQ=64 × BKV=32` FlashAttention WMMA, `contaminado=False`):**
+
+| Test Case | Patches → Visual Tokens | Output | Before WMMA Prefill TTFT | After WMMA Prefill TTFT (`tok/s`) | Speedup |
+| :--- | :---: | :--- | :---: | :---: | :---: |
+| **`112 × 112` solid blue (`--fast`)** | `64` → `16` | `Blue` | `419.0 ms` | **`204.7 ms`** (`180.7 tok/s`) | **`2.05×`** |
+| **`112 × 112` solid blue (`Normal`)** | `64` → `16` | `Blue` | `364.0 ms` | — *(validated pre-WMMA)* | — |
+| **`1024 × 1024` solid blue (`--fast`)** | `5,476` → `1,369` (`1,423` total) | `Blue` | `19,816.3 ms` | **`4,632.2 ms`** (`307.2 tok/s`) | **`4.28×`** |
+| **`1024 × 1024` bicolor (red/blue, `--fast`)** | `5,476` → `1,369` (`1,424` total) | `Red and blue.` | `21,309.7 ms` | **`4,583.6 ms`** (`310.7 tok/s`) | **`4.65×`** |
+| **Multi-image (`2×224×224` red/green, `--fast`)** | `256 + 256` → `64 + 64` | `image1=red, image2=green` | `2,188.4 ms` | — *(validated pre-WMMA)* | — |
+
+**Sustained 128-Token Greedy Decode (`--fast`, `B=1`, `85 W`, Non-thinking, `100%` `δ = 0` Bit-Exact Across All Regimes):**
+
+| Decode Regime | Prose (`tok/s`) | Code (`tok/s`) | Notes |
+| :--- | :---: | :---: | :--- |
+| **Pre-Wave 4 `M=1` (HIP Graph)** | `35.76` | `36.08` | Initial baseline (`27.97 / 27.71 ms/tok`) |
+| **Wave 4 `M=1` (fusions, dense `lm_head`)** | `40.49` | `40.55` | `+12.8%` from `wide`/`GDP`/`sqReLU`/`MoE` fusions (`δ = 0`) |
+| **Wave 4 `M=1` (+ 2-plane WMMA `lm_head` triage)** | `43.25` | `43.49` | `+20.7%` vs baseline (`~23.0 ms/tok`, `1.21×` above `200 GB/s` floor) |
+| **Pre-Wave 4 `MTP M=4` (`mtp=sim`)** | `28.49` | `31.83` | `draft3_ms = 26.43 ms` without 2-plane triage |
+| **Wave 4 `MTP M=4` (`depth=3`, no MoE dedup)** | `35.36` | `46.87` | `draft=10.15 ms`, `verif4=46.62 ms`, `total=57.79 ms` (`40/40` experts/layer) |
+| **Wave 4 `MTP M=4` (`depth=3`, MoE dedup)** | `36.48` | `48.74` | `draft=10.48 ms`, `verif4=44.38 ms`, `total=55.85 ms` (`25.18/40` unique experts, `-37%` MoE loads) |
+| **Wave 4 `MTP M=4` Adaptive (fallback to `M=1`)** | `39.26` | `47.98` | Mixed prose→code (`200` tok): `44.13 tok/s` vs `M=1` `42.69 tok/s` (`δ = 0`) |
+| **Wave 4 `MTP M=2` Fixed (`depth=1`, MoE dedup)** | **`46.65–47.25`** | **`52.22–52.61`** | `draft1=3.65 ms`, `verif2=30.66 ms`, `total=35.48 ms` (`15.25/20` unique experts; `56.25` JSON rep. / `55.91` code rep.; `δ = 0`) |
+| **Wave 4 `MTP M=2 ↔ M=4` Hybrid (`mtp_hibrido=sim`, no lookup)** | `43.85` | `52.15` | Pre-Wave 5 hybrid (`12/12 δ = 0`): `61.84` rep. JSON / `61.01` rep. code `tok/s` |
+| **Wave 5 `M=1` (high-occ MoE `49/52` VGPRs + warp router + `64/96`-CTA `gate/down`)** | **`47.32`** | **`48.06–48.58`** | **`+32.3%` prose / `+33.2–34.6%` code vs baseline · `+9.4%` prose / `+10.5–11.7%` code vs Wave 4 `M=1`** (`46.90` JSON rep., `47.17` code rep., `41.85` code edit) |
+| **Wave 5 `MTP M=2 ↔ M=4` Hybrid (without lookup)** | **`49.88–49.98`** | **`58.85–59.39`** | `draft1=4.66–4.76 ms`, `verif2=28.87–29.16 ms`; `62.86–65.14` code edit / `61.45–62.63` JSON rep. / `68.66–68.93` code rep. (`δ = 0`) |
+| **Wave 5 `MTP M=2 ↔ M=4` + `Prompt Lookup` (NEW DEFAULT, `lookup=sim`)** | **`49.47–50.40`** | **`57.50–58.55`** | **`15/15 δ = 0` bit-exact (`contaminado=False`)**: **`80.62–81.86 tok/s`** code edit (`3.70 tok/rod`, **`+92.6%` vs `M=1`**), **`78.03–79.48 tok/s`** rep. code (`80.16` fixed `M=4`), **`67.22–69.07 tok/s`** rep. JSON |
+
+| Operator (`M=1` Profiled w/ `hipEvent` syncs) | Pre-Wave 4 (`ms`) | Wave 4 (`ms`) | Wave 5 (`ms`) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`moe` (28 Latent MoE, 512E top-10, Delta-E8M0)** | `14.546` | `13.124–13.614` | **`13.65–14.41`** *(w/ 6× sub-syncs; **`rot` `4.33 → 1.02–1.41 ms`**)* | Sub-profile breakdown: `rot=1.02–1.41 ms` (`3–4×` faster via 1-wave32 warp router + `64`-CTA `gate`), `down=0.77–1.05 ms`, `w1=3.12–3.25 ms` (`49` VGPRs), `w2=3.41–3.57 ms` (`52` VGPRs, `480` expert-parallel CTAs), `up=1.29–1.42 ms`, `shared=3.56–3.63 ms` |
+| **`gdp` (32 GDP `H=3` Householder layers)** | `9.665` | `8.169–8.555` | **`8.83–9.13`** *(w/ 3× sub-syncs)* | `in=5.97–6.34 ms`, `rec=1.41–1.57 ms`, `wo=1.41–1.87 ms`; `wide_ler_duplo_rmsnorm` on 20 GDP+MoE blocks + fused `FUSAO_ENTRADA=1` on 12 pure GDP blocks |
+| **`lm_head` (`262,144 × 3,072` INT8)** | `4.006` | `2.875–3.055` | **`2.02–2.19`** | Tile-contiguous `512 B` 2-plane WMMA triage (`tri=1.98–2.03 ms`, `ref=0.03–0.18 ms`, `vivos=1–5/16,384` on greedy prompts) |
+| **`wide` (44 × 2 Wide Residual `pre`/`pos`)** | `2.424` | `0.675–1.311` | **`0.70–0.74`** | **`−71%` vs pre-Wave 4** (`FUSAO_ENTRADA=1` on pure GDP + `wide_ler_duplo_rmsnorm` on GDP+MoE/DSA+MoE) |
+| **`dsa` (8 DSA MQA-16 + FP8 Indexer)** | `1.667` | `1.556–1.661` | **`1.48–1.82`** | Short-context graph path |
+| **`densa` (4 Dense FFN layers)** | `1.098` | `1.551–1.705` | **`0.96–1.05`** | Fused `wide_pre+RMSNorm` + `sqReLU` + `wide_pos` |
+| **`emb`** | `0.004` | `0.004–0.026` | **`0.02–0.09`** | Negligible |
+| **Profiled `M=1` Total / Steady-State Graph** | `33.410` | `28.896–29.100` | **`28.14` (w/ 250+ sub-syncs) / `~20.6–21.1 ms` graph** | Unprofiled `M=1` HIP Graph steady-state reaches **`47.32–48.58 tok/s`** |
+
+### 12.4 Native Linux (ROCm 10.2), Zero-`.mkg1` Dynamic KV Pool (`--kv-pool` / `--yarn`) & `--no-npu` Validation Summary
+
+- **Native Linux (Phase 1A GPU-only, zero `.hsaco`, zero `.mkg1`):** **`1,512` Linux ELF `gfx1151` kernels** (`704+4` `qwen3.8-flash-next`, `700+4` `qwen4-35b-a3b`, and `96+4` `mistral-5-nano`) and **`1,552` Windows COFF kernels** (`724+4` + `720+4` + `96+4`) compiled natively and audited at **`0 B/lane` spill** (`0` spills across all 3 catalog models). Validated end-to-end on WSL2 ROCm 10.2 running both `Qwen4-35B-A3B` (text + vision) and `Mistral 5 Nano` (`--fast`, `331.1 s` parallel load) without PyTorch, plus POSIX `AF_UNIX`/`flock`/`SO_PEERCRED`/`/dev/shm`/`sysfs` harness.
+- **Zero-`.mkg1` In-Memory Synthesis (`−2.50 GB` Release Savings) & Dynamic Shared QSA KV Pool (`--kv-pool` / `--yarn`):**
+  - Removed `programa_mkg1.h`, `napkin programs`, and all `435` `programs/*.mkg1/.tsv` release artifacts (`qwen4-35b-a3b`: `1,159.09 MB → 3.40 MB`; `qwen3.8-flash-next`: `2,547.19 MB → 1,206.80 MB` in 1 part), verified **`δ = 0` bit-exact** against legacy `.mkg1` on GPU in both Qwen models.
+  - Raised QSA tile selection ceiling to **`32` tiles = `1M` (`1,048,576`) tokens per slot** (`1.17 KiB` fusion LDS, reading tile candidates directly from GL2) with atomic admission reservation, idle local prefix eviction and FIFO zero-HTTP-400 backpressure queue (`CondutorLote`), validated on GPU (`contaminado=False`):
+
+| Model & Mode | Profile (`Slots × Context`) | Shared KV Pool (`--kv-pool`) | Dynamic GPU Buffers (`proprios` + Engram) | Free GPU Remaining (`DXCore`) | Host RAM Delta (`GlobalMemoryStatusEx`) | Validation |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Qwen3.8-Flash-Next** (`--fast`, `BF16` KV + Vision + DFlash2) | **`1 × 65,536`** (native) | `65,536` (`4,096` pages) | `1.99 + 1.56 = 3.55 GiB` *(2×ΔDXCore `17.60 GiB`)* | **`13.23 GiB`** | `10.71 GiB` | `contaminado=False` |
+| **Qwen3.8-Flash-Next** (`--fast`, `BF16` KV + Vision + DFlash2) | **`1 × 262,144`** (native) | `262,144` (`16,384` pages) | `7.02 + 1.56 = 8.58 GiB` *(2×ΔDXCore `28.29 GiB`)* | **`7.89 GiB`** | `16.69 GiB` | `contaminado=False` |
+| **Qwen3.8-Flash-Next** (`--fast`, `BF16` KV + Vision) | **`4 × 65,536`** (native) | `262,144` (`16,384` pages) | `7.49 + 1.56 = 9.05 GiB` *(2×ΔDXCore `29.39 GiB`)* | **`7.34 GiB`** | `16.93 GiB` | `contaminado=False` |
+| **Qwen3.8-Flash-Next** (`--fast`, `FP8` KV + Vision) | **`4 × 262,144`** (native) | **`786,432`** (`49,152` pages) | `11.30 + 1.56 = 12.86 GiB` *(2×ΔDXCore `37.09 GiB`)* | **`3.49 GiB`** | `21.29 GiB` | `δ = 0` native, `contaminado=False` |
+| **Qwen3.8-Flash-Next** (`--fast`, `FP8` KV + Vision, `--yarn`) | **`4 × 524,288`** (`YaRN 2.0`, `mscale=1.069315`) | **`786,432`** (`49,152` pages) | `11.30 + 1.56 = 12.86 GiB` *(2×ΔDXCore `38.45 GiB`)* | **`2.81 GiB`** | `22.09 GiB` | Partial-rotary YaRN (`0..63`), atomic `pool_kv_cheio` reserve/release, `contaminado=False` |
+| **Qwen4-35B-A3B** (`Normal`, `FP8` KV) | **`4 × 1,048,576`** (`1M` native, no YaRN) | **`2,097,152`** (`131,072` pages) | `24.21 + 1.91 = 26.12 GiB` | **`51.40 GiB`** | `0.90 GiB` | `pool_kv_cheio` verified (`900k+900k` active, 3rd refused cleanly), `contaminado=False` |
+
+  - Prior `NIAH` validation on extended FP8/paged KV: **`8k / 32k / 64k` `3/3 PASS`** on GPU.
+- **Optional NPU (`--no-npu` / `/DELAYLOAD:xrt_coreutil.dll`):** Confirmed via PE COFF import audit (`xrt_coreutil.dll` exclusively in `DelayImport` on `napkin-engine.dll`, absent from `napkin-resident.exe`); automatic `GPU_declarada` fallback and fail-loud refusal if `prefill_NPU` is forced without XRT.
+
 - **Effective LPDDR5X-8000 Bandwidth at `85 W`:** `~192–212 GB/s` sustained across the unified memory fabric.
-- **Cold Boot / Resident Weight Load:** `~31–33 s` for `Qwen3.8-Flash-Next` (`~3.1 GB/s` streaming safetensors read + lossless `Delta-E8M0` GPU scale compression).
+- **Cold Boot / Resident Weight Load:** `~31–40 s` for `Qwen3.8-Flash-Next` (`~31–33 s` warm NVMe / `~40 s` cold boot; streaming safetensors read + lossless `Delta-E8M0` GPU scale compression).
 - **Windows Modern Standby Warning:** Locking the Windows 11 desktop session drops GPU throughput by `~3.7×` while keeping processes healthy; keep the desktop session unlocked during benchmarks.
 
 ---
 
 ## 13. Reproducing the Official Suite
 
+> **Harness Note:** `benchmarks/run_benchmarks.py` live execution currently targets the maintainer's `C:\mk395` 85 W campaign harness (`NAPKIN_BENCH_ROOT`, checking for the pre-packaging binary name `residente_pesos.exe` and `mk395_motor.dll`). On any `napkin pull` / `napkin build` checkout, use `--render-only` to regenerate `BENCHMARKS.md` on CPU from the recorded JSON.
+
 ```powershell
-# Run both --fast and Normal modes (144 cells total: 2 modes x 3 batch sizes x 4 contexts x 6 workloads):
+# Re-render BENCHMARKS.md on CPU from the recorded JSON without touching the GPU:
+python benchmarks\run_benchmarks.py --render-only `
+  --output-json benchmarks\results_ryzen_ai_max_395_85w.json `
+  --output-markdown BENCHMARKS.md
+
+# Maintainer 85 W live run (144 cells: 2 modes x 3 batch sizes x 4 contexts x 6 workloads):
 python -u benchmarks\run_benchmarks.py --modes fast,normal --manage-http-8080 --restore-production `
   --output-json benchmarks\results_ryzen_ai_max_395_85w.json `
   --output-markdown BENCHMARKS.md
@@ -541,9 +641,4 @@ python -u benchmarks\run_benchmarks.py --modes fast --cache-modes cold,warm `
   --contexts 4096,8192,32768 --manage-http-8080 --restore-production `
   --output-json benchmarks\results_radix_sweep.json `
   --output-markdown benchmarks\BENCHMARKS_RADIX.md
-
-# Re-render BENCHMARKS.md on CPU from an existing JSON run without touching the GPU:
-python benchmarks\run_benchmarks.py --render-only `
-  --output-json benchmarks\results_ryzen_ai_max_395_85w.json `
-  --output-markdown BENCHMARKS.md
 ```

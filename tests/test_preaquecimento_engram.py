@@ -162,7 +162,7 @@ class PedidoGravador:
         @llmdoc Simula a recusa do SetThreadPriority.
         """
         if self.falhar_prioridade:
-            raise OSError(5, "SetThreadPriority recusado (falso)")
+            raise OSError(5, "SetThreadPriority refused (fake)")
 
     def pedir(self, faixas: list) -> int:
         """Grava as faixas.

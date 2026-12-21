@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
-#include "programa_mkg1.h"
+#include "estado_vaga_qwen_hip.h"
 #include "../native/gfx1151/dimensoes_modelo.h"
 #include "../native/gfx1151/prefill_grande/executor_prefill.h"
 
@@ -69,7 +69,7 @@ inline void aplicar_overlay_delta_e8m0_prefill(prefill_grande::ModeloPrefill& mo
             overlay.moe_gs[i].bytes < MIN_BYTES_DELTA_MOE ||
             overlay.moe_us[i].bytes < MIN_BYTES_DELTA_MOE ||
             overlay.moe_ds[i].bytes < MIN_BYTES_DELTA_MOE) {
-            throw std::runtime_error("prefill Delta-E8M0: banco MoE comprimido ausente ou truncado na camada " +
+            throw std::runtime_error("prefill Delta-E8M0: compressed MoE bank missing or truncated at layer " +
                                      std::to_string(i));
         }
         c.especialistas.escala_porta = overlay.moe_gs[i].ptr;
@@ -136,14 +136,14 @@ public:
                                  uint32_t paginasPool = 0, bool kvCacheFp8 = false)
         : programa_(programa), plano_(plano), paginasPool_(paginasPool), kvCacheFp8_(kvCacheFp8) {
         if (programa.ligacoes.size() != programa.enderecos.size())
-            throw std::runtime_error("prefill: manifesto e endereços com tamanhos diferentes");
+            throw std::runtime_error("prefill: manifest and addresses have different sizes");
         static constexpr uint32_t larguras[] = {0, 4, 2, 1, 4, 8};
         for (size_t i = 0; i < programa.ligacoes.size(); ++i) {
             const auto& l = programa.ligacoes[i];
             if (l.buffer != i || l.tipo == 0 || l.tipo > 5 || !l.elementos ||
                 l.bytes != prefill_grande::multiplicar_bytes(l.elementos, larguras[l.tipo]) ||
                 !nomes_.emplace(l.nome, &l).second || !programa.enderecos[i])
-                throw std::runtime_error("prefill: vínculo estrutural inválido: " + l.nome);
+                throw std::runtime_error("prefill: invalid structural binding: " + l.nome);
             (void)prefill_grande::somar_bytes(programa.enderecos[i], prefill_grande::alinhar_bytes(l.bytes));
         }
     }
@@ -161,13 +161,13 @@ public:
     const Ligacao& exigir(const std::string& nome, const char* categoria, uint32_t tipo,
                          uint64_t elementos) const {
         const auto it = nomes_.find(nome);
-        if (it == nomes_.end()) throw std::runtime_error("prefill: vínculo ausente: " + nome);
+        if (it == nomes_.end()) throw std::runtime_error("prefill: missing binding: " + nome);
         const auto& l = *it->second;
         const bool peso = l.categoria == "peso";
         if (l.categoria != categoria || l.tipo != tipo || l.elementos != elementos ||
             l.imutavel != (peso || l.categoria == "entrada") || l.proprio == peso ||
             (peso ? l.banco_plano < 0 : l.banco_plano != -1))
-            throw std::runtime_error("prefill: contrato incompatível: " + nome);
+            throw std::runtime_error("prefill: incompatible contract: " + nome);
         return l;
     }
 
@@ -219,7 +219,7 @@ public:
             const auto outro = endereco(l);
             const auto outroFim = prefill_grande::somar_bytes(outro, prefill_grande::alinhar_bytes(bytes_fisicos(l)));
             if (inicio < outroFim && outro < fim)
-                throw std::runtime_error("prefill: alias de estado entre " + estado.nome + " e " + l.nome);
+                throw std::runtime_error("prefill: state alias between " + estado.nome + " and " + l.nome);
         }
     }
 
@@ -234,13 +234,13 @@ public:
         size_t quantidade = 0;
         for (const auto& l : programa_.ligacoes) if (l.categoria == "estado") {
             ++quantidade;
-            if (!esperados.count(l.nome)) throw std::runtime_error("prefill: estado inesperado: " + l.nome);
+            if (!esperados.count(l.nome)) throw std::runtime_error("prefill: unexpected state: " + l.nome);
         }
         constexpr size_t ESTADOS_ALVO = size_t(dimensoes_modelo::CAMADAS)
             + 5u * size_t(dimensoes_modelo::CAMADAS_GDN)
             + 4u * size_t(dimensoes_modelo::CAMADAS_ATENCAO) + 1u;
         if (quantidade != ESTADOS_ALVO || esperados.size() != ESTADOS_ALVO)
-            throw std::runtime_error("prefill: inventário persistente diferente dos estados esperados do alvo");
+            throw std::runtime_error("prefill: persistent inventory differs from the expected target states");
     }
 };
 
@@ -252,7 +252,7 @@ public:
  * @llmdoc Contrato literal do manifesto, independente da posição do buffer.
  */
 inline std::string prefixo_prefill_grande(uint32_t camada) {
-    if (camada >= dimensoes_modelo::CAMADAS) throw std::runtime_error("prefill: camada fora do alvo");
+    if (camada >= dimensoes_modelo::CAMADAS) throw std::runtime_error("prefill: layer outside the target");
     return "L" + std::string(camada < 10 ? "0" : "") + std::to_string(camada);
 }
 
@@ -280,7 +280,7 @@ inline const T* peso_prefill_grande(const Plano& plano, const IndicePrefillGrand
     if (l.banco_plano != banco || l.banco != b.nome || b.classe != "peso" || b.dtype != dtype ||
         b.forma != forma_texto(forma) || b.bytes != prefill_grande::alinhar_bytes(l.bytes) ||
         !b.endereco || b.endereco % 256 || indice.endereco(l) != b.endereco)
-        throw std::runtime_error("prefill: banco de peso incompatível: " + nome);
+        throw std::runtime_error("prefill: incompatible weight bank: " + nome);
     return reinterpret_cast<const T*>(b.endereco);
 }
 
@@ -299,7 +299,7 @@ inline const T* peso_prefill_grande(const Plano& plano, const IndicePrefillGrand
 inline prefill_grande::PesosProjecao projecao_mxfp4_prefill_grande(
     const Plano& plano, const std::string& nome, uint32_t n, uint32_t k) {
     if (!k || k % 32 != 0)
-        throw std::runtime_error("prefill: projeção MXFP4 densa com k não múltiplo de 32: " + nome);
+        throw std::runtime_error("prefill: dense MXFP4 projection with k not a multiple of 32: " + nome);
     const std::vector<uint64_t> formaPeso{n, k / 2};
     const std::vector<uint64_t> formaEscala{n, k / 32};
     const auto idPeso = plano.exigir(banco_do_binding(nome + ".peso"));
@@ -310,10 +310,10 @@ inline prefill_grande::PesosProjecao projecao_mxfp4_prefill_grande(
     const uint64_t bytesEscala = prefill_grande::alinhar_bytes(prefill_grande::multiplicar_bytes(n, k / 32));
     if (bPeso.classe != "peso" || bPeso.dtype != "U8_MXFP4_DENSA" || bPeso.forma != forma_texto(formaPeso) ||
         bPeso.bytes != bytesPeso || !bPeso.endereco || bPeso.endereco % 256)
-        throw std::runtime_error("prefill: banco de peso MXFP4 denso incompatível: " + nome + ".peso");
+        throw std::runtime_error("prefill: incompatible dense MXFP4 weight bank: " + nome + ".peso");
     if (bEscala.classe != "peso" || bEscala.dtype != "E8M0_DENSA" || bEscala.forma != forma_texto(formaEscala) ||
         bEscala.bytes != bytesEscala || !bEscala.endereco || bEscala.endereco % 256)
-        throw std::runtime_error("prefill: banco de escala E8M0 densa incompatível: " + nome + ".escala");
+        throw std::runtime_error("prefill: incompatible dense E8M0 scale bank: " + nome + ".escala");
     return prefill_grande::PesosProjecao{
         nullptr, nullptr,
         reinterpret_cast<const uint8_t*>(bPeso.endereco),
@@ -336,7 +336,7 @@ inline void derivar_controles_GDN_prefill(LigacaoPrefillGrande& ligacao,
     const std::vector<ProgramaPrefillCompartilhado>& programas) {
     using namespace prefill_grande;
     if (programas.empty() || ligacao.buffersControleGDN.size() != programas.size())
-        throw std::runtime_error("prefill: vínculos de controle GDN fora das formas ligadas");
+        throw std::runtime_error("prefill: GDN control bindings outside the bound shapes");
     const auto cap = int32_t(ligacao.capacidadeRegistros);
     for (uint32_t i = 0; i < dimensoes_modelo::CAMADAS; ++i) {
         auto& camada = ligacao.modelo.camadas[i];
@@ -348,18 +348,18 @@ inline void derivar_controles_GDN_prefill(LigacaoPrefillGrande& ligacao,
             size_t encontrados = 0;
             if (buffer == SEM_CONTROLE_GDN_PREFILL || controles.cap != cap ||
                 controles.camadas.size() != dimensoes_modelo::CAMADAS_GDN)
-                throw std::runtime_error("prefill: controles ReplaySSM incompatíveis");
+                throw std::runtime_error("prefill: incompatible ReplaySSM controls");
             for (const auto& c : controles.camadas) if (c.buffer == buffer) {
                 ++encontrados;
-                if (c.estado.size() != 1) throw std::runtime_error("prefill: controle fora de B1");
+                if (c.estado.size() != 1) throw std::runtime_error("prefill: control outside B1");
                 const auto& e = c.estado.front();
                 const auto atual = controle_gdn_antes(e[0], e[1], e[2], 8192, cap);
                 if (!primeiro && (camada.controleGDN.inicio != atual[0] ||
                     camada.controleGDN.registros != atual[1] || camada.controleGDN.historico != atual[3]))
-                    throw std::runtime_error("prefill: controles HOST divergentes entre formas");
+                    throw std::runtime_error("prefill: HOST controls differ across shapes");
                 camada.controleGDN = {atual[0], atual[1], atual[2], atual[3]}; primeiro = false;
             }
-            if (encontrados != 1) throw std::runtime_error("prefill: controle HOST ausente ou duplicado");
+            if (encontrados != 1) throw std::runtime_error("prefill: HOST control missing or duplicated");
         }
     }
 }
@@ -383,22 +383,22 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
     const std::vector<int32_t>& paginasHOST, uint32_t paginasPool = 0, bool kvCacheFp8 = false) {
     using namespace prefill_grande;
     if (kvCacheFp8 && paginasPool == 0u)
-        throw std::runtime_error("prefill: kv_cache=fp8 exige pool paginado QSA ativo");
+        throw std::runtime_error("prefill: kv_cache=fp8 requires an active paged QSA pool");
     if (programas.empty() || !capacidadeTokens ||
         capacidadeTokens > prefill_recorrencias::CONTEXTO_MAXIMO_BLOCOS || capacidadeTokens % 16 ||
         paginasHOST.size() != capacidadeTokens / 16)
-        throw std::runtime_error("prefill: programas ou capacidade de páginas inválidos");
+        throw std::runtime_error("prefill: invalid programs or page capacity");
     const auto paginas = capacidadeTokens / 16;
     const auto paginasFisicasMax = paginasPool ? paginasPool : paginas;
     if (paginasPool == 0u) {
         std::set<int32_t> fisicas;
         for (const auto pagina : paginasHOST)
             if (pagina < 0 || uint32_t(pagina) >= paginas || !fisicas.insert(pagina).second)
-                throw std::runtime_error("prefill: tabela de páginas fora da capacidade ou com alias");
+                throw std::runtime_error("prefill: page table outside the capacity or aliased");
     } else {
         for (const auto pagina : paginasHOST)
             if (pagina < 0 || uint32_t(pagina) >= paginasFisicasMax)
-                throw std::runtime_error("prefill: tabela de páginas fora do pool compartilhado");
+                throw std::runtime_error("prefill: page table outside the shared pool");
     }
     std::vector<IndicePrefillGrande> indices;
     for (const auto& programa : programas) indices.emplace_back(programa, &plano, paginasPool, kvCacheFp8);
@@ -408,13 +408,13 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
             const auto& l = outro.exigir(original.nome, "peso", original.tipo, original.elementos);
             if (l.banco != original.banco || l.banco_plano != original.banco_plano ||
                 outro.endereco(l) != indice.endereco(original))
-                throw std::runtime_error("prefill: peso não compartilhado entre formas: " + original.nome);
+                throw std::runtime_error("prefill: weight not shared across shapes: " + original.nome);
         }
     }
     LigacaoPrefillGrande ligacao;
     ligacao.capacidadeTokens = capacidadeTokens;
     const auto cap = programas.front().controles.cap;
-    if (cap < 1 || cap > 16) throw std::runtime_error("prefill: capacidade ReplaySSM inválida");
+    if (cap < 1 || cap > 16) throw std::runtime_error("prefill: invalid ReplaySSM capacity");
     ligacao.capacidadeRegistros = uint32_t(cap);
     std::array<uint32_t, dimensoes_modelo::CAMADAS> semControles;
     semControles.fill(SEM_CONTROLE_GDN_PREFILL);
@@ -423,13 +423,13 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
     const auto estado = [&](const std::string& nome, uint32_t tipo, uint64_t elementos) {
         const auto& original = indice.exigir(nome, "estado", tipo, elementos);
         const auto endereco = indice.endereco(original);
-        if (endereco % 256) throw std::runtime_error("prefill: estado desalinhado: " + nome);
+        if (endereco % 256) throw std::runtime_error("prefill: misaligned state: " + nome);
         for (const auto& outro : indices) {
             const auto& l = outro.exigir(nome, "estado", tipo, elementos);
-            if (outro.endereco(l) != endereco) throw std::runtime_error("prefill: estado não compartilhado: " + nome);
+            if (outro.endereco(l) != endereco) throw std::runtime_error("prefill: state not shared: " + nome);
             outro.conferir_isolamento(l);
         }
-        if (!nomesEstados.insert(nome).second) throw std::runtime_error("prefill: estado repetido: " + nome);
+        if (!nomesEstados.insert(nome).second) throw std::runtime_error("prefill: repeated state: " + nome);
         uint64_t elemFisicos = elementos;
         auto termina = [](const std::string& s, const char* suf) -> bool {
             const size_t n = std::char_traits<char>::length(suf);
@@ -491,11 +491,11 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
             if (bPesoAB.classe != "peso" || bPesoAB.dtype != "I8" ||
                 bPesoAB.forma != forma_texto({nAB, dimensoes_modelo::OCULTO}) ||
                 bPesoAB.bytes != bytesPesoAB || !bPesoAB.endereco || bPesoAB.endereco % 256)
-                throw std::runtime_error("prefill: banco in_proj_ab.peso incompatível: " + baseAB);
+                throw std::runtime_error("prefill: incompatible in_proj_ab.peso bank: " + baseAB);
             if (bEscAB.classe != "peso" || bEscAB.dtype != "F32_ESCALA" ||
                 bEscAB.forma != forma_texto({nAB}) || bEscAB.bytes != bytesEscAB ||
                 !bEscAB.endereco || bEscAB.endereco % 256)
-                throw std::runtime_error("prefill: banco in_proj_ab.escala incompatível: " + baseAB);
+                throw std::runtime_error("prefill: incompatible in_proj_ab.escala bank: " + baseAB);
             camada.entrada.pesoAB = reinterpret_cast<const int8_t*>(bPesoAB.endereco);
             camada.entrada.escalaAB = reinterpret_cast<const float*>(bEscAB.endereco);
         }
@@ -752,11 +752,11 @@ inline void publicar_controles_prefill(const LigacaoPrefillGrande& ligacao,
             !resultado.residuoHC || resultado.residuoHC != ciclo.residuoPendente ||
             pedido.contexto != contextoHOST || uint64_t(pedido.posicao) != posicaoHOST ||
             resultado.engram.contextoFinal != contexto_apos_prefill(pedido))
-            throw std::runtime_error("prefill: publicação HOST sem recibo ou identidade válida");
+            throw std::runtime_error("prefill: HOST publication without a valid receipt or identity");
         // Aplicações de controle_gdn_final no bloco: 1 no executor de hoje; no M8B, uma por sub-bloco de 2048.
         const uint32_t esperadas = pedido.quantidade > 2048 ? (pedido.quantidade + 2047) / 2048 : 1;
         if (resultado.subblocos != esperadas)
-            throw std::runtime_error("prefill: recibo com sub-blocos divergentes da quantidade do pedido");
+            throw std::runtime_error("prefill: receipt sub-blocks differ from the requested count");
         const uint32_t aplicacoes = resultado.subblocos;
         std::vector<ControlesGDN> preparados;
         preparados.reserve(programas.size());
@@ -765,28 +765,28 @@ inline void publicar_controles_prefill(const LigacaoPrefillGrande& ligacao,
             auto& preparado = preparados.back();
             if (preparado.cap != int32_t(ligacao.capacidadeRegistros) ||
                 preparado.camadas.size() != dimensoes_modelo::CAMADAS_GDN)
-                throw std::runtime_error("prefill: controles mudaram durante o bloco");
+                throw std::runtime_error("prefill: controls changed during the block");
             std::set<uint32_t> usados;
             for (uint32_t i = 0; i < dimensoes_modelo::CAMADAS; ++i) {
                 if (ligacao.modelo.camadas[i].QSA) continue;
                 const auto nome = prefixo_prefill_grande(i) + ".gdn.controle";
                 const auto vinculo = std::find_if(programa.ligacoes.begin(), programa.ligacoes.end(),
                     [&](const Ligacao& l) { return l.nome == nome; });
-                if (vinculo == programa.ligacoes.end()) throw std::runtime_error("prefill: controle removido: " + nome);
+                if (vinculo == programa.ligacoes.end()) throw std::runtime_error("prefill: control removed: " + nome);
                 auto controle = std::find_if(preparado.camadas.begin(), preparado.camadas.end(),
                     [&](const ControlesGDN::Camada& c) { return c.buffer == vinculo->buffer; });
                 if (controle == preparado.camadas.end() || controle->estado.size() != 1 || !usados.insert(controle->buffer).second)
-                    throw std::runtime_error("prefill: controle HOST inválido na publicação: " + nome);
+                    throw std::runtime_error("prefill: invalid HOST control in the publication: " + nome);
                 const auto& anterior = ligacao.modelo.camadas[i].controleGDN;
                 if (controle->estado.front() != std::array<int32_t, 3>{anterior.inicio, anterior.registros, anterior.historico})
-                    throw std::runtime_error("prefill: controle HOST alterado durante o bloco: " + nome);
+                    throw std::runtime_error("prefill: HOST control changed during the block: " + nome);
                 auto esperado = prefill_recorrencias::controle_gdn_final(anterior, ligacao.capacidadeRegistros);
                 for (uint32_t k = 1; k < aplicacoes; ++k)
                     esperado = prefill_recorrencias::controle_gdn_final(esperado, ligacao.capacidadeRegistros);
                 const auto& final = resultado.controles[i];
                 if (final.inicio != esperado.inicio || final.registros != esperado.registros ||
                     final.modo != esperado.modo || final.historico != esperado.historico)
-                    throw std::runtime_error("prefill: controle final divergente: " + nome);
+                    throw std::runtime_error("prefill: mismatched final control: " + nome);
                 controle->estado.front() = {final.inicio, final.registros, final.historico};
                 controle->atual.clear();
             }
@@ -851,16 +851,35 @@ __attribute__((noinline)) inline void drenar_antecipacao_na_falha(
  *   a fase `ligacao_admissao` continua medida no mesmo lugar e só refaz os controles
  *   GDN quando a ligação guardada vale; uma falha de ligação invalida o cache.
  */
+/**
+ * Aplica frequências e fator de atenção YaRN (`mscale`) nas camadas QSA do modelo de prefill grande.
+ * @param modelo modelo ligado
+ * @param freq_dev ponteiro GPU para 32 floats YaRN (nullptr = não altera)
+ * @param mscale_yarn fator de atenção YaRN em cos/sin rotacionados (`1.0f` = nativo δ = 0)
+ * @return void
+ */
+inline void aplicar_yarn_prefill(decltype(LigacaoPrefillGrande::modelo)& modelo,
+                                 const float* freq_dev,
+                                 float mscale_yarn) noexcept {
+    if (!freq_dev && mscale_yarn == 1.0f) return;
+    for (uint32_t i = 0; i < dimensoes_modelo::CAMADAS; ++i) {
+        if (!modelo.camadas[i].QSA) continue;
+        if (freq_dev) modelo.camadas[i].prepararQSA.frequencias = freq_dev;
+        modelo.camadas[i].prepararQSA.mscale_yarn = mscale_yarn;
+    }
+}
+
 inline prefill_grande::ResultadoPrefill executar_prefill_ligado(const Plano& plano,
     const std::vector<ProgramaPrefillCompartilhado>& programas, const std::vector<int32_t>& paginasHOST,
     const soma_cpu::PedidoAntecipacaoNgram& pedido, const prefill_grande::ConfiguracaoPrefill& configuracao,
     soma_cpu::AntecipacaoNgram& auxiliar, const engram::TabelaPLE& tabela, engram::NivelQuente& quente,
     uint64_t arena, uint64_t bytesArena, prefill_grande::CicloPrefill& ciclo, LigacaoPrefillGrande& ligacao,
     CacheLigacaoPrefillGrande* cache = nullptr, bool M8B = false,
-    const OverlayDeltaE8M0Prefill* deltaE8M0 = nullptr) {
+    const OverlayDeltaE8M0Prefill* deltaE8M0 = nullptr,
+    const float* yarnFreqDev = nullptr, float yarnMscale = 1.0f) {
     try {
         if (ciclo.invalidada || ciclo.controlesPendentes || ciclo.residuoPendente)
-            throw std::runtime_error("prefill: sessão ocupada ou inválida antes da ligação");
+            throw std::runtime_error("prefill: session busy or invalid before binding");
         ciclo.erroLimpeza = nullptr; ciclo.erroAntecipacao = nullptr;
         prefill_grande::MedicaoHOSTPrefill medicaoLigacao("ligacao_admissao");
         if (cache)
@@ -871,6 +890,7 @@ inline prefill_grande::ResultadoPrefill executar_prefill_ligado(const Plano& pla
                 arena, bytesArena, configuracao.paginasPoolQSA, configuracao.kvCacheFp8);
             if (deltaE8M0) aplicar_overlay_delta_e8m0_prefill(ligacao.modelo, *deltaE8M0);
         }
+        aplicar_yarn_prefill(ligacao.modelo, yarnFreqDev, yarnMscale);
         medicaoLigacao.concluir();
     } catch (...) {
         if (cache) cache->valida = false;

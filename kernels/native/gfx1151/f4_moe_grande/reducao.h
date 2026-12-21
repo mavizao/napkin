@@ -60,12 +60,12 @@ constexpr uint32_t ETAPAS_REDUCAO = INTERMEDIARIO / COLUNAS_ETAPA;
 /** uint4 da LDS de calcular_reducao: quatro buffers de etapa (20480 B) para superetapas em 1..4 ladrilhos sem perder ocupação (6 CTAs/WGP >= 5). */
 constexpr uint32_t UINT4_LDS_REDUCAO = 4u * UINT4_BUFFER_ETAPA;
 static_assert(8 * (INTERMEDIARIO / 8) <= UINT4_LDS_REDUCAO,
-    "a LDS da redução deve conter as oito linhas da redução pequena");
-static_assert(TOKENS_POR_FAIXA == 4 * 16, "faixa larga tem de um a quatro ladrilhos de 16 tokens");
+    "the reduction LDS must hold the eight rows of the small reduction");
+static_assert(TOKENS_POR_FAIXA == 4 * 16, "wide range has one to four 16-token tiles");
 static_assert(ETAPAS_REDUCAO >= 2 && ETAPAS_REDUCAO % 2 == 0,
-    "a redução larga termina com um par completo de etapas");
+    "the wide reduction ends with a complete pair of stages");
 static_assert(ETAPAS_REDUCAO % 4 == 0,
-    "superetapas de 2 etapas na redução exigem ETAPAS_REDUCAO múltiplo de 4 (20 no Qwen3.8, 16 no Qwen4)");
+    "2-stage supersteps in the reduction require ETAPAS_REDUCAO multiple of 4 (20 in Qwen3.8, 16 in Qwen4)");
 
 /**
  * uint4 da reunião de um par de etapas (64 colunas) que cada thread grava nas superetapas da redução (1 a 4 ladrilhos).
@@ -136,9 +136,9 @@ __device__ __forceinline__ void gravar_reuniao_par_reducao(const ReuniaoEtapa<lo
 /** Bytes totais de LDS dedicada por CTA nos kernels de redução (memoria + tokens_lds + ordens_lds + bilhete/faixa). */
 constexpr size_t BYTES_LDS_CTA_REDUCAO = UINT4_LDS_REDUCAO * sizeof(uint4) +
     2 * TOKENS_POR_FAIXA * sizeof(uint32_t) + sizeof(uint32_t) + sizeof(FaixaEspecialista);
-static_assert(TOKENS_POR_FAIXA <= TAMANHO_BLOCO, "uma thread por token da faixa espera a vez no acumulador");
+static_assert(TOKENS_POR_FAIXA <= TAMANHO_BLOCO, "one thread per range token waits its turn at the accumulator");
 static_assert(5 * BYTES_LDS_CTA_REDUCAO <= 131072,
-    "LDS dedicada da CTA comporta ao menos 5 CTAs por WGP (10 ondas/SIMD nos 128 KiB do WGP)");
+    "CTA dedicated LDS fits at least 5 CTAs per WGP (10 waves/SIMD in the WGP's 128 KiB)");
 
 /**
  * Ponteiros do acumulador por token e do seu controle, dentro da área de parcelas.
@@ -624,7 +624,7 @@ __device__ __forceinline__ void superetapa2_reducao_larga(const uint16_t* interm
     const ReuniaoEtapa<lote_par_reducao<LADRILHOS>()>& reuniao, const uint8_t* pesos, const EscalaT& escalas,
     uint32_t linha, uint32_t etapa, const uint4* leitura, uint4* escrita, PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& pesos_a,
     PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& pesos_b, BytesGrupo<1>& impar, f3moe::real8 (&acumulados)[LADRILHOS], uint32_t thread) {
-    static_assert(LADRILHOS == 1 || LADRILHOS == 2, "superetapa de 2 pares só cabe na LDS para 1 ou 2 ladrilhos");
+    static_assert(LADRILHOS == 1 || LADRILHOS == 2, "2-pair superstep only fits in LDS for 1 or 2 tiles");
     constexpr uint32_t PASSO_BUF = uint4_buffer_superetapa<LADRILHOS>();
     uint4 brutos_par0[lote_par_reducao<LADRILHOS>()];
     uint4 brutos_par1[lote_par_reducao<LADRILHOS>()];
@@ -752,7 +752,7 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
     uint32_t bloco_linhas, uint4* memoria, uint32_t* tokens_lds, uint32_t* ordens_lds,
     Antecipar antecipar = Antecipar{}) {
     using namespace f3moe;
-    static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "faixa larga tem de um a quatro ladrilhos");
+    static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "wide range has one to four tiles");
     const uint32_t thread = indice_thread_item();
     const uint32_t onda = thread/32, lane = thread%32;
     const uint32_t linha = bloco_linhas*CANAIS_ITEM_REDUCAO + onda*16 + (lane&15);
@@ -777,9 +777,9 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
         const ReuniaoEtapa<lote_par_reducao<LADRILHOS>()> reuniao_par = preparar_reuniao_par_reducao<LADRILHOS>(f, thread);
         if constexpr (LADRILHOS <= 2) {
             static_assert(ETAPAS_REDUCAO >= 8 && ETAPAS_REDUCAO % 4 == 0,
-                "ETAPAS_REDUCAO deve ser múltiplo de 4 >= 8 para superetapa de 2 pares");
+                "ETAPAS_REDUCAO must be a multiple of 4 >= 8 for a superstage of 2 pairs");
             static_assert(8 * PASSO_BUF <= UINT4_LDS_REDUCAO,
-                "duplo buffer de superetapa de 2 pares deve caber na LDS da redução");
+                "superstep double buffer of 2 pairs must fit in the reduction LDS");
             uint4* const conj_a = memoria;
             uint4* const conj_b = memoria + 4 * PASSO_BUF;
             {
@@ -816,7 +816,7 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
                     ETAPAS_REDUCAO - 4, conj_b, conj_a, pesos_a, pesos_b, impar, acumulados, thread);
             }
         } else {
-            static_assert(4 * PASSO_BUF <= UINT4_LDS_REDUCAO, "duplo buffer de superetapa deve caber na LDS da redução");
+            static_assert(4 * PASSO_BUF <= UINT4_LDS_REDUCAO, "superstep double buffer must fit in the reduction LDS");
             uint4* const par_a = memoria;
             uint4* const par_b = memoria + 2 * PASSO_BUF;
             {

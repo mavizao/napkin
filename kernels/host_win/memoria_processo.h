@@ -21,7 +21,7 @@
 //   driver" (cache ou vazamento) de "conta do runtime".
 #pragma once
 #if !defined(_WIN32)
-#error "memoria_processo.h: só Windows"
+#error "memoria_processo.h: Windows only"
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -63,7 +63,7 @@ struct MemoriaProcesso {
  */
 inline LUID luid_do_dispositivo() {
     hipDeviceProp_t p{};
-    if(hipGetDeviceProperties(&p,0)!=hipSuccess) throw std::runtime_error("hipGetDeviceProperties para o LUID");
+    if(hipGetDeviceProperties(&p,0)!=hipSuccess) throw std::runtime_error("hipGetDeviceProperties for the LUID");
     LUID l{};
     static_assert(sizeof(l)==sizeof(p.luid));
     std::memcpy(&l,p.luid,sizeof l);
@@ -80,9 +80,9 @@ inline LUID luid_do_dispositivo() {
  */
 inline MemoriaProcesso medir_memoria_processo(const LUID& luid) {
     MemoriaProcesso m;
-    if(hipDeviceSynchronize()!=hipSuccess) throw std::runtime_error("hipDeviceSynchronize da medida de memória");
+    if(hipDeviceSynchronize()!=hipSuccess) throw std::runtime_error("hipDeviceSynchronize for the memory measurement");
     size_t livre=0,total=0;
-    if(hipMemGetInfo(&livre,&total)!=hipSuccess) throw std::runtime_error("hipMemGetInfo da medida de memória");
+    if(hipMemGetInfo(&livre,&total)!=hipSuccess) throw std::runtime_error("hipMemGetInfo for the memory measurement");
     m.livre_GPU=livre;m.total_GPU=total;
     IDXCoreAdapterFactory* fabrica=nullptr;
     if(FAILED(DXCoreCreateAdapterFactory(&fabrica))) throw std::runtime_error("DXCoreCreateAdapterFactory");

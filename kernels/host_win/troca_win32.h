@@ -11,7 +11,7 @@
 //   pasta testes/troca_crt). Só Windows.
 #pragma once
 #if !defined(_WIN32)
-#error "troca_win32.h: só Windows"
+#error "troca_win32.h: Windows only"
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -150,7 +150,7 @@ public:
             char b[4096];DWORD n=0;
             if(!ReadFile(h_,b,sizeof b,&n,nullptr)) {
                 if(GetLastError()==ERROR_BROKEN_PIPE) {
-                    if(!pendente_.empty()) throw std::runtime_error("controle: linha sem fim quando o cliente fechou");
+                    if(!pendente_.empty()) throw std::runtime_error("control: unterminated line when the client closed");
                     return false;
                 }
                 falha_win32("ReadFile(controle)");
@@ -222,7 +222,7 @@ public:
         while(!estado && std::chrono::steady_clock::now()<limite) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         while(!estado) { CancelSynchronousIo(t.native_handle()); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
         t.join();
-        if(estado!=1) throw std::runtime_error("cliente não conectou "+nome()+" (GetLastError="+std::to_string(erro)+")");
+        if(estado!=1) throw std::runtime_error("client did not connect "+nome()+" (GetLastError="+std::to_string(erro)+")");
     }
 private:
     std::wstring nome_;
@@ -292,7 +292,7 @@ inline ResultadoDLL rodar_motor_dll(const std::wstring& dll,const HANDLE copias[
                                     const std::function<void(HMODULE)>& carregado) {
     ResultadoDLL r;
     const auto fechar_copias=[&] { for(int k=0;k<3;++k) CloseHandle(copias[k]); };
-    if(GetModuleHandleW(dll.c_str())) { fechar_copias();r.falha="motor já carregado no processo";return r; }
+    if(GetModuleHandleW(dll.c_str())) { fechar_copias();r.falha="engine already loaded in the process";return r; }
     marcar("antes_carregar_dll");
     const PadraoSalvo padrao;
     if(!SetStdHandle(STD_INPUT_HANDLE,copias[0]) || !SetStdHandle(STD_OUTPUT_HANDLE,copias[1]) ||
@@ -309,10 +309,10 @@ inline ResultadoDLL rodar_motor_dll(const std::wstring& dll,const HANDLE copias[
     if(!motor) { fechar_copias();r.falha="LoadLibraryExW GetLastError="+std::to_string(erro_carga);return r; }
     using Executar=int(*)(const InterfaceMotor*);
     const auto executar=reinterpret_cast<Executar>(reinterpret_cast<void*>(GetProcAddress(motor,SIMBOLO_EXECUTAR_MOTOR)));
-    if(!executar) r.falha=std::string("símbolo ")+SIMBOLO_EXECUTAR_MOTOR+" ausente na DLL do motor";
+    if(!executar) r.falha=std::string("symbol ")+SIMBOLO_EXECUTAR_MOTOR+" missing in the engine DLL";
     else {
         try { carregado(motor); }
-        catch(const std::exception& e) { r.falha=std::string("preparo do motor carregado: ")+e.what(); }
+        catch(const std::exception& e) { r.falha=std::string("loaded engine preparation: ")+e.what(); }
     }
     if(r.falha.empty()) {
         i.entrada=uint64_t(reinterpret_cast<uintptr_t>(copias[0]));

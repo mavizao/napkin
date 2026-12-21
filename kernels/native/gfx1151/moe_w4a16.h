@@ -58,12 +58,12 @@
 // aqui o #pragma once o torna nulo, e os usos vão qualificados por ::propriedades_modelo.
 #include "modelos/propriedades_modelo.h"
 static_assert(!::propriedades_modelo::LOTE_REAL_MOE_UNIFICADO || ::propriedades_modelo::LOTE_REAL_MOE,
-              "propriedades_modelo::LOTE_REAL_MOE_UNIFICADO exige LOTE_REAL_MOE (a tabela unificada e mw_sel_vaga só "
-              "existem na forma por vagas do B7.1)");
+              "propriedades_modelo::LOTE_REAL_MOE_UNIFICADO requires LOTE_REAL_MOE (the unified table and mw_sel_vaga only "
+              "exist in the slot-based shape of B7.1)");
 
-static_assert(candidato::BLOCO==128,"roteador: o core roda a tarefa numa CTA de 128 threads");
-static_assert(candidato::LDS_BYTES<=MK_LDS_COMPART_BYTES-16,"roteador: LDS dentro da arena (16 B finais do core)");
-static_assert(::f3moe::OCULTO*2<=LDS_FOLHA_BYTES,"roteador M_LDS=4: 4a linha BF16 na FOLHA");
+static_assert(candidato::BLOCO==128,"router: the core runs the task in a 128-thread CTA");
+static_assert(candidato::LDS_BYTES<=MK_LDS_COMPART_BYTES-16,"router: LDS inside the arena (final 16 B of the core)");
+static_assert(::f3moe::OCULTO*2<=LDS_FOLHA_BYTES,"router M_LDS=4: 4th BF16 row in FOLHA");
 
 constexpr uint32_t MW_M_MAX=uint32_t(::f3moe::M_MAX);                  // tokens por passo (prefill em blocos de 64)
 constexpr uint32_t MW_MC_VALU=8;                                        // MC_VALU da F3: n_tok ≤ 8 VALU, > 8 WMMA
@@ -75,14 +75,14 @@ constexpr uint64_t MW_TRAB_F32=(MW_TRAB_BYTES_ROTEADOR+128)/4;          // + lin
 constexpr uint64_t MW_BANCO_W=uint64_t(::f3moe::N_EXPERTS+1)*::f3moe::BYTES_PESO;
 constexpr uint64_t MW_BANCO_S=uint64_t(::f3moe::N_EXPERTS+1)*::f3moe::BYTES_ESCALA;
 constexpr uint32_t MW_TPW_MAX=40;                                       // ladrilhos por wave num item VALU
-static_assert(sizeof(::f3moe::TabelaSlots)%4==0,"tabela em palavras de 4 B");
+static_assert(sizeof(::f3moe::TabelaSlots)%4==0,"table in 4 B words");
 using MwGeoGateUp=::f3moe::Geometria<::f3moe::OCULTO,::f3moe::INTER,MW_L_GATE_UP>;
 using MwGeoDown=::f3moe::Geometria<::f3moe::INTER,::f3moe::OCULTO,MW_L_DOWN>;
 static_assert(3*::f3moe::OCULTO*2<=MK_LDS_COMPART_BYTES && ::f3moe::OCULTO*2<=LDS_FOLHA_BYTES,
-              "gate+up VALU: 3 linhas FP16 na arena e a 4a na FOLHA");
-static_assert(MW_MC_VALU*::f3moe::INTER*2<=MK_LDS_COMPART_BYTES,"down VALU: 8 linhas de h na arena");
+              "gate+up VALU: 3 FP16 rows in the arena and the 4th in FOLHA");
+static_assert(MW_MC_VALU*::f3moe::INTER*2<=MK_LDS_COMPART_BYTES,"VALU down: 8 rows of h in the arena");
 static_assert(::f3moe::M_MAX*MW_KC_GATE_UP*2<=MK_LDS_COMPART_BYTES && ::f3moe::M_MAX*MW_KC_DOWN*2<=MK_LDS_COMPART_BYTES,
-              "fatias WMMA na arena");
+              "WMMA slices in the arena");
 
 /**
  * Tipo de dado do binding do acesso k da tarefa (0 se o buffer não existe).
@@ -521,7 +521,7 @@ __device__ __forceinline__ void mw_montar_tabela_impl(const ConfigRuntime& c,con
     constexpr uint32_t OFF_GATE_L=mw_alinhar16(OFF_PESOS_L+uint32_t(M_MAX)*uint32_t(TOPK)*4u);
     constexpr uint32_t OFF_META=mw_alinhar16(OFF_GATE_L+uint32_t(M_MAX)*4u);
     constexpr uint32_t OFF_FIM=OFF_META+48u;
-    static_assert(OFF_FIM<=MK_LDS_COMPART_BYTES-16,"tabela de slots + metadados das 4 waves cabe na arena");
+    static_assert(OFF_FIM<=MK_LDS_COMPART_BYTES-16,"slot table + metadata of the 4 waves fits in the arena");
     unsigned char* l=mk_lds_compart;
     unsigned long long* mascara=reinterpret_cast<unsigned long long*>(l+OFF_MASCARA);
     int16_t* slot_de=reinterpret_cast<int16_t*>(l+OFF_SLOT_DE);
@@ -1046,7 +1046,7 @@ __device__ __forceinline__ ::f3moe::BancoExperts mw_banco_tarefa(const ConfigRun
 template<class Linha,class Meio>
 __device__ __forceinline__ void mw_carregar_x_passo(Linha linha,const uint16_t* x,uint32_t m,Meio meio) {
     constexpr int NB=::f3moe::OCULTO/8,THREADS=::f3moe::ONDAS*32,POR_THREAD=4*NB/THREADS;
-    static_assert(4*NB%THREADS==0,"x residente: blocos por thread inteiros");
+    static_assert(4*NB%THREADS==0,"resident x: whole blocks per thread");
     const int total=int(m)*NB;
     const uint4* xv=reinterpret_cast<const uint4*>(x);
     uint4 v[POR_THREAD];
@@ -1227,7 +1227,7 @@ __device__ __noinline__ void mw_gate_up_valu_anel(const ConfigRuntime& c,const T
     using namespace ::f3moe;
     using Geo=MwGeoGateUp;
     constexpr int L=MW_L_GATE_UP,POSICOES=Geo::N_LAD/ONDAS;  // posições cc·tpw + it de um slot (lad = posição·4 + onda)
-    static_assert(MC<=4 && Geo::N_LAD%ONDAS==0,"gate+up em anel: até 4 linhas de x (arena + FOLHA), N_LAD múltiplo de 4");
+    static_assert(MC<=4 && Geo::N_LAD%ONDAS==0,"gate+up ring: up to 4 rows of x (arena + FOLHA), N_LAD multiple of 4");
     const BancoExperts b=mw_banco_tarefa(c,t,true);
     const TabelaSlots* tab=mw_ptr<const TabelaSlots>(c,t,1);
     _Float16* h=mw_ptr<_Float16>(c,t,6);
@@ -1359,7 +1359,7 @@ __device__ __noinline__ void mw_down_valu_anel(const ConfigRuntime& c,const Tare
     using namespace ::f3moe;
     using Geo=MwGeoDown;
     constexpr int L=MW_L_DOWN,NB=INTER/8,THREADS=ONDAS*32,HR=(MC*NB+THREADS-1)/THREADS;
-    static_assert(MC<=4 && 2*MC*NB*16<=MK_LDS_COMPART_BYTES,"down em anel: dois buffers de MC linhas de h na arena");
+    static_assert(MC<=4 && 2*MC*NB*16<=MK_LDS_COMPART_BYTES,"ring down: two buffers of MC rows of h in the arena");
     const BancoExperts b=mw_banco_tarefa(c,t,false);
     const TabelaSlots* tab=mw_ptr<const TabelaSlots>(c,t,0);
     const uint4* hv=mw_ptr<const uint4>(c,t,1);
@@ -1873,7 +1873,7 @@ __device__ __noinline__ void mw_gate_up_valu_anel_lote8(const ConfigRuntime& c,c
     using namespace ::f3moe;
     using Geo=MwGeoGateUp;
     constexpr int L=MW_L_GATE_UP,JA=8,KT=L*32,NB_KT=KT/8;  // KT = 256, NB_KT = 32 uint4 por token
-    static_assert(2*JA*NB_KT*16<=int(MK_LDS_COMPART_BYTES),"gate+up anel<8>: buffer duplo KT=256 cabe na arena");
+    static_assert(2*JA*NB_KT*16<=int(MK_LDS_COMPART_BYTES),"gate+up ring<8>: double buffer KT=256 fits in the arena");
     const BancoExperts b=mw_banco_tarefa(c,t,true);
     const TabelaSlots* tab=mw_ptr<const TabelaSlots>(c,t,1);
     const uint16_t* x=mw_ptr<const uint16_t>(c,t,0);
@@ -1984,7 +1984,7 @@ __device__ __noinline__ void mw_down_valu_anel_lote8(const ConfigRuntime& c,cons
     using namespace ::f3moe;
     using Geo=MwGeoDown;
     constexpr int L=MW_L_DOWN,JA=8,NB=INTER/8;
-    static_assert(JA*NB*16<=int(MK_LDS_COMPART_BYTES),"down anel<8>: 8 linhas de h cabem na arena");
+    static_assert(JA*NB*16<=int(MK_LDS_COMPART_BYTES),"ring<8> down: 8 rows of h fit in the arena");
     const BancoExperts b=mw_banco_tarefa(c,t,false);
     const TabelaSlots* tab=mw_ptr<const TabelaSlots>(c,t,0);
     const uint4* hv=mw_ptr<const uint4>(c,t,1);
@@ -2079,7 +2079,7 @@ __device__ __noinline__ void mw_gate_up_wmma_lote_tp(const ConfigRuntime& c,cons
     constexpr int KT=TP_MAX==1 ? 256 : 128;
     constexpr int GC=KT/32,NB_KT=KT/8,BLOCOS=INTER/64;
     static_assert(OCULTO%KT==0 && 2*TP_MAX*16*NB_KT*16<=int(MK_LDS_COMPART_BYTES),
-                  "gate+up WMMA lote real: buffer duplo cabe na arena LDS");
+                  "gate+up WMMA real batch: double buffer fits in the LDS arena");
     const BancoExperts b=mw_banco_tarefa(c,t,true);
     const TabelaSlots* tab=mw_ptr<const TabelaSlots>(c,t,1);
     const uint16_t* x=mw_ptr<const uint16_t>(c,t,0);
@@ -2253,7 +2253,7 @@ __device__ __noinline__ void mw_down_wmma_lote16(const ConfigRuntime& c,const Ta
             __syncthreads();
         } else {
             constexpr int KT=128,GC=KT/32,NB_KT=KT/8;
-            static_assert(INTER%KT==0 && 2*16*NB_KT*16<=int(MK_LDS_COMPART_BYTES),"down WMMA streaming cabe na arena");
+            static_assert(INTER%KT==0 && 2*16*NB_KT*16<=int(MK_LDS_COMPART_BYTES),"streaming WMMA down fits in the arena");
             uint4 (*buf)[16][NB_KT]=reinterpret_cast<uint4 (*)[16][NB_KT]>(mk_lds_compart);
             auto carregar_h_fatia=[&](int step,uint4 (*dst)[NB_KT]) {
                 const int k0=step*KT;

@@ -79,7 +79,7 @@ class TesteAmostradorVazao(unittest.TestCase):
             @throws AssertionError sempre.
             @llmdoc Garante que só `registrar` alimenta o amostrador.
             """
-            raise AssertionError("ler_estado não deve ser chamado")
+            raise AssertionError("ler_estado must not be called")
         return AmostradorVazao(nao_ler)
 
     def test_prefill_em_blocos_preenche_os_segundos_pendentes(self):

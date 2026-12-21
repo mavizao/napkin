@@ -172,12 +172,12 @@ constexpr int linhas_ladrilho_HC_baixo(int m) {
  *   128x336 e 2 usados pela última linha dividida em dois ladrilhos 64x336, disjuntos sem barreira intermediária).
  */
 inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
-    if (m < 1 || m > 32768) throw std::invalid_argument("bloco denso fora de 1..32768 tokens");
+    if (m < 1 || m > 32768) throw std::invalid_argument("dense block outside 1..32768 tokens");
     PlanoDenso p{modo, m, n, k, 128, 128, 32, 4, 1, 128, 1, 0, 0, 0, 0, 0};
     switch (modo) {
     case ModoSaidaDensa::F32:
     case ModoSaidaDensa::BF16:
-        if (!forma_densa_existente(n, k)) throw std::invalid_argument("forma densa sem contrato de produção");
+        if (!forma_densa_existente(n, k)) throw std::invalid_argument("dense shape without production contract");
         if (k == int(dimensoes_modelo::SAIDA_MISTURADOR) || k == int(dimensoes_modelo::GDN_DIM_V) ||
             k == int(dimensoes_modelo::ATENCAO_DIM)) p.passoK = 64;
         if (uint64_t(n) * uint64_t(k) > LIMIAR_PESO_GRUPO_M_DENSO) p.grupoM = GRUPO_M_DENSO;
@@ -185,7 +185,7 @@ inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
     case ModoSaidaDensa::HC_BAIXO:
         if ((n != int(dimensoes_modelo::HC_LINHAS_BAIXO) && n != int(dimensoes_modelo::HC_POSTO)) ||
             k != int(dimensoes_modelo::HC_LARGURA))
-            throw std::invalid_argument("HC baixo exige N = HC_LINHAS_BAIXO ou HC_POSTO e K = HC_LARGURA");
+            throw std::invalid_argument("HC down requires N = HC_LINHAS_BAIXO or HC_POSTO and K = HC_LARGURA");
         p.linhasLadrilho = linhas_ladrilho_HC_baixo(m);
         p.colunasLadrilho = ((int(dimensoes_modelo::HC_LINHAS_BAIXO) + 47) / 48) * 48;
         p.fragmentosN = 3;
@@ -193,9 +193,9 @@ inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
         break;
     case ModoSaidaDensa::HC_CIMA:
         if (n != int(dimensoes_modelo::HC_LARGURA) || k != int(dimensoes_modelo::HC_POSTO))
-            throw std::invalid_argument("HC cima exige N = HC_LARGURA e K = HC_POSTO");
+            throw std::invalid_argument("HC up requires N = HC_LARGURA and K = HC_POSTO");
         break;
-    default: throw std::invalid_argument("epílogo denso desconhecido");
+    default: throw std::invalid_argument("unknown dense epilogue");
     }
     const uint64_t linhas = uint64_t((m + p.linhasLadrilho - 1) / p.linhasLadrilho);
     const uint64_t colunas = uint64_t((n + p.colunasLadrilho - 1) / p.colunasLadrilho);
@@ -226,7 +226,7 @@ inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
 inline PlanoDenso planejar_faixa_densa(int m, int n, int k, int inicioN, int quantidadeN) {
     PlanoDenso p = planejar_densa(ModoSaidaDensa::F32, m, n, k);
     if (inicioN < 0 || quantidadeN < 1 || inicioN > n || quantidadeN > n - inicioN)
-        throw std::invalid_argument("faixa densa fora dos canais do banco");
+        throw std::invalid_argument("dense range outside the bank channels");
     p.n = quantidadeN;
     const uint32_t linhas = uint32_t((m + p.linhasLadrilho - 1) / p.linhasLadrilho);
     const uint32_t colunas = uint32_t((quantidadeN + p.colunasLadrilho - 1) / p.colunasLadrilho);
@@ -281,7 +281,7 @@ inline int linhas_principais_entrada_GDN_faixa(int linhasBloco, int inicioM, int
     const bool terminaNoFim = inicioM >= 0 && quantidadeM >= 0 && inicioM + quantidadeM == linhasBloco;
     if (linhasBloco < 256 || linhasBloco > 2048 || inicioM < 0 || quantidadeM < 128 || inicioM % 128 ||
         (quantidadeM % 128 && !terminaNoFim) || inicioM > linhasBloco - quantidadeM)
-        throw std::invalid_argument("faixa de linhas da entrada GDN fora do contrato");
+        throw std::invalid_argument("GDN input row range outside the contract");
     return linhas_principais_cauda_densa(ModoSaidaDensa::F32_GDN_BLOCADA, quantidadeM);
 }
 
@@ -296,10 +296,10 @@ inline int linhas_principais_entrada_GDN_faixa(int linhasBloco, int inicioM, int
  * @llmdoc Conserva passoK, fragmentosN, partesK e as escalas do principal; não pede scratch.
  */
 inline PlanoDenso planejar_cauda_densa(ModoSaidaDensa modo, int linhas, int n, int k) {
-    if (linhas < 1 || linhas > LINHAS_CAUDA_DENSA) throw std::invalid_argument("cauda densa fora de 1..64 tokens");
+    if (linhas < 1 || linhas > LINHAS_CAUDA_DENSA) throw std::invalid_argument("dense tail outside 1..64 tokens");
     PlanoDenso p = planejar_densa(modo, linhas, n, k);
     if (p.partesK != 1 || p.colunasLadrilho != 128 || p.fragmentosN != 4)
-        throw std::invalid_argument("cauda densa só substitui ladrilhos 128x128 S1");
+        throw std::invalid_argument("dense tail only replaces 128x128 S1 tiles");
     p.linhasLadrilho = LINHAS_CAUDA_DENSA;
     p.grupoM = 1;
     p.threads = uint32_t(32 * (p.linhasLadrilho / 32) * (p.colunasLadrilho / (16 * p.fragmentosN)));
@@ -332,35 +332,35 @@ inline PlanoDenso validar_densa(const ParametrosDensos& dados, ModoSaidaDensa mo
             ((reinterpret_cast<uintptr_t>(dados.pesoMXFP4) | reinterpret_cast<uintptr_t>(dados.x)) & 15u) ||
             (dados.n % 16 != 0) || (dados.k % 32 != 0) || p.partesK != 1 ||
             (modo != ModoSaidaDensa::F32 && modo != ModoSaidaDensa::F32_GDN_BLOCADA))
-            throw std::invalid_argument("entrada densa MXFP4 ausente, desalinhada ou fora do contrato S1/F32/N16");
+            throw std::invalid_argument("MXFP4 dense input missing, misaligned or outside the S1/F32/N16 contract");
         if (dados.pesoAB) {
             if (!dados.escalaAB || (reinterpret_cast<uintptr_t>(dados.pesoAB) & 15u) ||
                 (reinterpret_cast<uintptr_t>(dados.escalaAB) & 3u) || dados.linhasAB <= 0 ||
                 dados.inicioAB <= 0 || (dados.inicioAB % 16 != 0) ||
                 dados.inicioAB + dados.linhasAB != dados.n || (dados.k % 256 != 0))
-                throw std::invalid_argument("cauda INT8 de portas b/a inválida no lançamento MXFP4");
+                throw std::invalid_argument("invalid INT8 tail of b/a gates in the MXFP4 launch");
         } else if (dados.escalaAB) {
-            throw std::invalid_argument("escalaAB sem pesoAB no lançamento MXFP4");
+            throw std::invalid_argument("escalaAB without pesoAB in the MXFP4 launch");
         }
     } else {
         if (dados.escalaE8M0 || dados.pesoAB || dados.escalaAB || !dados.peso || !dados.escala || !dados.x ||
             ((reinterpret_cast<uintptr_t>(dados.peso) | reinterpret_cast<uintptr_t>(dados.x)) & 15u) ||
             (reinterpret_cast<uintptr_t>(dados.escala) & 3u))
-            throw std::invalid_argument("entrada densa ausente ou desalinhada");
+            throw std::invalid_argument("dense input missing or misaligned");
     }
     if ((modo == ModoSaidaDensa::F32 || (modo == ModoSaidaDensa::HC_BAIXO && dados.n == int(dimensoes_modelo::HC_LINHAS_BAIXO))) &&
         (!dados.saidaF32 || (reinterpret_cast<uintptr_t>(dados.saidaF32) & 3u)))
-        throw std::invalid_argument("saída F32 densa ausente ou desalinhada");
+        throw std::invalid_argument("dense F32 output missing or misaligned");
     if (modo != ModoSaidaDensa::F32 &&
         (!dados.saidaBF16 || (reinterpret_cast<uintptr_t>(dados.saidaBF16) & 1u)))
-        throw std::invalid_argument("saída BF16 densa ausente ou desalinhada");
+        throw std::invalid_argument("dense BF16 output missing or misaligned");
     if (modo == ModoSaidaDensa::HC_CIMA &&
         (!dados.normado || (reinterpret_cast<uintptr_t>(dados.normado) & 1u)))
-        throw std::invalid_argument("normado do HC cima ausente ou desalinhado");
+        throw std::invalid_argument("HC up normed missing or misaligned");
     if (p.bytesParciais && (!dados.parciais || (reinterpret_cast<uintptr_t>(dados.parciais) & 15u) ||
         capacidadeParciais < p.bytesParciais || !dados.contadores ||
         (reinterpret_cast<uintptr_t>(dados.contadores) & 3u) || capacidadeContadores < p.bytesContadores))
-        throw std::invalid_argument("área temporária densa ausente, desalinhada ou insuficiente");
+        throw std::invalid_argument("dense temporary area missing, misaligned or insufficient");
     return p;
 }
 
@@ -382,7 +382,7 @@ struct PlanoCabecaPrompt {
  */
 inline PlanoCabecaPrompt planejar_cabeca_prompt(int tokens, uint32_t blocos) {
     if (tokens < 1 || tokens > 32768 || blocos < 1 || blocos > 4096)
-        throw std::invalid_argument("forma da cabeça final do prompt inválida");
+        throw std::invalid_argument("invalid shape of the prompt final head");
     return PlanoCabecaPrompt{tokens, blocos, uint64_t(blocos) * 8, 4, 8};
 }
 

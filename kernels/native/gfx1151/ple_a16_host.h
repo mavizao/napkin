@@ -114,11 +114,11 @@ inline bool gate_forma(const GrafoHost& g,const std::vector<VinculoGPU>& v,const
  */
 inline void gate(const std::vector<VinculoGPU>& v,const AcessoGPU* a) {
     const uint64_t linha=HC*H,n=quantidade_acesso_hc(a[0]),b=n/linha;
-    exigir(b && b<=B_MAX && n==b*linha,"PLE_GATE a16 exige key com B*4*2560 elementos, 1 <= B <= 64");
-    faixa(v,a[0],1,F32,b*linha,16,"PLE_GATE a16: key F32 [B][4][2560] alinhada a 16 B");
-    faixa(v,a[1],1,F32,b*linha,16,"PLE_GATE a16: query F32 [B][4][2560] alinhada a 16 B");
-    faixa(v,a[2],1,F32,b*H,16,"PLE_GATE a16: value F32 [B][2560] alinhado a 16 B");
-    faixa(v,a[3],2,F32,b*linha,16,"PLE_GATE a16: gated F32 [B][4][2560] (gravar) alinhado a 16 B");
+    exigir(b && b<=B_MAX && n==b*linha,"PLE_GATE a16 requires key with B*4*2560 elements, 1 <= B <= 64");
+    faixa(v,a[0],1,F32,b*linha,16,"PLE_GATE a16: key F32 [B][4][2560] aligned to 16 B");
+    faixa(v,a[1],1,F32,b*linha,16,"PLE_GATE a16: query F32 [B][4][2560] aligned to 16 B");
+    faixa(v,a[2],1,F32,b*H,16,"PLE_GATE a16: value F32 [B][2560] aligned to 16 B");
+    faixa(v,a[3],2,F32,b*linha,16,"PLE_GATE a16: gated F32 [B][4][2560] (write) aligned to 16 B");
 }
 
 /**
@@ -142,13 +142,13 @@ inline bool residual_forma(const GrafoHost& g,const TarefaGPU& t) {
  *   64·4·2560; faixas alinhadas a 16 B.
  */
 inline void residual(const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
-    exigir(t.acessos_quantidade==4,"PLE_RESIDUAL a16 (CORPO 16) exige 4 acessos");
+    exigir(t.acessos_quantidade==4,"PLE_RESIDUAL a16 (CORPO 16) requires 4 accesses");
     const uint64_t n=quantidade_acesso_hc(a[0]);
-    exigir(n && n%4==0 && n<=B_MAX*HC*H,"PLE_RESIDUAL a16 exige n multiplo de 4 ate 64*4*2560");
-    faixa(v,a[0],1,F32,n,16,"PLE_RESIDUAL a16: x F32 alinhado a 16 B");
-    faixa(v,a[1],1,F32,n,16,"PLE_RESIDUAL a16: gated F32 alinhado a 16 B");
-    faixa(v,a[2],1,F32,n,16,"PLE_RESIDUAL a16: conv F32 alinhada a 16 B");
-    faixa(v,a[3],2,F32,n,16,"PLE_RESIDUAL a16: saida F32 (gravar) alinhada a 16 B");
+    exigir(n && n%4==0 && n<=B_MAX*HC*H,"PLE_RESIDUAL a16 requires n multiple of 4 up to 64*4*2560");
+    faixa(v,a[0],1,F32,n,16,"PLE_RESIDUAL a16: x F32 aligned to 16 B");
+    faixa(v,a[1],1,F32,n,16,"PLE_RESIDUAL a16: gated F32 aligned to 16 B");
+    faixa(v,a[2],1,F32,n,16,"PLE_RESIDUAL a16: conv F32 aligned to 16 B");
+    faixa(v,a[3],2,F32,n,16,"PLE_RESIDUAL a16: output F32 (write) aligned to 16 B");
 }
 
 /**
@@ -176,11 +176,11 @@ inline bool norma_forma(const GrafoHost& g,const std::vector<VinculoGPU>& v,cons
 inline void norma(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
     exigir(!t.flags && t.quantidade==H && parametro_host(g,t,Parametro::GEMMA)==1 &&
         parametro_host(g,t,Parametro::EPS_BITS)==EPS_BITS,
-        "Norma PLE a16 (CORPO 18 F32) exige quantidade 2560, GEMMA 1, EPS_BITS de 1e-6 e sem flags");
-    faixa(v,a[0],1,F32,H,16,"Norma PLE a16: entrada F32 [2560] alinhada a 16 B");
-    faixa(v,a[1],1,BF16,H,8,"Norma PLE a16: peso BF16 [2560] alinhado a 8 B");
-    readonly(v,a[1],"Norma PLE a16: peso readonly");
-    faixa(v,a[2],2,F32,H,16,"Norma PLE a16: saida F32 [2560] (gravar) alinhada a 16 B");
+        "PLE a16 norm (CORPO 18 F32) requires count 2560, GEMMA 1, EPS_BITS of 1e-6 and no flags");
+    faixa(v,a[0],1,F32,H,16,"PLE a16 norm: F32 input [2560] aligned to 16 B");
+    faixa(v,a[1],1,BF16,H,8,"PLE a16 norm: BF16 weight [2560] aligned to 8 B");
+    readonly(v,a[1],"PLE a16 norm: readonly weight");
+    faixa(v,a[2],2,F32,H,16,"PLE a16 norm: F32 output [2560] (write) aligned to 16 B");
 }
 
 /**
@@ -209,12 +209,12 @@ inline void conv(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
     std::vector<uint32_t>& estados) {
     const uint64_t n=t.quantidade;
     exigir(n && parametro_host(g,t,Parametro::KERNEL)==KERNEL && parametro_host(g,t,Parametro::DILATACAO)==DILATACAO,
-        "Conv PLE a16 exige quantidade > 0, KERNEL 4 e DILATACAO 3");
+        "Conv PLE a16 requires count > 0, KERNEL 4 and DILATACAO 3");
     faixa(v,a[0],1,F32,n,4,"Conv PLE a16: x F32 [n]");
-    faixa(v,a[1],1,BF16,n*KERNEL,8,"Conv PLE a16: peso BF16 [n][4] alinhado a 8 B");
-    readonly(v,a[1],"Conv PLE a16: peso readonly");
-    faixa(v,a[2],3,BF16,n*JANELA,2,"Conv PLE a16: historico BF16 [n][9] (atualizar)");
-    faixa(v,a[3],2,F32,n,4,"Conv PLE a16: saida F32 [n] (gravar)");
+    faixa(v,a[1],1,BF16,n*KERNEL,8,"Conv PLE a16: weight BF16 [n][4] aligned to 8 B");
+    readonly(v,a[1],"Conv PLE a16: weight readonly");
+    faixa(v,a[2],3,BF16,n*JANELA,2,"Conv PLE a16: history BF16 [n][9] (update)");
+    faixa(v,a[3],2,F32,n,4,"Conv PLE a16: output F32 [n] (write)");
     estados.push_back(a[2].buffer);
 }
 
@@ -246,18 +246,18 @@ inline void conv_m(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tar
     const uint64_t n=t.quantidade,m=parametro_host(g,t,Parametro::TAMANHO),canais=H*HC;
     exigir(conv_m_forma(g,v,t,a) && n && n<=canais && parametro_host(g,t,Parametro::CANAIS)==canais &&
         parametro_host(g,t,Parametro::KERNEL)==KERNEL && parametro_host(g,t,Parametro::DILATACAO)==DILATACAO,
-        "Conv PLE a16 M: parametros divergentes");
-    faixa(v,a[m],1,BF16,n*KERNEL,8,"Conv PLE a16 M: peso BF16 [n][4]");
-    readonly(v,a[m],"Conv PLE a16 M: peso readonly");
-    exigir(a[m+1].modo==1 || a[m+1].modo==3,"Conv PLE a16 M: historico modo 1 ou 3");
-    faixa(v,a[m+1],a[m+1].modo,BF16,n*JANELA,2,"Conv PLE a16 M: historico BF16 [n][9]");
-    exigir(a[m+2].buffer!=a[0].buffer,"Conv PLE a16 M: entrada e saida em buffers distintos");
+        "Conv PLE a16 M: parameters mismatch");
+    faixa(v,a[m],1,BF16,n*KERNEL,8,"Conv PLE a16 M: weight BF16 [n][4]");
+    readonly(v,a[m],"Conv PLE a16 M: weight readonly");
+    exigir(a[m+1].modo==1 || a[m+1].modo==3,"Conv PLE a16 M: history mode 1 or 3");
+    faixa(v,a[m+1],a[m+1].modo,BF16,n*JANELA,2,"Conv PLE a16 M: history BF16 [n][9]");
+    exigir(a[m+2].buffer!=a[0].buffer,"Conv PLE a16 M: input and output in distinct buffers");
     for(uint64_t j=0;j<m;++j) {
-        faixa(v,a[j],1,F32,n,4,"Conv PLE a16 M: entrada F32 [n]");
-        faixa(v,a[m+2+j],2,F32,n,4,"Conv PLE a16 M: saida F32 [n]");
+        faixa(v,a[j],1,F32,n,4,"Conv PLE a16 M: input F32 [n]");
+        faixa(v,a[m+2+j],2,F32,n,4,"Conv PLE a16 M: output F32 [n]");
         exigir(a[j].buffer==a[0].buffer && inicio_acesso_hc(a[j])==inicio_acesso_hc(a[0])+j*canais &&
             a[m+2+j].buffer==a[m+2].buffer && inicio_acesso_hc(a[m+2+j])==inicio_acesso_hc(a[m+2])+j*canais,
-            "Conv PLE a16 M: linhas fora do stride CANAIS");
+            "Conv PLE a16 M: lines outside stride CANAIS");
     }
     estados.push_back(a[m+1].buffer);
 }
@@ -303,15 +303,15 @@ inline void publicar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const T
     const uint64_t n=t.quantidade,m=parametro_host(g,t,Parametro::TAMANHO),canais=H*HC;
     exigir(publicar_forma(g,v,t,a) && n && n<=canais && parametro_host(g,t,Parametro::CANAIS)==canais &&
         parametro_host(g,t,Parametro::KERNEL)==KERNEL && parametro_host(g,t,Parametro::DILATACAO)==DILATACAO,
-        "Publicar PLE a16: parametros divergentes");
-    faixa(v,a[m],3,BF16,n*JANELA,2,"Publicar PLE a16: historico BF16 [n][9] mutavel");
-    faixa(v,a[m+1],1,I32,1,4,"Publicar PLE a16: num_bonus I32 [1]");
-    exigir(disjuntos(v,a[m],a[m+1]),"Publicar PLE a16: historico sobrepoe num_bonus");
+        "Publish PLE a16: parameters mismatch");
+    faixa(v,a[m],3,BF16,n*JANELA,2,"Publish PLE a16: mutable BF16 history [n][9]");
+    faixa(v,a[m+1],1,I32,1,4,"Publish PLE a16: num_bonus I32 [1]");
+    exigir(disjuntos(v,a[m],a[m+1]),"Publish PLE a16: history overlaps num_bonus");
     for(uint64_t j=0;j<m;++j) {
-        faixa(v,a[j],1,F32,n,4,"Publicar PLE a16: entrada F32 [n]");
+        faixa(v,a[j],1,F32,n,4,"Publish PLE a16: F32 input [n]");
         exigir(a[j].buffer==a[0].buffer && inicio_acesso_hc(a[j])==inicio_acesso_hc(a[0])+j*canais,
-            "Publicar PLE a16: linhas fora do stride CANAIS");
-        exigir(disjuntos(v,a[j],a[m]),"Publicar PLE a16: historico sobrepoe entrada");
+            "Publish PLE a16: rows outside the CANAIS stride");
+        exigir(disjuntos(v,a[j],a[m]),"Publish PLE a16: history overlaps input");
     }
     estados.push_back(a[m].buffer);
 }
@@ -341,21 +341,21 @@ inline bool gather_engram_forma(const GrafoHost& g,const TarefaGPU& t) {
  */
 inline void gather_engram(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
     const uint64_t m=parametro_host(g,t,Parametro::M),n=m*ENGRAM_CABECAS;
-    exigir(m && m<=ENGRAM_M_MAX && a[3].buffer<v.size(),"Gather Engram exige M 1-64");
+    exigir(m && m<=ENGRAM_M_MAX && a[3].buffer<v.size(),"Gather Engram requires M 1-64");
     const auto& q=v[a[3].buffer];
     const uint64_t s=q.elementos/ENGRAM_LARGURA;
-    faixa(v,a[0],1,I64,n,8,"Gather Engram: ids do hash I64 [16*M]");
-    faixa(v,a[1],1,I64,n,8,"Gather Engram: ids do host I64 [16*M]");
-    readonly(v,a[1],"Gather Engram: ids do host readonly");
+    faixa(v,a[0],1,I64,n,8,"Gather Engram: hash ids I64 [16*M]");
+    faixa(v,a[1],1,I64,n,8,"Gather Engram: host ids I64 [16*M]");
+    readonly(v,a[1],"Gather Engram: readonly host ids");
     faixa(v,a[2],1,I32,n,4,"Gather Engram: slots I32 [16*M]");
-    readonly(v,a[2],"Gather Engram: slots readonly");
-    faixa(v,a[3],1,FP8,q.elementos,16,"Gather Engram: nivel quente FP8 inteiro alinhado a 16 B");
+    readonly(v,a[2],"Gather Engram: readonly slots");
+    faixa(v,a[3],1,FP8,q.elementos,16,"Gather Engram: full FP8 hot tier aligned to 16 B");
     exigir(!inicio_acesso_hc(a[3]) && s && q.elementos%ENGRAM_LARGURA==0 && s<=ENGRAM_S_MAX,
-        "Gather Engram: nivel quente desde o inicio, com S*160 elementos e 1 <= S < 2^31");
-    readonly(v,a[3],"Gather Engram: nivel quente readonly");
-    faixa(v,a[4],1,F32,1,4,"Gather Engram: escala F32 [1]");
-    readonly(v,a[4],"Gather Engram: escala readonly");
-    faixa(v,a[5],2,BF16,m*H,16,"Gather Engram: emb BF16 [M*2560] (gravar) alinhado a 16 B");
+        "Gather Engram: hot tier from the start, with S*160 elements and 1 <= S < 2^31");
+    readonly(v,a[3],"Gather Engram: readonly hot tier");
+    faixa(v,a[4],1,F32,1,4,"Gather Engram: F32 scale [1]");
+    readonly(v,a[4],"Gather Engram: readonly scale");
+    faixa(v,a[5],2,BF16,m*H,16,"Gather Engram: emb BF16 [M*2560] (write) aligned to 16 B");
 }
 
 /**

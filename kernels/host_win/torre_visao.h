@@ -132,18 +132,18 @@ inline PlanoTorreVisao montar_plano_torre_visao(const std::filesystem::path& sha
     for(const auto& x:lidos) por_nome[x.nome]=x;
     const auto esperados=nomes_tensores_torre();
     if(lidos.size()!=esperados.size())
-        throw std::runtime_error("shard da torre com "+std::to_string(lidos.size())+" tensores, esperava "+
+        throw std::runtime_error("tower shard with "+std::to_string(lidos.size())+" tensors, expected "+
                                  std::to_string(esperados.size())+": "+shard.string());
     PlanoTorreVisao p;
     p.shard=shard;
     for(const auto& e:esperados) {
         const auto it=por_nome.find(e.nome);
-        if(it==por_nome.end()) throw std::runtime_error("tensor da torre ausente do shard: "+e.nome);
+        if(it==por_nome.end()) throw std::runtime_error("tower tensor missing from the shard: "+e.nome);
         exigir_forma(it->second,"BF16",e.forma);
         uint64_t elementos=1;
         for(const uint64_t d:e.forma) elementos*=d;
         if(it->second.bytes!=elementos*2)
-            throw std::runtime_error("tensor da torre com "+std::to_string(it->second.bytes)+" bytes no shard, a forma BF16 "+
+            throw std::runtime_error("tower tensor with "+std::to_string(it->second.bytes)+" bytes in the shard, the BF16 shape "+
                                      forma_texto(e.forma)+" pede "+std::to_string(elementos*2)+": "+e.nome);
         p.deslocamentos.push_back(p.bytes_banco);
         p.tensores.push_back(it->second);
@@ -214,24 +214,24 @@ inline void taps_eixo_torre(uint32_t indice,uint32_t tamanho,int32_t (&taps)[2],
  *   `base ** (arange/36)` e `freqs.cos()`/`.sin()` em float32; os valores podem diferir no último bit.
  */
 inline TabelasTorre montar_tabelas_torre(const std::vector<std::array<uint32_t,3>>& grade,uint32_t patches_entrada) {
-    if(grade.empty()) throw std::runtime_error("torre de visão chamada sem imagem");
+    if(grade.empty()) throw std::runtime_error("vision tower called without an image");
     TabelasTorre r;
     uint64_t soma_patches=0,soma_preenchidos=0;
     for(const auto& g:grade) {
         ImagemTorre im;
         im.t=g[0];im.h=g[1];im.w=g[2];
-        if(im.t!=1) throw std::runtime_error("torre de visão só aceita imagem (t = 1), recebeu t = "+std::to_string(im.t));
+        if(im.t!=1) throw std::runtime_error("vision tower only accepts images (t = 1), got t = "+std::to_string(im.t));
         if(!im.h || !im.w || im.h%torre_visao::JUNCAO || im.w%torre_visao::JUNCAO)
-            throw std::runtime_error("grade da imagem com lado nulo ou ímpar: "+std::to_string(im.h)+"x"+std::to_string(im.w));
+            throw std::runtime_error("image grid with a null or odd side: "+std::to_string(im.h)+"x"+std::to_string(im.w));
         const uint64_t patches=uint64_t(im.h)*uint64_t(im.w);
         if(patches>uint64_t(torre_visao::PATCHES_MAXIMOS_IMAGEM))
-            throw std::runtime_error("imagem com "+std::to_string(patches)+" patches ("+std::to_string(im.h)+"x"+
-                                     std::to_string(im.w)+"), acima do teto do processador de "+
+            throw std::runtime_error("image with "+std::to_string(patches)+" patches ("+std::to_string(im.h)+"x"+
+                                     std::to_string(im.w)+"), above the processor cap of "+
                                      std::to_string(torre_visao::PATCHES_MAXIMOS_IMAGEM));
         const uint64_t preenchidos=(patches+torre_visao::TOKENS_ALINHAMENTO-1)/torre_visao::TOKENS_ALINHAMENTO*
                                    torre_visao::TOKENS_ALINHAMENTO;
         if(soma_preenchidos+preenchidos>UINT32_MAX)
-            throw std::runtime_error("chamada da torre com imagens demais: o preenchimento passa de 32 bits");
+            throw std::runtime_error("tower call with too many images: the padding exceeds 32 bits");
         im.patch_inicio=uint32_t(soma_patches);
         im.patches=uint32_t(patches);
         im.preenchido_inicio=uint32_t(soma_preenchidos);
@@ -242,7 +242,7 @@ inline TabelasTorre montar_tabelas_torre(const std::vector<std::array<uint32_t,3
         r.imagens.push_back(im);
     }
     if(soma_patches!=uint64_t(patches_entrada))
-        throw std::runtime_error("pixel_values com "+std::to_string(patches_entrada)+" patches, a grade soma "+
+        throw std::runtime_error("pixel_values with "+std::to_string(patches_entrada)+" patches, the grid sums to "+
                                  std::to_string(soma_patches));
     r.patches=uint32_t(soma_patches);
     r.preenchidos=uint32_t(soma_preenchidos);

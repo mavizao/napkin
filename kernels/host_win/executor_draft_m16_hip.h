@@ -39,7 +39,7 @@
 #include <utility>
 #include <vector>
 #include "modo_serve.h"
-#include "programa_mkg1.h"
+#include "estado_vaga_qwen_hip.h"
 #include "executor_verify_m16_hip.h"
 #include "../native/gfx1151/lote_real_m16/draft_m16.h"
 #include "../native/gfx1151/lote_real_m16/draft_mxfp4_m16.h"
@@ -183,7 +183,7 @@ inline int32_t cabeca_draft_mxfp4_linhas_alvo(int32_t corte_comum) {
         if (v >= 256 && v <= corte_comum) n_alvo = v;
     }
     const int32_t n_base = (std::min(corte_comum, n_alvo) / 256) * 256;
-    if (n_base < 256) throw std::runtime_error("draft M16: n_base MXFP4 da cabeça menor que 256");
+    if (n_base < 256) throw std::runtime_error("draft M16: head MXFP4 n_base smaller than 256");
     return n_base;
 }
 
@@ -238,15 +238,15 @@ inline std::shared_ptr<BaseCabecaDraftMXFP4HIP> construir_base_cabeca_draft_mxfp
     int32_t n_alvo,
     bool sem_cauda) {
     if (!base_comum_peso || !base_comum_escala || !base_comum_mapa || corte_comum < 256)
-        throw std::runtime_error("draft M16: base comum inválida para quantização MXFP4 da cabeça");
+        throw std::runtime_error("draft M16: invalid shared base for head MXFP4 quantization");
     int32_t n_base = std::min(corte_comum, n_alvo);
     n_base = (n_base / 256) * 256;
-    if (n_base < 256) throw std::runtime_error("draft M16: n_base MXFP4 da cabeça menor que 256");
+    if (n_base < 256) throw std::runtime_error("draft M16: head MXFP4 n_base smaller than 256");
 
     std::vector<int32_t> mapa_host(static_cast<size_t>(corte_comum));
     exigir_hip_draft_m16(
         hipMemcpy(mapa_host.data(), base_comum_mapa, size_t(corte_comum) * sizeof(int32_t), hipMemcpyDeviceToHost),
-        "ler mapa base_comum D2H");
+        "read base_comum map D2H");
 
     const std::vector<int32_t> indices_orig = selecionar_indices_base_cabeca_mxfp4(mapa_host, n_base);
 
@@ -261,14 +261,14 @@ inline std::shared_ptr<BaseCabecaDraftMXFP4HIP> construir_base_cabeca_draft_mxfp
     const size_t bytes_w = size_t(n_base) * size_t(dimensoes_modelo::OCULTO / 2);
     const size_t bytes_e = size_t(n_base) * size_t(dimensoes_modelo::OCULTO / 32);
     const size_t bytes_m = size_t(n_base) * sizeof(int32_t);
-    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&res->peso_mx), bytes_w), "alocar cabeca_draft peso_mx");
-    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&res->escala_mx), bytes_e), "alocar cabeca_draft escala_mx");
-    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&res->mapa_mx), bytes_m), "alocar cabeca_draft mapa_mx");
+    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&res->peso_mx), bytes_w), "allocate cabeca_draft peso_mx");
+    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&res->escala_mx), bytes_e), "allocate cabeca_draft escala_mx");
+    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&res->mapa_mx), bytes_m), "allocate cabeca_draft mapa_mx");
     exigir_hip_draft_m16(hipMemcpy(res->mapa_mx, mapa_mx_host.data(), bytes_m, hipMemcpyHostToDevice),
                          "subir cabeca_draft mapa_mx H2D");
 
     int32_t* idx_dev = nullptr;
-    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&idx_dev), bytes_m), "alocar cabeca_draft idx_dev");
+    exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&idx_dev), bytes_m), "allocate cabeca_draft idx_dev");
     try {
         exigir_hip_draft_m16(hipMemcpy(idx_dev, indices_orig.data(), bytes_m, hipMemcpyHostToDevice),
                              "subir cabeca_draft idx_dev H2D");
@@ -281,8 +281,8 @@ inline std::shared_ptr<BaseCabecaDraftMXFP4HIP> construir_base_cabeca_draft_mxfp
         throw;
     }
     (void)hipFree(idx_dev);
-    std::printf("serve draft_cabeca_mxfp4=sim linhas=%d partes_mx=%d sem_cauda=%s peso_mb=%.2f\n",
-                n_base, res->partes_mx, sem_cauda ? "sim" : "nao",
+    std::printf("serve draft_cabeca_mxfp4=yes rows=%d parts_mx=%d without_tail=%s weight_mb=%.2f\n",
+                n_base, res->partes_mx, sem_cauda ? "yes" : "no",
                 double(bytes_w + bytes_e) / (1024.0 * 1024.0));
     std::fflush(stdout);
     return res;
@@ -310,26 +310,26 @@ inline PesosModeloDraftM16 resolver_pesos_draft_m16(const std::vector<Ligacao>& 
                                                     const float* base_comum_escala = nullptr,
                                                     const int32_t* base_comum_mapa = nullptr,
                                                     int32_t corte_comum = 0) {
-    if (ls.size() != end.size()) throw std::runtime_error("draft M16: manifesto e endereços B1 divergentes");
+    if (ls.size() != end.size()) throw std::runtime_error("draft M16: B1 manifest and addresses differ");
     std::map<std::string, uint32_t> idx;
     for (size_t i = 0; i < ls.size(); ++i) idx.emplace(ls[i].nome, uint32_t(i));
 
     auto ptr = [&](const std::string& nome, uint32_t tipo_esp, uint64_t elem_esp = 0) -> uint64_t {
         const auto it = idx.find(nome);
-        if (it == idx.end()) throw std::runtime_error("draft M16: peso ausente no manifesto B1: " + nome);
+        if (it == idx.end()) throw std::runtime_error("draft M16: weight missing in the B1 manifest: " + nome);
         const auto& l = ls[it->second];
         const uint64_t e = end[it->second];
         if (!e || l.tipo != tipo_esp || (elem_esp && l.elementos != elem_esp))
-            throw std::runtime_error("draft M16: peso fora do contrato: " + nome);
+            throw std::runtime_error("draft M16: weight outside the contract: " + nome);
         return e;
     };
     auto ptr_norma_flex = [&](const std::string& nome, uint64_t elem_esp, bool& eh_f32) -> uint64_t {
         const auto it = idx.find(nome);
-        if (it == idx.end()) throw std::runtime_error("draft M16: norma ausente no manifesto B1: " + nome);
+        if (it == idx.end()) throw std::runtime_error("draft M16: norm missing in the B1 manifest: " + nome);
         const auto& l = ls[it->second];
         const uint64_t e = end[it->second];
         if (!e || (l.tipo != 2u && l.tipo != 1u) || l.elementos != elem_esp)
-            throw std::runtime_error("draft M16: norma fora do contrato: " + nome);
+            throw std::runtime_error("draft M16: norm outside the contract: " + nome);
         eh_f32 = (l.tipo == 1u);
         return e;
     };
@@ -350,7 +350,7 @@ inline PesosModeloDraftM16 resolver_pesos_draft_m16(const std::vector<Ligacao>& 
     p.mxfp4_densas = (modo_mxfp4 == 5 || modo_mxfp4 == 6);
     p.mxfp4_moe = (plano_mxfp4 != nullptr) && plano_mxfp4->mtp_moe_mxfp4;
     if (p.mxfp4_moe && !p.mxfp4_densas) {
-        std::fprintf(stderr, "serve draft M16 mtp_moe_mxfp4=sim (fc=INT8 qsa=INT8)\n");
+        std::fprintf(stderr, "serve draft M16 mtp_moe_mxfp4=yes (fc=INT8 qsa=INT8)\n");
         std::fflush(stderr);
     }
     p.embed_peso = reinterpret_cast<const int8_t*>(
@@ -463,28 +463,28 @@ inline lote_real_m16::PonteirosVagaDraftM16 resolver_vaga_draft_m16(const std::v
                                                                     uint64_t& vocab_podado_out,
                                                                     bool cabeca_somente_cauda = false,
                                                                     uint32_t paginas_pool_fp8 = 0u) {
-    if (ls.size() != end.size()) throw std::runtime_error("draft M16: manifesto e endereços da vaga divergentes");
+    if (ls.size() != end.size()) throw std::runtime_error("draft M16: slot manifest and addresses differ");
     std::map<std::string, uint32_t> idx;
     for (size_t i = 0; i < ls.size(); ++i) idx.emplace(ls[i].nome, uint32_t(i));
 
     auto ptr = [&](const std::string& nome, uint32_t tipo_esp, uint64_t elem_esp = 0) -> uint64_t {
         const auto it = idx.find(nome);
-        if (it == idx.end()) throw std::runtime_error("draft M16: ligação de vaga ausente: " + nome);
+        if (it == idx.end()) throw std::runtime_error("draft M16: missing slot binding: " + nome);
         const auto& l = ls[it->second];
         const uint64_t e = end[it->second];
         if (!e || l.tipo != tipo_esp || (elem_esp && l.elementos != elem_esp))
-            throw std::runtime_error("draft M16: ligação de vaga fora do contrato: " + nome);
+            throw std::runtime_error("draft M16: slot binding outside the contract: " + nome);
         return e;
     };
 
     const auto it_mapa = idx.find("global.draft.cabeca_podada.mapa");
     if (it_mapa == idx.end())
-        throw std::runtime_error("draft M16: cabeça podada ausente no manifesto da vaga");
+        throw std::runtime_error("draft M16: pruned head missing in the slot manifest");
     const uint64_t n_pod = ls[it_mapa->second].elementos;
     vocab_podado_out = n_pod;
     int32_t p_pod = 0, p_com = 0, p_lar = 0, p_corte = 0;
     if (!parametros_cabeca_podada_draft(n_pod, p_pod, p_com, p_lar, p_corte))
-        throw std::runtime_error("draft M16: N da cabeça podada fora da tabela fechada");
+        throw std::runtime_error("draft M16: pruned head N outside the closed table");
 
     const uint64_t off_esc_fp8 =
         paginas_pool_fp8 ? f3_qsahc::kv_fp8_offset_escala_banco(paginas_pool_fp8) : 0ull;
@@ -537,8 +537,8 @@ inline lote_real_m16::PonteirosVagaDraftM16 resolver_vaga_draft_m16(const std::v
  */
 template <int V, int R>
 class ExecutorDraftLoteHIP final : public ExecutorServe {
-    static_assert(V >= 1 && V <= lote_real_m16::VAGAS_MAXIMAS, "ExecutorDraftLoteHIP: V em 1..4");
-    static_assert(R >= 0 && R <= 3, "ExecutorDraftLoteHIP: R em 0..3");
+    static_assert(V >= 1 && V <= lote_real_m16::VAGAS_MAXIMAS, "ExecutorDraftLoteHIP: V in 1..4");
+    static_assert(R >= 0 && R <= 3, "ExecutorDraftLoteHIP: R in 0..3");
 
 public:
     uint64_t lancamentos = 0;   ///< quantidade de execuções realizadas
@@ -576,7 +576,7 @@ public:
                 const bool ev = (banco_.vagas[k].qsa_v_escala != nullptr);
                 if (ek != fp8_ref || ev != fp8_ref) {
                     throw std::invalid_argument(
-                        "draft M16: modo kv_cache FP8/BF16 inconsistente entre vagas ou ponteiros K/V");
+                        "draft M16: inconsistent FP8/BF16 kv_cache mode across slots or K/V pointers");
                 }
             }
         }
@@ -592,12 +592,12 @@ public:
             }
         }
         perfil_ativo_ = (std::getenv("MK395_PERFIL_DRAFT_M16") != nullptr);
-        exigir_hip_draft_m16(hipEventCreate(&ev_ini_), "criar ev_ini");
+        exigir_hip_draft_m16(hipEventCreate(&ev_ini_), "create ev_ini");
         const hipError_t st_fim = hipEventCreate(&ev_fim_);
         if (st_fim != hipSuccess) {
             (void)hipEventDestroy(ev_ini_);
             ev_ini_ = nullptr;
-            exigir_hip_draft_m16(st_fim, "criar ev_fim");
+            exigir_hip_draft_m16(st_fim, "create ev_fim");
         }
         try {
             exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&moe_ticket_dev_), sizeof(unsigned int)),
@@ -637,14 +637,14 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         hipStream_t fluxo_cap = nullptr;
         bool em_captura = false;
-        exigir_hip_draft_m16(hipStreamCreateWithFlags(&fluxo_cap, hipStreamNonBlocking), "criar stream captura");
+        exigir_hip_draft_m16(hipStreamCreateWithFlags(&fluxo_cap, hipStreamNonBlocking), "create capture stream");
         try {
-            exigir_hip_draft_m16(hipStreamBeginCapture(fluxo_cap, hipStreamCaptureModeThreadLocal), "iniciar captura");
+            exigir_hip_draft_m16(hipStreamBeginCapture(fluxo_cap, hipStreamCaptureModeThreadLocal), "begin capture");
             em_captura = true;
             enfileirar_cadeia(fluxo_cap);
             em_captura = false;
-            exigir_hip_draft_m16(hipStreamEndCapture(fluxo_cap, &grafo_), "encerrar captura");
-            exigir_hip_draft_m16(hipGraphInstantiate(&grafo_exec_, grafo_, nullptr, nullptr, 0), "instanciar grafo");
+            exigir_hip_draft_m16(hipStreamEndCapture(fluxo_cap, &grafo_), "end capture");
+            exigir_hip_draft_m16(hipGraphInstantiate(&grafo_exec_, grafo_, nullptr, nullptr, 0), "instantiate graph");
         } catch (...) {
             if (em_captura) {
                 hipGraph_t parcial = nullptr;
@@ -701,10 +701,10 @@ public:
     /** @copydoc ExecutorServe::ler */
     void ler(uint32_t buffer, void* destino, uint64_t bytes) override {
         const auto& l = ls_.at(buffer);
-        if (!destino || bytes > l.bytes) throw std::runtime_error("draft M16: leitura síncrona inválida: " + l.nome);
+        if (!destino || bytes > l.bytes) throw std::runtime_error("draft M16: invalid synchronous read: " + l.nome);
         exigir_hip_draft_m16(
             hipMemcpy(destino, reinterpret_cast<const void*>(end_.at(buffer)), size_t(bytes), hipMemcpyDeviceToHost),
-            "ler D2H");
+            "read D2H");
     }
 
     /**
@@ -723,12 +723,12 @@ public:
     void zerar(uint32_t buffer) override {
         const auto& l = ls_.at(buffer);
         exigir_hip_draft_m16(hipMemsetAsync(reinterpret_cast<void*>(end_.at(buffer)), 0, size_t(l.bytes), nullptr),
-                             "zerar");
+                             "zero");
     }
 
     /** @copydoc ExecutorServe::preparar_engram */
     void preparar_engram(int64_t, const std::array<int64_t, 2>&) override {
-        throw std::runtime_error("draft M16: draft não usa Engram");
+        throw std::runtime_error("draft M16: the draft does not use Engram");
     }
 
     /** @copydoc ExecutorServe::executar */
@@ -736,16 +736,16 @@ public:
         if (!grafo_exec_) capturar();
         if (moe_sujo_) limpar_ticket_moe_();
         try {
-            exigir_hip_draft_m16(hipEventRecord(ev_ini_, nullptr), "event inicio");
-            exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "hipGraphLaunch sincrono");
-            exigir_hip_draft_m16(hipEventRecord(ev_fim_, nullptr), "event fim");
-            exigir_hip_draft_m16(hipStreamSynchronize(nullptr), "sincronizar stream");
+            exigir_hip_draft_m16(hipEventRecord(ev_ini_, nullptr), "event start");
+            exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "synchronous hipGraphLaunch");
+            exigir_hip_draft_m16(hipEventRecord(ev_fim_, nullptr), "event end");
+            exigir_hip_draft_m16(hipStreamSynchronize(nullptr), "synchronize stream");
         } catch (...) {
             moe_sujo_ = true;
             throw;
         }
         float ms = 0.0f;
-        exigir_hip_draft_m16(hipEventElapsedTime(&ms, ev_ini_, ev_fim_), "tempo hipEvent");
+        exigir_hip_draft_m16(hipEventElapsedTime(&ms, ev_ini_, ev_fim_), "hipEvent time");
         ultimo_ms_ = double(ms);
         ++lancamentos;
     }
@@ -755,7 +755,7 @@ public:
         if (!grafo_exec_) capturar();
         if (moe_sujo_) limpar_ticket_moe_();
         try {
-            exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "hipGraphLaunch enfileirado");
+            exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "queued hipGraphLaunch");
         } catch (...) {
             moe_sujo_ = true;
             throw;
@@ -774,7 +774,7 @@ public:
     void enfileirar_execucao_com_entradas_n(const EscritaImediataMTP* escritas, size_t n_escritas,
                                             const CopiaDispositivoMTP* copias, size_t n_copias) override {
         if (n_escritas > megakernel::lote::MAX_ESCRITAS_LOTE || n_copias > megakernel::lote::MAX_COPIAS_LOTE)
-            throw std::runtime_error("draft M16: entradas do lote excedem capacidade de EntradasLoteGPU");
+            throw std::runtime_error("draft M16: batch inputs exceed the EntradasLoteGPU capacity");
         if (!grafo_exec_) capturar();
 
         megakernel::lote::EntradasLoteGPU pacote{};
@@ -812,16 +812,16 @@ public:
         }
         if (perfil_ativo_ && lancamentos == 4u) {
             try {
-                exigir_hip_draft_m16(hipEventRecord(ev_ini_, nullptr), "perfil draft grafo ini");
+                exigir_hip_draft_m16(hipEventRecord(ev_ini_, nullptr), "profile draft graph start");
                 exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "hipGraphLaunch draft perfil");
-                exigir_hip_draft_m16(hipEventRecord(ev_fim_, nullptr), "perfil draft grafo fim");
-                exigir_hip_draft_m16(hipEventSynchronize(ev_fim_), "perfil draft grafo sync");
+                exigir_hip_draft_m16(hipEventRecord(ev_fim_, nullptr), "profile draft graph end");
+                exigir_hip_draft_m16(hipEventSynchronize(ev_fim_), "profile draft graph sync");
             } catch (...) {
                 moe_sujo_ = true;
                 throw;
             }
             float ms_grafo = 0.0f;
-            exigir_hip_draft_m16(hipEventElapsedTime(&ms_grafo, ev_ini_, ev_fim_), "perfil draft grafo tempo");
+            exigir_hip_draft_m16(hipEventElapsedTime(&ms_grafo, ev_ini_, ev_fim_), "profile draft graph time");
             std::fprintf(stderr, "PERFIL_DRAFT_M16 J%d_R%d grafo_total_ms=%.3f\n", V, R, double(ms_grafo));
             std::fflush(stderr);
             ++lancamentos;
@@ -936,11 +936,11 @@ private:
         auto marcar = [&](FamiliaDraftPerfil fam, auto&& fn) {
             hipEvent_t e0 = nullptr, e1 = nullptr;
             try {
-                exigir_hip_draft_m16(hipEventCreate(&e0), "perfil draft ev0");
-                exigir_hip_draft_m16(hipEventCreate(&e1), "perfil draft ev1");
-                exigir_hip_draft_m16(hipEventRecord(e0, nullptr), "perfil draft rec0");
+                exigir_hip_draft_m16(hipEventCreate(&e0), "profile draft ev0");
+                exigir_hip_draft_m16(hipEventCreate(&e1), "profile draft ev1");
+                exigir_hip_draft_m16(hipEventRecord(e0, nullptr), "profile draft rec0");
                 fn();
-                exigir_hip_draft_m16(hipEventRecord(e1, nullptr), "perfil draft rec1");
+                exigir_hip_draft_m16(hipEventRecord(e1, nullptr), "profile draft rec1");
                 tramos.push_back({fam, e0, e1});
             } catch (...) {
                 if (e1) (void)hipEventDestroy(e1);
@@ -952,13 +952,13 @@ private:
         int cont[PFD_TOTAL] = {};
         float tot_ms = 0.0f;
         try {
-            exigir_hip_draft_m16(hipEventRecord(ev_ini_, nullptr), "perfil draft tot ini");
+            exigir_hip_draft_m16(hipEventRecord(ev_ini_, nullptr), "profile draft total start");
             enfileirar_cadeia_impl(nullptr, marcar);
-            exigir_hip_draft_m16(hipEventRecord(ev_fim_, nullptr), "perfil draft tot fim");
-            exigir_hip_draft_m16(hipStreamSynchronize(nullptr), "perfil draft sync");
+            exigir_hip_draft_m16(hipEventRecord(ev_fim_, nullptr), "profile draft total end");
+            exigir_hip_draft_m16(hipStreamSynchronize(nullptr), "profile draft sync");
             for (auto& t : tramos) {
                 float ms = 0.0f;
-                exigir_hip_draft_m16(hipEventElapsedTime(&ms, t.ini, t.fim), "perfil draft elapsed");
+                exigir_hip_draft_m16(hipEventElapsedTime(&ms, t.ini, t.fim), "profile draft elapsed");
                 soma[t.fam] += double(ms);
                 cont[t.fam] += 1;
                 (void)hipEventDestroy(t.ini);
@@ -966,7 +966,7 @@ private:
                 (void)hipEventDestroy(t.fim);
                 t.fim = nullptr;
             }
-            exigir_hip_draft_m16(hipEventElapsedTime(&tot_ms, ev_ini_, ev_fim_), "perfil draft tot elapsed");
+            exigir_hip_draft_m16(hipEventElapsedTime(&tot_ms, ev_ini_, ev_fim_), "profile draft total elapsed");
         } catch (...) {
             destruir_tramos();
             moe_sujo_ = true;
@@ -1435,18 +1435,18 @@ template <int R>
 inline lote_real_m16::PonteirosVagaDraftM16 resolver_vaga_redraft_m16(const std::vector<Ligacao>& ls,
                                                                       const std::vector<uint64_t>& end,
                                                                       uint32_t paginas_pool_fp8 = 0u) {
-    static_assert(R >= 1 && R <= 3, "resolver_vaga_redraft_m16: R deve estar em 1..3");
-    if (ls.size() != end.size()) throw std::runtime_error("redraft M16: manifesto e endereços da vaga divergentes");
+    static_assert(R >= 1 && R <= 3, "resolver_vaga_redraft_m16: R must be in 1..3");
+    if (ls.size() != end.size()) throw std::runtime_error("redraft M16: slot manifest and addresses differ");
     std::map<std::string, uint32_t> idx;
     for (size_t i = 0; i < ls.size(); ++i) idx.emplace(ls[i].nome, uint32_t(i));
 
     auto ptr = [&](const std::string& nome, uint32_t tipo_esp, uint64_t elem_esp = 0) -> uint64_t {
         const auto it = idx.find(nome);
-        if (it == idx.end()) throw std::runtime_error("redraft M16: ligação de vaga ausente: " + nome);
+        if (it == idx.end()) throw std::runtime_error("redraft M16: missing slot binding: " + nome);
         const auto& l = ls[it->second];
         const uint64_t e = end[it->second];
         if (!e || l.tipo != tipo_esp || (elem_esp && l.elementos != elem_esp))
-            throw std::runtime_error("redraft M16: ligação de vaga fora do contrato: " + nome);
+            throw std::runtime_error("redraft M16: slot binding outside the contract: " + nome);
         return e;
     };
 
@@ -1482,7 +1482,7 @@ inline lote_real_m16::PonteirosVagaDraftM16 resolver_vaga_redraft_m16(const std:
  */
 template <int R>
 class ExecutorRedraftAvulsoHIP final : public ExecutorServe {
-    static_assert(R >= 1 && R <= 3, "ExecutorRedraftAvulsoHIP: R em 1..3");
+    static_assert(R >= 1 && R <= 3, "ExecutorRedraftAvulsoHIP: R in 1..3");
 
 public:
     uint64_t lancamentos = 0;   ///< quantidade de execuções realizadas
@@ -1508,7 +1508,8 @@ public:
                              const lote_real_m16::PonteirosVagaDraftM16& vaga,
                              int32_t grupos_max_qsa,
                              uint64_t arena_base,
-                             uint64_t arena_bytes)
+                             uint64_t arena_bytes,
+                             float mscale_yarn = 1.0f)
         : sessao_(exigir_sessao_m16(sessao, "redraft M16: ")),
           ls_(ls),
           end_(end),
@@ -1516,15 +1517,16 @@ public:
           arena_(lote_real_m16::fatiar_arena_draft_m16(arena_base, arena_bytes, 1, R, grupos_max_qsa)) {
         banco_.vagas[0] = vaga;
         banco_.grupos_max_qsa = grupos_max_qsa;
+        banco_.mscale_yarn = mscale_yarn;
         if ((vaga.qsa_k_escala != nullptr) != (vaga.qsa_v_escala != nullptr)) {
-            throw std::invalid_argument("redraft M16: ponteiros qsa_k_escala e qsa_v_escala divergentes");
+            throw std::invalid_argument("redraft M16: qsa_k_escala and qsa_v_escala pointers differ");
         }
-        exigir_hip_draft_m16(hipEventCreate(&ev_ini_), "redraft criar ev_ini");
+        exigir_hip_draft_m16(hipEventCreate(&ev_ini_), "redraft create ev_ini");
         const hipError_t st_fim = hipEventCreate(&ev_fim_);
         if (st_fim != hipSuccess) {
             (void)hipEventDestroy(ev_ini_);
             ev_ini_ = nullptr;
-            exigir_hip_draft_m16(st_fim, "redraft criar ev_fim");
+            exigir_hip_draft_m16(st_fim, "redraft create ev_fim");
         }
     }
 
@@ -1544,15 +1546,15 @@ public:
         if (grafo_exec_) return;
         const auto t0 = std::chrono::steady_clock::now();
         hipStream_t fluxo_cap = nullptr;
-        exigir_hip_draft_m16(hipStreamCreateWithFlags(&fluxo_cap, hipStreamNonBlocking), "redraft criar stream");
+        exigir_hip_draft_m16(hipStreamCreateWithFlags(&fluxo_cap, hipStreamNonBlocking), "redraft create stream");
         bool em_captura = false;
         try {
-            exigir_hip_draft_m16(hipStreamBeginCapture(fluxo_cap, hipStreamCaptureModeThreadLocal), "redraft ini cap");
+            exigir_hip_draft_m16(hipStreamBeginCapture(fluxo_cap, hipStreamCaptureModeThreadLocal), "redraft begin cap");
             em_captura = true;
             enfileirar_cadeia(fluxo_cap);
-            exigir_hip_draft_m16(hipStreamEndCapture(fluxo_cap, &grafo_), "redraft fim cap");
+            exigir_hip_draft_m16(hipStreamEndCapture(fluxo_cap, &grafo_), "redraft end cap");
             em_captura = false;
-            exigir_hip_draft_m16(hipGraphInstantiate(&grafo_exec_, grafo_, nullptr, nullptr, 0), "redraft inst grafo");
+            exigir_hip_draft_m16(hipGraphInstantiate(&grafo_exec_, grafo_, nullptr, nullptr, 0), "redraft inst graph");
         } catch (...) {
             if (em_captura) {
                 hipGraph_t lixo = nullptr;
@@ -1610,10 +1612,10 @@ public:
     /** @copydoc ExecutorServe::ler */
     void ler(uint32_t buffer, void* destino, uint64_t bytes) override {
         const auto& l = ls_.at(buffer);
-        if (!destino || bytes > l.bytes) throw std::runtime_error("redraft M16: leitura síncrona inválida: " + l.nome);
+        if (!destino || bytes > l.bytes) throw std::runtime_error("redraft M16: invalid synchronous read: " + l.nome);
         exigir_hip_draft_m16(
             hipMemcpy(destino, reinterpret_cast<const void*>(end_.at(buffer)), size_t(bytes), hipMemcpyDeviceToHost),
-            "redraft ler D2H");
+            "redraft read D2H");
     }
 
     /**
@@ -1632,12 +1634,12 @@ public:
     void zerar(uint32_t buffer) override {
         const auto& l = ls_.at(buffer);
         exigir_hip_draft_m16(hipMemsetAsync(reinterpret_cast<void*>(end_.at(buffer)), 0, size_t(l.bytes), nullptr),
-                             "redraft zerar");
+                             "redraft zero");
     }
 
     /** @copydoc ExecutorServe::preparar_engram */
     void preparar_engram(int64_t, const std::array<int64_t, 2>&) override {
-        throw std::runtime_error("redraft M16: re-draft não usa Engram");
+        throw std::runtime_error("redraft M16: the re-draft does not use Engram");
     }
 
     /** @copydoc ExecutorServe::executar */
@@ -1671,7 +1673,7 @@ public:
     void enfileirar_execucao_com_entradas_n(const EscritaImediataMTP* escritas, size_t n_escritas,
                                             const CopiaDispositivoMTP* copias, size_t n_copias) override {
         if (n_escritas > megakernel::lote::MAX_ESCRITAS_LOTE || n_copias > megakernel::lote::MAX_COPIAS_LOTE)
-            throw std::runtime_error("redraft M16: entradas excedem capacidade de EntradasLoteGPU");
+            throw std::runtime_error("redraft M16: inputs exceed the EntradasLoteGPU capacity");
         if (!grafo_exec_) capturar();
 
         megakernel::lote::EntradasLoteGPU pacote{};
@@ -1855,14 +1857,14 @@ inline void resolver_vaga_publicar_m16(const std::vector<Ligacao>& ls,
                                        const float*& conv_ent,
                                        uint16_t*& state,
                                        const int32_t*& num_bonus) {
-    if (ls.size() != end.size()) throw std::runtime_error("publicar M16: manifesto e endereços divergentes");
+    if (ls.size() != end.size()) throw std::runtime_error("publicar M16: manifest and addresses differ");
     conv_ent = nullptr;
     state = nullptr;
     num_bonus = nullptr;
     for (size_t i = 0; i < ls.size(); ++i) {
         const auto& l = ls[i];
         const uint64_t e = end[i];
-        if (!e) throw std::runtime_error("publicar M16: endereço nulo em " + l.nome);
+        if (!e) throw std::runtime_error("publicar M16: null address at " + l.nome);
         if (l.nome == "L01.ple.conv.entrada" && l.tipo == 1u &&
             l.elementos == 4ull * dimensoes_modelo::HC_LARGURA)
             conv_ent = reinterpret_cast<const float*>(e);
@@ -1873,7 +1875,7 @@ inline void resolver_vaga_publicar_m16(const std::vector<Ligacao>& ls,
             num_bonus = reinterpret_cast<const int32_t*>(e);
     }
     if (!conv_ent || !state || !num_bonus)
-        throw std::runtime_error("publicar M16: manifesto B1 sem conv.entrada, ple_conv_state ou num_bonus");
+        throw std::runtime_error("publicar M16: B1 manifest without conv.entrada, ple_conv_state or num_bonus");
 }
 
 /**
@@ -1884,7 +1886,7 @@ inline void resolver_vaga_publicar_m16(const std::vector<Ligacao>& ls,
  */
 template <int V>
 class ExecutorPublicarLoteHIP final : public ExecutorServe {
-    static_assert(V >= 1 && V <= lote_real_m16::VAGAS_MAXIMAS, "ExecutorPublicarLoteHIP: V em 1..4");
+    static_assert(V >= 1 && V <= lote_real_m16::VAGAS_MAXIMAS, "ExecutorPublicarLoteHIP: V in 1..4");
 
 public:
     uint64_t lancamentos = 0;
@@ -1967,7 +1969,7 @@ public:
     /** @copydoc ExecutorServe::ler */
     void ler(uint32_t buffer, void* destino, uint64_t bytes) override {
         const auto& l = ls_.at(buffer);
-        if (!destino || bytes > l.bytes) throw std::runtime_error("publicar M16: leitura inválida: " + l.nome);
+        if (!destino || bytes > l.bytes) throw std::runtime_error("publicar M16: invalid read: " + l.nome);
         exigir_hip_draft_m16(
             hipMemcpy(destino, reinterpret_cast<const void*>(end_.at(buffer)), size_t(bytes), hipMemcpyDeviceToHost),
             "publicar D2H");
@@ -1989,12 +1991,12 @@ public:
     void zerar(uint32_t buffer) override {
         const auto& l = ls_.at(buffer);
         exigir_hip_draft_m16(hipMemsetAsync(reinterpret_cast<void*>(end_.at(buffer)), 0, size_t(l.bytes), nullptr),
-                             "publicar zerar");
+                             "publicar zero");
     }
 
     /** @copydoc ExecutorServe::preparar_engram */
     void preparar_engram(int64_t, const std::array<int64_t, 2>&) override {
-        throw std::runtime_error("publicar M16: não usa Engram");
+        throw std::runtime_error("publicar M16: does not use Engram");
     }
 
     /** @copydoc ExecutorServe::executar */

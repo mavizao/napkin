@@ -185,11 +185,11 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
     def test_falha_ao_abrir_o_mapa_e_erro_antes_da_troca(self):
         """Mapa recusado: `erro` como único evento, motor em `erro`, nenhuma troca; a requisição seguinte reabre."""
         aquecedor = AquecedorFalso(lambda: len(self.residente.trocas))
-        fabrica = mock.Mock(side_effect=[OSError("vistas recusadas"), aquecedor])
+        fabrica = mock.Mock(side_effect=[OSError("views refused"), aquecedor])
         with mock.patch.object(real, "PreaquecimentoEngram", fabrica):
             motor = self.criar_producao(True, "falha")
             eventos = list(motor.gerar(self.pedidos()[0]))
-            self.assertEqual(eventos, [{"tipo": "erro", "mensagem": "Engram prewarm: vistas recusadas"}])
+            self.assertEqual(eventos, [{"tipo": "erro", "mensagem": "Engram prewarm: views refused"}])
             self.assertEqual(motor.estado()["estado"], "erro")
             self.assertEqual(self.residente.trocas, [])
             self.assertEqual(list(motor.gerar(self.pedidos()[0]))[-1]["tipo"], "fim")
@@ -215,7 +215,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
     def test_configuracao_invalida_recusada_sem_trava(self):
         """Texto no lugar de booleano é recusado no construtor; ligado no lote não abre o mapa no construtor."""
         perfis = {"4": tl.gravar_perfil(self.pasta, 4, 65536, prefixo="vaga")}
-        with self.assertRaisesRegex(ValueError, "booleano"):
+        with self.assertRaisesRegex(ValueError, "boolean"):
             self.criar(tl.tmr.ARGV_SESSAO_KV_262K, vagas=4, perfis_vagas=perfis,
                        configuracao={"preaquecer_engram": "true"})
         self.assertTrue(self.trava_livre())
@@ -435,9 +435,9 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
             @throws ValueError sempre.
             @llmdoc Auxiliar.
             """
-            raise ValueError("plano recusado pelo dublê")
+            raise ValueError("plan refused by the test double")
 
-        with self.assertRaisesRegex(ValueError, "dublê"):
+        with self.assertRaisesRegex(ValueError, "test double"):
             condutor.admitir("x", ids, plano_desde(5000, 0), 50, recusar)
         self.assertEqual((condutor.ocupadas(), eventos), (0, []))
         sequencia = condutor.admitir("y", ids, plano_desde(5000, 0), 50)

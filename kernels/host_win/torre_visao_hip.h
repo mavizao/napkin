@@ -51,7 +51,7 @@ namespace megakernel::host_win {
  * @throws std::runtime_error: erro diferente de hipSuccess
  */
 inline void exigir_HIP_torre(hipError_t erro,const char* operacao) {
-    if(erro!=hipSuccess) throw std::runtime_error(std::string("torre de visão: ")+operacao+": "+hipGetErrorString(erro));
+    if(erro!=hipSuccess) throw std::runtime_error(std::string("vision tower: ")+operacao+": "+hipGetErrorString(erro));
 }
 
 /** Banco da torre na GPU e ponteiro de cada tensor, na ordem canônica de nomes_tensores_torre. */
@@ -74,20 +74,20 @@ struct PesosTorreVisaoGPU {
 inline PesosTorreVisaoGPU carregar_torre_visao(const PlanoTorreVisao& plano) {
     PesosTorreVisaoGPU r;
     r.bytes=plano.bytes_banco;
-    exigir_HIP_torre(hipMalloc(reinterpret_cast<void**>(&r.banco),r.bytes),"hipMalloc do banco");
+    exigir_HIP_torre(hipMalloc(reinterpret_cast<void**>(&r.banco),r.bytes),"bank hipMalloc");
     try {
-        exigir_HIP_torre(hipMemset(r.banco,0,r.bytes),"hipMemset do banco");
+        exigir_HIP_torre(hipMemset(r.banco,0,r.bytes),"bank hipMemset");
         std::ifstream f(plano.shard,std::ios::binary);
-        if(!f) throw std::runtime_error("shard da torre ausente: "+plano.shard.string());
+        if(!f) throw std::runtime_error("tower shard missing: "+plano.shard.string());
         std::vector<char> area;
         for(size_t i=0;i<plano.tensores.size();++i) {
             const auto& x=plano.tensores[i];
             area.resize(size_t(x.bytes));
             f.seekg(std::streamoff(x.inicio));
             f.read(area.data(),std::streamsize(x.bytes));
-            if(!f) throw std::runtime_error("shard da torre truncado em "+x.nome);
+            if(!f) throw std::runtime_error("tower shard truncated at "+x.nome);
             exigir_HIP_torre(hipMemcpy(r.banco+plano.deslocamentos[i],area.data(),size_t(x.bytes),hipMemcpyHostToDevice),
-                             "hipMemcpy de tensor");
+                             "tensor hipMemcpy");
             r.tensores.push_back(reinterpret_cast<const uint16_t*>(r.banco+plano.deslocamentos[i]));
         }
     } catch(...) {
@@ -105,7 +105,7 @@ inline PesosTorreVisaoGPU carregar_torre_visao(const PlanoTorreVisao& plano) {
  * @throws std::runtime_error: falha do hipFree
  */
 inline void liberar_torre_visao(PesosTorreVisaoGPU& pesos) {
-    if(pesos.banco) exigir_HIP_torre(hipFree(pesos.banco),"hipFree do banco");
+    if(pesos.banco) exigir_HIP_torre(hipFree(pesos.banco),"bank hipFree");
     pesos.banco=nullptr;pesos.bytes=0;pesos.tensores.clear();
 }
 
@@ -126,8 +126,8 @@ public:
      * @throws std::runtime_error: banco sem os 333 tensores ou falha ao criar o evento do executor
      */
     explicit ExecutorTorreVisao(const PesosTorreVisaoGPU& pesos) : pesos_(pesos) {
-        if(pesos_.tensores.size()!=size_t(torre_visao::TENSORES)) throw std::runtime_error("banco da torre incompleto");
-        exigir_HIP_torre(hipEventCreateWithFlags(&fim_chamada_,hipEventDisableTiming),"criar o evento do executor");
+        if(pesos_.tensores.size()!=size_t(torre_visao::TENSORES)) throw std::runtime_error("incomplete tower bank");
+        exigir_HIP_torre(hipEventCreateWithFlags(&fim_chamada_,hipEventDisableTiming),"create the executor event");
     }
     ExecutorTorreVisao(const ExecutorTorreVisao&)=delete;
     ExecutorTorreVisao& operator=(const ExecutorTorreVisao&)=delete;
@@ -162,8 +162,8 @@ public:
     void reservar(const std::vector<std::array<uint32_t,3>>& grade) {
         uint64_t patches=0;
         for(const auto& g:grade) patches+=uint64_t(g[0])*g[1]*g[2];
-        if(patches>UINT32_MAX) throw std::runtime_error("torre de visão: reserva acima de 32 bits de patches");
-        exigir_HIP_torre(hipEventSynchronize(fim_chamada_),"esperar a chamada anterior");
+        if(patches>UINT32_MAX) throw std::runtime_error("vision tower: reservation above 32 bits of patches");
+        exigir_HIP_torre(hipEventSynchronize(fim_chamada_),"wait for the previous call");
         tabelas_=montar_tabelas_torre(grade,uint32_t(patches));
         garantir_buffers();
     }
@@ -206,15 +206,15 @@ public:
      */
     void executar(const float* pixels,uint32_t patches,const std::vector<std::array<uint32_t,3>>& grade,uint16_t* saida,
                   hipStream_t fluxo,const ObservadorTorre* observador=nullptr) {
-        if(!pixels || !saida) throw std::runtime_error("torre de visão sem pixel_values ou sem saída");
-        exigir_HIP_torre(hipEventSynchronize(fim_chamada_),"esperar a chamada anterior");
+        if(!pixels || !saida) throw std::runtime_error("vision tower without pixel_values or without output");
+        exigir_HIP_torre(hipEventSynchronize(fim_chamada_),"wait for the previous call");
         try {
             enfileirar(pixels,patches,grade,saida,fluxo,observador);
         } catch(...) {
             (void)hipEventRecord(fim_chamada_,fluxo);
             throw;
         }
-        exigir_HIP_torre(hipEventRecord(fim_chamada_,fluxo),"gravar o fim da chamada");
+        exigir_HIP_torre(hipEventRecord(fim_chamada_,fluxo),"record the end of the call");
     }
 
 private:
@@ -384,10 +384,10 @@ private:
             void* antigo=atual;
             atual=nullptr;
             capacidade=0;
-            exigir_HIP_torre(hipFree(antigo),"hipFree de buffer de trabalho");
+            exigir_HIP_torre(hipFree(antigo),"work buffer hipFree");
         }
         void* novo=nullptr;
-        exigir_HIP_torre(hipMalloc(&novo,bytes),"hipMalloc de buffer de trabalho");
+        exigir_HIP_torre(hipMalloc(&novo,bytes),"work buffer hipMalloc");
         atual=static_cast<T*>(novo);
         alocados_.push_back(novo);
         capacidade=bytes;
@@ -461,7 +461,7 @@ private:
      */
     void subir_tabelas(hipStream_t fluxo) {
         const auto subir=[&](void* destino,const void* origem,size_t bytes) {
-            exigir_HIP_torre(hipMemcpyAsync(destino,origem,bytes,hipMemcpyHostToDevice,fluxo),"subir tabela");
+            exigir_HIP_torre(hipMemcpyAsync(destino,origem,bytes,hipMemcpyHostToDevice,fluxo),"upload table");
         };
         subir(indices_,tabelas_.indices.data(),tabelas_.indices.size()*4);
         subir(pesos_posicao_,tabelas_.pesos.data(),tabelas_.pesos.size()*4);

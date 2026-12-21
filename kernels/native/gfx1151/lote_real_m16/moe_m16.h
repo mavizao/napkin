@@ -422,14 +422,14 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
     using Geo = f3moe::Geometria<f3moe::OCULTO, f3moe::INTER, 8>;  // L = 8, T = 10, W = 4, N_LAD = 160
     constexpr int NB = f3moe::OCULTO / 8;  // 320
 
-    static_assert(Geo::T % 2 == 0, "Geo::T deve ser par para meia-linha K/2 em VALU 5..8");
+    static_assert(Geo::T % 2 == 0, "Geo::T must be even for half-row K/2 in VALU 5..8");
     __shared__ __attribute__((aligned(16))) union {
         uint4 v4[4][NB];            // 20.480 B / 16.384 B (VALU n <= 4 inteiro transposto L = 8)
         uint4 v8_meia[8][NB / 2];   // 20.480 B / 16.384 B (VALU 5..8 meia-linha K/2 transposta L = 8, 0 B extras)
         uint4 wm[2][16][32];        // 16.384 B (WMMA n >= 9 streaming KT = 256 buffer duplo em V >= 3)
     } lds;
 
-    static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA deve ser múltiplo de 256 para Delta-E8M0");
+    static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0");
     constexpr uint32_t NUM_SB_MOE = (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
 
     const int onda = int(threadIdx.x >> 5);
@@ -783,7 +783,7 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
 
     __shared__ __attribute__((aligned(16))) LdsMoeDownM16<V, NB> lds;
 
-    static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA deve ser múltiplo de 256 para Delta-E8M0");
+    static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0");
     constexpr uint32_t NUM_SB_MOE = (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
 
     const int onda = int(threadIdx.x >> 5);

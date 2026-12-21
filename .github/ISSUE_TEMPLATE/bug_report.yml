@@ -23,22 +23,22 @@ body:
   - type: input
     id: drivers
     attributes:
-      label: Graphics and NPU driver versions
-      description: AMD Adrenalin graphics driver and AMD NPU (XRT) driver versions. `napkin doctor` prints both.
+      label: Graphics driver version (and optional NPU driver on Windows)
+      description: On Windows, AMD Adrenalin graphics driver and optional AMD NPU (XRT) driver version if installed (`napkin doctor` prints both; omit NPU if running `--no-npu` or without XRT). On Linux, `amdgpu` kernel version (`uname -r`) and ROCm package version.
     validations:
       required: true
   - type: input
     id: rocm
     attributes:
-      label: ROCm SDK for Windows version
-      description: Version of the ROCm SDK used to build the `gfx1151` binaries.
+      label: ROCm SDK version
+      description: Version of ROCm (Windows SDK or Linux `/opt/rocm`) used to run or build the `gfx1151` binaries.
     validations:
       required: true
   - type: input
     id: model
     attributes:
       label: Model and mode
-      description: e.g. `Qwen4-35B-A3B`, normal or `--fast`, and whether NPU prefill and MTP were enabled.
+      description: e.g. `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, or `Mistral-5-Nano`, normal or `--fast`, `--kv-cache bf16|fp8`, and whether `--no-npu` or MTP was used.
     validations:
       required: true
   - type: input
@@ -75,5 +75,7 @@ body:
   - type: input
     id: host
     attributes:
-      label: Windows build
-      description: Output of `winver`, plus the page file size.
+      label: OS and host environment
+      description: Windows build (`winver`) + page file size, or Linux distro + `uname -r` (bare-metal or WSL2).
+    validations:
+      required: true

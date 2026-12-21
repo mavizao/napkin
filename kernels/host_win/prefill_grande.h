@@ -57,12 +57,12 @@ inline void conferir_pedido_prefill(const soma_cpu::PedidoAntecipacaoNgram& pedi
     if (pedido.tokens.size() != pedido.quantidade || pedido.posicao < 0 ||
         capacidadeTokens > uint64_t(INT32_MAX) || uint64_t(pedido.posicao) > capacidadeTokens ||
         pedido.quantidade > capacidadeTokens - uint64_t(pedido.posicao))
-        throw std::runtime_error("pedido prefill grande fora da forma ou contexto físico");
+        throw std::runtime_error("large prefill request outside the shape or physical context");
     for (int64_t token : pedido.tokens)
-        if (token < 0 || token >= dimensoes_modelo::VOCABULARIO) throw std::runtime_error("token prefill fora do vocabulário");
+        if (token < 0 || token >= dimensoes_modelo::VOCABULARIO) throw std::runtime_error("prefill token outside the vocabulary");
     for (int64_t token : pedido.contexto)
         if (token < 0 || token >= dimensoes_modelo::VOCABULARIO)
-            throw std::runtime_error("contexto prefill fora do vocabulário");
+            throw std::runtime_error("prefill context outside the vocabulary");
 }
 
 /**
@@ -75,7 +75,7 @@ inline void conferir_pedido_prefill(const soma_cpu::PedidoAntecipacaoNgram& pedi
  */
 inline std::array<int64_t, 2> contexto_apos_prefill(const soma_cpu::PedidoAntecipacaoNgram& pedido) {
     if (!pedido.quantidade || pedido.tokens.size() != pedido.quantidade)
-        throw std::runtime_error("contexto posterior exige bloco real não vazio");
+        throw std::runtime_error("later context requires a real non-empty block");
     if (pedido.quantidade == 1) return {pedido.contexto[1], pedido.tokens.back()};
     return {pedido.tokens[pedido.tokens.size() - 2], pedido.tokens.back()};
 }
@@ -152,12 +152,12 @@ inline PreparoEngramPrefillGrande iniciar_linhas_engram_prefill(soma_cpu::Anteci
     const engram::TabelaPLE& tabela, engram::NivelQuente& quente) {
     conferir_pedido_prefill(pedido, capacidadeTokens);
     const uint64_t n = prefill_grande::multiplicar_bytes(pedido.quantidade, engram::CABECAS);
-    if (n >= (1ull << 28)) throw std::runtime_error("bloco prefill além dos índices u32 do Engram");
+    if (n >= (1ull << 28)) throw std::runtime_error("prefill block beyond the Engram u32 indices");
     auto pacote = prefill_grande::medir_HOST_prefill("Engram_consumo_antecipacao", [&] {
         return auxiliar.obter(pedido);
     });
     if (!pacote || pacote->ids.size() != n)
-        throw std::runtime_error("hash antecipado do prefill com tamanho divergente");
+        throw std::runtime_error("early prefill hash with a mismatched size");
     PreparoEngramPrefillGrande preparo;
     preparo.pedido = pedido;
     preparo.telemetria = pacote->telemetria;
@@ -198,19 +198,19 @@ inline void vincular_destinos_engram_prefill(PreparoEngramPrefillGrande& preparo
         origem.requisicao != pedido.requisicao || origem.posicao != pedido.posicao ||
         origem.quantidade != pedido.quantidade || origem.contexto != pedido.contexto ||
         origem.tokens != pedido.tokens)
-        throw std::runtime_error("preparo Engram de outro bloco prefill ou já vinculado");
+        throw std::runtime_error("Engram preparation of another prefill block or already bound");
     const uint64_t n = prefill_grande::multiplicar_bytes(pedido.quantidade, engram::CABECAS);
     const uint64_t idsNecessarios = prefill_grande::multiplicar_bytes(n, sizeof(int64_t));
     const uint64_t slotsNecessarios = prefill_grande::multiplicar_bytes(n, sizeof(int32_t));
     if (!idsGPU || !slotsGPU || bytesIDs < idsNecessarios || bytesSlots < slotsNecessarios ||
         (reinterpret_cast<uintptr_t>(idsGPU) & 7u) || (reinterpret_cast<uintptr_t>(slotsGPU) & 3u))
-        throw std::runtime_error("tabela GPU do prefill ausente, desalinhada ou curta");
+        throw std::runtime_error("prefill GPU table missing, misaligned or too short");
     const uint64_t enderecoIDs = reinterpret_cast<uintptr_t>(idsGPU);
     const uint64_t enderecoSlots = reinterpret_cast<uintptr_t>(slotsGPU);
     const uint64_t fimIDs = prefill_grande::somar_bytes(enderecoIDs, idsNecessarios);
     const uint64_t fimSlots = prefill_grande::somar_bytes(enderecoSlots, slotsNecessarios);
     if (enderecoIDs < fimSlots && enderecoSlots < fimIDs)
-        throw std::runtime_error("IDs e slots do prefill não podem compartilhar armazenamento");
+        throw std::runtime_error("prefill IDs and slots cannot share storage");
     preparo.idsGPU = idsGPU; preparo.slotsGPU = slotsGPU;
 }
 
@@ -244,25 +244,25 @@ inline void vincular_destinos_engram_prefill(PreparoEngramPrefillGrande& preparo
 inline EngramPrefillGrande publicar_engram_prefill(PreparoEngramPrefillGrande& preparo,
     const soma_cpu::PedidoAntecipacaoNgram& pedido, engram::NivelQuente& quente, bool& mutacaoIniciada,
     bool noFluxo, hipStream_t fluxoPublicacao) {
-    if (!preparo.linhas.valid()) throw std::runtime_error("Engram do prefill sem preparo em andamento");
-    if (!preparo.idsGPU || !preparo.slotsGPU) throw std::runtime_error("Engram do prefill sem destinos GPU vinculados");
+    if (!preparo.linhas.valid()) throw std::runtime_error("prefill Engram without a preparation in progress");
+    if (!preparo.idsGPU || !preparo.slotsGPU) throw std::runtime_error("prefill Engram without bound GPU destinations");
     const auto planejado = prefill_grande::medir_HOST_prefill("Engram_espera_linhas_auxiliar", [&] {
         return preparo.linhas.get();
     });
-    if (!preparo.instantesLeitura) throw std::runtime_error("Engram do prefill sem instantes da leitura das linhas");
+    if (!preparo.instantesLeitura) throw std::runtime_error("prefill Engram without row read timestamps");
     const auto& leitura = *preparo.instantesLeitura;
     if (std::fprintf(stderr, "engram_leitura_linhas requisicao=%llu posicao=%lld inicio_preparar_HOST_ns=%llu "
             "fim_preparar_HOST_ns=%llu faltas=%zu fatias=%zu escopo=thread_auxiliar_preparar_com_plano_e_linhas%s\n",
             (unsigned long long)pedido.requisicao, (long long)pedido.posicao, (unsigned long long)leitura[0],
             (unsigned long long)leitura[1], planejado.ids_faltas.size(),
             engram::TabelaPLE::fatias_leitura(planejado.ids_faltas.size()), marca_sequencia_stderr()) < 0)
-        throw std::runtime_error("linha engram_leitura_linhas não publicável");
+        throw std::runtime_error("engram_leitura_linhas line cannot be published");
     EngramPrefillGrande resultado;
     resultado.telemetria = preparo.telemetria;
     resultado.passo.ids = std::move(preparo.ids);
     const size_t n = resultado.passo.ids.size();
     if (n != prefill_grande::multiplicar_bytes(pedido.quantidade, engram::CABECAS))
-        throw std::runtime_error("preparo Engram de outro pedido prefill");
+        throw std::runtime_error("Engram preparation of another prefill request");
     resultado.passo.slots.resize(n);
     mutacaoIniciada = true;
     resultado.passo.contagem = prefill_grande::medir_HOST_prefill("Engram_efetivar_integral", [&] {

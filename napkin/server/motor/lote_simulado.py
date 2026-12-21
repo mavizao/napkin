@@ -266,13 +266,13 @@ class ResidenteLoteSimulado:
                 em `recusas` (resposta exata) para os testes.
         """
         if not self._trava.acquire(blocking=False):
-            self._morrer("duas linhas ao mesmo tempo no canal da troca")
+            self._morrer("two lines at the same time on the session channel")
         try:
             if self.morto is not None:
-                raise ErroProtocoloLote("motor simulado já saiu: %s" % self.morto)
+                raise ErroProtocoloLote("simulated engine already exited: %s" % self.morto)
             self.linhas.append(linha)
             if self.falhar_em is not None and linha.startswith(self.falhar_em):
-                self._morrer("falha injetada em %r" % self.falhar_em)
+                self._morrer("failure injected at %r" % self.falhar_em)
             try:
                 return self._responder(linha.split())
             except _RecusaVaga as recusa:
@@ -281,7 +281,7 @@ class ResidenteLoteSimulado:
             except _RecusaLinhaInteira as recusa:
                 self.recusas.append("recusado %s" % recusa)
             except (ValueError, IndexError, KeyError, TypeError) as erro:
-                self._morrer("linha fora do contrato %r: %s" % (linha[:80], erro))
+                self._morrer("line outside the contract %r: %s" % (linha[:80], erro))
             return self.recusas[-1]
         finally:
             self._trava.release()
@@ -295,7 +295,7 @@ class ResidenteLoteSimulado:
         @llmdoc Imita o HOST que sai com código 1 e contamina o residente.
         """
         self.morto = motivo
-        raise ErroProtocoloLote("motor simulado saiu: %s" % motivo)
+        raise ErroProtocoloLote("simulated engine exited: %s" % motivo)
 
     def _publicar(self, linha: str) -> None:
         """Escreve uma linha no stderr simulado, se houver.
@@ -329,7 +329,7 @@ class ResidenteLoteSimulado:
         if fixa is None:
             return resposta_da_sequencia(ids_prompt, self.tokens_resposta)
         if not fixa or not all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in fixa):
-            raise ValueError("resposta fixa do dublê precisa ser lista não vazia de IDs positivos")
+            raise ValueError("the double's fixed response must be a non-empty list of positive IDs")
         return list(fixa) + [EOS_SIMULADO] * 8
 
     def _vaga_legivel(self, partes: list[str]) -> int:
@@ -341,10 +341,10 @@ class ResidenteLoteSimulado:
         @llmdoc Sem vaga legível a recusa é da linha inteira (RESPOSTA-D15.md item 5).
         """
         if len(partes) < 2 or not partes[1].isdecimal():
-            raise _RecusaLinhaInteira("linha sem vaga legível")
+            raise _RecusaLinhaInteira("line without a readable slot")
         vaga = int(partes[1])
         if vaga >= self.capacidade:
-            raise _RecusaLinhaInteira("vaga %d fora do lote de %d" % (vaga, self.capacidade))
+            raise _RecusaLinhaInteira("slot %d outside the batch of %d" % (vaga, self.capacidade))
         return vaga
 
     def _vaga_aberta(self, partes: list[str]) -> tuple[int, dict]:
@@ -357,7 +357,7 @@ class ResidenteLoteSimulado:
         """
         vaga = self._vaga_legivel(partes)
         if self._vagas[vaga] is None:
-            raise _RecusaVaga(vaga, "vaga livre: falta entrar")
+            raise _RecusaVaga(vaga, "free slot: entrar missing")
         return vaga, self._vagas[vaga]
 
     def _entrar(self, partes: list[str]) -> str:
@@ -378,27 +378,27 @@ class ResidenteLoteSimulado:
         reaproveitar = len(partes) == 6
         if (len(partes) not in (4, 6) or (reaproveitar and not self.prefixo_vaga)
                 or not all(p.isdecimal() for p in partes[2:4])):
-            raise _RecusaVaga(vaga, "entrar malformado")
+            raise _RecusaVaga(vaga, "malformed entrar")
         total, maximo = int(partes[2]), int(partes[3])
         base, fnv = 0, None
         if reaproveitar:
             if (not partes[4].startswith("reaproveitar=") or not partes[4][13:].isdecimal()
                     or not partes[5].startswith("fnv=") or len(partes[5]) != 20):
-                raise _RecusaVaga(vaga, "entrar malformado")
+                raise _RecusaVaga(vaga, "malformed entrar")
             base, fnv = int(partes[4][13:]), partes[5][4:]
         if self._vagas[vaga] is not None:
-            raise _RecusaVaga(vaga, "vaga ocupada")
+            raise _RecusaVaga(vaga, "slot occupied")
         if total < 1 or maximo < 1:
-            raise _RecusaVaga(vaga, "total e maximo precisam ser >= 1")
+            raise _RecusaVaga(vaga, "total and maximo must be >= 1")
         if total + maximo > self.contexto:
-            raise _RecusaVaga(vaga, "total+maximo=%d acima do contexto %d" % (total + maximo, self.contexto))
+            raise _RecusaVaga(vaga, "total+maximo=%d above the context %d" % (total + maximo, self.contexto))
         if self.recusar_acima is not None and total > self.recusar_acima:
-            raise _RecusaVaga(vaga, "prompt de %d tokens acima do limite simulado de %d" % (total, self.recusar_acima))
+            raise _RecusaVaga(vaga, "prompt of %d tokens above the simulated limit of %d" % (total, self.recusar_acima))
         guardados = self.prefixos[vaga]
         if reaproveitar and (base <= 0 or base % SUBBLOCO_PREFIXO or base >= total or base != len(guardados)):
-            raise _RecusaVaga(vaga, "reaproveitar=%d fora do prefixo guardado (posicao=%d)" % (base, len(guardados)))
+            raise _RecusaVaga(vaga, "reaproveitar=%d outside the saved prefix (position %d)" % (base, len(guardados)))
         if reaproveitar and fnv != "%016x" % fnv1a64_prefixo(guardados):
-            raise _RecusaVaga(vaga, "fnv do reaproveitamento diferente do prefixo guardado")
+            raise _RecusaVaga(vaga, "reuse fnv differs from the saved prefix")
         if self.prefixo_vaga:
             plano = [n for _posicao, n in plano_prefill_reaproveitado(total, base, self.pedaco)]
         else:
@@ -430,15 +430,15 @@ class ResidenteLoteSimulado:
         vaga, estado = self._vaga_aberta(partes)
         try:
             if self.imagem_linhas_max is None:
-                raise ValueError("troca sem imagem_linhas_max")
+                raise ValueError("exchange without imagem_linhas_max")
             if estado["linha"] or estado["consumidos_linha"]:
-                raise ValueError("imagem fora da janela entre o entrar e o prompt")
+                raise ValueError("imagem outside the window between entrar and the prompt")
             # Mesma ordem do HOST (lote_justaposto.h::atender_imagem e atender_imagem_pixels): campos; por fonte, a forma
             # dela e a mistura; depois a grade (acrescentar_imagem: t, lados, ordem, texto depois); por fim a conta da
             # fonte (IDs ou bytes) e o teto de linhas.
             valor = int(partes[6], 16) if len(partes) >= 8 and 1 <= len(partes[6]) <= 16 else None
             if valor is None or not all(p.isdecimal() for p in partes[2:6]):
-                raise ValueError("imagem malformada")
+                raise ValueError("malformed imagem")
             inicio, t, h, w = (int(p) for p in partes[2:6])
             fonte = partes[7:]
             anteriores = estado["imagens"]
@@ -446,37 +446,37 @@ class ResidenteLoteSimulado:
             linhas = sum(i.t * i.h * i.w for i in anteriores) + t * h * w
             if fonte[0] == "pixels":
                 if 4 * t * h * w > PATCHES_MAXIMOS_IMAGEM:
-                    raise ValueError("imagem com %d patches acima do teto da torre (%d)"
+                    raise ValueError("image with %d patches above the tower cap (%d)"
                                      % (4 * t * h * w, PATCHES_MAXIMOS_IMAGEM))
                 if len(fonte) != 4 or not fonte[2].isdecimal() or not fonte[3].isdecimal() or not int(fonte[3]):
-                    raise ValueError("imagem pixels exige <secao> <deslocamento> <bytes>")
+                    raise ValueError("imagem pixels requires <secao> <deslocamento> <bytes>")
                 if "ids" in tipos:
-                    raise ValueError("fontes da imagem misturadas na mesma requisicao")
+                    raise ValueError("image sources mixed in the same request")
             elif fonte[0] == FONTE_IMAGEM_PREFIXO:
                 if len(fonte) != 1:
-                    raise ValueError("imagem prefixo sem campos depois da fonte")
+                    raise ValueError("imagem prefixo without fields after the source")
                 if tipos - {FONTE_IMAGEM_PREFIXO}:
-                    raise ValueError("fontes da imagem misturadas na mesma requisicao")
+                    raise ValueError("image sources mixed in the same request")
                 if inicio + t * h * w > estado["base"]:
-                    raise ValueError("imagem prefixo fora da base reaproveitada")
+                    raise ValueError("imagem prefixo outside the reused base")
             elif fonte[0] == "ids":
                 if not all(p.isdecimal() for p in fonte[1:]):
-                    raise ValueError("imagem com ID ilegivel na fonte ids")
+                    raise ValueError("image with an unreadable ID in the ids source")
                 if tipos - {"ids"}:
-                    raise ValueError("fontes da imagem misturadas na mesma requisicao")
+                    raise ValueError("image sources mixed in the same request")
             else:
-                raise ValueError("fonte de vetores de imagem desconhecida: %s" % fonte[0])
+                raise ValueError("unknown image vector source: %s" % fonte[0])
             if t != 1 or not h or not w:
-                raise ValueError("imagem com t ou grade fora do contrato")
+                raise ValueError("image with t or grid outside the contract")
             if anteriores and inicio < anteriores[-1].inicio + anteriores[-1].h * anteriores[-1].w:
-                raise ValueError("imagem fora de ordem ou sobreposta")
+                raise ValueError("image out of order or overlapping")
             if inicio + h * w + TOKENS_TEXTO_DEPOIS_DA_IMAGEM > estado["total"]:
-                raise ValueError("imagem passa do prompt ou deixa menos de 4 tokens de texto depois")
+                raise ValueError("image goes past the prompt or leaves fewer than 4 text tokens after it")
             if ((fonte[0] == "ids" and len(fonte) != 1 + h * w)
                     or (fonte[0] == "pixels" and fonte[3] != str(h * w * 4 * 1536 * 2))):
-                raise ValueError("fonte da imagem fora do contrato")
+                raise ValueError("image source outside the contract")
             if linhas > self.imagem_linhas_max:
-                raise ValueError("tokens de imagem acima de imagem_linhas_max (%d)" % self.imagem_linhas_max)
+                raise ValueError("image tokens above imagem_linhas_max (%d)" % self.imagem_linhas_max)
         except ValueError as erro:
             self._vagas[vaga] = None
             raise _RecusaVaga(vaga, str(erro)) from erro
@@ -519,11 +519,11 @@ class ResidenteLoteSimulado:
         try:
             if partes[0] == "bloco":
                 if len(partes) < 5 or not all(p.isdecimal() for p in partes[2:]):
-                    raise ValueError("bloco malformado")
+                    raise ValueError("malformed bloco")
                 posicao, tokens = int(partes[2]), [int(t) for t in partes[3:]]
             else:
                 if len(partes) != 4 or not all(p.isdecimal() for p in partes[2:]):
-                    raise ValueError("passo malformado")
+                    raise ValueError("malformed passo")
                 posicao, tokens = int(partes[3]), [int(partes[2])]
             indice = estado["linha"]
             restante_linha = (estado["plano"][indice] - estado["consumidos_linha"]) if indice < len(estado["plano"]) else -1
@@ -538,11 +538,11 @@ class ResidenteLoteSimulado:
             )
             if (indice >= len(estado["plano"]) or posicao != len(estado["prompt"])
                     or (len(tokens) != restante_linha and not subbloco_ok)):
-                raise ValueError("prefill fora do plano: posição %d, %d tokens, linha %d do plano %r"
+                raise ValueError("prefill outside the plan: position %d, %d tokens, line %d of the plan %r"
                                  % (posicao, len(tokens), indice, estado["plano"][:4]))
             if (indice == 0 and estado["consumidos_linha"] == 0 and estado["base"]
                     and self._chave_da_vaga(estado, estado["base"]) != self.prefixos[vaga][:estado["base"]]):
-                raise ValueError("assinatura das imagens diferente da do prefixo guardado")
+                raise ValueError("image signature differs from the saved prefix")
         except ValueError as erro:
             if estado["linha"] == 0 and estado["consumidos_linha"] == 0:
                 self._vagas[vaga] = None
@@ -580,19 +580,19 @@ class ResidenteLoteSimulado:
                 Cada entrada publica `mtp verificado ... seq=<s>`.
         """
         if len(partes) < 5 or (len(partes) - 1) % 4 or not all(p.isdecimal() for p in partes[1:]):
-            raise ValueError("mtp_lote sem grupos de 4 inteiros")
+            raise ValueError("mtp_lote without groups of 4 integers")
         numeros = [int(p) for p in partes[1:]]
         grupos, vistas = [numeros[i:i + 4] for i in range(0, len(numeros), 4)], set()
         for vaga, ancora, posicao, limite in grupos:
             if vaga >= self.capacidade:
-                raise _RecusaLinhaInteira("vaga %d fora do lote no mtp_lote" % vaga)
+                raise _RecusaLinhaInteira("slot %d outside the batch in mtp_lote" % vaga)
             estado = self._vagas[vaga]
             if vaga in vistas or estado is None or estado["resposta"] is None:
-                raise _RecusaLinhaInteira("vaga %d livre, repetida ou com prompt incompleto no mtp_lote" % vaga)
+                raise _RecusaLinhaInteira("slot %d free, repeated or with an incomplete prompt in mtp_lote" % vaga)
             vistas.add(vaga)
             indice = posicao - estado["total"]
             if not 1 <= limite <= LIMITE_MTP_LOTE or indice < 0 or estado["resposta"][indice] != ancora:
-                raise ValueError("entrada do mtp_lote fora do contrato na vaga %d" % vaga)
+                raise ValueError("mtp_lote entry outside the contract in slot %d" % vaga)
         respostas = []
         for vaga, ancora, posicao, limite in grupos:
             estado = self._vagas[vaga]
@@ -616,9 +616,9 @@ class ResidenteLoteSimulado:
         """
         vaga, estado = self._vaga_aberta(partes)
         if len(partes) != 2:
-            raise _RecusaVaga(vaga, "fim com argumentos a mais")
+            raise _RecusaVaga(vaga, "fim with extra arguments")
         if estado["resposta"] is None:
-            raise _RecusaVaga(vaga, "fim antes de consumir o prompt")
+            raise _RecusaVaga(vaga, "fim before consuming the prompt")
         self._vagas[vaga] = None
         return "fim %d" % vaga
 
@@ -634,7 +634,7 @@ class ResidenteLoteSimulado:
         acoes = {"entrar": self._entrar, "imagem": self._imagem, "bloco": self._prefill, "passo": self._prefill,
                  "mtp_lote": self._mtp_lote, "fim": self._fim}
         if not partes or partes[0] not in acoes:
-            raise _RecusaLinhaInteira("comando desconhecido %r" % (partes[0] if partes else ""))
+            raise _RecusaLinhaInteira("unknown command %r" % (partes[0] if partes else ""))
         return acoes[partes[0]](partes)
 
 
@@ -669,7 +669,7 @@ class MotorLoteSimulado(Motor):
         @llmdoc O condutor sobe já no construtor (não há troca a abrir no simulado).
         """
         if capacidade < 1:
-            raise ValueError("capacidade do lote precisa ser >= 1")
+            raise ValueError("batch capacity must be >= 1")
         self.capacidade = capacidade
         self.contexto_max = int(contexto_max)
         self.modelo = modelo

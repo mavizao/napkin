@@ -54,7 +54,7 @@ class PublicadorMultimodalHIP final : public PublicadorMultimodalServe {
      */
     static void exigir(hipError_t erro,const char* etapa) {
         if(erro!=hipSuccess)
-            throw std::runtime_error(std::string("entrada multimodal, ")+etapa+": "+hipGetErrorString(erro));
+            throw std::runtime_error(std::string("multimodal input, ")+etapa+": "+hipGetErrorString(erro));
     }
 
 public:
@@ -68,17 +68,17 @@ public:
      * @llmdoc Linha `serve reserva_multimodal_antes_engram=<bytes>` no stdout, como as outras reservas da troca.
      */
     PublicadorMultimodalHIP(void* sessao,uint32_t contexto,uint32_t linhasMax) : contexto_(contexto),linhasMax_(linhasMax) {
-        if(!contexto || !linhasMax) throw std::runtime_error("entrada multimodal sem contexto ou sem linhas de imagem");
+        if(!contexto || !linhasMax) throw std::runtime_error("multimodal input without a context or without image rows");
         const auto alinhar=[](uint64_t bytes) { return (bytes+255)/256*256; };
         const uint64_t bytesOrigem=alinhar(uint64_t(contexto)*4), bytesRope=alinhar(uint64_t(contexto)*12),
                        bytesVetores=alinhar(uint64_t(linhasMax)*dimensoes_modelo::OCULTO*2), bytesIds=alinhar(uint64_t(linhasMax)*8);
         const uint64_t base=mk_alocar(sessao,bytesOrigem+bytesRope+bytesVetores+bytesIds);
-        if(!base) throw std::runtime_error(std::string("reserva da entrada multimodal: ")+mk_erro(sessao));
+        if(!base) throw std::runtime_error(std::string("multimodal input reservation: ")+mk_erro(sessao));
         origem_=reinterpret_cast<int32_t*>(base);
         rope_=reinterpret_cast<int32_t*>(base+bytesOrigem);
         vetores_=reinterpret_cast<uint16_t*>(base+bytesOrigem+bytesRope);
         ids_=reinterpret_cast<int64_t*>(base+bytesOrigem+bytesRope+bytesVetores);
-        std::printf("serve reserva_multimodal_antes_engram=%llu contexto=%u linhas_imagem=%u\n",
+        std::printf("serve reserve_multimodal_before_engram=%llu contexto=%u rows_image=%u\n",
                     (unsigned long long)(bytesOrigem+bytesRope+bytesVetores+bytesIds),contexto,linhasMax);
         std::fflush(stdout);
     }
@@ -92,7 +92,7 @@ public:
      * @llmdoc Chamado depois do nível quente, com os vínculos do draft-prefill de bloco da vaga.
      */
     void ligar_embedding(uint64_t embedding,uint64_t escala) {
-        if(!embedding || !escala) throw std::runtime_error("tabela de embedding da entrada multimodal ausente");
+        if(!embedding || !escala) throw std::runtime_error("multimodal input embedding table missing");
         embedding_=reinterpret_cast<const int8_t*>(embedding);
         escalaEmbedding_=reinterpret_cast<const float*>(escala);
     }
@@ -122,28 +122,28 @@ public:
                                                      const FonteVetoresImagem& fonte) override {
         const uint32_t total=requisicao.total(), linhas=requisicao.linhas_vetores();
         if(requisicao.vazia() || !total || total>contexto_)
-            throw std::runtime_error("requisição multimodal vazia ou acima do contexto da vaga");
-        if(!linhas || linhas>linhasMax_) throw std::runtime_error("vetores de imagem acima de imagem_linhas_max");
+            throw std::runtime_error("multimodal request empty or above the slot context");
+        if(!linhas || linhas>linhasMax_) throw std::runtime_error("image vectors above imagem_linhas_max");
         const PlanoPublicacaoVetores plano=planejar_publicacao_vetores(fonte,linhas,
             uint64_t(torre_visao::ENTRADA_PATCH),uint64_t(torre_visao::PATCHES_POR_TOKEN));
-        if(plano.torre && !torre_) throw std::runtime_error("fonte pixels sem a torre de visão ligada");
+        if(plano.torre && !torre_) throw std::runtime_error("pixels source without the vision tower bound");
         if(plano.ids) {
-            if(!embedding_) throw std::runtime_error("entrada multimodal sem a tabela de embedding ligada");
+            if(!embedding_) throw std::runtime_error("multimodal input without the embedding table bound");
             for(const int64_t id:fonte.ids)
                 if(id<0 || id>=dimensoes_modelo::VOCABULARIO)
-                    throw std::runtime_error("ID da fonte de vetores fora do vocabulário");
+                    throw std::runtime_error("vector source ID outside the vocabulary");
         }
         const std::vector<int32_t> origem=requisicao.origens();
         const std::vector<int32_t> rope=requisicao.posicoes_rope();
-        exigir(hipMemcpy(origem_,origem.data(),origem.size()*4,hipMemcpyHostToDevice),"cópia da origem por slot");
-        exigir(hipMemcpy(rope_,rope.data(),rope.size()*4,hipMemcpyHostToDevice),"cópia do M-RoPE por slot");
+        exigir(hipMemcpy(origem_,origem.data(),origem.size()*4,hipMemcpyHostToDevice),"per-slot source copy");
+        exigir(hipMemcpy(rope_,rope.data(),rope.size()*4,hipMemcpyHostToDevice),"per-slot M-RoPE copy");
         if(plano.torre) {
             torre_->gerar(fonte.pixels,fonte.grades,vetores_+uint64_t(plano.linha_inicial)*dimensoes_modelo::OCULTO);
         } else if(plano.ids) {
-            exigir(hipMemcpy(ids_,fonte.ids.data(),fonte.ids.size()*8,hipMemcpyHostToDevice),"cópia dos IDs da fonte");
+            exigir(hipMemcpy(ids_,fonte.ids.data(),fonte.ids.size()*8,hipMemcpyHostToDevice),"source IDs copy");
             prefill_grande::enfileirar_vetores_de_ids(ids_,linhas,embedding_,escalaEmbedding_,vetores_,nullptr);
         }
-        exigir(hipStreamSynchronize(nullptr),"conclusão da publicação");
+        exigir(hipStreamSynchronize(nullptr),"publication completion");
         return {origem_,rope_,vetores_,total,linhas};
     }
 };

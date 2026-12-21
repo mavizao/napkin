@@ -74,11 +74,11 @@ class ConstantesPLE:
         @llmdoc Os deslocamentos têm de ser a soma dos tamanhos anteriores.
         """
         if len(multiplicadores) != NGRAM or len(tamanhos) != CABECAS or len(deslocamentos) != CABECAS:
-            raise ValueError("constantes PLE com quantidade fora do contrato")
+            raise ValueError("PLE constants with a count outside the contract")
         linhas = 0
         for cabeca in range(CABECAS):
             if tamanhos[cabeca] <= 0 or deslocamentos[cabeca] != linhas:
-                raise ValueError("constantes PLE incoerentes (tamanho ou deslocamento) na cabeça %d" % cabeca)
+                raise ValueError("inconsistent PLE constants (size or offset) in head %d" % cabeca)
             linhas += tamanhos[cabeca]
         self.multiplicadores = list(multiplicadores)
         self.tamanhos = list(tamanhos)
@@ -140,7 +140,7 @@ def ids_ngram_trecho(k: ConstantesPLE, tokens: list[int], inicio: int, fim: int,
             anteriores, o resultado é o mesmo da partição do HOST em linhas, sub-blocos e recortes de 64.
     """
     if not 0 <= inicio < fim <= len(tokens):
-        raise ValueError("trecho n-gram fora do prompt: [%d, %d) de %d" % (inicio, fim, len(tokens)))
+        raise ValueError("n-gram span outside the prompt: [%d, %d) of %d" % (inicio, fim, len(tokens)))
     distintos = set()
     for j in range(inicio, fim):
         distintos.update(ids_ngram_token(k, tokens[j - 2] if j >= 2 else eos, tokens[j - 1] if j >= 1 else eos,
@@ -161,20 +161,20 @@ def ler_cabecalho_shard(caminho: Path) -> dict:
     with open(caminho, "rb") as arquivo:
         bruto = arquivo.read(8)
         if len(bruto) != 8:
-            raise ValueError("cabeçalho safetensors inválido: %s" % caminho)
+            raise ValueError("invalid safetensors header: %s" % caminho)
         tamanho = struct.unpack("<Q", bruto)[0]
         if not tamanho or tamanho > CABECALHO_MAXIMO:
-            raise ValueError("cabeçalho safetensors inválido: %s" % caminho)
+            raise ValueError("invalid safetensors header: %s" % caminho)
         texto = arquivo.read(tamanho)
         if len(texto) != tamanho:
-            raise ValueError("cabeçalho safetensors truncado: %s" % caminho)
+            raise ValueError("truncated safetensors header: %s" % caminho)
     tensores = {}
     for nome, valor in json.loads(texto).items():
         if nome == "__metadata__":
             continue
         deslocamentos = valor["data_offsets"]
         if len(deslocamentos) != 2 or deslocamentos[0] < 0 or deslocamentos[1] < deslocamentos[0]:
-            raise ValueError("data_offsets inválido: %s" % nome)
+            raise ValueError("invalid data_offsets: %s" % nome)
         tensores[nome] = {"dtype": valor["dtype"], "forma": [int(d) for d in valor["shape"]],
                           "inicio": 8 + tamanho + deslocamentos[0], "bytes": deslocamentos[1] - deslocamentos[0]}
     return tensores
@@ -210,17 +210,17 @@ class MapaTabelaPLE:
             @llmdoc Confere primeiro o início e depois os bytes restantes, como o HOST.
             """
             if nome not in mapa:
-                raise ValueError("tensor ausente do índice: %s" % nome)
+                raise ValueError("tensor missing from the index: %s" % nome)
             arquivo = mapa[nome]
             if arquivo not in cabecalhos:
                 cabecalhos[arquivo] = (ler_cabecalho_shard(self.pasta / arquivo),
                                        os.path.getsize(self.pasta / arquivo))
             tensores, tamanho = cabecalhos[arquivo]
             if nome not in tensores:
-                raise ValueError("tensor ausente do cabeçalho de %s: %s" % (arquivo, nome))
+                raise ValueError("tensor missing from the header of %s: %s" % (arquivo, nome))
             meta = tensores[nome]
             if meta["inicio"] > tamanho or meta["bytes"] > tamanho - meta["inicio"]:
-                raise ValueError("tensor além do fim do arquivo: %s" % nome)
+                raise ValueError("tensor past the end of the file: %s" % nome)
             return arquivo, meta
 
         def vetor(sufixo: str, n: int) -> list[int]:
@@ -234,7 +234,7 @@ class MapaTabelaPLE:
             """
             arquivo, meta = tensor(PREFIXO + sufixo)
             if meta["dtype"] != "I64" or meta["forma"] != [n] or meta["bytes"] != 8 * n:
-                raise ValueError("constante PLE fora do contrato: %s" % sufixo)
+                raise ValueError("PLE constant outside the contract: %s" % sufixo)
             with open(self.pasta / arquivo, "rb") as leitor:
                 leitor.seek(meta["inicio"])
                 return list(struct.unpack("<%dq" % n, leitor.read(8 * n)))
@@ -250,23 +250,23 @@ class MapaTabelaPLE:
             arquivo, meta = tensor(base + "%d.weight" % len(self.shards))
             forma = meta["forma"]
             if meta["dtype"] != "F8_E4M3" or len(forma) != 2 or forma[1] != LARGURA or meta["bytes"] != forma[0] * LARGURA:
-                raise ValueError("shard PLE %d fora do FP8 E4M3 [L, 160]" % len(self.shards))
+                raise ValueError("PLE shard %d outside FP8 E4M3 [L, 160]" % len(self.shards))
             if arquivo not in indice_arquivo:
                 indice_arquivo[arquivo] = len(self.arquivos)
                 self.arquivos.append(self.pasta / arquivo)
             self.shards.append((indice_arquivo[arquivo], meta["inicio"], forma[0]))
             cobertas += forma[0]
         if not self.shards:
-            raise ValueError("tabela PLE sem shards")
+            raise ValueError("PLE table without shards")
         self.linhas_shard = self.shards[0][2]
         if any(linhas != self.linhas_shard for _, _, linhas in self.shards[:-1]):
-            raise ValueError("shards PLE intermediários desiguais")
+            raise ValueError("unequal intermediate PLE shards")
         if self.shards[-1][2] > self.linhas_shard or cobertas < self.constantes.linhas:
-            raise ValueError("shards PLE não cobrem as linhas lógicas")
+            raise ValueError("PLE shards do not cover the logical rows")
         configuracao = json.loads((self.pasta / "config.json").read_text(encoding="utf-8"))
         eos = configuracao.get("text_config", {}).get("eos_token_id")
         if not isinstance(eos, int) or isinstance(eos, bool) or eos < 0:
-            raise ValueError("config.json sem text_config.eos_token_id inteiro não negativo")
+            raise ValueError("config.json without a non-negative integer text_config.eos_token_id")
         self.eos = eos
 
     def localizar(self, identificador: int) -> tuple[int, int]:
@@ -278,10 +278,10 @@ class MapaTabelaPLE:
         @llmdoc Mesma conta de `TabelaPLE::localizar`.
         """
         if identificador < 0 or identificador >= self.constantes.linhas:
-            raise ValueError("id PLE fora das linhas lógicas: %d" % identificador)
+            raise ValueError("PLE id outside the logical rows: %d" % identificador)
         shard, linha = divmod(identificador, self.linhas_shard)
         if shard >= len(self.shards) or linha >= self.shards[shard][2]:
-            raise ValueError("id PLE além dos shards: %d" % identificador)
+            raise ValueError("PLE id past the shards: %d" % identificador)
         arquivo, inicio, _ = self.shards[shard]
         return arquivo, inicio + linha * LARGURA
 
@@ -325,7 +325,7 @@ class PedidoPaginasWin32:
         @llmdoc HANDLE e ponteiros declarados com 64 bits em todas as assinaturas.
         """
         if os.name != "nt":
-            raise RuntimeError("PedidoPaginasWin32 exige o Python do Windows")
+            raise RuntimeError("PedidoPaginasWin32 requires the Windows Python")
         import ctypes
         from ctypes import wintypes
 
@@ -570,7 +570,7 @@ class PreaquecimentoRequisicao:
         @llmdoc Na criação os pedaços 0..adiante já ficam liberados (o preparo da troca roda antes do primeiro envio).
         """
         if adiante < 0 or not pedacos:
-            raise ValueError("pré-aquecimento exige adiante >= 0 e ao menos um pedaço")
+            raise ValueError("prewarming requires adiante >= 0 and at least one chunk")
         self._mapa, self._pedido = mapa, pedido
         self._tokens, self._pedacos, self._adiante = list(tokens), list(pedacos), adiante
         self._condicao = threading.Condition()
@@ -694,7 +694,7 @@ class PreaquecimentoEngram:
                 Os pedaços 0..ADIANTE_PEDACOS são liberados de imediato, antes do primeiro `bloco`.
         """
         if not 0 <= base < len(tokens) or sum(plano) != len(tokens) - base:
-            raise ValueError("plano de prefill não cobre o sufixo a partir da base %d" % base)
+            raise ValueError("prefill plan does not cover the suffix from base %d" % base)
         pedacos = [(base + inicio, base + fim) for inicio, fim in pedacos_do_plano(plano)]
         if not pedacos:
             return None

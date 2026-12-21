@@ -36,7 +36,7 @@ namespace megakernel::host_win {
 
 static_assert(::draft_a16::THREADS == 128 && ::draft_a16::OCULTO == uint32_t(dimensoes_modelo::OCULTO) &&
               ::draft_a16::LARGURA_HIDDEN == REDRAFT_LARGURA_HIDDEN,
-              "caminho de bloco do draft-prefill com as constantes do prólogo a16");
+              "draft-prefill block path with the a16 prologue constants");
 
 /**
  * Norma Gemma do prólogo do draft em M linhas de uma vez (pre_fc_norm_embedding ou pre_fc_norm_hidden).
@@ -290,7 +290,7 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
      * @llmdoc Não sincroniza.
      */
     static void exigir(hipError_t erro, const char* etapa) {
-        if (erro != hipSuccess) throw std::runtime_error(std::string("draft-prefill de bloco, ") + etapa + ": " +
+        if (erro != hipSuccess) throw std::runtime_error(std::string("block draft-prefill, ") + etapa + ": " +
                                                          hipGetErrorString(erro));
     }
 
@@ -359,20 +359,20 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
         hipLaunchKernelGGL(entrada_normar_embedding_draft_bloco, dim3(linhas), dim3(::draft_a16::THREADS), 0,
                            nullptr, entrada, ponteiro<const void>(v_.normaEmbedding), v_.normaEmbeddingF32,
                            normaEmbedding);
-        exigir(hipGetLastError(), "entrada e norma do embedding");
+        exigir(hipGetLastError(), "embedding input and norm");
         densa(v_.fcEmbedding, v_.escalaFcEmbedding, normaEmbedding, linhas, dimensoes_modelo::OCULTO,
               dimensoes_modelo::OCULTO, fcEmbedding, v_.mxfp4);
         hipLaunchKernelGGL(normar_linhas_draft_bloco<::draft_a16::LARGURA_HIDDEN>, dim3(linhas),
                            dim3(::draft_a16::THREADS), 0, nullptr, residuo, uint64_t(dimensoes_modelo::HC_LARGURA),
                            fronteira, ponteiro<const void>(v_.normaHidden), v_.normaHiddenF32, normado);
-        exigir(hipGetLastError(), "norma do hidden");
+        exigir(hipGetLastError(), "hidden norm");
         densa(v_.fcHidden, v_.escalaFcHidden, normado, dimensoes_modelo::HC_RAMOS * linhas, dimensoes_modelo::OCULTO,
               dimensoes_modelo::OCULTO, projecao, v_.mxfp4);
         const std::pair<uint64_t, uint64_t> temporarios{arena_ + o.temporariosHC, o.bytesTemporariosHC};
         const auto reservaHC = prefill_grande::reservar_contadores_HC_baixo(linhas, false, temporarios);
         const uint32_t qtdContadoresHC = uint32_t(reservaHC.plano.bytesContadores / sizeof(uint32_t));
         if (!reservaHC.contadores || !qtdContadoresHC)
-            throw std::runtime_error("contadores do HC baixo ausentes na soma e norma HC do draft-prefill");
+            throw std::runtime_error("low HC counters missing in the draft-prefill HC sum and norm");
         const uint64_t bytesContadoresHC = uint64_t(qtdContadoresHC) * sizeof(uint32_t);
         const uint64_t bytesProjecaoHC = prefill_grande::multiplicar_bytes(linhas, dimensoes_modelo::HC_LARGURA * 4);
         const uint64_t bytesFcEmb = prefill_grande::multiplicar_bytes(linhas, dimensoes_modelo::OCULTO * 4);
@@ -383,12 +383,12 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
             prefill_grande::intervalos_sobrepostos(reservaHC.contadores, bytesContadoresHC, fcEmbedding, bytesFcEmb) ||
             prefill_grande::intervalos_sobrepostos(reservaHC.contadores, bytesContadoresHC, normado, bytesNormadoHC) ||
             prefill_grande::intervalos_sobrepostos(reservaHC.contadores, bytesContadoresHC, pesoNormaHC, bytesPesoNormaHC))
-            throw std::runtime_error("contadores do HC baixo sobrepõem um span da soma e norma HC do draft-prefill");
+            throw std::runtime_error("low HC counters overlap a span of the draft-prefill HC sum and norm");
         if (prefill_grande::intervalos_sobrepostos(pesoNormaHC, bytesPesoNormaHC, normado, bytesNormadoHC))
-            throw std::runtime_error("norma HC do draft-prefill: w_norma sobrepõe o normado");
+            throw std::runtime_error("draft-prefill HC norm: w_norma overlaps the normalized output");
         hipLaunchKernelGGL(somar_prologo_normar_hc_draft_bloco, dim3(dimensoes_modelo::HC_RAMOS, linhas), dim3(256), 0,
                            nullptr, projecao, fcEmbedding, pesoNormaHC, normado, reservaHC.contadores, qtdContadoresHC);
-        exigir(hipGetLastError(), "soma do prólogo e norma HC");
+        exigir(hipGetLastError(), "prologue sum and HC norm");
         const auto* contadores = reservaHC.contadores;
         const prefill_grande::PesosHC pesosHC{ponteiro<const float>(v_.normaHC), ponteiro<const int8_t>(v_.baixoHC),
             ponteiro<const float>(v_.escalaBaixoHC), ponteiro<const int8_t>(v_.cimaHC),
@@ -408,6 +408,7 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
         preparar.cache_k = ponteiro<uint16_t>(v_.cacheK); preparar.cache_v = ponteiro<uint16_t>(v_.cacheV);
         preparar.escala_k = v_.escalaK ? ponteiro<float>(v_.escalaK) : nullptr;
         preparar.escala_v = v_.escalaV ? ponteiro<float>(v_.escalaV) : nullptr;
+        preparar.mscale_yarn = v_.mscaleYarn;
         preparar.cache_raw = ponteiro<uint16_t>(v_.cacheRaw); preparar.cache_comp = ponteiro<uint16_t>(v_.cacheComp);
         preparar.q = regiao<uint16_t>(o.residuo);
         preparar.iq = regiao<float>(o.residuo +
@@ -416,7 +417,7 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
         preparar.deslocamento_rope = 1;
         preparar.rope_por_slot = entrada.origemPorSlot ? multimodal_->ropePorSlot : nullptr;
         prefill_recorrencias::lancar_preparacao_QSA(preparar, linhas, false, nullptr, primeiroComprimento);
-        exigir(hipGetLastError(), "preparação QSA");
+        exigir(hipGetLastError(), "QSA preparation");
     }
 
 public:
@@ -440,7 +441,7 @@ public:
           stagingTokens_(stagingTokens), stagingAnteriores_(stagingAnteriores) {
         if (!arena || arena % 256 || bytesArena < orcamento.bytes || !inicio || !fim ||
             !stagingTokens || !stagingAnteriores)
-            throw std::runtime_error("arena, eventos ou staging fixado do draft-prefill de bloco ausentes ou curtos");
+            throw std::runtime_error("block draft-prefill arena, events or pinned staging missing or too short");
     }
 
     /**
@@ -458,24 +459,24 @@ public:
                                    uint32_t paginasOmitidasFim = 0) override {
         const auto& o = orcamento_;
         if (blocos.empty() || blocos.size() > o.blocos)
-            throw std::runtime_error("draft-prefill de bloco com sub-blocos fora da reserva");
+            throw std::runtime_error("block draft-prefill with sub-blocks outside the reservation");
         const uint64_t maxPaginas = v_.capacidadeTokens / uint64_t(f3_qsahc::PAGINA);
         if (paginasOmitidasFim > paginasOmitidasInicio && uint64_t(paginasOmitidasFim) > maxPaginas)
-            throw std::runtime_error("páginas omitidas do draft-prefill de bloco acima da capacidade QSA");
+            throw std::runtime_error("omitted block draft-prefill pages above the QSA capacity");
         std::vector<LinhasDraftPrefillBlocoMTP> linhas;
         linhas.reserve(blocos.size());
         for (const auto& bloco : blocos) {
-            if (!bloco.plano) throw std::runtime_error("draft-prefill de bloco sem plano");
+            if (!bloco.plano) throw std::runtime_error("block draft-prefill without a plan");
             linhas.push_back(linhas_draft_prefill_bloco(*bloco.plano, bloco.anterior));
             const uint64_t quantidade = linhas.back().tokens.size();
-            if (quantidade > o.linhas) throw std::runtime_error("sub-bloco do draft-prefill acima da capacidade da arena");
+            if (quantidade > o.linhas) throw std::runtime_error("draft-prefill sub-block above the arena capacity");
             if (quantidade && uint64_t(linhas.back().primeiro_comprimento) + quantidade > v_.capacidadeTokens)
-                throw std::runtime_error("draft-prefill de bloco além da capacidade dos caches do draft");
+                throw std::runtime_error("block draft-prefill beyond the draft cache capacity");
             const uint64_t lidas = quantidade - (linhas.back().fronteira ? 1 : 0);
             if (quantidade && (!bloco.residuo || bloco.residuo % 16 ||
                 (lidas && bloco.residuo < arena_ + o.bytes &&
                  arena_ < bloco.residuo + lidas * dimensoes_modelo::HC_LARGURA * 4)))
-                throw std::runtime_error("resíduo do draft-prefill de bloco nulo, desalinhado ou sobre a arena");
+                throw std::runtime_error("block draft-prefill residual is null, misaligned or over the arena");
             if (quantidade)
                 (void)prefill_grande::chamada_usa_multimodal(multimodal_,
                                                              int64_t(linhas.back().primeiro_comprimento) + 1, quantidade);
@@ -491,16 +492,16 @@ public:
                 std::memcpy(dstTok, l.tokens.data(), l.tokens.size() * sizeof(int64_t));
                 exigir(hipMemcpyAsync(regiao<int64_t>(o.tokens) + b * o.linhas, dstTok,
                                       l.tokens.size() * sizeof(int64_t), hipMemcpyHostToDevice, nullptr),
-                       "cópia assíncrona dos IDs");
+                       "asynchronous copy of the IDs");
                 if (l.fronteira) {
                     float* dstAnt = stagingAnteriores_ + b * dimensoes_modelo::HC_LARGURA;
                     std::memcpy(dstAnt, blocos[b].anterior, dimensoes_modelo::HC_LARGURA * sizeof(float));
                     exigir(hipMemcpyAsync(regiao<float>(o.anteriores) + b * dimensoes_modelo::HC_LARGURA, dstAnt,
                                           dimensoes_modelo::HC_LARGURA * sizeof(float), hipMemcpyHostToDevice, nullptr),
-                           "cópia assíncrona do hidden de fronteira");
+                           "asynchronous copy of the boundary hidden");
                 }
             }
-            exigir(hipEventRecord(inicio_, nullptr), "evento de início");
+            exigir(hipEventRecord(inicio_, nullptr), "start event");
             for (size_t b = 0; b < blocos.size(); ++b) {
                 const auto& l = linhas[b];
                 if (l.tokens.empty()) continue;
@@ -514,20 +515,20 @@ public:
                 hipLaunchKernelGGL(marcar_paginas_omitidas_qsa_draft_bloco, dim3((totalGrupos + 255u) / 256u),
                                    dim3(256u), 0, nullptr, ponteiro<const int32_t>(v_.tabela),
                                    ponteiro<uint16_t>(v_.cacheComp), paginasOmitidasInicio, totalGrupos);
-                exigir(hipGetLastError(), "marcar páginas omitidas QSA");
+                exigir(hipGetLastError(), "mark omitted QSA pages");
             }
-            exigir(hipEventRecord(fim_, nullptr), "evento de fim");
+            exigir(hipEventRecord(fim_, nullptr), "end event");
         } catch (...) {
             (void)hipStreamSynchronize(nullptr);
             throw;
         }
         tempos.envio_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inicioEnvio).count();
         const auto inicioConclusao = std::chrono::steady_clock::now();
-        exigir(hipStreamSynchronize(nullptr), "conclusão");
+        exigir(hipStreamSynchronize(nullptr), "completion");
         tempos.conclusao_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inicioConclusao).count();
         float ms = 0.0f;
-        exigir(hipEventElapsedTime(&ms, inicio_, fim_), "intervalo GPU");
+        exigir(hipEventElapsedTime(&ms, inicio_, fim_), "GPU interval");
         ultimoGPU_ = ms;
         return tempos;
     }
@@ -573,7 +574,7 @@ struct ReservaDraftPrefillBlocoHIP {
         for (auto evento : {inicio, fim}) if (evento) {
             const auto erro = hipEventDestroy(evento);
             if (erro != hipSuccess)
-                std::fprintf(stderr, "draft-prefill de bloco evento liberar falhou: %s\n", hipGetErrorString(erro));
+                std::fprintf(stderr, "block draft-prefill event release failed: %s\n", hipGetErrorString(erro));
         }
     }
 
@@ -588,12 +589,12 @@ struct ReservaDraftPrefillBlocoHIP {
      *   por sub-bloco, eliminando hipMemcpy paginável síncrono no caminho quente.
      */
     void reservar(void* sessao, uint32_t capacidadeTokens, size_t blocos) {
-        if (arena) throw std::runtime_error("reserva do draft-prefill de bloco repetida");
+        if (arena) throw std::runtime_error("repeated block draft-prefill reservation");
         const uint32_t linhas = linhas_draft_prefill_bloco_por_capacidade(capacidadeTokens);
-        if (!blocos || blocos > UINT32_MAX) throw std::runtime_error("reserva do draft-prefill de bloco sem sub-blocos");
+        if (!blocos || blocos > UINT32_MAX) throw std::runtime_error("block draft-prefill reservation without sub-blocks");
         orcamento = orcar_draft_prefill_bloco(linhas, uint32_t(blocos), bytes_temporarios_HC_draft_bloco(linhas));
         arena = mk_alocar(sessao, orcamento.bytes);
-        if (!arena) throw std::runtime_error(std::string("arena do draft-prefill de bloco: ") + mk_erro(sessao));
+        if (!arena) throw std::runtime_error(std::string("block draft-prefill arena: ") + mk_erro(sessao));
         exigir_evento(hipHostMalloc(reinterpret_cast<void**>(&stagingTokens),
                                     size_t(orcamento.blocos) * size_t(orcamento.linhas) * sizeof(int64_t),
                                     hipHostMallocDefault));
@@ -602,7 +603,7 @@ struct ReservaDraftPrefillBlocoHIP {
                                     hipHostMallocDefault));
         exigir_evento(hipEventCreate(&inicio));
         exigir_evento(hipEventCreate(&fim));
-        std::printf("serve reserva_draft_bloco_antes_engram=%llu linhas=%u blocos=%u\n",
+        std::printf("serve reserve_draft_block_before_engram=%llu rows=%u blocks=%u\n",
             (unsigned long long)orcamento.bytes, orcamento.linhas, orcamento.blocos);
         std::fflush(stdout);
     }
@@ -617,7 +618,7 @@ private:
      */
     static void exigir_evento(hipError_t erro) {
         if (erro != hipSuccess)
-            throw std::runtime_error(std::string("evento do draft-prefill de bloco: ") + hipGetErrorString(erro));
+            throw std::runtime_error(std::string("block draft-prefill event: ") + hipGetErrorString(erro));
     }
 };
 

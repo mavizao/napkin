@@ -251,7 +251,7 @@ class TestesPreprocessamento(unittest.TestCase):
         self.assertTrue(valores.min() >= -1.0 and valores.max() <= 1.0)
         self.assertEqual(len(imagem.bytes_bf16()), 256 * 1536 * 2)
         canal = valores[0].reshape(3, 2, 16, 16)
-        self.assertTrue(np.array_equal(canal[:, 0], canal[:, 1]), "quadro repetido no eixo temporal")
+        self.assertTrue(np.array_equal(canal[:, 0], canal[:, 1]), "frame repeated on the temporal axis")
         self.assertEqual(len(imagem.hash), 8)
 
     def test_ordem_do_patchify_contra_construcao_independente(self):
@@ -322,7 +322,7 @@ class TestesPreprocessamento(unittest.TestCase):
         eps = (b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 64 64\n%%EndComments\n"
                b"newpath 0 0 moveto 64 64 lineto stroke\nshowpage\n%%EOF\n")
         with Image.open(io.BytesIO(eps)) as sem_restricao:
-            self.assertEqual(sem_restricao.format, "EPS", "sem a restrição o Pillow abriria o EPS")
+            self.assertEqual(sem_restricao.format, "EPS", "without the restriction Pillow would open the EPS")
         chamadas = []
         original = EpsImagePlugin.EpsImageFile._open
 
@@ -375,7 +375,7 @@ class TestesPreprocessamento(unittest.TestCase):
         idat = bytearray(png(64, 64, 5))
         posicao = idat.index(b"IDAT") + 8
         idat[posicao:posicao + 16] = b"\x00" * 16
-        for nome, corpo in (("crc do IHDR", bytes(dados)), ("truncado", truncado), ("IDAT zerado", bytes(idat))):
+        for nome, corpo in (("IHDR crc", bytes(dados)), ("truncated", truncado), ("zeroed IDAT", bytes(idat))):
             with self.subTest(caso=nome), self.assertRaises(visao.ErroImagem):
                 visao.imagem_de_bytes(corpo, "image/png", None)
 
@@ -417,9 +417,8 @@ class TestesPreprocessamento(unittest.TestCase):
         altura, largura = visao.redimensionamento_inteligente(4000, 4200)
         self.assertTrue(altura * largura <= visao.PIXELS_MAXIMOS and not altura % 32 and not largura % 32)
 
-    @unittest.skipUnless(TEM_TORCH, "sem torch: a reamostragem usa o interpolate do torch")
     def test_reamostra_com_torch(self):
-        """Imagem fora de múltiplo de 32 é reamostrada para a grade do `smart_resize`."""
+        """Imagem fora de múltiplo de 32 é reamostrada em NumPy puro para a grade do `smart_resize` (sem PyTorch)."""
         self.assertEqual(visao.imagem_de_bytes(png(100, 80, 3), "image/png", None).grade, (1, 16, 18))
 
     def test_posicoes_mrope_e_deslocamento(self):
@@ -496,7 +495,7 @@ class TestesPrompt(unittest.TestCase):
 
 
 @unittest.skipUnless(TEM_TOKENIZERS and os.path.isfile(PESOS_FN + "/tokenizer.json")
-                     and os.path.isfile(PESOS_Q4 + "/tokenizer.json"), "sem tokenizers, jinja2 ou checkpoints")
+                     and os.path.isfile(PESOS_Q4 + "/tokenizer.json"), "no tokenizers, jinja2 or checkpoints")
 class TestesTokenizadorReal(unittest.TestCase):
     """Tokenizador e template reais do Flash-Next e do Qwen4.
 
@@ -657,7 +656,7 @@ class TestesTradutores(unittest.TestCase):
         from unittest import mock
 
         grande = png(1024, 704, 3)  # múltiplos de 32: sem reamostragem (o torch pode faltar no ambiente)
-        with mock.patch.object(Image.Image, "load", side_effect=AssertionError("load() na contagem")):
+        with mock.patch.object(Image.Image, "load", side_effect=AssertionError("load() during counting")):
             so_cabecalho = visao.imagem_de_bytes(grande, "image/png", None, so_cabecalho=True)
         decodificada = visao.imagem_de_bytes(grande, "image/png", None)
         self.assertEqual((so_cabecalho.grade, so_cabecalho.tokens), (decodificada.grade, decodificada.tokens))
@@ -672,7 +671,7 @@ class TestesTradutores(unittest.TestCase):
         imagem.save(saida, format="PNG", optimize=True)
         dados = saida.getvalue()
         self.assertLess(len(dados), 200_000)
-        with mock.patch.object(Image.Image, "load", side_effect=AssertionError("load() acima do teto")):
+        with mock.patch.object(Image.Image, "load", side_effect=AssertionError("load() above the cap")):
             with self.assertRaises(visao.ErroImagem) as erro:
                 visao.imagem_de_bytes(dados, "image/png", None)
             self.assertIn("above the limit of %d pixels" % visao.PIXELS_MAXIMOS_ENTRADA, str(erro.exception))
@@ -863,11 +862,11 @@ class TestesCondutorImagem(unittest.TestCase):
         b = a + ids_com_pads(3000, 10, 1, semente=2)
         inicio = len(self.motor.linhas)
         seq, fim = self.correr("b", b, 100, y)
-        self.assertEqual((seq.base, fim[0]), (0, "concluida"), "outra imagem com a mesma grade não reaproveita")
+        self.assertEqual((seq.base, fim[0]), (0, "concluida"), "another image with the same grid is not reused")
         self.assertEqual(self.motor.linhas[inicio], "entrar 0 8000 50")
         self.assertTrue(self.motor.linhas[inicio + 1].startswith("imagem 0 100 1 8 8 %x pixels " % y.hash_inteiro))
         seq, fim = self.correr("c", b, 100, y)
-        self.assertEqual((seq.base, fim[0]), (6144, "concluida"), "a mesma imagem reaproveita o prefixo guardado")
+        self.assertEqual((seq.base, fim[0]), (6144, "concluida"), "the same image reuses the saved prefix")
         ultima_entrada = [linha for linha in self.motor.linhas if linha.startswith("entrar")][-1]
         self.assertEqual(ultima_entrada, "entrar 0 8000 50 reaproveitar=6144 fnv=%016x"
                          % fnv1a64_prefixo(chave_com_imagem(b, 100, y)[:6144]))
@@ -881,7 +880,7 @@ class TestesCondutorImagem(unittest.TestCase):
                                      capacidade_linha=PEDACO)
         _seq, fim = self.correr("a", ids_com_pads(5000, 100, 64), 100, preparada(256, 256, 1))
         self.assertEqual(fim[0], "falha_sequencia")
-        self.assertIn("troca sem imagem_linhas_max", str(fim[1]))
+        self.assertIn("exchange without imagem_linhas_max", str(fim[1]))
         self.assertIsNone(self.motor._vagas[0])
 
     def test_recusa_pelo_tamanho_do_pedido_e_400(self):
@@ -892,7 +891,7 @@ class TestesCondutorImagem(unittest.TestCase):
                                      capacidade_linha=PEDACO)
         _seq, fim = self.correr("a", ids_com_pads(5000, 100, 64), 100, preparada(256, 256, 1))
         self.assertEqual(fim[0], "recusa")
-        self.assertIn("acima de imagem_linhas_max", str(fim[1]))
+        self.assertIn("above imagem_linhas_max", str(fim[1]))
         self.assertIsNone(self.motor._vagas[0])
 
     def test_recusa_seq_da_imagem_com_base_nao_readmite_nem_esquece_o_no(self):
@@ -909,13 +908,13 @@ class TestesCondutorImagem(unittest.TestCase):
         entradas = sum(1 for linha in self.motor.linhas if linha.startswith("entrar"))
         seq, fim = self.correr("b", a, 4090, x, bytes_fonte=1)
         self.assertEqual((seq.base, fim[0]), (4096, "falha_sequencia"))
-        self.assertIn("fonte da imagem fora do contrato", str(fim[1]))
+        self.assertIn("image source outside the contract", str(fim[1]))
         self.assertEqual(sum(1 for linha in self.motor.linhas if linha.startswith("entrar")), entradas + 1)
         self.assertEqual(self.condutor._radix.quantidade_nos, nos)
         self.assertIsNone(self.condutor.falha)
         self.assertIsNone(self.motor._vagas[0])
         seq, fim = self.correr("c", a + list(range(100_000, 100_500)), 4090, x)
-        self.assertEqual(fim[0], "concluida", "a troca segue atendendo")
+        self.assertEqual(fim[0], "concluida", "the exchange keeps serving")
 
     def test_duble_recusa_fontes_misturadas_como_o_host(self):
         """O dublê recusa `ids` depois de `prefixo`, `ids` com `pixels` (nas duas ordens) e `prefixo` depois de imagem
@@ -936,7 +935,7 @@ class TestesCondutorImagem(unittest.TestCase):
                 self.motor._vagas[0]["base"] = base
                 self.assertEqual(self.motor.comando(primeira), "imagem 0 1")
                 resposta = self.motor.comando(segunda)
-                self.assertTrue(resposta.startswith("recusado_seq 0 fontes da imagem misturadas"), resposta)
+                self.assertTrue(resposta.startswith("recusado_seq 0 image sources mixed"), resposta)
                 self.assertIsNone(self.motor._vagas[0])
 
     def test_duble_precedencia_das_recusas_como_o_host(self):
@@ -948,12 +947,12 @@ class TestesCondutorImagem(unittest.TestCase):
         pixels = "pixels Local\\teste 0 %d" % (4 * 1536 * 2)
         casos = [
             ("a", ["imagem 0 10 1 1 1 ab " + pixels], "imagem 0 20 2 1 1 cd ids 5", 0,
-             "fontes da imagem misturadas"),
-            ("b", [], "imagem 0 10 1 64 65 ab ids 5", 0, "fonte da imagem fora do contrato"),
+             "image sources mixed"),
+            ("b", [], "imagem 0 10 1 64 65 ab ids 5", 0, "image source outside the contract"),
             ("c", ["imagem 0 10 1 1 1 ab ids 5"], "imagem 0 20 1 1 1 cd pixels Local\\teste 0", 0,
-             "imagem pixels exige <secao> <deslocamento> <bytes>"),
+             "imagem pixels requires <secao> <deslocamento> <bytes>"),
             ("d", ["imagem 0 100 1 1 1 ab prefixo"], "imagem 0 50 1 1 4096 cd prefixo", 4096,
-             "imagem prefixo fora da base reaproveitada"),
+             "imagem prefixo outside the reused base"),
         ]
         for nome, antes, linha, base, esperado in casos:
             with self.subTest(caso=nome):
@@ -984,13 +983,13 @@ class TestesCondutorImagem(unittest.TestCase):
         def comando(linha: str) -> str:
             """Responde `recusado` a toda linha `imagem`. @param linha linha. @return str resposta.
             @llmdoc HOST que não conhece o comando."""
-            return "recusado comando desconhecido" if linha.startswith("imagem ") else original(linha)
+            return "recusado unknown command" if linha.startswith("imagem ") else original(linha)
 
         self.condutor = CondutorLote(comando, 1, {EOS_SIMULADO}, prefixo_por_vaga=True, capacidade_linha=PEDACO)
         _seq, fim = self.correr("a", ids_com_pads(5000, 100, 64), 100, preparada(256, 256, 1))
         self.assertEqual(fim[0], "erro")
-        self.assertIn("estado desconhecido", str(self.condutor.falha))
-        self.assertIsNotNone(self.motor._vagas[0], "a vaga segue aberta no HOST")
+        self.assertIn("unknown state", str(self.condutor.falha))
+        self.assertIsNotNone(self.motor._vagas[0], "the slot stays open on the HOST")
         self.motor._vagas[0] = None
 
     def publicador(self, inicio: int, imagem: visao.ImagemPreparada) -> tuple:
@@ -1058,7 +1057,7 @@ class TestesCondutorImagem(unittest.TestCase):
         sequencia = self.condutor.admitir("a", ids, plano, 50, chave=chave_com_imagem(ids, 100, x),
                                           publicar=publicar)
         self.assertEqual(sequencia.caixa.get(timeout=PRAZO_S), ("publicar", 0))
-        self.assertEqual(len(self.motor.linhas), antes, "nenhum entrar antes da entrega")
+        self.assertEqual(len(self.motor.linhas), antes, "no entrar before delivery")
         self.condutor.encerrar(sequencia)
         prazo = time.monotonic() + PRAZO_S
         while not sequencia.concluida and time.monotonic() < prazo:
@@ -1132,7 +1131,7 @@ class TestesCaminhoDeTexto(unittest.TestCase):
                                cwd=str(Path(__file__).resolve().parents[1]), timeout=120)
         self.assertEqual((saida.returncode, saida.stdout.strip()), (0, "ok"), saida.stderr)
 
-    @unittest.skipUnless(importlib.util.find_spec("tokenizers"), "pacote tokenizers ausente")
+    @unittest.skipUnless(importlib.util.find_spec("tokenizers"), "tokenizers package missing")
     def test_tokenizador_sem_tokens_de_visao(self):
         """`tokenizer.json` sem os tokens de visão: o tokenizador de texto comum carrega igual ao original, e o prompt
         de texto (mesmo com um token de visão escrito) não pede os IDs de visão."""
@@ -1154,7 +1153,7 @@ class TestesCaminhoDeTexto(unittest.TestCase):
 
         def nunca() -> visao.IdsVisao:
             """@return Nunca. @throws AssertionError sempre. @llmdoc O prompt de texto não pede os IDs de visão."""
-            raise AssertionError("IDs de visão pedidos num prompt de texto")
+            raise AssertionError("vision IDs requested in a text prompt")
 
         mensagens = [{"role": "user", "content": "x <|image_pad|> y"}]
         prompt = visao.montar_ids_prompt(mensagens, renderizar_falso, codificar_texto_comum, codificar_texto_comum,
@@ -1191,7 +1190,7 @@ class TransporteSecoes(tl.tmr.TransporteTCP):
         @llmdoc Mesmos deslocamentos do transporte Win32.
         """
         if self.falhar:
-            raise OSError("CreateFileMappingW falhou: sem espaço no arquivo de paginação (simulado)")
+            raise OSError("CreateFileMappingW failed: no space in the paging file (simulated)")
         deslocamentos, _tamanho = deslocamentos_alinhados([len(parte) for parte in partes])
         self.secoes[nome] = list(partes)
         return SecaoMemoria(nome, deslocamentos, lambda: self.fechadas.append(nome))

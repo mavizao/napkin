@@ -41,11 +41,11 @@ def ler_cabecalho(caminho):
     with open(caminho, "rb") as arquivo:
         bruto = arquivo.read(8)
         if len(bruto) != 8:
-            raise RuntimeError(f"shard sem cabeçalho: {caminho}")
+            raise RuntimeError(f"shard has no header: {caminho}")
         tamanho = struct.unpack("<Q", bruto)[0]
         texto = arquivo.read(tamanho)
         if len(texto) != tamanho:
-            raise RuntimeError(f"cabeçalho truncado: {caminho}")
+            raise RuntimeError(f"truncated header: {caminho}")
     cabecalho = json.loads(texto)
     cabecalho.pop("__metadata__", None)
     return cabecalho, 8 + tamanho
@@ -62,7 +62,7 @@ def planejar(pasta):
     indice =json.loads((pasta / "model.safetensors.index.json").read_text())["weight_map"]
     visuais = sorted(nome for nome in indice if nome.startswith(PREFIXO_VISUAL))
     if not visuais:
-        raise RuntimeError(f"nenhum tensor {PREFIXO_VISUAL}* no índice de {pasta}")
+        raise RuntimeError(f"no {PREFIXO_VISUAL}* tensor in the index of {pasta}")
     cabecalhos = {}
     plano = []
     for nome in visuais:
@@ -71,16 +71,16 @@ def planejar(pasta):
             cabecalhos[shard] = ler_cabecalho(pasta / shard)
         cabecalho, base = cabecalhos[shard]
         if nome not in cabecalho:
-            raise RuntimeError(f"{nome} indicado em {shard} mas ausente do cabeçalho")
+            raise RuntimeError(f"{nome} is mapped to {shard} but missing from its header")
         entrada = cabecalho[nome]
         if entrada["dtype"] != "BF16":
-            raise RuntimeError(f"{nome} com dtype {entrada['dtype']}, esperava BF16")
+            raise RuntimeError(f"{nome} has dtype {entrada['dtype']}, expected BF16")
         inicio, fim = entrada["data_offsets"]
         if fim < inicio:
-            raise RuntimeError(f"{nome} com data_offsets invertidos: fim {fim} antes do início {inicio}")
+            raise RuntimeError(f"{nome} has inverted data_offsets: end {fim} before start {inicio}")
         esperado = 2 * math.prod(entrada["shape"])
         if fim - inicio != esperado:
-            raise RuntimeError(f"{nome} com {fim - inicio} bytes, a forma BF16 {entrada['shape']} pede {esperado}")
+            raise RuntimeError(f"{nome} has {fim - inicio} bytes, the BF16 shape {entrada['shape']} requires {esperado}")
         plano.append({"nome": nome, "shard": shard, "dtype": entrada["dtype"], "forma": entrada["shape"],
                       "inicio": base + inicio, "bytes": fim - inicio})
     return plano
@@ -120,7 +120,7 @@ def gravar(pasta, saida, plano):
                 while restante:
                     pedaco = origem.read(min(restante, PEDACO_COPIA))
                     if not pedaco:
-                        raise RuntimeError(f"leitura curta em {tensor['nome']} ({tensor['shard']})")
+                        raise RuntimeError(f"short read in {tensor['nome']} ({tensor['shard']})")
                     arquivo.write(pedaco)
                     restante -= len(pedaco)
         finally:

@@ -34,7 +34,7 @@ namespace f3moe {
 constexpr int W8_M_MAX = 8;   // só o caminho VALU (n_tok ≤ 8)
 constexpr int W8_JA = 4;      // tokens de x por passada na LDS (gate+up): até 3 na arena + 1 na FOLHA
 // Vale em todos os modelos; quem depende dele é a cabeça podada do draft em lote real do persistente (V ≤ 4).
-static_assert(W8_JA >= 4, "B7.4 draft lote real (V <= 4): exige W8_JA >= 4 para leitura única no shared_expert");
+static_assert(W8_JA >= 4, "B7.4 draft real batch (V <= 4): requires W8_JA >= 4 for single read in shared_expert");
 constexpr int W8_LDS_GATE_UP = (W8_JA > 3 ? 3 : W8_JA) * OCULTO * 2;    // bytes na arena LDS-UNICA (até 3 linhas)
 constexpr int W8_LDS_GATE_UP_FOLHA = (W8_JA > 3 ? (W8_JA - 3) : 0) * OCULTO * 2;  // 4ª linha na FOLHA
 constexpr int W8_LDS_DOWN = W8_M_MAX * INTER * 2;     // bytes de LDS do down
@@ -44,8 +44,8 @@ constexpr int W8_LDS_DOWN = W8_M_MAX * INTER * 2;     // bytes de LDS do down
 // drafts-r1 levou o spill de SGPR do `persistente` de 237 a 260.
 constexpr int W8_RL_GATE_UP = 1;  // gate+up (5 KB por linha): 1, só o agrupamento por slot
 constexpr int W8_RL_DOWN = 4;     // down com MC = 1 (640 B por linha); MC 4 e 8 ficam com 1
-static_assert(OCULTO % 512 == 0, "gate+up W8: K múltiplo de 512 (gemv_w8a16_onda_escrita)");
-static_assert(INTER % 16 == 0 && INTER / 16 <= 64, "down W8: até 2 pedaços de 16 B por lane");
+static_assert(OCULTO % 512 == 0, "gate+up W8: K multiple of 512 (gemv_w8a16_onda_escrita)");
+static_assert(INTER % 16 == 0 && INTER / 16 <= 64, "W8 down: up to 2 chunks of 16 B per lane");
 
 /**
  * Valor uniforme da wave (campo da tabela de slots ou índice da wave) em SGPR.
@@ -105,7 +105,7 @@ __device__ __forceinline__ void w8_linhas_gate_up(const int8_t* gw, const float*
                                                   const uint16_t* const (&xl)[J], const int (&ln)[RL], const bool (&ok)[RL],
                                                   uint16_t* h, uint32_t linha0) {
     constexpr int G = OCULTO / 512;  // pedaços de 512 B por linha (16 B por lane)
-    static_assert(G >= 2, "cargas 2 pedaços adiante");
+    static_assert(G >= 2, "loads 2 chunks ahead");
     const int lane = threadIdx.x & 31;
     const ::f3_gdn::v4i32* lg[RL];
     const ::f3_gdn::v4i32* lu[RL];

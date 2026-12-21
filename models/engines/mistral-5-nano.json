@@ -1,0 +1,47 @@
+{
+  "versao": 1,
+  "modelo": "mistral-5-nano",
+  "motor_nativo": "mistral5",
+  "kv_cache_padrao": "fp8",
+  "formato_visao": "pixtral",
+  "vagas_padrao": 1,
+  "lote": {
+    "lote_rota": "GPU_declarada"
+  },
+  "argv": [
+    "modo=serve",
+    "contexto={contexto}",
+    "gdn_mxfp4={gdn_mxfp4}",
+    "mxfp4_delta_e8m0=sim",
+    "imagem_linhas_max=2048",
+    "torre_visao={visao}"
+  ],
+  "visao": "vision/torre_visao.safetensors",
+  "programas": {
+    "262144": {
+      "nativo": true
+    },
+    "131072": {
+      "nativo": true
+    },
+    "65536": {
+      "nativo": true
+    }
+  },
+  "opcoes_por_vagas": {
+    "1": [],
+    "2": [],
+    "4": []
+  },
+  "memoria": {
+    "1x262144": {"gpu_gib": 5.19, "host_gib": 3.13},
+    "1x131072": {"gpu_gib": 4.42, "host_gib": 3.13},
+    "1x65536": {"gpu_gib": 4.45, "host_gib": 3.13},
+    "2x262144": {"gpu_gib": 7.12, "host_gib": 3.15},
+    "2x131072": {"gpu_gib": 5.34, "host_gib": 3.15},
+    "4x262144": {"gpu_gib": 10.29, "host_gib": 3.18},
+    "4x131072": {"gpu_gib": 7.42, "host_gib": 3.18},
+    "4x65536": {"gpu_gib": 5.63, "host_gib": 3.17}
+  },
+  "artefatos": []
+}

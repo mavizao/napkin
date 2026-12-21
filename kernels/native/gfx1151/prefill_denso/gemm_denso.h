@@ -390,7 +390,7 @@ __device__ __forceinline__ void publicar_denso(const ParametrosDensos& p, int m,
     if constexpr (MODO == ModoSaidaDensa::F32) p.saidaF32[size_t(m) * p.passoSaidaF32 + n] = valor;
     else if constexpr (MODO == ModoSaidaDensa::BF16) p.saidaBF16[size_t(m) * p.n + n] = arredondar_denso(valor);
     else {
-        static_assert(MODO == ModoSaidaDensa::HC_BAIXO, "HC cima exige epílogo por quarteto");
+        static_assert(MODO == ModoSaidaDensa::HC_BAIXO, "HC up requires per-quartet epilogue");
         if (n < dimensoes_modelo::HC_POSTO) {
             const float entrada = valor * 0.25f;
             if constexpr (PUBLICACAO) {
@@ -540,7 +540,7 @@ __device__ __forceinline__ void sincronizar_lds_denso() {
  */
 template <int EM_VOO>
 __device__ __forceinline__ void esperar_jogo_anterior_denso() {
-    static_assert(EM_VOO >= 0 && EM_VOO <= 63, "vmcnt do gfx11 tem 6 bits");
+    static_assert(EM_VOO >= 0 && EM_VOO <= 63, "gfx11 vmcnt has 6 bits");
     __builtin_amdgcn_s_waitcnt((EM_VOO << 10) | (0x3f << 4) | 0x7);
 }
 
@@ -558,7 +558,7 @@ __device__ __forceinline__ void esperar_jogo_anterior_denso() {
  */
 template <ModoSaidaDensa MODO, int PRIORIDADE>
 __device__ __forceinline__ void priorizar_gravacao_denso() {
-    static_assert(PRIORIDADE >= 0 && PRIORIDADE <= 3, "s_setprio aceita de 0 a 3");
+    static_assert(PRIORIDADE >= 0 && PRIORIDADE <= 3, "s_setprio accepts 0 to 3");
     if constexpr (MODO == ModoSaidaDensa::HC_BAIXO) __builtin_amdgcn_s_setprio(PRIORIDADE);
 }
 
@@ -764,9 +764,9 @@ gemm_denso_blocos(const ParametrosDensos p) {
     constexpr bool PROJECAO_QSA_BLOCADA = MODO == ModoSaidaDensa::F32_QSA_BLOCADA;
     static_assert(!PESO_MXFP4 || (S == 1 && !QUARTETO && !PUBLICACAO &&
         (MODO == ModoSaidaDensa::F32 || PROJECAO_BLOCADA)),
-        "PESO_MXFP4 suporta somente modos F32 e F32_GDN_BLOCADA com S1");
+        "PESO_MXFP4 supports only F32 and F32_GDN_BLOCADA modes with S1");
     static_assert(!PESO_MXFP4 || MEIA_FATIA_MXFP4 || (GRUPOS_B_MXFP4 % THREADS == 0),
-        "PESO_MXFP4 exige divisão exata de grupos K32 ou meias-fatias por thread");
+        "PESO_MXFP4 requires exact division of K32 groups or half-slices per thread");
     // A instância F32 N256 serve à segunda metade da saída GDN e ao o_proj QSA M2048 e usa o laço da entrada N256.
     constexpr bool SAIDA_F32_N256 = MODO == ModoSaidaDensa::F32 && MT == 128 && NT == 256 && KT == 64 && FN == 4 &&
         S == 1 && !PROPRIO && !PUBLICACAO;
@@ -792,13 +792,13 @@ gemm_denso_blocos(const ParametrosDensos p) {
     constexpr int LDS_MEIOS = (2 * MT + BANCOS_B * NT) * KT;
     static_assert(!REUSO_ATIVACAO_GDN || (THREADS == 512 && PEDACOS_A == 2 * THREADS &&
         UNIDADES_B == 2 * THREADS && LDS_MEIOS * sizeof(uint16_t) == 65536),
-        "N256 exige dois pedaços A, duas unidades B por fio e 64 KiB de LDS");
+        "N256 requires two A chunks, two B units per thread and 64 KiB of LDS");
     constexpr bool SAIDA_F32 = MODO == ModoSaidaDensa::F32 || PROJECAO_BLOCADA || PROJECAO_QSA_BLOCADA;
-    static_assert(MT % 32 == 0 && NT % (16 * FN) == 0, "ladrilhos inteiros de waves");
-    static_assert(KT == 32 || KT == 64, "passo de K instanciado");
-    static_assert(LDS_MEIOS * 2 <= 65536 && THREADS <= 1024, "recursos máximos por bloco");
-    static_assert(S == 1 || S == 4 || S == 8, "split-K de produção ou Trilha B (S4)");
-    static_assert(!QUARTETO || (FN == 4 && S == 1), "quarteto usa quatro fragmentos e K inteiro");
+    static_assert(MT % 32 == 0 && NT % (16 * FN) == 0, "whole tiles of waves");
+    static_assert(KT == 32 || KT == 64, "instantiated K step");
+    static_assert(LDS_MEIOS * 2 <= 65536 && THREADS <= 1024, "maximum resources per block");
+    static_assert(S == 1 || S == 4 || S == 8, "production split-K or Trilha B (S4)");
+    static_assert(!QUARTETO || (FN == 4 && S == 1), "quartet uses four fragments and whole K");
     __shared__ __attribute__((aligned(16))) uint16_t lds[LDS_MEIOS];
     const int tid = int(threadIdx.x), onda = tid >> 5, lane = tid & 31;
     const int colunaLane = lane & 15, metade = lane >> 4;
@@ -1020,7 +1020,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
             }
         } else if constexpr (BANCO_UNICO_HC_CIMA) {
             static_assert(KT == 32 && THREADS % C == 0 && (THREADS / C) % 8 == 0,
-                "destinos derivados exigem o período de 8 linhas da permutação do K32");
+                "derived destinations require the 8-row period of the K32 permutation");
             #pragma unroll
             for (int u = 0; u < APT; ++u)
                 if (usaA[u])
@@ -1057,12 +1057,12 @@ gemm_denso_blocos(const ParametrosDensos p) {
     [[maybe_unused]] float escalasAntecipadas[ESCALAS_ANTECIPADAS ? FN : 1];
     constexpr bool PRECARGA_DUPLA = !PUBLICACAO && (MODO == ModoSaidaDensa::HC_BAIXO ||
         (S == 1 && (SAIDA_F32 || MODO == ModoSaidaDensa::BF16)) || HC_CIMA_N256);
-    static_assert(!ETAPA_DUPLA_GDN || PRECARGA_DUPLA, "a etapa dupla da entrada GDN só existe no laço de pré-carga dupla");
-    static_assert(!ORIGEM_UNIFORME || PRECARGA_DUPLA, "origem uniforme só no laço de pré-carga dupla");
-    static_assert(!PESO_MXFP4 || PRECARGA_DUPLA, "peso MXFP4 só existe no laço de pré-carga dupla");
+    static_assert(!ETAPA_DUPLA_GDN || PRECARGA_DUPLA, "the double GDN input stage only exists in the double preload loop");
+    static_assert(!ORIGEM_UNIFORME || PRECARGA_DUPLA, "uniform origin only in the double preload loop");
+    static_assert(!PESO_MXFP4 || PRECARGA_DUPLA, "MXFP4 weight only exists in the double preload loop");
     static_assert(!CARGA_BUFFER_GDN ||
         (PRECARGA_DUPLA && APT == (REUSO_ATIVACAO_GDN ? 2 : KT / 16) && BPT == KT / 32),
-        "a carga por buffer da GDN exige os pedaços do respectivo ladrilho");
+        "the GDN per-buffer load requires the chunks of the respective tile");
     Palavra4 segundoA[APT];
     [[maybe_unused]] Palavra4 segundoB[N_B_INT8];
     /**
@@ -1601,7 +1601,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
     } else {
         if constexpr (PUBLICACAO) {
             static_assert(MODO == ModoSaidaDensa::HC_BAIXO && MT == 32 && NT == 336 && KT == 32 && FN == 3 && S == 8 && !PROPRIO,
-                "testemunhoHCbaixo somente na instânciaMT32/S8 original");
+                "testemunhoHCbaixo only in the original instanciaMT32/S8");
             if (tid == 0) __hip_atomic_fetch_or(&p.publicacaoHCAtencao->mascaraLadrilhos,
                 uint64_t(1) << ladrilho, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }

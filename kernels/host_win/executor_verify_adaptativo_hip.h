@@ -96,13 +96,13 @@ public:
                 if ((vaga_v.qsa_k_escala[iq] != nullptr) != fp8_ref ||
                     (vaga_v.qsa_v_escala[iq] != nullptr) != fp8_ref) {
                     throw std::invalid_argument(
-                        "adaptativo B1: modo kv_cache FP8/BF16 inconsistente nas camadas QSA do verify");
+                        "adaptive B1: inconsistent FP8/BF16 kv_cache mode in the verify QSA layers");
                 }
             }
             if ((banco_d_base_.vagas[0].qsa_k_escala != nullptr) != fp8_ref ||
                 (banco_d_base_.vagas[0].qsa_v_escala != nullptr) != fp8_ref) {
                 throw std::invalid_argument(
-                    "adaptativo B1: modo kv_cache FP8/BF16 divergente entre verify e draft");
+                    "adaptive B1: FP8/BF16 kv_cache mode differs between verify and draft");
             }
         }
         auto alloc = [](void** ptr, size_t bytes, const char* nome) {
@@ -142,7 +142,7 @@ public:
                     if (fim_z == env_z || (fim_z && *fim_z != '\0') || !std::isfinite(z_lido) ||
                         z_lido < CABECA_TRIAGEM_Z_MINIMO) {
                         throw std::invalid_argument(
-                            std::string("MK395_CABECA_TRIAGEM_Z fora do piso seguro (>= 3,0): ") + env_z);
+                            std::string("MK395_CABECA_TRIAGEM_Z below the safe floor (>= 3.0): ") + env_z);
                     }
                     tri_z_ = z_lido;
                 }
@@ -168,7 +168,7 @@ public:
                 banco_d_base_.partes_comuns = pesos_d_.cabeca_base_mxfp4->partes_mx;
                 banco_d_base_.partes_podadas = banco_d_base_.partes_comuns + partes_cauda;
                 if (banco_d_base_.partes_podadas > lote_real_m16::DRAFT_PODADA_PARTES_MAX) {
-                    throw std::runtime_error("adaptativo B1: cabeça draft MXFP4 + cauda excede DRAFT_PODADA_PARTES_MAX");
+                    throw std::runtime_error("adaptive B1: MXFP4 draft head + tail exceeds DRAFT_PODADA_PARTES_MAX");
                 }
             }
         } catch (...) {
@@ -185,12 +185,14 @@ public:
         banco_v_.ple_conv_entrada_t8 = ple_ent_t8_dev_;
         banco_v_.hyper_input_t8 = hyper_t8_dev_;
         banco_v_.gdn_cauda_anel = gdn_cauda_dev_;
+        banco_v_.mscale_yarn = banco_d_base_.mscale_yarn;
 
         // Espelho BancoVagasVerifyM16<2> para reutilizar integralmente os kernels M = 8 de densas, QSA, MoE e lm_head.
         banco2_.nivel_quente = nivel_quente_dev;
         banco2_.escala_engram = escala_engram;
         banco2_.cap_gdn = cap_gdn;
         banco2_.grupos_max_qsa = grupos_max_qsa;
+        banco2_.mscale_yarn = banco_d_base_.mscale_yarn;
         for (int s = 0; s < 2; ++s) {
             banco2_.vagas[s] = vaga_v;
             banco2_.vagas[s].token_entrada = &ent_v_dev_->tokens[s * 4];
@@ -260,7 +262,7 @@ public:
             if (QUANTIDADES_DRAFT[i] == k) idx = int(i);
         }
         if (idx < 0 || !saidas)
-            throw std::runtime_error("adaptativo B1: quantidade de drafts fora de {1, 7}");
+            throw std::runtime_error("adaptive B1: number of drafts outside {1, 7}");
         if (!grafos_dk_exec_[idx]) capturar_draft_k(k, grafos_dk_[idx], grafos_dk_exec_[idx]);
 
         ent_d_host_->ancora = ancora;
@@ -281,7 +283,7 @@ public:
                                                 hipMemcpyHostToDevice, nullptr),
                                  "adapt draft hid H2D");
         } else {
-            throw std::runtime_error("adaptativo B1: hidden da âncora nulo no draft K");
+            throw std::runtime_error("adaptive B1: null anchor hidden in draft K");
         }
 
         if (tri_sujo_) garantir_triagem_limpa_();
@@ -342,7 +344,7 @@ public:
                                                    uint64_t destino_hidden_ancora) override {
         using namespace megakernel::lote_real_m16;
         if (controles_gdn.size() != size_t(CAMADAS_GDN) || limite_n < 1 || limite_n > ADAPT_T8 || !destino_hidden_ancora)
-            throw std::runtime_error("adaptativo B1: argumentos inválidos em executar_verify_t8");
+            throw std::runtime_error("adaptive B1: invalid arguments in executar_verify_t8");
         if (!grafo_v8_exec_) capturar_verify_t8();
 
         // 1) Prepara entradas no buffer fixado (tokens, comprimentos, controles GDN, limite_n).
@@ -401,7 +403,7 @@ public:
         // 4) Atualiza o KV causal do draft com as (comprometidos - 1) linhas aceitas e copia linha (n-1) para a4_.hidden[0].
         const int32_t n = res.comprometidos;
         if (n < 1 || n > limite_n) {
-            throw std::runtime_error("verify adaptativo B1 devolveu comprometidos fora de 1.." +
+            throw std::runtime_error("adaptive verify B1 returned committed count outside 1.." +
                                      std::to_string(limite_n) + ": " + std::to_string(n));
         }
         if (n > 1) {
@@ -418,8 +420,8 @@ public:
             hipMemcpyAsync(reinterpret_cast<void*>(destino_hidden_ancora),
                            hyper_t8_dev_ + size_t(n - 1) * dimensoes_modelo::HC_LARGURA, bytes_linha,
                            hipMemcpyDeviceToDevice, nullptr),
-            "adapt v8 copia ancora D2D");
-        exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "adapt v8 copia ancora sync");
+            "adapt v8 anchor copy D2D");
+        exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "adapt v8 anchor copy sync");
         return res;
     }
 
@@ -450,7 +452,7 @@ private:
     void enfileirar_redraft(const int32_t* tokens, const int32_t* comprimentos, int32_t n_redraft,
                             uint64_t hidden_gpu, bool medir) {
         if (n_redraft < 1 || n_redraft > 7 || !tokens || !comprimentos || !hidden_gpu)
-            throw std::runtime_error("adaptativo B1: parâmetros inválidos no re-draft");
+            throw std::runtime_error("adaptive B1: invalid parameters in the re-draft");
         std::memcpy(ent_d_host_->redraft_tok, tokens, size_t(n_redraft) * sizeof(int32_t));
         std::memcpy(ent_d_host_->redraft_comp, comprimentos, size_t(n_redraft) * sizeof(int32_t));
         exigir_hip_draft_m16(hipMemcpyAsync(ent_d_dev_->redraft_tok, ent_d_host_->redraft_tok,
@@ -615,9 +617,9 @@ private:
             if (!cam.qsa) {
                 const int ig = indice_GDN_camada(c);
                 if (cam.ent_mxfp4) {
-                    static_assert((GDN_LINHAS_ENTRADA % 16) == 0, "GDN_LINHAS_ENTRADA deve ser múltiplo de 16 para W4A16");
+                    static_assert((GDN_LINHAS_ENTRADA % 16) == 0, "GDN_LINHAS_ENTRADA must be a multiple of 16 for W4A16");
                     static_assert((dimensoes_modelo::GDN_LINHA_PORTAS % 16) == 0,
-                                  "GDN_LINHA_PORTAS deve ser múltiplo de 16 para W4A16");
+                                  "GDN_LINHA_PORTAS must be a multiple of 16 for W4A16");
                     const int n_gdn_w4 = cam.ent_ab_peso ? int(dimensoes_modelo::GDN_LINHA_PORTAS) : GDN_LINHAS_ENTRADA;
                     const int n_ab = cam.ent_ab_peso ? (2 * int(dimensoes_modelo::GDN_CABECAS_V)) : 0;
                     const uint32_t grid_mxfp4 = blocos_wmma(n_gdn_w4, 4, 2);
@@ -675,7 +677,7 @@ private:
             } else {
                 const int iq = indice_QSA_camada(c);
                 if (cam.ent_mxfp4) {
-                    static_assert((f3_qsahc::LINHAS_ENTRADA % 16) == 0, "QSA LINHAS_ENTRADA deve ser múltiplo de 16 para W4A16");
+                    static_assert((f3_qsahc::LINHAS_ENTRADA % 16) == 0, "QSA LINHAS_ENTRADA must be a multiple of 16 for W4A16");
                     hipLaunchKernelGGL((densa_w4a16_wmma_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 256, 8, 1>),
                                        dim3(blocos_wmma(f3_qsahc::LINHAS_ENTRADA, 8, 1)), dim3(256), 0, fluxo,
                                        reinterpret_cast<const uint8_t*>(cam.ent_peso), cam.ent_escala_e8m0,

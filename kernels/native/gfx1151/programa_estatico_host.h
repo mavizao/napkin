@@ -61,19 +61,19 @@ inline constexpr uint32_t MODO_PRODUCAO_MEMO=calibracao::MODO_CADEIA|calibracao:
  */
 template<class Pais>
 inline ProgramaCadeia montar_programa_tarefas(const std::vector<TarefaGPU>& tarefas,Pais pais_de,uint32_t grid) {
-    if(!grid) throw std::runtime_error("programa estático com grid zero");
-    if(tarefas.empty()) throw std::runtime_error("programa estático de uma lista vazia");
+    if(!grid) throw std::runtime_error("static program with zero grid");
+    if(tarefas.empty()) throw std::runtime_error("static program from an empty list");
     const size_t nt=tarefas.size();
     const auto pais_entrada=[&](uint32_t t) -> std::pair<const uint32_t*,size_t> {
         if(tarefas[t].opcode!=uint32_t(Opcode::FIM)) return pais_de(t);
-        if(tarefas[t].acessos_quantidade) throw std::runtime_error("FIM com acessos no programa estático de produção");
+        if(tarefas[t].acessos_quantidade) throw std::runtime_error("END with accesses in the static production program");
         return {nullptr,0};
     };
     std::vector<uint32_t> nivel(nt,0),ordem(nt);
     for(uint32_t i=0;i<nt;++i) {
         const auto [ps,n]=pais_entrada(i);
         for(size_t k=0;k<n;++k) {
-            if(ps[k]>=i) throw std::runtime_error("pai com id maior ou igual ao da filha na lista do programa estático");
+            if(ps[k]>=i) throw std::runtime_error("parent with id greater than or equal to the child's in the static program list");
             nivel[i]=std::max(nivel[i],nivel[ps[k]]+1);
         }
         ordem[i]=i;
@@ -100,10 +100,10 @@ inline ProgramaCadeia montar_programa_tarefas(const std::vector<TarefaGPU>& tare
             const size_t k=std::min<size_t>(calibracao::GRUPO_K_MAXIMO,conjunto.size()-i0);
             const uint32_t c=p.contadores++;
             if(p.contadores>calibracao::CONTADORES_MAXIMOS || c>calibracao::GRUPO_SUB_MASCARA)
-                throw std::runtime_error("leque largo: contadores de grupo acima do limite do descritor");
+                throw std::runtime_error("wide fan: group counters above the descriptor limit");
             for(size_t j=i0;j<i0+k;++j) {
                 const uint32_t produtora=conjunto[j];
-                if(contador_de[produtora]) throw std::runtime_error("leque largo: produtora em dois conjuntos de pais largos");
+                if(contador_de[produtora]) throw std::runtime_error("wide fan: producer in two sets of wide parents");
                 contador_de[produtora]=c+1;
             }
             it->second.push_back(calibracao::PAI_GRUPO|(uint32_t(k)<<calibracao::GRUPO_SUB_BITS)|c);
@@ -161,7 +161,7 @@ inline constexpr uint32_t PRE_HC_BAIXO_PEDACO_BYTES=512;
 inline constexpr uint32_t PRE_HC_BAIXO_PEDACOS=4;
 static_assert(PRE_HC_BAIXO_PEDACOS>=1 && PRE_HC_BAIXO_PEDACOS*PRE_HC_BAIXO_PEDACO_BYTES<=PRE_HC_BAIXO_K
               && PRE_HC_BAIXO_K%PRE_HC_BAIXO_PEDACO_BYTES==0,
-              "PRE-HC-BAIXO: pedaços pré-carregados dentro da linha de K bytes");
+              "PRE-HC-BAIXO: preloaded chunks within the K-byte row");
 
 /**
  * PRE-HC-BAIXO (frente hc-cima-espera-r1): descreve nas entradas do down do HC W8A16 do verify (M 4) a pré-carga do
@@ -190,14 +190,14 @@ inline uint32_t marcar_pre_carga_hc_baixo(ProgramaCadeia& p,const std::vector<Ta
                                           const std::vector<ParametroGPU>& parametros) {
     const auto parametro=[&](const TarefaGPU& t,Parametro id) -> uint64_t {
         if(uint64_t(t.parametros_inicio)+t.parametros_quantidade>parametros.size())
-            throw std::runtime_error("PRE-HC-BAIXO: parâmetros da tarefa fora da tabela");
+            throw std::runtime_error("PRE-HC-BAIXO: task parameters outside the table");
         for(uint32_t i=t.parametros_inicio;i<t.parametros_inicio+t.parametros_quantidade;++i)
             if(parametros[i].id==uint32_t(id)) return uint64_t(parametros[i].valor_lo)|(uint64_t(parametros[i].valor_hi)<<32);
         return 0;
     };
     uint32_t marcadas=0;
     for(auto& e:p.entradas) {
-        if(e.tarefa>=tarefas.size()) throw std::runtime_error("PRE-HC-BAIXO: entrada com tarefa fora da lista");
+        if(e.tarefa>=tarefas.size()) throw std::runtime_error("PRE-HC-BAIXO: input with task outside the list");
         const TarefaGPU& t=tarefas[e.tarefa];
         if(t.opcode!=uint32_t(Opcode::GEMM) || parametro(t,Parametro::CORPO)!=PRE_HC_BAIXO_CORPO
            || parametro(t,Parametro::K)!=PRE_HC_BAIXO_K || parametro(t,Parametro::M)!=PRE_HC_BAIXO_M
@@ -209,15 +209,15 @@ inline uint32_t marcar_pre_carga_hc_baixo(ProgramaCadeia& p,const std::vector<Ta
         if((t.acessos_quantidade!=BLOCO && t.acessos_quantidade!=2u*BLOCO &&
             t.acessos_quantidade!=3u*BLOCO && t.acessos_quantidade!=4u*BLOCO) ||
            uint64_t(t.acessos_inicio)+t.acessos_quantidade>acessos.size())
-            throw std::runtime_error("PRE-HC-BAIXO: down HC com acessos fora do contrato do GEMV");
+            throw std::runtime_error("PRE-HC-BAIXO: HC down with accesses outside the GEMV contract");
         const AcessoGPU& a=acessos[t.acessos_inicio+1];
         const uint64_t inicio=uint64_t(a.inicio_lo)|(uint64_t(a.inicio_hi)<<32);
         const uint64_t quantidade=uint64_t(a.quantidade_lo)|(uint64_t(a.quantidade_hi)<<32);
         if(!t.quantidade || t.inicio%4u || t.quantidade%4u || uint64_t(t.inicio)+t.quantidade>n
            || inicio!=uint64_t(t.inicio)*PRE_HC_BAIXO_K || quantidade!=uint64_t(t.quantidade)*PRE_HC_BAIXO_K)
-            throw std::runtime_error("PRE-HC-BAIXO: acesso de peso do down HC fora das linhas da tarefa");
+            throw std::runtime_error("PRE-HC-BAIXO: HC down weight access outside the task rows");
         if(quantidade>PRE_HC_BAIXO_MAXIMO_BYTES)
-            throw std::runtime_error("PRE-HC-BAIXO: região da pré-carga acima do teto do device");
+            throw std::runtime_error("PRE-HC-BAIXO: preload region above the device ceiling");
         e.pre_buffer=a.buffer;
         e.pre_nseg=t.quantidade;
         e.pre_seg_bytes=PRE_HC_BAIXO_PEDACOS*PRE_HC_BAIXO_PEDACO_BYTES;
@@ -250,7 +250,7 @@ template<class Copiar>
 inline calibracao::DestinoCalib montar_descritor(const ProgramaCadeia& prog,uint32_t modo,uint32_t grid,Copiar copiar,
                                                  uint64_t& saida,uint64_t& bandeiras) {
     const uint32_t n=uint32_t(prog.entradas.size());
-    if(!n) throw std::runtime_error("descritor de um programa estático vazio");
+    if(!n) throw std::runtime_error("empty static program descriptor");
     calibracao::DestinoCalib d{};
     saida=copiar(nullptr,size_t(n)*sizeof(calibracao::RegistroCalib));
     bandeiras=copiar(nullptr,(size_t(n)+prog.contadores)*calibracao::BANDEIRA_PASSO*4);

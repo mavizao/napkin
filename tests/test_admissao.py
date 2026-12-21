@@ -121,7 +121,7 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         while True:
             linha = resposta.readline()
             if not linha:
-                self.fail("o SSE terminou antes do primeiro evento")
+                self.fail("the SSE ended before the first event")
             texto = linha.decode()
             if texto.startswith("data: "):
                 return json.loads(texto[6:])
@@ -136,7 +136,7 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         """
         limite = time.monotonic() + 5.0
         while self.servidor.acompanhamentos.abertos() != quantos:
-            self.assertLess(time.monotonic(), limite, f"acompanhamentos não chegaram a {quantos}")
+            self.assertLess(time.monotonic(), limite, f"subscribers did not reach {quantos}")
             time.sleep(0.01)
 
     def test_sse_aberto_nao_impede_fechamento(self) -> None:
@@ -156,7 +156,7 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         nova = http.client.HTTPConnection("127.0.0.1", self.porta, timeout=10)
         nova.request("GET", "/api/estado")
         recusa = nova.getresponse()
-        self.assertEqual((recusa.status, json.loads(recusa.read())), (503, {"erro": "admission closed"}))
+        self.assertEqual((recusa.status, json.loads(recusa.read())), (503, {"error": "admission closed"}))
         nova.close()
         abertos_na_parada: list[int] = []
 
@@ -188,14 +188,14 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         @llmdoc A leitura até o EOF prova que o servidor fechou o fluxo, sem o cliente desconectar.
         """
         conexao, resposta, primeiro = self.abrir_metricas()
-        self.assertIn("estado", primeiro)
+        self.assertIn("state", primeiro)
         self.esperar_acompanhamentos(1)
         self.assertEqual(self.admissao.fechar(self.conferir_composicao), (None, "prova"))
         self.admissao.encerrar_e_parar(self.servidor.shutdown)
         resto = resposta.read().decode()
         conexao.close()
         self.assertTrue(resto.endswith(BLOCO_FIM_ACOMPANHAMENTO), resto)
-        self.assertEqual(json.loads(BLOCO_FIM_ACOMPANHAMENTO.split("data: ", 1)[1]), {"motivo": "server shutting down"})
+        self.assertEqual(json.loads(BLOCO_FIM_ACOMPANHAMENTO.split("data: ", 1)[1]), {"reason": "server shutting down"})
         self.assertEqual(self.servidor.acompanhamentos.abertos(), 0)
 
     def test_geracao_em_curso_continua_recusando(self) -> None:
@@ -216,7 +216,7 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         self.assertTrue(resposta_geracao.readline().decode().startswith("data: "))
         motivo, prova = self.admissao.fechar(self.conferir_composicao)
         self.assertIsNone(prova)
-        self.assertEqual(motivo, "há requisição ativa além do acompanhamento SSE (admitidas 2, acompanhamento 1)")
+        self.assertEqual(motivo, "there is an active request besides the SSE follow stream (admitted 2, follow streams 1)")
         self.assertEqual(self.conferencias, [])
         self.assertFalse(self.admissao.estado()["fechando"])
         resto = resposta_geracao.read().decode()
@@ -224,7 +224,7 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         self.assertTrue(resto.rstrip().endswith("data: [DONE]"), resto[-200:])
         limite = time.monotonic() + 5.0
         while self.admissao.estado()["ativas"] != 1:
-            self.assertLess(time.monotonic(), limite, "a geração não saiu da admissão")
+            self.assertLess(time.monotonic(), limite, "the generation did not leave admission")
             time.sleep(0.01)
         self.assertEqual(self.admissao.fechar(self.conferir_composicao), (None, "prova"))
         self.admissao.encerrar_e_parar(self.servidor.shutdown)
@@ -239,8 +239,8 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         """
         conexao, resposta, _ = self.abrir_metricas()
         self.esperar_acompanhamentos(1)
-        motivo, prova = self.admissao.fechar(lambda: ("motor não está ocioso no contrato estrito", None))
-        self.assertEqual((motivo, prova), ("motor não está ocioso no contrato estrito", None))
+        motivo, prova = self.admissao.fechar(lambda: ("engine is not idle under the strict contract", None))
+        self.assertEqual((motivo, prova), ("engine is not idle under the strict contract", None))
         self.assertEqual(self.admissao.estado(),
                          {"ativas": 1, "acompanhamentos": 1, "aberta": True, "fechando": False})
         self.assertFalse(self.servidor.acompanhamentos.sinal_fim.is_set())
@@ -280,12 +280,12 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         conexao = http.client.HTTPConnection("127.0.0.1", self.porta, timeout=10)
         self.addCleanup(conexao.close)
         conexao.request("GET", "/api/metricas")
-        self.assertTrue(chegou.wait(5), "o /api/metricas não chegou à escrita do SSE")
+        self.assertTrue(chegou.wait(5), "/api/metricas did not reach the SSE write")
         self.assertEqual(self.admissao.estado(),
                          {"ativas": 1, "acompanhamentos": 0, "aberta": True, "fechando": False})
         motivo, prova = self.admissao.fechar(self.conferir_composicao)
         self.assertEqual((motivo, prova),
-                         ("há requisição ativa além do acompanhamento SSE (admitidas 1, acompanhamento 0)", None))
+                         ("there is an active request besides the SSE follow stream (admitted 1, follow streams 0)", None))
         self.assertEqual(self.conferencias, [])
         liberar.set()
         self.ler_primeiro_evento(conexao.getresponse())
@@ -313,7 +313,7 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
             self.assertEqual(self.admissao.estado()["acompanhamentos"], 1)
             motivo, prova = self.admissao.fechar(self.conferir_composicao)
         self.assertEqual((motivo, prova),
-                         ("há requisição ativa além do acompanhamento SSE (admitidas 1, acompanhamento 0)", None))
+                         ("there is an active request besides the SSE follow stream (admitted 1, follow streams 0)", None))
         self.assertEqual(self.conferencias, [])
         resposta.read()
 
@@ -361,7 +361,7 @@ class TesteFechamentoComAcompanhamento(unittest.TestCase):
         self.assertFalse(tentativa.is_alive())
         self.assertTrue(observado["trava_presa"])
         self.assertFalse(observado["respondido_na_conferencia"])
-        self.assertEqual((observado["status"], observado["corpo"]), (503, {"erro": "admission closed"}))
+        self.assertEqual((observado["status"], observado["corpo"]), (503, {"error": "admission closed"}))
         self.assertGreaterEqual(observado["respondido_em"], devolvido_em)
 
     def test_excecao_na_conferencia_nao_fecha_a_entrada(self) -> None:
@@ -410,7 +410,7 @@ class TesteFluxosAcompanhamento(unittest.TestCase):
             self.assertTrue(sinal_fim.is_set())
         self.assertEqual((resultado["sinalizados"], resultado["sem_fim_no_prazo"]), (1, 1))
         self.assertGreaterEqual(resultado["espera_ms"], 200.0)
-        self.assertIn("1 fluxo(s) SSE de acompanhamento sem fim em 0.2 s", erros.getvalue())
+        self.assertIn("1 SSE follow stream(s) did not end within 0.2 s", erros.getvalue())
         self.assertEqual(fluxos.abertos(), 0)
 
     def test_prazo_invalido_falha(self) -> None:
@@ -514,7 +514,7 @@ class TesteEncerrarEParar(unittest.TestCase):
         self.assertEqual((resultado["sinalizados"], resultado["sem_fim_no_prazo"]), (1, 1))
         self.assertGreaterEqual(resultado["espera_ms"], 200.0)
         self.assertEqual(self.paradas, [1])
-        self.assertIn("1 fluxo(s) SSE de acompanhamento sem fim em 0.2 s", erros.getvalue())
+        self.assertIn("1 SSE follow stream(s) did not end within 0.2 s", erros.getvalue())
 
 
 if __name__ == "__main__":

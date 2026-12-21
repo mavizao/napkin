@@ -95,7 +95,7 @@ constexpr uint64_t preenchimento_atencao_maximo(uint64_t patches) {
     constexpr uint64_t A=uint64_t(torre_visao::TOKENS_ALINHAMENTO);
     constexpr uint64_t m=PATCHES_MINIMOS_IMAGEM_SERVIDOR;
     constexpr uint64_t passo=uint64_t(torre_visao::PATCHES_POR_TOKEN);
-    static_assert(m%A==0, "a área mínima do servidor deixou de ser múltipla do alinhamento da atenção");
+    static_assert(m%A==0, "the server minimum area is no longer a multiple of the attention alignment");
     return patches*(m+A)/(m+passo)/A*A;
 }
 
@@ -255,16 +255,16 @@ public:
      *   por eixo) evitam estouro em t·h·w.
      */
     void acrescentar_imagem(const ImagemRequisicao& imagem) {
-        if(!total_) throw std::runtime_error("imagem numa requisição sem prompt declarado");
-        if(imagem.t!=1) throw std::runtime_error("imagem com grade temporal diferente de 1 (vídeo fora do escopo)");
+        if(!total_) throw std::runtime_error("image in a request without a declared prompt");
+        if(imagem.t!=1) throw std::runtime_error("image with a temporal grid other than 1 (video out of scope)");
         if(!imagem.h || !imagem.w || imagem.h>32768u || imagem.w>32768u)
-            throw std::runtime_error("imagem com grade fora de 1..32768 por eixo");
+            throw std::runtime_error("image with a grid outside 1..32768 per axis");
         const uint64_t fim=uint64_t(imagem.inicio)+uint64_t(imagem.h)*imagem.w;
         if(!imagens_.empty() && imagem.inicio<imagens_.back().inicio+imagens_.back().tokens())
-            throw std::runtime_error("imagem sobreposta ou fora da ordem do prompt");
+            throw std::runtime_error("image overlapping or out of prompt order");
         if(fim+TEXTO_MINIMO_DEPOIS_DA_IMAGEM>total_)
-            throw std::runtime_error("imagem passa do prompt ou sem "+std::to_string(TEXTO_MINIMO_DEPOIS_DA_IMAGEM)+
-                                     " tokens de texto depois dela");
+            throw std::runtime_error("image runs past the prompt or without "+std::to_string(TEXTO_MINIMO_DEPOIS_DA_IMAGEM)+
+                                     " text tokens after it");
         imagens_.push_back(imagem);
     }
 
@@ -301,7 +301,7 @@ public:
         const auto gravar=[&](int64_t t,int64_t h,int64_t w) {
             const int64_t valores[3]={t+deslocamento,h+deslocamento,w+deslocamento};
             for(int e=0;e<3;++e) {
-                if(valores[e]<0 || valores[e]>INT32_MAX) throw std::runtime_error("posição do M-RoPE fora de int32");
+                if(valores[e]<0 || valores[e]>INT32_MAX) throw std::runtime_error("M-RoPE position outside int32");
                 rope[size_t(slot)*3+size_t(e)]=int32_t(valores[e]);
             }
             ++slot;
@@ -364,7 +364,7 @@ inline std::string conferir_assinatura_retomada(const RequisicaoMultimodal& requ
                                                 const AssinaturaMultimodal* guardada) {
     if(!base) return {};
     if(!guardada || !(*guardada==requisicao.assinatura(base)))
-        return "imagens declaradas diferentes das do prefixo reaproveitado";
+        return "declared images differ from those of the reused prefix";
     return {};
 }
 

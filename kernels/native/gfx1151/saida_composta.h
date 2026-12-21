@@ -255,7 +255,7 @@ constexpr uint64_t U6_P4_PARTES=MK_ALVO_GRID_BASE*MK_P4_FAIXAS_POR_CTA,U6_P4_UNI
 static_assert(U6_VOCAB%64==0 && U6_P4_PARTES==320 && U6_P4_LARGA==832 && U6_P4_ESTREITA==768 &&
               U6_P4_LARGA!=U6_P4_ESTREITA && U6_P4_ESTREITA!=U6_TILE_ARGMAX &&
               U6_P4_CORTE+(U6_P4_PARTES-U6_P4_R)*U6_P4_ESTREITA==U6_VOCAB,
-              "P4-CABECA-DRAFT: faixas contíguas do alvo e distintas do tile de 256");
+              "P4-CABECA-DRAFT: contiguous target ranges distinct from the 256 tile");
 // Faixa P4 de (inicio, quantidade): devolve o índice da faixa ou false fora do layout.
 __device__ bool u6_p4_faixa(uint64_t inicio,uint64_t quantidade,uint64_t& tile) {
     if(inicio<U6_P4_CORTE) {
@@ -310,8 +310,8 @@ static_assert(u6_podada_leiaute(32768) && u6_podada_leiaute(36992) && u6_podada_
               u6_podada_largas(69760)==64 && (65536-u6_podada_largas(69760)*U6_PODADA_LARGA)%U6_PODADA_ESTREITA==0 &&
               U6_PODADA_LARGA!=U6_P4_LARGA && U6_PODADA_LARGA!=U6_P4_ESTREITA && U6_PODADA_ESTREITA!=U6_P4_LARGA &&
               U6_PODADA_ESTREITA!=U6_P4_ESTREITA && U6_PODADA_LARGA!=U6_TILE_ARGMAX && U6_PODADA_ESTREITA!=U6_TILE_ARGMAX,
-              "CABECA-PODADA-DRAFT: faixas 448/384 contíguas, a 36992 com borda em 32768 e a 69760 com borda em 65536, "
-              "larguras distintas do P4 e do tile");
+              "CABECA-PODADA-DRAFT: contiguous 448/384 ranges, 36992 with border at 32768 and 69760 with border at 65536, "
+              "distinct widths of P4 and tile");
 /**
  * Faixa da cabeça podada de (inicio, quantidade), no espaço compacto de N colunas.
  *
@@ -395,7 +395,7 @@ __device__ void executar_argmax_u6(const ConfigRuntime& c,const TarefaGPU& t) {
 // Fora do alinhamento de 16 bytes cai, subtile a subtile, na cadeia literal gemm_bf16_tile_head_lsu2.
 constexpr uint64_t U6_FAIXA_HEAD=256;
 static_assert(U6_FAIXA_HEAD==U6_TILE_ARGMAX && U6_VOCAB%U6_FAIXA_HEAD==0 && U6_HIDDEN%128==0,
-              "Faixa do HEAD = tile do argmax parcial, sem cauda");
+              "HEAD range = partial argmax tile, without tail");
 __device__ bool u6_m_faixa(uint64_t m) {return (m>=1 && m<=8) || m==12 || m==16;}  // LSU2, um bloco de 16 linhas
 __device__ bool contrato_head_faixa_u6(const ConfigRuntime& c,const TarefaGPU& t) {
     const auto* a=c.acessos+t.acessos_inicio;
@@ -500,7 +500,7 @@ __device__ __noinline__ void executar_argmax_u6_p4(const ConfigRuntime& c,const 
 constexpr uint64_t U6_PODA_TILES=U6_VOCAB/16,U6_PODA_JANELAS=U6_HIDDEN/128,U6_PODA_BYTES_TILE=16*U6_HIDDEN,
                    U6_PODA_SLOTS=U6_P4_PARTES,U6_PODA_BLOCO=124;
 static_assert(U6_PODA_TILES==dimensoes_modelo::VOCABULARIO/16 && U6_HIDDEN%128==0 && U6_PODA_TILES%4==0 && U6_PODA_BLOCO%4==0 &&
-              U6_PODA_BLOCO*128>=U6_PODA_TILES,"CABECA-PODA: tiles, janelas K128 e blocos por thread coerentes");
+              U6_PODA_BLOCO*128>=U6_PODA_TILES,"CABECA-PODA: tiles, K128 windows and blocks per thread consistent");
 // O superior por tile e a lista usam os tiles reais: u6_poda_rt é a identidade.
 constexpr uint64_t U6_PODA_TSUP=U6_PODA_TILES;
 __device__ __forceinline__ uint32_t u6_poda_vt(uint32_t tl){return tl;}
@@ -667,9 +667,9 @@ __device__ __noinline__ void executar_poda_refazer_u6(const ConfigRuntime& c,con
 //    e o mesmo (chave, id) por tile: o ARGMAX final escolhe o mesmo vencedor.
 // Latch e erros: os mesmos contratos de descritor (com os acessos novos) e a mesma recusa da lista fora de faixa.
 constexpr uint32_t U6_PODA2_M_LDS=3,U6_PODA2_ANEL=(U6_PODA_JANELAS%5==0 ? 5u : 4u),U6_PODA2_FAIXAS_POR_THREAD=5;
-static_assert(U6_PODA2_M_LDS*U6_HIDDEN*2<=MK_LDS_COMPART_BYTES,"PODA-2: x de até 3 linhas na arena LDS");
+static_assert(U6_PODA2_M_LDS*U6_HIDDEN*2<=MK_LDS_COMPART_BYTES,"PODA-2: x of up to 3 rows in the LDS arena");
 static_assert(U6_PODA_JANELAS%U6_PODA2_ANEL==0 && U6_PODA2_FAIXAS_POR_THREAD*128>=U6_PODA_SLOTS,
-              "PODA-2: anel divide as 20 janelas; 128 threads cobrem as faixas do alvo");
+              "PODA-2: ring splits the 20 windows; 128 threads cover the target ranges");
 // Geometria da faixa P4 f (início em colunas e largura), calculada por P4_R/P4_Q.
 __device__ __forceinline__ void u6_poda2_faixa_geo(uint32_t f,uint32_t& col,uint32_t& larg) {
     if(f<uint32_t(U6_P4_R)){col=f*uint32_t(U6_P4_LARGA);larg=uint32_t(U6_P4_LARGA);}
@@ -1249,7 +1249,7 @@ __device__ __noinline__ void executar_norma_draft_a16(const ConfigRuntime& c,con
     const bool w_f32=w.dtype==uint32_t(TipoDado::F32);
     static_assert(DRAFT_A16_H==::draft_a16::OCULTO && DRAFT_A16_LARGURA==::draft_a16::LARGURA_HIDDEN &&
                   PLE_A16_EPS_BITS==::draft_a16::EPS_BITS && ::draft_a16::THREADS==128,
-                  "contrato da norma do draft a16 com as constantes da primitiva");
+                  "draft a16 norm contract with the primitive constants");
     MK_LDS_FOLHA(float,parciais,0,4);
     if(t.quantidade==::draft_a16::OCULTO)
         ::draft_a16::norma_linha<::draft_a16::OCULTO>(x,reinterpret_cast<const void*>(w.endereco),w_f32,y,parciais);
@@ -1304,7 +1304,7 @@ __device__ __noinline__ void executar_soma_draft_a16(const ConfigRuntime& c,cons
     const auto* a=c.acessos+t.acessos_inicio;
     const auto base=[&](uint32_t i){ return reinterpret_cast<float*>(c.vinculos[a[i].buffer].endereco)+inicio(a[i]); };
     static_assert(DRAFT_A16_H==::draft_a16::OCULTO && DRAFT_A16_LARGURA==::draft_a16::LARGURA_HIDDEN &&
-                  DRAFT_A16_RAMOS==::draft_a16::RAMOS,"contrato da soma do draft a16 com as constantes da primitiva");
+                  DRAFT_A16_RAMOS==::draft_a16::RAMOS,"draft a16 sum contract with the primitive constants");
     ::draft_a16::somar_linha(base(0),base(1),base(2));
 }
 
@@ -1373,7 +1373,7 @@ __device__ __noinline__ void executar_selecionar_draft_a16(const ConfigRuntime& 
     const uint64_t w=DRAFT_A16_LARGURA,nb=uint64_t(u6_aceite(c,a[1]));
     const float* x=reinterpret_cast<const float*>(c.vinculos[a[0].buffer].endereco)+inicio(a[0])+nb*w;
     float* y=reinterpret_cast<float*>(c.vinculos[a[2].buffer].endereco)+inicio(a[2]);
-    static_assert(DRAFT_A16_LARGURA*sizeof(float)%16==0,"linha do resíduo a16 em blocos de 16 B");
+    static_assert(DRAFT_A16_LARGURA*sizeof(float)%16==0,"a16 residual row in 16 B blocks");
     ancora_copiar16(reinterpret_cast<const uint16_t*>(x),reinterpret_cast<uint16_t*>(y),uint32_t(w*sizeof(float)/16));
 }
 __device__ bool validar_saida_composta(const ConfigRuntime& c,const TarefaGPU& t,uint64_t corpo) {

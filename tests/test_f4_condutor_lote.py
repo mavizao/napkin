@@ -94,7 +94,7 @@ class _CanalLoteDeterministico:
         if cmd == "fim":
             vaga = int(partes[1])
             return f"fim {vaga}"
-        raise AssertionError(f"comando inesperado: {linha}")
+        raise AssertionError(f"unexpected command: {linha}")
 
 
 def _consumir_todos(condutor: CondutorLote, seq, tok: _TokenizadorFalso) -> list[dict]:
@@ -220,7 +220,7 @@ def test_agrupar_prefill_d0_nunca_intercala_blocos_de_duas_vagas_e_preserva_rota
 
     # Cada vaga longa aparece num único bloco contíguo (ex.: [1, 1, 1, 2, 2, 2], nunca [1, 2, 1, ...]).
     transicoes = [v for i, v in enumerate(sequencia_vagas_bloco_npu) if i == 0 or v != sequencia_vagas_bloco_npu[i - 1]]
-    assert len(transicoes) == len(set(transicoes)), f"intercalou blocos entre vagas: {sequencia_vagas_bloco_npu}"
+    assert len(transicoes) == len(set(transicoes)), f"interleaved blocks across slots: {sequencia_vagas_bloco_npu}"
     assert len(sequencia_vagas_bloco_npu) == 6
 
     # Verificar também que entre o 1º e o 3º bloco NPU da mesma vaga não houve `mtp_lote`.
@@ -230,7 +230,7 @@ def test_agrupar_prefill_d0_nunca_intercala_blocos_de_duas_vagas_e_preserva_rota
             if l.startswith(f"bloco {vaga} ") and (len(l.split()) - 3) >= BLOCO_NPU_MINIMO
         ]
         trecho = linhas_d0[indices[0]:indices[-1] + 1]
-        assert not any(x.startswith("mtp_lote") for x in trecho), f"mtp_lote intercalou blocos NPU da vaga {vaga}: {trecho}"
+        assert not any(x.startswith("mtp_lote") for x in trecho), f"mtp_lote interleaved the NPU blocks of slot {vaga}: {trecho}"
 
 
 def test_agrupar_prefill_d0_evita_inaniacao_do_decode_em_prompt_muito_longo():
@@ -284,5 +284,5 @@ def test_agrupar_prefill_d0_evita_inaniacao_do_decode_em_prompt_muito_longo():
     indices = [i for i, l in enumerate(canal.linhas) if l.startswith("bloco 1 ") and (len(l.split()) - 3) >= BLOCO_NPU_MINIMO]
     assert len(indices) == 6
     trecho = canal.linhas[indices[0]:indices[-1] + 1]
-    assert any(x.startswith("mtp_lote") for x in trecho), "decode sofreu inanição durante 6 blocos NPU consecutivos"
+    assert any(x.startswith("mtp_lote") for x in trecho), "decode starved during 6 consecutive NPU blocks"
 

@@ -19,7 +19,7 @@
 #define MK_DIAGNOSTICO_MOE 0
 #endif
 #if MK_DIAGNOSTICO_MOE && !MK_DIAGNOSTICO_ESPERA
-#error "Diagnostico MOE exige diagnostico de espera no HOST e no core"
+#error "MOE diagnostic requires wait diagnostic in the HOST and in the core"
 #endif
 namespace megakernel::diagnostico_espera {
 inline constexpr uint32_t CTAS_MAXIMAS=1024, LANES_POLL=64, ONDAS_MOE=4, ETAPAS_MOE=10;
@@ -44,7 +44,7 @@ struct MarcaPoll {
     uint32_t tarefa, pai, valor, erro_observado;
 };
 static_assert(sizeof(MarcaCorpoMOE)==96 && sizeof(MarcaCTA)==(MK_DIAGNOSTICO_MOE ? 416 : 32) &&
-              sizeof(MarcaPoll)==32,"ABI do diagnostico de espera");
+              sizeof(MarcaPoll)==32,"Wait diagnostic ABI");
 #if MK_DIAGNOSTICO_MOE
 /**
  * Registra uma fronteira do corpo sem nova espera ou barreira.

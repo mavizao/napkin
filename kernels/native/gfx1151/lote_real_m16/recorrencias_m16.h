@@ -122,11 +122,11 @@ template <int V>
 __global__ void __launch_bounds__(256) ple_reunir_lote_m16(BancoVagasVerifyM16<V> banco,
                                                            uint16_t* __restrict__ emb) {
     static_assert(dimensoes_modelo::ENGRAM_CABECAS == 16,
-                  "ENGRAM_CABECAS != 16: o passo dos slots por token (t * 16u) de ple_reunir_lote_m16 precisa passar a "
+                  "ENGRAM_CABECAS != 16: the per-token slot step (t * 16u) of ple_reunir_lote_m16 must become "
                   "ENGRAM_CABECAS");
     static_assert(dimensoes_modelo::PLE_DIM == dimensoes_modelo::OCULTO,
-                  "PLE_DIM != OCULTO: o passo do destino (linha * OCULTO) e o laço (i < OCULTO) de "
-                  "ple_reunir_lote_m16 precisam passar a PLE_DIM, e a reserva de ple_emb (M * H em memoria_m16.h) também");
+                  "PLE_DIM != OCULTO: the destination step (row * OCULTO) and the loop (i < OCULTO) of "
+                  "ple_reunir_lote_m16 must move to PLE_DIM, and so must the ple_emb reservation (M * H in memoria_m16.h)");
     const uint32_t linha = blockIdx.x;
     const uint32_t v = linha / uint32_t(TOKENS_POR_VAGA);
     const uint32_t t = linha % uint32_t(TOKENS_POR_VAGA);
@@ -475,7 +475,7 @@ struct alignas(16) GdnColunasLDSM16 {
         } passo;
     };
 };
-static_assert(sizeof(GdnColunasLDSM16) == 10304u, "GdnColunasLDSM16 deve ocupar 10.304 B alinhados a 16 B");
+static_assert(sizeof(GdnColunasLDSM16) == 10304u, "GdnColunasLDSM16 must occupy 10,304 B aligned to 16 B");
 
 /**
  * COLUNAS multi-vaga da GDN (T = 4, caminho curto ReplaySSM): regra delta de 32 colunas V por bloco (δ = 0).
@@ -772,6 +772,7 @@ __global__ void __launch_bounds__(32) qsa_preparar_lote_m16(BancoVagasVerifyM16<
     p.cache_v = vaga.qsa_v_cache[camada_qsa];
     p.escala_k = vaga.qsa_k_escala[camada_qsa];
     p.escala_v = vaga.qsa_v_escala[camada_qsa];
+    p.mscale_yarn = banco.mscale_yarn;
     p.cache_raw = vaga.qsa_raw_cache[camada_qsa];
     p.cache_comp = vaga.qsa_comp_cache[camada_qsa];
     p.q = qsa_q + size_t(v * TOKENS_POR_VAGA) * f3_qsahc::DIM_ATENCAO;
@@ -1066,7 +1067,7 @@ __device__ __forceinline__ void qsa_atencao_onda_rajada(const f3_qsahc::ParamAte
     const int lane = int(threadIdx.x & 31u);
     const int* tabela = p.tabela + m * p.passo_tabela;
     const int* ids = p.ids + size_t(m) * q3::TOKENS_MAX;
-    const float escala = 1.4426950408889634f / 16.0f;
+    constexpr float escala = 1.4426950408889634f / 16.0f;
     float m_run = -INFINITY, l_run = 0.0f;
     float o[q3::Q_POR_KV][8];
 #pragma unroll

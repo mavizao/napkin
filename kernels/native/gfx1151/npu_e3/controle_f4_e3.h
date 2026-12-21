@@ -63,19 +63,19 @@ inline constexpr int K_SAIDA_E3 = dimensoes_modelo::SAIDA_MISTURADOR;
 inline constexpr int N_SAIDA_E3 = dimensoes_modelo::OCULTO;
 
 static_assert(K_ENTRADA_E3 > 0 && (K_ENTRADA_E3 % 8) == 0,
-              "dimensoes_modelo::OCULTO deve ser positivo e múltiplo de 8 para a cadeia E3");
+              "dimensoes_modelo::OCULTO must be positive and a multiple of 8 for the E3 chain");
 static_assert((K_ENTRADA_E3 % 128) == 0,
-              "dimensoes_modelo::OCULTO deve ser múltiplo da fatia K128 do E3");
+              "dimensoes_modelo::OCULTO must be a multiple of the E3 K128 slice");
 static_assert(N_FAIXA_NPU_GDN_PADRAO_E3 > 0 && (N_FAIXA_NPU_GDN_PADRAO_E3 % 8) == 0,
-              "faixa NPU GDN padrão deve ser positiva e múltipla de 8 elementos BF16");
+              "default GDN NPU range must be positive and a multiple of 8 BF16 elements");
 static_assert(N_FAIXA_GPU_GDN_PADRAO_E3 > 0,
-              "faixa GPU GDN padrão deve ser positiva");
+              "default GDN GPU range must be positive");
 static_assert(N_FAIXA_GPU_GDN_PADRAO_E3 + N_FAIXA_NPU_GDN_PADRAO_E3 == N_TOTAL_GDN_ENTRADA_E3,
-              "soma das faixas GPU e NPU deve igualar dimensoes_modelo::GDN_LINHAS_ENTRADA");
+              "sum of GPU and NPU ranges must equal dimensoes_modelo::GDN_LINHAS_ENTRADA");
 static_assert((dimensoes_modelo::MOE_INTERMEDIARIO % 8) == 0,
-              "dimensoes_modelo::MOE_INTERMEDIARIO deve ser múltiplo de 8 para cargas dwordx4");
+              "dimensoes_modelo::MOE_INTERMEDIARIO must be a multiple of 8 for dwordx4 loads");
 static_assert((dimensoes_modelo::OCULTO % 8) == 0,
-              "dimensoes_modelo::OCULTO deve ser múltiplo de 8 para cargas dwordx4");
+              "dimensoes_modelo::OCULTO must be a multiple of 8 for dwordx4 loads");
 
 /**
  * Erro explícito de integração da cadeia E3 (divergência de ponteiro de pesos B,
@@ -141,18 +141,18 @@ struct GeometriaFormaE3 {
 inline void validar_geometria_densa_E3(int linhas, int reducao, int canais_GPU, int canais_NPU,
                                        int n_total_esperado, int k_esperado) {
   if (linhas <= 0) {
-    throw ErroIntegracao("geometria E3 inválida: linhas M=" + std::to_string(linhas) + " deve ser > 0");
+    throw ErroIntegracao("invalid E3 geometry: rows M=" + std::to_string(linhas) + " must be > 0");
   }
   if (reducao != k_esperado) {
-    throw ErroIntegracao("mismatch de geometria E3 em K: esperado=" + std::to_string(k_esperado) +
-                         ", obtido=" + std::to_string(reducao));
+    throw ErroIntegracao("E3 geometry mismatch in K: expected=" + std::to_string(k_esperado) +
+                         ", obtained=" + std::to_string(reducao));
   }
   if (canais_GPU <= 0 || canais_NPU <= 0 || (canais_NPU % 8) != 0 ||
       canais_GPU + canais_NPU != n_total_esperado) {
-    throw ErroIntegracao("mismatch de divisão densa E3: canais_GPU=" + std::to_string(canais_GPU) +
-                         " canais_NPU=" + std::to_string(canais_NPU) +
-                         " esperado_soma=" + std::to_string(n_total_esperado) +
-                         " (canais_NPU múltiplo de 8 e ambos positivos)");
+    throw ErroIntegracao("E3 dense split mismatch: channels_GPU=" + std::to_string(canais_GPU) +
+                         " channels_NPU=" + std::to_string(canais_NPU) +
+                         " expected_sum=" + std::to_string(n_total_esperado) +
+                         " (channels_NPU multiple of 8 and both positive)");
   }
 }
 
@@ -176,7 +176,7 @@ inline void validar_geometria_densa_modelo_E3(int linhas, int reducao, int canai
     validar_geometria_densa_E3(linhas, reducao, canais_GPU, canais_NPU, N_SAIDA_E3, K_SAIDA_E3);
     return;
   }
-  throw ErroIntegracao("geometria densa E3 incompatível com dimensoes_modelo (modelo_id=" +
+  throw ErroIntegracao("E3 dense geometry incompatible with dimensoes_modelo (modelo_id=" +
                        std::to_string(dimensoes_modelo::MODELO_ID) + "): M=" + std::to_string(linhas) +
                        " K=" + std::to_string(reducao) + " N_total=" + std::to_string(n_total));
 }
@@ -220,11 +220,11 @@ inline void validar_xclbin_geometria_densa_E3(const GeometriaFormaE3 &obtida,
   if (obtida.reducao != reducao_esperada || obtida.linhas < linhas_fisicas_esperadas ||
       obtida.colunas < colunas_min || obtida.colunas <= 0 ||
       (obtida.colunas % passo_N) != 0 || obtida.colunas >= n_total_esperado) {
-    throw ErroIntegracao("mismatch entre xclbin E3 e dimensoes_modelo (modelo_id=" +
-                         std::to_string(dimensoes_modelo::MODELO_ID) + "): esperado=(M>=" +
+    throw ErroIntegracao("mismatch between E3 xclbin and dimensoes_modelo (model_id=" +
+                         std::to_string(dimensoes_modelo::MODELO_ID) + "): expected=(M>=" +
                          std::to_string(linhas_fisicas_esperadas) + ",K=" + std::to_string(reducao_esperada) +
                          ",N>=" + std::to_string(colunas_min) + "<" + std::to_string(n_total_esperado) +
-                         "), obtido=(M=" + std::to_string(obtida.linhas) + ",K=" + std::to_string(obtida.reducao) +
+                         "), obtained=(M=" + std::to_string(obtida.linhas) + ",K=" + std::to_string(obtida.reducao) +
                          ",N=" + std::to_string(obtida.colunas) + ")");
   }
 }
@@ -328,7 +328,7 @@ public:
                                 int canais_GPU, int canais_NPU, int k, size_t bytes_B,
                                 bool emitir_telemetria = true, std::FILE *saida = stderr) {
     if (!ponteiro_pesos || !bytes_B) {
-      throw ErroIntegracao("preparo único de B E3 exige ponteiro de pesos e tamanho válidos");
+      throw ErroIntegracao("single E3 B preparation requires a valid weights pointer and size");
     }
     if (buscar_(camada, operador) != nullptr) {
       verificar_bloco(camada, operador, ponteiro_pesos, canais_GPU, canais_NPU, k);
@@ -339,7 +339,7 @@ public:
     ++preparos_B_;
     ++sincronizacoes_B_;
     if (emitir_telemetria && saida) {
-      std::fprintf(saida, "serve NPU_E3 preparo_B=montagem_unica camada=%u operador=%u bytes=%zu\n",
+      std::fprintf(saida, "serve NPU_E3 setup_B=assembly_single layer=%u operator=%u bytes=%zu\n",
                    camada, operador, bytes_B);
       std::fflush(saida);
     }
@@ -388,16 +388,16 @@ public:
   bool verificar_bloco(uint32_t camada, uint32_t operador, const void *ponteiro_pesos,
                        int canais_GPU, int canais_NPU, int k) const {
     if (!ponteiro_pesos) {
-      throw ErroIntegracao("bloco E3 sem ponteiro de pesos B válido");
+      throw ErroIntegracao("E3 block without a valid B weights pointer");
     }
     if (!habilitado_) return true;
     const auto *r = buscar_(camada, operador);
     if (!r) return true;
     if (ponteiro_pesos != r->ponteiro_pesos || canais_GPU != r->canais_GPU ||
         canais_NPU != r->canais_NPU || k != r->k) {
-      throw ErroIntegracao("divergência de ponteiro ou geometria dos pesos imutáveis B na sessão E3 "
-                           "(camada=" + std::to_string(camada) + " operador=" + std::to_string(operador) +
-                           "; recarga silenciosa proibida)");
+      throw ErroIntegracao("pointer or geometry mismatch of the immutable B weights in E3 session "
+                           "(layer=" + std::to_string(camada) + " operator=" + std::to_string(operador) +
+                           "; silent reload forbidden)");
     }
     return false;
   }
@@ -590,13 +590,13 @@ public:
     const double media_apos = contagem_decode_apos_ ? (soma_decode_apos_ms_ / double(contagem_decode_apos_)) : 0.0;
     const double media_engram = engram_amostras_ ? (engram_espera_ms_soma_ / double(engram_amostras_)) : 0.0;
     std::fprintf(saida,
-        "DIAGNOSTICO NPU_E3 blocos=%llu sincronizacoes_B=%llu retomadas_d3_d0=%llu "
-        "preparo_espera_lote_med_ms=%.3f preparo_espera_lote_max_ms=%.3f "
-        "npu_start_med_ms=%.3f npu_start_max_ms=%.3f "
-        "npu_wait2_med_ms=%.3f npu_wait2_max_ms=%.3f "
-        "npu_join_med_ms=%.3f npu_join_max_ms=%.3f "
-        "engram_espera_med_ms=%.3f engram_espera_max_ms=%.3f "
-        "decode_20_antes_med_ms=%.3f decode_20_apos_med_ms=%.3f\n",
+        "DIAGNOSTIC NPU_E3 blocks=%llu syncs_B=%llu resumes_d3_d0=%llu "
+        "setup_wait_batch_mean_ms=%.3f setup_wait_batch_max_ms=%.3f "
+        "npu_start_mean_ms=%.3f npu_start_max_ms=%.3f "
+        "npu_wait2_mean_ms=%.3f npu_wait2_max_ms=%.3f "
+        "npu_join_mean_ms=%.3f npu_join_max_ms=%.3f "
+        "engram_wait_mean_ms=%.3f engram_wait_max_ms=%.3f "
+        "decode_20_before_mean_ms=%.3f decode_20_after_mean_ms=%.3f\n",
         (unsigned long long)blocos_medidos_, (unsigned long long)sincronizacoes_B,
         (unsigned long long)retomadas_d3_d0_,
         preparo_espera_lote_ms_soma_ / n, preparo_espera_lote_ms_max_,

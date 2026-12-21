@@ -21,12 +21,12 @@ constexpr uint32_t JANELA_MAXIMA_BLOCO = 32768;
 constexpr uint32_t JANELA_MAXIMA_PARCIAIS = 128;
 /** Janela da QSA no serve: o bloco inteiro, um lançamento de escores, seleção e atenção fundida por camada. */
 constexpr uint32_t JANELA_QSA_PRODUCAO = JANELA_MAXIMA_BLOCO;
-/** Maior fim de bloco (posição + tokens) aceito pelos contratos GDN/QSA: o contexto de 262144 tokens. */
-constexpr uint32_t CONTEXTO_MAXIMO_BLOCOS = 262144;
+/** Maior fim de bloco (posição + tokens) aceito pelos contratos GDN/QSA: o contexto de 1048576 tokens (1M). */
+constexpr uint32_t CONTEXTO_MAXIMO_BLOCOS = 1048576;
 /** Janela dos modos instrumentados (perfil, HC_camada3, produtores, fontes): mapas fixados em 64 linhas. */
 constexpr uint32_t JANELA_QSA_INSTRUMENTADA = 64;
 static_assert(JANELA_QSA_PRODUCAO <= JANELA_MAXIMA_BLOCO && JANELA_QSA_INSTRUMENTADA <= JANELA_MAXIMA_PARCIAIS,
-              "janelas do serve dentro do contrato; a instrumentada observa parciais globais");
+              "serve windows within the contract; the instrumented one observes global partials");
 
 /** @llmdoc Contagens em elementos, não bytes; todos os buffers pertencem ao executor. */
 struct ContratoBloco {
@@ -61,8 +61,8 @@ struct ContratoBloco {
  * @param tiles_por_parte tiles de 16 tokens por partição
  * @return contagens de elementos dos buffers
  * @throws std::invalid_argument forma, contexto ou cobertura da atenção inválidos
- * @llmdoc A QSA suporta até CONTEXTO_MAXIMO_BLOCOS / 4 = 65536 grupos completos de quatro tokens (acima de
- *   12288, pela seleção em ladrilhos de qsa_blocos.h). O consumidor
+ * @llmdoc A QSA suporta até CONTEXTO_MAXIMO_BLOCOS / 4 = 262144 grupos completos de quatro tokens (acima de
+ *   LIMIAR_LADRILHOS_SELECAO_QSA, pela seleção em ladrilhos de selecao_QSA_ladrilhos.h, até 32 ladrilhos). O consumidor
  *   deve preencher comprimentos[r]=posicao+r e usar uma tabela de páginas única.
  *   Partes/tiles não são escolhidos aqui: alterá-los muda a ordem da atenção.
  *   A janela só agrupa linhas M independentes por lançamento e dimensiona os
@@ -78,7 +78,7 @@ inline ContratoBloco montar_contrato_bloco(uint32_t tokens, uint32_t posicao,
     if (!tokens || tokens > 32768 || !janela || janela > JANELA_MAXIMA_BLOCO || fim > capacidade_tokens ||
         fim > CONTEXTO_MAXIMO_BLOCOS || !partes || partes > 256 || !tiles_por_parte ||
         uint64_t(partes) * tiles_por_parte * 16 < 2051)
-        throw std::invalid_argument("forma do bloco GDN/QSA inválida");
+        throw std::invalid_argument("invalid GDN/QSA block shape");
     const size_t m = tokens, j = tokens < janela ? tokens : janela;
     const size_t jp = j <= JANELA_MAXIMA_PARCIAIS ? j : 0;
     const uint32_t grupos = uint32_t(fim / 4);
@@ -120,7 +120,7 @@ inline ControleGDN controle_gdn_final(ControleGDN controle, uint32_t capacidade)
         uint32_t(controle.inicio) >= capacidade || controle.registros < 0 ||
         uint32_t(controle.registros) > capacidade || controle.historico < 0 ||
         controle.historico >= 8 || controle.modo < 0 || controle.modo > 2)
-        throw std::invalid_argument("controle ReplaySSM inválido");
+        throw std::invalid_argument("invalid ReplaySSM control");
     return {0, 0, 2, (controle.historico + 3) & 7};
 }
 

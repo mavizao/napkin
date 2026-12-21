@@ -46,7 +46,7 @@ def _fnv1a64_bytes(dados: bytes, anterior: int | None) -> int:
     @llmdoc Laço comum a `fnv1a64_ids` e ao trecho das imagens de `fnv1a64_prefixo`.
     """
     if anterior is not None and not 0 <= anterior <= _MASCARA_64:
-        raise ValueError("hash anterior do FNV-1a fora de 64 bits: %r" % (anterior,))
+        raise ValueError("previous FNV-1a hash outside 64 bits: %r" % (anterior,))
     h = _FNV_BASE if anterior is None else anterior
     for byte in dados:
         h = ((h ^ byte) * _FNV_PRIMO) & _MASCARA_64
@@ -96,7 +96,7 @@ def fnv1a64_prefixo(chave: list, anterior: int | None = None) -> int:
     if not tem_marcas(chave):
         return fnv1a64_ids(chave, anterior)
     if anterior is not None:
-        raise ValueError("fnv do prefixo com imagens não continua um hash anterior")
+        raise ValueError("fnv of a prefix with images does not continue a previous hash")
     return fnv1a64_prefixo_com_ids(chave, fnv1a64_ids(ids_da_chave(chave)))
 
 
@@ -113,7 +113,7 @@ def fnv1a64_prefixo_com_ids(chave: list, fnv_ids: int) -> int:
             conhece, `CondutorLote._hash_ids_conhecido`).
     """
     if not tem_marcas(chave):
-        raise ValueError("fnv1a64_prefixo_com_ids exige um trecho de prompt com imagens")
+        raise ValueError("fnv1a64_prefixo_com_ids requires a prompt span with images")
     imagens = []
     for posicao, valor in enumerate(chave):
         if posicao == 0:
@@ -134,7 +134,7 @@ def guarda_prefixo(total: int) -> int:
             outras alturas de M (verify M4), e a partição só é a mesma da troca nova até G.
     """
     if total < 0:
-        raise ValueError("guarda do prefixo exige total não negativo")
+        raise ValueError("prefix guard requires a non-negative total")
     return total // SUBBLOCO_PREFIXO * SUBBLOCO_PREFIXO
 
 
@@ -178,7 +178,7 @@ def plano_prefill_reaproveitado(total: int, base: int, capacidade: int) -> list[
     """
     guarda = guarda_prefixo(total)
     if base < 0 or base % SUBBLOCO_PREFIXO or base > guarda or total <= base or capacidade < SUBBLOCO_PREFIXO:
-        raise ValueError("plano do prefixo reaproveitado fora do contrato: total=%r base=%r capacidade=%r" % (
+        raise ValueError("reused prefix plan outside the contract: total=%r base=%r capacidade=%r" % (
             total, base, capacidade))
     cauda = total - guarda
     prefixo = guarda + (cauda if cauda >= CAUDA_MINIMA else 0)
@@ -203,7 +203,7 @@ def linha_retomar(base: int, ids: list[int]) -> str:
             limpa depois da primeira linha), por isso o cliente só manda a linha com o cache conferido.
     """
     if base <= 0 or base > len(ids):
-        raise ValueError("retomada exige base positiva dentro do prompt")
+        raise ValueError("resume requires a positive base inside the prompt")
     return "retomar %d %016x" % (base, fnv1a64_ids(ids[:base]))
 
 
@@ -255,7 +255,7 @@ class CachePrefixoSessao:
                 possível aqui.
         """
         if sobra_minima < 0:
-            raise ValueError("sobra mínima do prefixo exige valor não negativo")
+            raise ValueError("minimum prefix remainder requires a non-negative value")
         g = self.posicao
         if (not g or len(ids) <= g or guarda_prefixo(len(ids)) - g < sobra_minima or ids[:g] != self._ids):
             return 0
@@ -274,7 +274,7 @@ class CachePrefixoSessao:
                 senão é descartado. O restante entra no `fnv_prefixo` da requisição seguinte, fora do prefill.
         """
         if posicao != guarda_prefixo(len(ids)) or not posicao:
-            raise ValueError("registro do prefixo fora da guarda do prompt")
+            raise ValueError("prefix record outside the prompt guard")
         novos = list(ids[:posicao])
         vigente = len(self._ids)
         if not (vigente <= posicao and novos[:vigente] == self._ids):
@@ -292,7 +292,7 @@ class CachePrefixoSessao:
                 cada turno. Bits iguais ao cálculo completo pela continuação do `fnv1a64_ids`.
         """
         if not base or base != self.posicao:
-            raise ValueError("hash pedido para base %r fora do prefixo guardado (posição %r)" % (base, self.posicao))
+            raise ValueError("hash requested for base %r outside the stored prefix (position %r)" % (base, self.posicao))
         if self._fnv_ate != base:
             self._fnv = fnv1a64_ids(self._ids[self._fnv_ate:], self._fnv)
             self._fnv_ate = base
@@ -348,7 +348,7 @@ class ArvorePrefixoRadix:
         @llmdoc Sem E/S; protegido pela condição do condutor em lote.
         """
         if max_nos < 1:
-            raise ValueError("max_nos da ArvorePrefixoRadix deve ser positivo")
+            raise ValueError("max_nos of ArvorePrefixoRadix must be positive")
         self._max_nos = max_nos
         self._nos: dict[tuple[int, int], tuple[list[int], int]] = {}
         self._relogio = 0
@@ -378,7 +378,7 @@ class ArvorePrefixoRadix:
                 `fixar`. Se a vaga ainda guarda o outro prefixo da colisão, ela o reaproveita, como antes desta marca.
         """
         if guarda <= 0 or guarda % SUBBLOCO_PREFIXO or len(ids) != guarda:
-            raise ValueError("registro radix fora do contrato")
+            raise ValueError("radix record outside the contract")
         self._relogio += 1
         chave = (guarda, fnv)
         self._nos[chave] = (list(ids), self._relogio)

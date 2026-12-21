@@ -7,16 +7,17 @@ Responsabilidades:
   binária (arquivos estáticos) ou SSE, esta com envio imediato de cada evento.
 - Cancelar o fluxo SSE quando o cliente desconecta: o iterador da rota é fechado, o que fecha a geração no motor.
 - Responder erros do próprio núcleo (404, 405, 400 de JSON inválido, 413, 500 de exceção) no formato da API do caminho:
-  Anthropic em `/v1/messages...`, OpenAI no resto de `/v1/...` e `{"erro": ...}` nas rotas do painel.
+  Anthropic em `/v1/messages...`, OpenAI no resto de `/v1/...` e `{"error": ...}` nas rotas do painel.
 - Aplicar CORS só para origens `localhost`, `127.0.0.1` e `[::1]`.
 - Registrar `/api/estado`, `/api/metricas` (SSE), `/api/historico` e `/api/requisicoes`.
-- Escrever em inglês as mensagens devolvidas ao cliente (superfície pública NAPKIN); as chaves do JSON do painel
-  (`erro`) continuam as internas.
+- Escrever em inglês as mensagens devolvidas ao cliente (superfície pública NAPKIN), as chaves do JSON das rotas do
+  painel e os valores enumerados delas: cada corpo de `/api/*` e cada evento do SSE passa por
+  `chaves_api.valores_em_ingles` e `chaves_api.chaves_em_ingles` na saída, e o código interno segue com as chaves e
+  os valores em português.
 - Manter, por servidor, o amostrador da vazão ao vivo (`AmostradorVazao`), cujo retrato vai no SSE de
   `/api/metricas` como `vazao_ao_vivo`.
-- Expor a partida do motor (`POST /api/motor/iniciar`, `FilaMultiplexada.iniciar_motor`): as ferramentas de troca da
-  PRODUCAO-UNIFICADA a chamam no fim, depois das conferências pós-partida delas (que exigem a sessão ausente), para o
-  primeiro pedido já encontrar a troca do modelo e do perfil carregados aberta.
+- Expor a partida do motor (`POST /api/motor/iniciar`, `FilaMultiplexada.iniciar_motor`), para o primeiro pedido
+  já encontrar a troca do modelo e do perfil carregados aberta.
 - Publicar em `/api/estado` e no SSE o perfil de vagas ativo e a troca de modelo ou de perfil em andamento, e ligar a
   explicação da recusa por contexto ao catálogo de perfis.
 - Inscrever o SSE de `/api/metricas` nos fluxos de acompanhamento do servidor (`FluxosAcompanhamento`), para ele não
@@ -42,6 +43,8 @@ from ..metricas.vazao_ao_vivo import AmostradorVazao
 from . import anexos, estaticos
 from .admissao import BLOCO_FIM_ACOMPANHAMENTO, FluxosAcompanhamento
 from .catalogo_modelos import ControladorTrocaModelo, ErroTrocaModelo
+from .chaves_api import (CAMINHOS_ANEXO, CAMINHOS_CATALOGO, CAMINHOS_ESTADO, CAMINHOS_REQUISICOES, CAMINHOS_SSE,
+                         CAMINHOS_TROCA, chaves_em_ingles, valores_em_ingles)
 from .fila import FilaMultiplexada
 
 LIMITE_CORPO_BYTES = 64 * 1024 * 1024
@@ -76,7 +79,7 @@ def corpo_erro(caminho: str, status: int, mensagem: str) -> dict:
     if caminho.startswith("/v1/"):
         tipo = "server_error" if status >= 500 else "invalid_request_error"
         return {"error": {"message": mensagem, "type": tipo, "param": None, "code": None}}
-    return {"erro": mensagem}
+    return {"error": mensagem}
 
 
 def bloco_sse_erro(caminho: str, mensagem: str) -> str:
@@ -444,21 +447,32 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
     @param fontes_sistema Função opcional que descreve as fontes de telemetria disponíveis.
     @return None
     @llmdoc O SSE mantém os campos existentes e acrescenta tempo no ar, fontes do coletor, se disponível, e a vazão
-            ao vivo do amostrador do servidor (lido do contexto, para valer o do servidor que atende).
+            ao vivo do amostrador do servidor (lido do contexto, para valer o do servidor que atende). As docstrings
+            das rotas abaixo citam as chaves internas; o corpo que sai tem as públicas de `chaves_api.CHAVES_API`
+            (por exemplo `estado` → `state`, `troca_modelo` → `model_switch`).
     """
     iniciado = time.monotonic()
 
     def estado(contexto: dict) -> dict:
-        """Devolve o estado do motor com a fila do núcleo.
+        """Devolve o estado do motor com a fila do núcleo e snapshot de vazão/totais.
 
         @param contexto Contexto da requisição.
-        @return Resposta JSON com `estado()` mais `perfil_ativo` e `troca_modelo`.
+        @return Resposta JSON com `estado()` mais `perfil_ativo`, `troca_modelo`, `vazao_ao_vivo` (quando o
+                amostrador está ativo) e `razao_tokens`/`instantaneo` (quando o registro está presente).
         @llmdoc `GET /api/estado`. O perfil de vagas vivo e a troca de modelo ou de perfil em andamento saem sempre
                 aqui (`ControladorTrocaModelo.estado_publico`), assim como a fase da partida do motor
-                (`partida_motor`, da fila).
+                (`partida_motor`, da fila) e o retrato instantâneo de vazão e totais sem exigir abrir o SSE.
         """
         controlador = contexto.get("controlador_modelos") or ControladorTrocaModelo()
-        return {"status": 200, "cabecalhos": {}, "json": controlador.estado_publico(contexto["motor"].estado())}
+        corpo = controlador.estado_publico(contexto["motor"].estado())
+        amostrador = contexto.get("amostrador_vazao")
+        if amostrador is not None:
+            corpo["vazao_ao_vivo"] = amostrador.retrato()
+        registro = contexto.get("registro")
+        if registro is not None:
+            corpo["razao_tokens"] = registro.razao_tokens()
+            corpo["instantaneo"] = registro.instantaneo()
+        return {"status": 200, "cabecalhos": {}, "json": corpo}
 
     def metricas(contexto: dict) -> dict:
         """Abre o fluxo SSE de métricas, um evento por intervalo.
@@ -496,7 +510,8 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
                         dados["fontes_sistema"] = fontes_sistema()
                     if amostrador is not None:
                         dados["vazao_ao_vivo"] = amostrador.retrato()
-                    yield f"event: metricas\ndata: {json.dumps(dados, ensure_ascii=False)}\n\n"
+                    publico = chaves_em_ingles(valores_em_ingles(dados, CAMINHOS_SSE))
+                    yield f"event: metricas\ndata: {json.dumps(publico, ensure_ascii=False)}\n\n"
                     if sinal_fim.wait(intervalo_metricas_s):
                         yield BLOCO_FIM_ACOMPANHAMENTO
                         return
@@ -598,9 +613,8 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
         @return Resposta 200 com `{"partida_motor": {...}}` nas fases de FASES_PARTIDA_ACEITAS; 503 com a fila reservada
                 para troca de modelo ou de perfil; 500 com a abertura que falhou; 403/415 pelas guardas locais.
         @llmdoc `POST /api/motor/iniciar`; síncrona (responde quando a troca está pronta, até a prontidão nativa do
-                motor). Chamada pelas ferramentas de troca da PRODUCAO-UNIFICADA no fim delas, depois das conferências
-                pós-partida que exigem a sessão ausente: é o gatilho determinístico de "o motor sobe com o servidor".
-                Idempotente: com a troca já aberta, responde `ready` sem abrir outra.
+                motor). É o gatilho determinístico de "o motor sobe com o servidor". Idempotente: com a troca já
+                aberta, responde `ready` sem abrir outra.
         """
         recusa = recusa_solicitacao_local(contexto, "start the engine")
         if recusa is not None:
@@ -613,15 +627,39 @@ def registrar_rotas_api(rotas, intervalo_metricas_s: float = 1.0, fontes_sistema
             corpo["erro"] = resultado.get("erro") or resultado.get("motivo") or f"engine start ended in phase {fase}"
         return {"status": status, "cabecalhos": {}, "json": corpo}
 
-    rotas.registrar("GET", "/api/estado", estado)
-    rotas.registrar("POST", "/api/motor/iniciar", iniciar_motor_rota)
-    rotas.registrar("GET", "/api/modelos", listar_modelos_rota)
-    rotas.registrar("GET", "/api/modelo/troca", estado_troca_rota)
-    rotas.registrar("POST", "/api/modelo/trocar", trocar_modelo_rota)
+    def publica(funcao, caminhos=()):
+        """Envolve uma rota do painel para o corpo JSON sair com os valores enumerados e as chaves públicas em inglês.
+
+        @param funcao Função da rota, que monta o corpo com as chaves e os valores internos.
+        @param caminhos Caminhos dos valores enumerados do corpo (`chaves_api.CAMINHOS_*`); vazio sem valores a traduzir.
+        @return Função de rota com o mesmo contrato, com o `json` convertido por `valores_em_ingles` e depois por
+                `chaves_em_ingles`.
+        @llmdoc Ponto único da conversão das rotas JSON do painel, inclusive das respostas de erro (`erro` vira
+                `error`). O SSE de `/api/metricas` converte cada evento dentro do próprio gerador. A fase da partida
+                do motor (`partida_motor.fase`: `ready`, `starting`...) já nasce em inglês e não tem caminho.
+        """
+        def rota(contexto: dict) -> dict:
+            """Chama a rota original e converte o corpo JSON dela.
+
+            @param contexto Contexto da requisição, repassado sem mudança.
+            @return Resposta da rota, com o `json` em valores e chaves públicos quando houver.
+            @llmdoc Resposta sem `json` (SSE ou bytes) passa como veio.
+            """
+            resposta = funcao(contexto)
+            if isinstance(resposta, dict) and "json" in resposta:
+                resposta = dict(resposta, json=chaves_em_ingles(valores_em_ingles(resposta["json"], caminhos)))
+            return resposta
+        return rota
+
+    rotas.registrar("GET", "/api/estado", publica(estado, CAMINHOS_ESTADO))
+    rotas.registrar("POST", "/api/motor/iniciar", publica(iniciar_motor_rota))
+    rotas.registrar("GET", "/api/modelos", publica(listar_modelos_rota, CAMINHOS_CATALOGO))
+    rotas.registrar("GET", "/api/modelo/troca", publica(estado_troca_rota, CAMINHOS_TROCA))
+    rotas.registrar("POST", "/api/modelo/trocar", publica(trocar_modelo_rota))
     rotas.registrar("GET", "/api/metricas", metricas)
-    rotas.registrar("GET", "/api/historico", historico)
-    rotas.registrar("GET", "/api/requisicoes", requisicoes)
-    rotas.registrar("POST", "/api/anexos/extrair", extrair_anexo_rota)
+    rotas.registrar("GET", "/api/historico", publica(historico))
+    rotas.registrar("GET", "/api/requisicoes", publica(requisicoes, CAMINHOS_REQUISICOES))
+    rotas.registrar("POST", "/api/anexos/extrair", publica(extrair_anexo_rota, CAMINHOS_ANEXO))
 
 
 def criar_servidor(endereco: str, porta: int, motor, registro, rotas,

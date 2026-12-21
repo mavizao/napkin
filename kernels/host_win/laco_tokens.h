@@ -12,7 +12,7 @@
  * é reservado para o contexto máximo na carga e nunca se fragmenta.
  *
  * @package megakernel.host_win
- * @llmdoc O controle da GDN de cada passo é o `ControlesGDN` de programa_mkg1.h (T = 1, aceitos = 1 no decode e no
+ * @llmdoc O controle da GDN de cada passo é o `ControlesGDN` de estado_vaga_qwen_hip.h (T = 1, aceitos = 1 no decode e no
  *   prefill token a token). Espelho em Python: `runtime/serve_395.py::sequencia_passos`.
  */
 #pragma once
@@ -39,7 +39,7 @@ struct PaginasQSA {
      * @throws std::runtime_error: contexto não positivo
      */
     void preparar(int32_t contexto_maximo) {
-        if(contexto_maximo<=0) throw std::runtime_error("contexto máximo da QSA não positivo");
+        if(contexto_maximo<=0) throw std::runtime_error("non-positive QSA maximum context");
         paginas_maximas=(contexto_maximo+QSA_TOKENS_PAGINA-1)/QSA_TOKENS_PAGINA;
     }
     /**
@@ -50,9 +50,9 @@ struct PaginasQSA {
      * @throws std::runtime_error: posição fora do contexto reservado
      */
     int32_t paginas(int32_t posicao) const {
-        if(posicao<0) throw std::runtime_error("posição negativa na QSA");
+        if(posicao<0) throw std::runtime_error("negative position in the QSA");
         int32_t n=(posicao+1+QSA_TOKENS_PAGINA-1)/QSA_TOKENS_PAGINA;
-        if(n>paginas_maximas) throw std::runtime_error("posição "+std::to_string(posicao)+" além do contexto reservado da QSA");
+        if(n>paginas_maximas) throw std::runtime_error("position "+std::to_string(posicao)+" beyond the reserved QSA context");
         return n;
     }
     /**
@@ -79,7 +79,7 @@ struct PaginasQSA {
      *   tira os grupos de (comprimentos[m] + 1) / 4); as páginas além do comprimento não são lidas.
      */
     std::vector<int32_t> tabela_programa(uint64_t elementos,int32_t posicao_maxima) const {
-        if(elementos<uint64_t(paginas(posicao_maxima))) throw std::runtime_error("tabela da QSA do programa menor que o contexto pedido");
+        if(elementos<uint64_t(paginas(posicao_maxima))) throw std::runtime_error("program QSA table smaller than the requested context");
         std::vector<int32_t> t(static_cast<size_t>(elementos));
         for(size_t i=0;i<t.size();++i) t[i]=int32_t(i);
         return t;
@@ -106,7 +106,7 @@ struct PaginasQSA {
  * @throws std::runtime_error: vocabulário vazio
  */
 inline int32_t argmax_logits(const float* logits,size_t n) {
-    if(!n) throw std::runtime_error("argmax de vocabulário vazio");
+    if(!n) throw std::runtime_error("argmax over an empty vocabulary");
     size_t m=0;
     for(size_t i=1;i<n;++i) if(logits[i]>logits[m]) m=i;
     return int32_t(m);
@@ -131,7 +131,7 @@ inline PedidoPasso ler_pedido(const std::string& linha) {
     if(linha=="fim") { p.fim=true; return p; }
     long long tok=-1,pos=-1; char resto=0;
     if(std::sscanf(linha.c_str(),"passo %lld %lld %c",&tok,&pos,&resto)!=2 || tok<0 || pos<0 || tok>INT32_MAX || pos>INT32_MAX)
-        throw std::runtime_error("linha fora do protocolo do serve: "+linha);
+        throw std::runtime_error("line outside the serve protocol: "+linha);
     p.token=int32_t(tok);p.posicao=int32_t(pos);
     return p;
 }

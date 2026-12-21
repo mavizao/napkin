@@ -43,7 +43,7 @@ enum Erro : uint32_t { ID_INVALIDO = 1, ID_REPETIDO = 2, PESO_INVALIDO = 4, CAPA
  */
 template<class T>
 __device__ inline ResumoNaoFinitosMOE resumir_nao_finitos(const T* origem, uint32_t elementos) {
-    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "resumo admite BF16 ou F32");
+    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "summary accepts BF16 or F32");
     ResumoNaoFinitosMOE resumo{1u, elementos, 0u, elementos, 0u};
     for (uint32_t indice = 0; indice < elementos; ++indice) {
         uint32_t bits, mascara;
@@ -792,7 +792,7 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO) void contar_rotas_sem_diagnos
 constexpr uint32_t TAMANHO_BLOCO_FAIXAS = (ESPECIALISTAS + 31) / 32 * 32;
 /** Ondas wave32 dessa CTA. */
 constexpr uint32_t ONDAS_BLOCO_FAIXAS = TAMANHO_BLOCO_FAIXAS / 32;
-static_assert(ONDAS_BLOCO_FAIXAS <= 32, "os totais por onda cabem numa única onda de varredura");
+static_assert(ONDAS_BLOCO_FAIXAS <= 32, "per-wave totals fit in a single scan wave");
 
 /**
  * Varredura inclusiva inteira de dois valores dentro da onda wave32.

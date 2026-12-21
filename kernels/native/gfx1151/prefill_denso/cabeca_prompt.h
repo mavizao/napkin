@@ -42,19 +42,19 @@ inline void lancar_cabeca_prompt(int tokens, uint32_t blocos, const int8_t* peso
                                  uint64_t capacidadeParciais, uint32_t* contador,
                                  f3s::ResultadoCabeca* resultado, hipStream_t fluxo) {
     const PlanoCabecaPrompt plano = planejar_cabeca_prompt(tokens, blocos);
-    static_assert(sizeof(f3s::ResultadoCabeca) == 8, "resultado da cabeça exige chave e id de 32 bits");
+    static_assert(sizeof(f3s::ResultadoCabeca) == 8, "head result requires a 32-bit key and id");
     if (!peso || !escala || !ativacoes || !parciais || !contador || !resultado ||
         ((reinterpret_cast<uintptr_t>(peso) | reinterpret_cast<uintptr_t>(ativacoes)) & 15u) ||
         ((reinterpret_cast<uintptr_t>(escala) | reinterpret_cast<uintptr_t>(parciais) |
           reinterpret_cast<uintptr_t>(contador) | reinterpret_cast<uintptr_t>(resultado)) & 3u) ||
         capacidadeParciais < plano.bytesParciais)
-        throw std::invalid_argument("bancos da cabeça final ausentes, desalinhados ou insuficientes");
-    exigir_densa_hip(hipMemsetAsync(contador, 0, size_t(plano.bytesContador), fluxo), "zerar contador da cabeça final");
+        throw std::invalid_argument("final head banks missing, misaligned or insufficient");
+    exigir_densa_hip(hipMemsetAsync(contador, 0, size_t(plano.bytesContador), fluxo), "zero the final head counter");
     const uint16_t* ultima = ativacoes + uint64_t(tokens - 1) * dimensoes_modelo::OCULTO;
     f3s::cabeca_int8_topk<1, 1><<<blocos, f3s::CAB_BLOCO, 0, fluxo>>>(
         reinterpret_cast<const uint8_t*>(peso), escala, ultima, dimensoes_modelo::VOCABULARIO, parciais, contador,
         resultado, nullptr);
-    exigir_densa_hip(hipGetLastError(), "lançar cabeça final do prompt");
+    exigir_densa_hip(hipGetLastError(), "launch prompt final head");
 }
 
 }  // namespace megakernel::prefill_denso

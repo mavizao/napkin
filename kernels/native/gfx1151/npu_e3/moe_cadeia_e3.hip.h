@@ -32,7 +32,7 @@ inline void validar_segmento_CSR(size_t inicio, size_t fim, size_t entradas,
   if (inicio > fim || fim > entradas || !multiplo_linhas ||
       !linhas_fisicas || linhas_fisicas < fim - inicio ||
       linhas_fisicas % multiplo_linhas)
-    throw std::invalid_argument("segmento CSR ou padding NPU inválido");
+    throw std::invalid_argument("invalid CSR segment or NPU padding");
 }
 
 /** Reúne X na ordem estável de um expert e preenche linhas restantes com zero.
@@ -98,7 +98,7 @@ __global__ void preparar_B_MXFP4_E3(const uint8_t *pesos, const uint8_t *escalas
                                    uint8_t *B, int N_fisico, int n,
                                    unsigned *erros) {
   using Geometria = f3moe::Geometria<K, LINHAS, L>;
-  static_assert(K % 128 == 0, "K do E3 precisa ser múltiplo de128");
+  static_assert(K % 128 == 0, "E3 K must be a multiple of128");
   const size_t total = static_cast<size_t>(N_fisico) * (K / 8);
   for (size_t grupo = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
        grupo < total; grupo += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -147,7 +147,7 @@ __global__ void consumir_gate_up_MoE(const uint16_t *gate, const uint16_t *up,
                                     _Float16 *H, size_t inicio, size_t quantidade,
                                     int N_fisico) {
   static_assert((dimensoes_modelo::MOE_INTERMEDIARIO % 8) == 0,
-                "MOE_INTERMEDIARIO deve ser múltiplo de 8 para leitura dwordx4 de C");
+                "MOE_INTERMEDIARIO must be a multiple of 8 for dwordx4 read of C");
   const bool alinhado_16B = ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u) &&
                             ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u) &&
                             ((N_fisico % 8) == 0);
@@ -261,7 +261,7 @@ __global__ void preparar_H_FP16_E3(const _Float16 *H, size_t inicio,
 __global__ void consumir_down_MoE(const uint16_t *C, const float *coef, float *Ys,
                                  size_t inicio, size_t quantidade, int N_fisico) {
   static_assert((dimensoes_modelo::OCULTO % 8) == 0,
-                "OCULTO deve ser múltiplo de 8 para leitura dwordx4 de C");
+                "OCULTO must be a multiple of 8 for dwordx4 read of C");
   const bool alinhado_16B = ((reinterpret_cast<uintptr_t>(C) & 15u) == 0u) && ((N_fisico % 8) == 0);
   if (alinhado_16B) {
     constexpr int grupos_col = dimensoes_modelo::OCULTO / 8;

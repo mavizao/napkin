@@ -422,10 +422,10 @@ public:
      */
     double propor_bloco_t8_fluxo(int32_t ancora_id, int32_t pos_bloco, int32_t* propostas_out,
                                  hipStream_t fluxo = nullptr, const std::function<void()>& durante_gpu = {}) {
-        if (!propostas_out) throw std::runtime_error("DFlash2: buffer propostas_out nulo");
+        if (!propostas_out) throw std::runtime_error("DFlash2: null propostas_out buffer");
         if (pendentes_mtp3_ > 0) descarregar_taps_pendentes();
         if (histerese_.pos_ctx_valido() != pos_bloco || histerese_.pos_ctx_valido() <= histerese_.pos_ctx_base()) {
-            throw std::runtime_error("DFlash2: propor_bloco_t8 chamado com anel SWA desalinhado de pos_bloco");
+            throw std::runtime_error("DFlash2: propor_bloco_t8 called with the SWA ring misaligned with pos_bloco");
         }
         ctrl_propor_host_->ancora_id = ancora_id;
         ctrl_propor_host_->pos_bloco = pos_bloco;
@@ -546,7 +546,7 @@ private:
         const auto& p = banco_pesos_.pesos();
 
         hipStream_t cap = nullptr;
-        exigir_hip_dflash2(hipStreamCreateWithFlags(&cap, hipStreamNonBlocking), "criar stream captura");
+        exigir_hip_dflash2(hipStreamCreateWithFlags(&cap, hipStreamNonBlocking), "create capture stream");
         bool em_captura = false;
         auto destruir_stream = [&]() {
             if (em_captura && cap) {

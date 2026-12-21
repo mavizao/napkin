@@ -118,7 +118,7 @@ def carregar_dados() -> dict:
     @llmdoc Falha alto se o JSON não estiver presente.
     """
     if not CAMINHO_JSON.is_file():
-        raise FileNotFoundError(f"JSON oficial não encontrado: {CAMINHO_JSON}")
+        raise FileNotFoundError(f"official JSON not found: {CAMINHO_JSON}")
     return json.loads(CAMINHO_JSON.read_text(encoding="utf-8"))
 
 

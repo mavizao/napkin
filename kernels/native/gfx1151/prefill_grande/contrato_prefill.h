@@ -76,7 +76,7 @@ struct PlanoMemoriaPrefill {
  */
 inline uint64_t multiplicar_bytes(uint64_t a, uint64_t b) {
     if (b && a > std::numeric_limits<uint64_t>::max() / b)
-        throw std::runtime_error("dimensão do prefill excede U64");
+        throw std::runtime_error("prefill dimension exceeds U64");
     return a * b;
 }
 
@@ -90,7 +90,7 @@ inline uint64_t multiplicar_bytes(uint64_t a, uint64_t b) {
  */
 inline uint64_t somar_bytes(uint64_t a, uint64_t b) {
     if (a > std::numeric_limits<uint64_t>::max() - b)
-        throw std::runtime_error("arena do prefill excede U64");
+        throw std::runtime_error("prefill arena exceeds U64");
     return a + b;
 }
 
@@ -115,7 +115,7 @@ inline uint64_t alinhar_bytes(uint64_t bytes) {
  */
 inline void conferir_quantidade_prefill(uint64_t tokens) {
     if (!tokens || tokens > 32768)
-        throw std::runtime_error("prefill exige de1 a32768 tokens reais");
+        throw std::runtime_error("prefill requires from1 to32768 real tokens");
 }
 
 /**
@@ -169,13 +169,13 @@ inline PlanoMemoriaPrefill planejar_memoria(uint32_t tokens, const TemporariosPr
  */
 inline void conferir_arena(const PlanoMemoriaPrefill& plano, uint64_t endereco, uint64_t capacidade) {
     if (!endereco || endereco % 256 || capacidade < plano.bytes)
-        throw std::runtime_error("arena privada do prefill ausente, desalinhada ou curta");
+        throw std::runtime_error("prefill private arena missing, misaligned or short");
     (void)somar_bytes(endereco, plano.bytes);
     uint64_t fim = 0;
     for (const auto& banco : plano.bancos) {
         if (banco.deslocamento < fim || banco.deslocamento % 256 ||
             banco.deslocamento > plano.bytes || banco.bytes > plano.bytes - banco.deslocamento)
-            throw std::runtime_error("intervalo inválido no plano de memória do prefill");
+            throw std::runtime_error("invalid interval in the prefill memory plan");
         fim = somar_bytes(banco.deslocamento, banco.bytes);
     }
 }
@@ -191,7 +191,7 @@ inline void conferir_arena(const PlanoMemoriaPrefill& plano, uint64_t endereco, 
  */
 inline uint64_t endereco_banco(const PlanoMemoriaPrefill& plano, uint64_t endereco, BancoPrefill banco) {
     const auto indice = static_cast<uint32_t>(banco);
-    if (indice >= plano.bancos.size()) throw std::runtime_error("banco privado do prefill inválido");
+    if (indice >= plano.bancos.size()) throw std::runtime_error("invalid prefill private bank");
     return somar_bytes(endereco, plano.bancos[indice].deslocamento);
 }
 

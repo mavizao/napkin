@@ -101,7 +101,7 @@ public:
             const auto& r = registros_[indice];
             if (!(r.fase && r.retornou && r.fim >= r.inicio)) ++incompletos;
             if (std::fprintf(stderr, "perfil_HOST_E3 fase=%s requisicao=%llu bloco=%llu p=%lld M=%u indice=%zu commandID=%llu inicio_HOST_ns=%llu fim_HOST_ns=%llu parede_HOST_ns=%llu bytes_logicos=%llu sentido=%s chamada_retornou=%u retorno_presente=%u retorno=%lld erro_Win32_presente=%u erro_Win32=%u escopo=parede_HOST_nao_GPU_ativa_nao_DMA_isolada_nao_NPU_device envelopes=aninhados_ou_concorrentes_nao_somar\n",
-                r.fase ? r.fase : "ausente", (unsigned long long)requisicao_, (unsigned long long)bloco_,
+                r.fase ? r.fase : "absent", (unsigned long long)requisicao_, (unsigned long long)bloco_,
                 (long long)posicao_, linhas_, indice, (unsigned long long)r.comando,
                 (unsigned long long)r.inicio, (unsigned long long)r.fim,
                 (unsigned long long)(r.fim >= r.inicio ? r.fim - r.inicio : 0),
@@ -114,7 +114,7 @@ public:
             quantidade, CAPACIDADE, publicados, descartados, incompletos, unsigned(valida), conclusao) < 0)
             canalFalhou = true;
         if (std::fflush(stderr)) canalFalhou = true;
-        if (canalFalhou) throw std::runtime_error("telemetria HOST prefill: canal stderr recusou a escrita");
+        if (canalFalhou) throw std::runtime_error("HOST prefill telemetry: stderr channel rejected the write");
     }
 };
 

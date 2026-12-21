@@ -98,9 +98,9 @@ constexpr uint32_t UINT4_LDS_PORTA = (4 * UINT4_BUFFER_ETAPA > 4 * (OCULTO / 8))
     ? (4 * UINT4_BUFFER_ETAPA)
     : (4 * (OCULTO / 8));
 static_assert(4 * UINT4_BUFFER_ETAPA <= UINT4_LDS_PORTA && 4 * (OCULTO / 8) <= UINT4_LDS_PORTA,
-    "os quatro buffers de etapa da porta larga e as linhas da porta pequena devem caber na LDS da porta");
-static_assert(TOKENS_POR_FAIXA == 4 * 16, "faixa larga tem de um a quatro ladrilhos de 16 tokens");
-static_assert(ETAPAS_PORTA % 4 == 0, "o laço da porta larga anda de dois em dois pares de etapas");
+    "the four wide gate stage buffers and the small gate rows must fit in the gate LDS");
+static_assert(TOKENS_POR_FAIXA == 4 * 16, "wide range has one to four 16-token tiles");
+static_assert(ETAPAS_PORTA % 4 == 0, "the wide gate loop advances two pairs of stages at a time");
 /** Threads da CTA da porta/expansão: oito ondas wave32. */
 constexpr uint32_t TAMANHO_BLOCO_PORTA = 256;
 /** Canais de saída (linhas do intermediário) de um item da porta: 16 por onda. */
@@ -108,7 +108,7 @@ constexpr uint32_t LINHAS_ITEM_PORTA = TAMANHO_BLOCO_PORTA / 32 * 16;
 /** Itens da porta por faixa: blocos de LINHAS_ITEM_PORTA canais. */
 constexpr uint32_t ITENS_PORTA_POR_FAIXA = INTERMEDIARIO / LINHAS_ITEM_PORTA;
 static_assert(TAMANHO_BLOCO_PORTA % 32 == 0 && INTERMEDIARIO % LINHAS_ITEM_PORTA == 0,
-    "itens da porta em blocos inteiros de 16 canais por onda");
+    "gate items in whole blocks of 16 channels per wave");
 
 /**
  * uint4 da reunião de um par de etapas por thread na CTA da porta.
@@ -147,9 +147,9 @@ constexpr uint32_t uint4_buffer_superetapa() {
 }
 static_assert(2 * 2 * pares_superetapa<1>() * uint4_buffer_superetapa<1>() <= UINT4_LDS_PORTA &&
               2 * 2 * pares_superetapa<2>() * uint4_buffer_superetapa<2>() <= UINT4_LDS_PORTA,
-    "os dois conjuntos de buffers das superetapas devem caber na LDS da porta");
+    "both superstep buffer sets must fit in the gate LDS");
 static_assert(PARES_PORTA % (2 * pares_superetapa<1>()) == 0 && PARES_PORTA % (2 * pares_superetapa<2>()) == 0,
-    "o laço das superetapas anda de duas em duas superetapas");
+    "the superstep loop advances two supersteps at a time");
 
 /**
  * Endereços da reunião de uma faixa, fixos em todas as etapas do item.
@@ -665,7 +665,7 @@ __device__ __forceinline__ void fixar_peso(uint4& bruto, uint32_t& codigo) {
 /** Total constante de super-blocos de 256 escalas em um banco de matriz MoE (`(EXPERTS + 1) * BYTES_ESCALA / 256`). */
 inline constexpr uint32_t NUM_SB_MOE_GRANDE =
     (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
-static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA deve ser múltiplo de 256 para Delta-E8M0");
+static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0");
 
 /**
  * Descritor compacto em SGPRs (0 VGPRs) de uma fatia de especialista dentro de um banco Delta-E8M0 do MoE.
@@ -921,7 +921,7 @@ constexpr int SWIZZLE_METADE_BAIXA = padrao_swizzle(15u, 0u, 0u);
 /** ds_swizzle_b32 da lane de mesmo canal na meia onda alta (grupo ímpar do par de etapas): j = (i & 15) | 16 (0x020F). */
 constexpr int SWIZZLE_METADE_ALTA = padrao_swizzle(15u, 16u, 0u);
 static_assert(SWIZZLE_OUTRA_METADE == 0x401F && SWIZZLE_METADE_BAIXA == 0x000F && SWIZZLE_METADE_ALTA == 0x020F,
-    "padrões de ds_swizzle_b32 no modo máscara");
+    "ds_swizzle_b32 patterns in mask mode");
 
 /**
  * Palavra de outra lane da onda pelo cruzamento da LDS.
@@ -1205,11 +1205,11 @@ __device__ __forceinline__ void porta_expansao_pequena(Entrada e, Agrupamento a,
     FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria) {
     using namespace f3moe;
     using GeometriaPorta = Geometria<OCULTO, INTERMEDIARIO, 8>;
-    static_assert(BYTES_ESCALA % 256 == 0, "BYTES_ESCALA deve ser múltiplo de 256 para fatiamento Delta-E8M0");
+    static_assert(BYTES_ESCALA % 256 == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0 slicing");
     const uint32_t thread = indice_thread_porta();
     const uint32_t onda = thread / 32, lane = thread % 32, lado = lane % 8;
     static_assert(uint64_t(f3moe::N_EXPERTS + 1) * uint64_t(BYTES_PESO) <= 0xFFFFFFFFull,
-        "deslocamento de peso do especialista cabe em 32 bits");
+        "expert weight offset fits in 32 bits");
     const uint32_t exp_off_w = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_PESO));
     const uint8_t* const pesos[2] = {b.porta + exp_off_w, b.expansao + exp_off_w};
     const uint32_t exp_off_s = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_ESCALA));
@@ -1326,15 +1326,15 @@ __device__ __forceinline__ void porta_expansao_pequena_passada_unica(Entrada e, 
     constexpr uint32_t LOTE_METADE = TOKENS_PASSADA_PEQUENA * PASSO_METADE / TAMANHO_BLOCO_PORTA;
     static_assert(GeometriaPorta::L == 8 && GeometriaPorta::T % 2 == 0 &&
                   GeometriaPorta::G / 2 == GeometriaPorta::L * GRUPOS_METADE,
-        "cada metade de K tem os grupos lado + 8q de cinco valores de q");
+        "each half of K has the side + 8q groups of five q values");
     static_assert(TOKENS_PASSADA_PEQUENA * PASSO_METADE == 4 * (OCULTO / 8),
-        "oito meias linhas de token ocupam a LDS da porta pequena");
+        "eight token half-rows occupy the small gate LDS");
     static_assert(LOTE_METADE * TAMANHO_BLOCO_PORTA == TOKENS_PASSADA_PEQUENA * PASSO_METADE,
-        "a reunião de uma metade sai numa leva só de LOTE_METADE uint4 por thread");
+        "the gather of one half goes out in a single wave of LOTE_METADE uint4 per thread");
     const uint32_t thread = indice_thread_porta();
     const uint32_t onda = thread / 32, lane = thread % 32, lado = lane % 8;
     static_assert(uint64_t(f3moe::N_EXPERTS + 1) * uint64_t(BYTES_PESO) <= 0xFFFFFFFFull,
-        "deslocamento de peso do especialista cabe em 32 bits");
+        "expert weight offset fits in 32 bits");
     const uint32_t exp_off_w = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_PESO));
     const uint8_t* const pesos[2] = {b.porta + exp_off_w, b.expansao + exp_off_w};
     const uint32_t exp_off_s = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_ESCALA));
@@ -1667,7 +1667,7 @@ __device__ __forceinline__ void superetapa_porta(const uint16_t* x, const Reunia
     f3moe::real8 (&acumulados_expansao)[LADRILHOS], uint32_t thread) {
     constexpr uint32_t N = pares_superetapa<LADRILHOS>(), PASSO = uint4_buffer_superetapa<LADRILHOS>();
     constexpr uint32_t LOTE = lote_porta<LADRILHOS>();
-    static_assert(N % 2 == 0, "superetapa com número par de pares (pesos alternados por nome)");
+    static_assert(N % 2 == 0, "superstep with an even number of pairs (weights alternated by name)");
     const uint32_t lane = thread % 32;
     const uint32_t primeiro = superetapa * N;
     const uint32_t origem_ativacao = primeiro + N < PARES_PORTA ? primeiro + N : primeiro;
@@ -1758,7 +1758,7 @@ template <uint32_t LADRILHOS, bool PESOS_PAR, bool TROCA_LDS = false, bool DELTA
 __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, Bancos b, Saidas s,
     FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria) {
     using namespace f3moe;
-    static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "faixa larga tem de um a quatro ladrilhos");
+    static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "wide range has one to four tiles");
     const uint32_t thread = indice_thread_porta();
     const uint32_t onda = thread / 32, lane = thread % 32;
     const uint32_t linha = bloco_linhas * LINHAS_ITEM_PORTA + onda * 16 + (lane & 15);
@@ -1768,7 +1768,7 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
         #pragma unroll
         for(uint32_t c = 0; c < 8; ++c) acumulados_porta[j][c] = acumulados_expansao[j][c] = 0.f;
     static_assert(uint64_t(f3moe::N_EXPERTS + 1) * uint64_t(BYTES_PESO) <= 0xFFFFFFFFull,
-        "deslocamento de peso do especialista cabe em 32 bits");
+        "expert weight offset fits in 32 bits");
     const uint32_t exp_off_w = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_PESO));
     const uint8_t* const pesos[2] = {b.porta + exp_off_w, b.expansao + exp_off_w};
     const uint32_t exp_off_s = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_ESCALA));
@@ -1788,7 +1788,7 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
     BytesGrupoImparPorta impar;
     constexpr uint32_t N = pares_superetapa<LADRILHOS>();
     if constexpr (N == 1) {
-        static_assert(PARES_PORTA >= 2 && PARES_PORTA % 2 == 0, "PARES_PORTA deve ser par >= 2");
+        static_assert(PARES_PORTA >= 2 && PARES_PORTA % 2 == 0, "PARES_PORTA must be even >= 2");
         uint4* const par_a = memoria;
         uint4* const par_b = memoria + 2 * UINT4_BUFFER_ETAPA;
         {
@@ -1821,7 +1821,7 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
     } else {
         constexpr uint32_t PASSO = uint4_buffer_superetapa<LADRILHOS>(), LOTE = lote_porta<LADRILHOS>();
         constexpr uint32_t SUPERETAPAS = PARES_PORTA / N;
-        static_assert(SUPERETAPAS >= 2 && SUPERETAPAS % 2 == 0, "PARES_PORTA/N deve ser par >= 2");
+        static_assert(SUPERETAPAS >= 2 && SUPERETAPAS % 2 == 0, "PARES_PORTA/N must be even >= 2");
         uint4* const conjunto_a = memoria;
         uint4* const conjunto_b = memoria + 2 * N * PASSO;
         {

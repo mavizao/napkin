@@ -84,7 +84,7 @@ inline TrabalhoMoE ligar_MoE_segmentos(uint32_t n, CursorTemporarios& cursor, ui
     r.tokens = n;
     if (reinterpret_cast<unsigned char*>(trabalho.saidas.parcelas) + o.parcelas != static_cast<unsigned char*>(r.trabalho) ||
         moe_grande::deslocamento_ativacao_FP16(n) + moe_grande::bytes_ativacao_FP16(n) != o.parcelas)
-        throw std::runtime_error("MoE M8B: cópia FP16 da entrada exige o trabalho do roteador logo depois das parcelas");
+        throw std::runtime_error("MoE M8B: FP16 copy of the input requires the router work right after the partials");
     return trabalho;
 }
 
@@ -123,16 +123,16 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     bool antecipacaoAssumida = configuracao.antecipacaoSubmetida;
     try {
     if (ciclo.invalidada || ciclo.residuoPendente || ciclo.controlesPendentes)
-        throw std::runtime_error("sessão prefill inválida ou resultado ainda não consumido/publicado");
+        throw std::runtime_error("invalid prefill session or result not yet consumed/published");
     ciclo.erroOriginal = nullptr; ciclo.erroLimpeza = nullptr; ciclo.erroAntecipacao = nullptr;
     host_win::conferir_pedido_prefill(pedido, configuracao.capacidadeTokens);
-    if (!configuracao.blocosMoE) throw std::runtime_error("prefill exige grade MoE explícita");
+    if (!configuracao.blocosMoE) throw std::runtime_error("prefill requires explicit MoE grid");
     if (configuracao.perfil || diagnostico_MoE_HC_ligado(configuracao) || configuracao.donoHCAtencao ||
         configuracao.donoPublicacaoHCAtencao)
-        throw std::invalid_argument("executor M8B recusa perfil e diagnósticos (ficam no executor de hoje)");
+        throw std::invalid_argument("M8B executor rejects profile and diagnostics (they stay in the current executor)");
     const ParticaoPrefillM8B particao = particionar_prefill_M8B(pedido.quantidade);
     if (particao.tokens != pedido.quantidade)
-        throw std::invalid_argument("executor M8B: tokens fora da partição (a cauda de 1 a 64 fica fora do M8B)");
+        throw std::invalid_argument("M8B executor: tokens outside the partition (the 1 to 64 tail stays outside M8B)");
     const uint32_t n = particao.tokens;
     const uint32_t subblocos = particao.subblocos;
     // Entrada multimodal: a chamada inteira dentro do prompt da requisição (cada sub-bloco a reconfere em com_multimodal).
@@ -142,20 +142,20 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     conferir_arena_M8B(plano, arena, bytesArena);
     conferir_modelo(modelo, configuracao, arena, bytesArena);
     if (bool(configuracao.inicioMedicao) != bool(configuracao.fimMedicao))
-        throw std::runtime_error("medição prefill exige o par de eventos já reservado");
+        throw std::runtime_error("prefill measurement requires the already reserved event pair");
     conferir_externo(quente.linhas_gpu(), multiplicar_bytes(quente.capacidade(), dimensoes_modelo::ENGRAM_LARGURA), 16, arena, bytesArena);
     const auto fluxo = configuracao.fluxo;
     // Opt-in prefill_zeragem=apos_entrada_camada0: como na produção, só no fluxo nulo, antes da GDN/QSA da camada 0.
     if (configuracao.zeragemAdiada && *configuracao.zeragemAdiada && fluxo != nullptr)
-        throw std::invalid_argument("zeragem de abertura adiada exige o fluxo nulo do prefill grande");
+        throw std::invalid_argument("deferred opening zeroing requires the null stream of the large prefill");
     if (configuracao.antecipacaoSubmetida && configuracao.engramAntecipado)
-        throw std::invalid_argument("prefill com hash submetido e preparo Engram antecipado ao mesmo tempo");
+        throw std::invalid_argument("prefill with submitted hash and early Engram preparation at the same time");
     if (configuracao.tokensFixados && n > configuracao.capacidadeTokensFixados)
-        throw std::invalid_argument("prefixo M8B maior que a área fixada de tokens do prefill");
+        throw std::invalid_argument("M8B prefix larger than the pinned prefill token area");
     if (configuracao.npu)
         for (uint32_t indice = 0; indice < modelo.camadas.size(); ++indice)
             if (configuracao.npu->usa_NPU(npu::OperadorPrefillE3::MOE, indice))
-                throw std::invalid_argument("executor M8B: MoE cedido à NPU não tem artefato de N linhas");
+                throw std::invalid_argument("M8B executor: MoE handed to the NPU has no N-row artifact");
     const auto ponteiro = [&](BancoM8B banco) { return endereco_M8B(plano, arena, banco); };
     const auto faixa = [&](BancoM8B banco) {
         const auto& f = plano.bancos[uint32_t(banco)];
@@ -222,11 +222,11 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             const auto& cam = modelo.camadas[c];
             const char* tipo = cam.QSA ? "QSA" : "GDN";
             if (configuracao.npu->usa_NPU(npu::OperadorPrefillE3::DENSA_ENTRADA, c) && cam.entrada.pesoMXFP4)
-                throw std::invalid_argument(std::string("cessão NPU E3 M8B incompatível com entrada ") + tipo +
-                                            " MXFP4 na camada " + std::to_string(c));
+                throw std::invalid_argument(std::string("E3 NPU M8B handoff incompatible with input ") + tipo +
+                                            " MXFP4 in layer " + std::to_string(c));
             if (configuracao.npu->usa_NPU(npu::OperadorPrefillE3::DENSA_SAIDA, c) && cam.saida.pesoMXFP4)
-                throw std::invalid_argument(std::string("cessão NPU E3 M8B incompatível com saída ") + tipo +
-                                            " MXFP4 na camada " + std::to_string(c));
+                throw std::invalid_argument(std::string("E3 NPU M8B handoff incompatible with output ") + tipo +
+                                            " MXFP4 in layer " + std::to_string(c));
         }
         if (subblocosCheios > 0u) {
             configuracao.npu->iniciar_chamada_M8B(pedido.requisicao, subblocosCheios, int64_t(pedido.posicao));
@@ -237,7 +237,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                                bool projecaoQSABlocada, std::function<void()>* aposSubmissao) {
         if (cede) {
             if (dados.pesoMXFP4 || !dados.peso)
-                throw std::invalid_argument("NPU E3 M8B exige projeção densa INT8 na camada " + std::to_string(camada));
+                throw std::invalid_argument("NPU E3 M8B requires INT8 dense projection on layer " + std::to_string(camada));
             configuracao.npu->executar_densa(operador, camada, dados, fluxo, aposSubmissao);
             return;
         }
@@ -301,7 +301,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     moe_grande::iniciar(controleFalha, fluxo);
     // A camada que começa pela PLE (a mesma constante de executar_prefill_grande).
     constexpr uint32_t CAMADA_PLE = 1;
-    static_assert(CAMADA_PLE != 0, "a combinação dentro da PLE é a da camada anterior à PLE");
+    static_assert(CAMADA_PLE != 0, "the combination inside the PLE is that of the layer before the PLE");
     std::array<prefill_recorrencias::ControleGDN, dimensoes_modelo::CAMADAS> controles{};
     for (uint32_t indice = 0; indice < modelo.camadas.size(); ++indice) controles[indice] = modelo.camadas[indice].controleGDN;
     // Por sub-bloco: a camada anterior adiou o resíduo da atenção (a combinação dele é a adiada).
@@ -507,7 +507,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             static bool avisoFormaEntradaM8BEmitido = false;
             if (!avisoFormaEntradaM8BEmitido) {
                 avisoFormaEntradaM8BEmitido = true;
-                std::fprintf(stderr, "prefill_grande M8B aviso R5: projecao entrada nao blocada m=%d n=%d k=%d\n",
+                std::fprintf(stderr, "prefill_grande M8B warning R5: input projection not blocked m=%d n=%d k=%d\n",
                              densa.m, densa.n, densa.k);
             }
         }
@@ -526,7 +526,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             densa_F32(npu::OperadorPrefillE3::DENSA_ENTRADA, indice, cedeEntrada, densa, projecaoGDNBlocada,
                       projecaoQSABlocada, zeragem);
         }
-        if (zeragem && *zeragem) throw std::logic_error("zeragem de abertura adiada não foi executada na camada 0");
+        if (zeragem && *zeragem) throw std::logic_error("deferred opening zeroing was not executed in layer 0");
         CursorTemporarios cursor(temporariosRecorrencias.first, temporariosRecorrencias.second);
         uint32_t metadeSaidaGDN = 0;
         if (camada.QSA) {
@@ -569,7 +569,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             }
             if (dividirEntradaGDN) {
                 if (!metadeSaidaGDN)
-                    throw std::logic_error("entrada GDN dividida sem a saída sobreposta da mesma camada");
+                    throw std::logic_error("split GDN input without the overlapping output of the same layer");
                 sobreposicao.lancarEntrada = &lancar_segunda_metade_entrada_GDN;
                 sobreposicao.contextoEntrada = &contextoEntradaGDN;
                 contextoEntradaGDN = {&entradaDividida, fluxo};

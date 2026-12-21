@@ -100,9 +100,9 @@ public:
                                    GerenciadorPoolPaginasQSA* poolPaginas = nullptr)
         : contexto_(contexto), orcamentoBytes_(orcamentoBytes), poolPaginas_(poolPaginas) {
         if (!contexto_ || (contexto_ % 2048u))
-            throw std::invalid_argument("ArvorePrefixoRadixHIP exige contexto positivo múltiplo de 2048");
+            throw std::invalid_argument("ArvorePrefixoRadixHIP requires a positive context that is a multiple of 2048");
         if (slotsPool > 32u)
-            throw std::invalid_argument("ArvorePrefixoRadixHIP aceita no máximo 32 slots pré-alocados");
+            throw std::invalid_argument("ArvorePrefixoRadixHIP accepts at most 32 preallocated slots");
         // No modo zero-copy (poolPaginas_ != nullptr), os nós armazenam apenas os estados recorrentes fixos
         // (GDN S_h, conv, PLE ~155 MiB -> slot de 176 MiB); os caches KV QSA ficam no pool compartilhado por page_id.
         const uint64_t BYTES_SLOT = poolPaginas_ ? (176ull << 20) : (340ull << 20);
@@ -167,8 +167,8 @@ public:
     ~ArvorePrefixoRadixHIP() {
         if (totalGuardas_ || totalRestauracoes_) {
             std::fprintf(stderr,
-                         "prefixo_KV_radix resumo nos=%zu guardas=%llu restauracoes_cross=%llu bytes_MB=%.1f "
-                         "blocos_reaproveitados=%llu\n",
+                         "prefix_KV_radix summary nodes=%zu guards=%llu restores_cross=%llu bytes_MB=%.1f "
+                         "blocks_reused=%llu\n",
                          nos_.size(), (unsigned long long)totalGuardas_, (unsigned long long)totalRestauracoes_,
                          double(bytesUsados_) / (1024.0 * 1024.0), (unsigned long long)totalBlocosReaproveitados_);
             std::fflush(stderr);
@@ -219,10 +219,10 @@ public:
             // Pontos de guarda Radix são sempre múltiplos de 2048 (G % 4 == 0): nenhum token incompleto fica no anel raw.
             if (eh_raw_qsa(l.nome)) continue;
             const uint64_t vivo = endAlvo.at(l.buffer);
-            if (!vivo || !l.bytes) throw std::runtime_error("radix: estado alvo sem endereço: " + l.nome);
+            if (!vivo || !l.bytes) throw std::runtime_error("radix: target state without an address: " + l.nome);
             if (eh_cache_qsa(l.nome)) {
                 if (l.bytes % contexto_)
-                    throw std::runtime_error("radix: cache QSA alvo indivisível pelo contexto: " + l.nome);
+                    throw std::runtime_error("radix: target QSA cache not divisible by the context: " + l.nome);
                 vb.qsaAlvo.push_back({vivo, l.bytes, l.bytes / contexto_, l.nome});
             } else {
                 vb.recorrentes.push_back({vivo, l.bytes, l.nome});
@@ -232,13 +232,13 @@ public:
             if (l.categoria != "estado") continue;
             if (eh_raw_qsa(l.nome) || !eh_cache_qsa(l.nome)) continue;
             const uint64_t vivo = endDraft.at(l.buffer);
-            if (!vivo || !l.bytes) throw std::runtime_error("radix: cache QSA draft sem endereço: " + l.nome);
+            if (!vivo || !l.bytes) throw std::runtime_error("radix: draft QSA cache without an address: " + l.nome);
             if (l.bytes % contexto_)
-                throw std::runtime_error("radix: cache QSA draft indivisível pelo contexto: " + l.nome);
+                throw std::runtime_error("radix: draft QSA cache not divisible by the context: " + l.nome);
             vb.qsaDraft.push_back({vivo, l.bytes, l.bytes / contexto_, l.nome});
         }
         if (vb.recorrentes.empty() || vb.qsaAlvo.empty() || vb.qsaDraft.empty())
-            throw std::runtime_error("radix: vaga sem recorrentes ou caches QSA alvo/draft");
+            throw std::runtime_error("radix: slot without recurrent states or target/draft QSA caches");
     }
 
     /**
@@ -288,7 +288,7 @@ public:
     void soltar(int32_t posicao, uint64_t fnv) {
         const auto it = nos_.find({posicao, fnv});
         if (it == nos_.end() || it->second->fixacoes == 0)
-            throw std::logic_error("radix: soltar sem fixação para pos=" + std::to_string(posicao));
+            throw std::logic_error("radix: release without a pin for pos=" + std::to_string(posicao));
         --it->second->fixacoes;
     }
 
@@ -331,7 +331,7 @@ public:
                 return;
             }
             no.chaveColidida = true;
-            std::fprintf(stderr, "prefixo_KV_radix guarda_pulada vaga=%u pos=%d motivo=colisao_fnv fnv=%016llx nos=%zu\n",
+            std::fprintf(stderr, "prefix_KV_radix guard_skipped slot=%u pos=%d reason=collision_fnv fnv=%016llx nodes=%zu\n",
                          vaga, meta.posicao, (unsigned long long)meta.fnv, nos_.size());
             std::fflush(stderr);
             return;
@@ -371,7 +371,7 @@ public:
                 const auto fixados = std::count_if(nos_.begin(), nos_.end(),
                                                    [](const auto& par) { return par.second->fixacoes != 0; });
                 if (fixados) {
-                    std::fprintf(stderr, "prefixo_KV_radix guarda_pulada vaga=%u pos=%d motivo=fixados fixados=%zu nos=%zu\n",
+                    std::fprintf(stderr, "prefix_KV_radix guard_skipped slot=%u pos=%d reason=pinned pinned=%zu nodes=%zu\n",
                                  vaga, meta.posicao, size_t(fixados), nos_.size());
                     std::fflush(stderr);
                 }
@@ -477,12 +477,60 @@ public:
         if (blocoReaproveitado) ++totalBlocosReaproveitados_;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,
-                     "prefixo_KV_radix guardado vaga=%u pos=%d pai=%d fnv=%016llx draft=%s ms=%.2f nos=%zu bytes_MB=%.1f "
-                     "bloco=%s%s\n",
-                     vaga, meta.posicao, inicioQSA, (unsigned long long)meta.fnv, draftJaPronto ? "pronto" : "adiado",
+                     "prefix_KV_radix saved slot=%u pos=%d parent=%d fnv=%016llx draft=%s ms=%.2f nodes=%zu bytes_MB=%.1f "
+                     "block=%s%s\n",
+                     vaga, meta.posicao, inicioQSA, (unsigned long long)meta.fnv, draftJaPronto ? "ready" : "deferred",
                      ms, nos_.size(), double(bytesUsados_) / (1024.0 * 1024.0), origemBloco,
                      poolPaginas_ ? " kv=zero_copy" : "");
         std::fflush(stderr);
+    }
+
+    /**
+     * Simula sem efeitos colaterais quantas páginas físicas seriam devolvidas ao pool ao descascar todos os nós não
+     * fixados da árvore Radix, levando em conta reduções externas de refcount (ex.: prefixos locais de vagas ociosas
+     * que também podem ser despejados).
+     *
+     * @param refDescExternos mapa `page_id -> decremento` de páginas que já perderiam referências fora da árvore Radix
+     * @return size_t páginas adicionais (além das já zeradas por `refDescExternos`) liberáveis pela árvore Radix
+     * @throws std::bad_alloc em falha de lista temporária
+     * @llmdoc Usado por `GerenciadorPoolPaginasQSA::garantir_capacidade_admissao` no `entrar` para prever exatamente a
+     *   capacidade recuperável sem despejar nenhum nó antes de admitir a requisição.
+     */
+    size_t contar_despejaveis(const std::unordered_map<int32_t, uint32_t>& refDescExternos) const {
+        if (!poolPaginas_ || nos_.empty()) return 0u;
+        std::unordered_map<const No*, uint32_t> filhosSim;
+        filhosSim.reserve(nos_.size());
+        std::vector<const No*> fila;
+        fila.reserve(nos_.size());
+        for (const auto& [ch, ptr] : nos_) {
+            const No* n = ptr.get();
+            filhosSim[n] = n->filhos;
+            if (n->filhos == 0u && n->fixacoes == 0u) fila.push_back(n);
+        }
+        std::unordered_map<int32_t, uint32_t> refDelta;
+        size_t totalLiberaveis = 0u;
+        size_t cursor = 0u;
+        while (cursor < fila.size()) {
+            const No* n = fila[cursor++];
+            auto contabilizar = [&](int32_t p) {
+                const uint32_t rc = poolPaginas_->refcount_pagina(p);
+                if (rc == 0u) return;
+                const auto itExt = refDescExternos.find(p);
+                const uint32_t descExt = (itExt != refDescExternos.end()) ? itExt->second : 0u;
+                if (descExt >= rc) return;  // já contabilizada como liberável pelo despejo externo
+                const uint32_t d = ++refDelta[p];
+                if (descExt + d == rc) ++totalLiberaveis;
+            };
+            for (const int32_t p : n->paginasFisicas) contabilizar(p);
+            if (n->paginaFronteiraPai >= 0) contabilizar(n->paginaFronteiraPai);
+            if (n->pai) {
+                auto itP = filhosSim.find(n->pai);
+                if (itP != filhosSim.end() && itP->second > 0u) {
+                    if (--itP->second == 0u && n->pai->fixacoes == 0u) fila.push_back(n->pai);
+                }
+            }
+        }
+        return totalLiberaveis;
     }
 
     /**
@@ -606,10 +654,10 @@ public:
      */
     void restaurar(uint32_t vaga, int32_t posicao, uint64_t fnv, LacoServeMTP::PrefixoGuardado& outMeta,
                    uint32_t paginasAlcance = 0) {
-        if (vaga >= vagas_.size()) throw std::runtime_error("radix: vaga destino inválida");
+        if (vaga >= vagas_.size()) throw std::runtime_error("radix: invalid destination slot");
         const auto it = nos_.find({posicao, fnv});
         if (it == nos_.end())
-            throw std::runtime_error("radix: prefixo ausente para pos=" + std::to_string(posicao));
+            throw std::runtime_error("radix: prefix missing for pos=" + std::to_string(posicao));
         No* alvo = it->second.get();
 
         // Monta cadeia da raiz até o nó alvo.
@@ -620,7 +668,7 @@ public:
                     finalizar_draft_vaga(uint32_t(cur->vagaDraftPendente));
                 }
                 if (!cur->draftPronto)
-                    throw std::runtime_error("radix: snapshot QSA do draft incompleto para pos=" +
+                    throw std::runtime_error("radix: incomplete draft QSA snapshot for pos=" +
                                              std::to_string(cur->meta.posicao));
             }
             cadeia.push_back(cur);
@@ -636,7 +684,7 @@ public:
                 if (seg->paginaFronteiraPai >= 0) {
                     const size_t idxFronteira = size_t(seg->inicioQSA / 16 - 1);
                     if (seg->inicioQSA < 16 || idxFronteira >= paginasPrefixo.size())
-                        throw std::runtime_error("radix: índice de fronteira CoW inválido na restauração");
+                        throw std::runtime_error("radix: invalid CoW boundary index in the restore");
                     paginasPrefixo[idxFronteira] = seg->paginaFronteiraPai;
                 }
                 paginasPrefixo.insert(paginasPrefixo.end(), seg->paginasFisicas.begin(), seg->paginasFisicas.end());
@@ -682,7 +730,7 @@ public:
         ++totalRestauracoes_;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,
-                     "prefixo_KV_radix restaurado vaga=%u pos=%d fnv=%016llx segmentos=%zu ms=%.2f nos=%zu bytes_MB=%.1f%s\n",
+                     "prefix_KV_radix restored slot=%u pos=%d fnv=%016llx segments=%zu ms=%.2f nodes=%zu bytes_MB=%.1f%s\n",
                      vaga, posicao, (unsigned long long)fnv, cadeia.size(), ms, nos_.size(),
                      double(bytesUsados_) / (1024.0 * 1024.0), poolPaginas_ ? " kv=zero_copy" : "");
         std::fflush(stderr);
@@ -797,7 +845,7 @@ private:
      */
     static void HIPW_RADIX(hipError_t e) {
         if (e != hipSuccess)
-            throw std::runtime_error(std::string("ArvorePrefixoRadixHIP erro HIP: ") + hipGetErrorString(e));
+            throw std::runtime_error(std::string("ArvorePrefixoRadixHIP HIP error: ") + hipGetErrorString(e));
     }
 
     /**
@@ -840,7 +888,7 @@ private:
         try {
             liberar_buffers(no);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "ERRO FATAL radix: falha ao soltar páginas do pool no fechamento: %s\n", e.what());
+            std::fprintf(stderr, "FATAL ERROR radix: failed to release pool pages on close: %s\n", e.what());
             std::fflush(stderr);
             no.paginasFisicas.clear();
             no.paginaFronteiraPai = -1;

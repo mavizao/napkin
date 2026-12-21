@@ -155,7 +155,7 @@ class FonteADLX:
                             ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(lista)), 'GetGPUs')
         tamanho = metodo(lista.value, 'IADLXGPUListVtbl', 'Size', ctypes.c_uint)()
         if tamanho < 1:
-            raise RuntimeError('ADLX sem GPU')
+            raise RuntimeError('ADLX without a GPU')
         self.gpu = ctypes.c_void_p()
         self._exigir(metodo(lista.value, 'IADLXGPUListVtbl', 'At_GPUList', ctypes.c_int, ctypes.c_uint,
                             ctypes.POINTER(ctypes.c_void_p))(0, ctypes.byref(self.gpu)), 'At_GPUList')
@@ -269,7 +269,7 @@ class FonteADL:
                 break
         self.tentativas = ' '.join(tentativas)
         if self.adaptador is None:
-            raise RuntimeError(f'nenhum adaptador com PMLog ({quantos.value} adaptadores; {self.tentativas})')
+            raise RuntimeError(f'no adapter with PMLog ({quantos.value} adapters; {self.tentativas})')
         self.indices = [i for i in range(ADL_MAX_SENSORES) if self.saida.sensores[i].suportado]
         self.consultar = self.dll.ADL2_New_QueryPMLogData_Get
 
@@ -330,7 +330,7 @@ class FontePDH:
         tamanho = ctypes.c_uint32(0)
         self.pdh.PdhExpandWildCardPathW(None, self.CAMINHO, None, ctypes.byref(tamanho), 0)
         if tamanho.value == 0:
-            raise RuntimeError('Energy Meter sem instâncias no PDH')
+            raise RuntimeError('Energy Meter without instances in PDH')
         area = ctypes.create_unicode_buffer(tamanho.value)
         rc = self.pdh.PdhExpandWildCardPathW(None, self.CAMINHO, area, ctypes.byref(tamanho), 0)
         if rc != 0:
@@ -345,7 +345,7 @@ class FontePDH:
                 instancia = caminho[caminho.find('(') + 1:caminho.rfind(')')]
                 self.nomes.append('pdh_' + ''.join(ch if ch.isalnum() else '_' for ch in instancia) + '_mW')
         if not self.contadores:
-            raise RuntimeError('nenhum contador Energy Meter aceito')
+            raise RuntimeError('no Energy Meter counter accepted')
         self.pdh.PdhCollectQueryData(self.consulta)
 
     def colunas(self):
@@ -402,7 +402,7 @@ def principal():
     argumentos.add_argument('--fontes', default='adlx,adl,pdh')
     a = argumentos.parse_args()
     if os.path.exists(a.saida):
-        print(f'{a.saida} já existe: não sobrescrevo', file=sys.stderr)
+        print(f'{a.saida} already exists: not overwriting', file=sys.stderr)
         return 1
     kernel32 = ctypes.WinDLL('kernel32')
     frequencia = ctypes.c_int64(0)
@@ -427,12 +427,12 @@ def principal():
                 extra = f' gpu="{fonte.nome_gpu}" versao=0x{fonte.versao:016x} modo={fonte.modo} faixa_hist_ms={fonte.faixa}'
             elif nome == 'adl':
                 extra = f' adaptador={fonte.adaptador} sensores={fonte.indices} tentativas="{fonte.tentativas}"'
-            metadados.append(f'# fonte {nome} ok{extra}')
+            metadados.append(f'# source {nome} ok{extra}')
         except Exception as erro:  # registrar a falha da fonte e seguir com as demais
-            metadados.append(f'# fonte {nome} erro={type(erro).__name__}: {erro}')
+            metadados.append(f'# source {nome} error={type(erro).__name__}: {erro}')
     if not any(n in ('adlx', 'adl') for n, _ in fontes):
         with open(a.saida, 'w', encoding='utf-8') as arquivo:
-            arquivo.write('\n'.join(metadados) + '\n# sem fonte de relógio\n')
+            arquivo.write('\n'.join(metadados) + '\n# no clock source\n')
         print('\n'.join(metadados), file=sys.stderr)
         return 2
     colunas = ['qpc_ns', 'unix_ns', 'custo_us', 'atrasos']
@@ -470,7 +470,7 @@ def principal():
                 if os.path.exists(a.parar):
                     break
             if depois > limite:
-                arquivo.write('# duração máxima atingida\n')
+                arquivo.write('# maximum duration reached\n')
                 break
             proximo += intervalo_ns
             if proximo < depois:

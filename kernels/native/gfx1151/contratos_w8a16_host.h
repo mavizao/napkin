@@ -233,14 +233,14 @@ inline void conferir_blocos_por_vagas(const std::vector<VinculoGPU>& v,const Ace
         for(uint32_t i=1;i<=2;++i)
             exigir(b[i].buffer==a[i].buffer && inicio_acesso_hc(b[i])==inicio_acesso_hc(a[i]) &&
                    quantidade_acesso_hc(b[i])==quantidade_acesso_hc(a[i]),
-                   "W8A16 por vagas: peso e escala iguais em todas as vagas");
+                   "W8A16 per slot: weight and scale equal across all slots");
         for(uint32_t u=0;u<partes;++u) {
             if(u==p)continue;
             const AcessoGPU* o=a+u*bloco;
             const uint32_t s=b[saida].buffer;
             exigir(s!=o[saida].buffer && s!=o[0].buffer && !cruzam(s,o[saida].buffer) && !cruzam(s,o[0].buffer) &&
                    (normado==UINT32_MAX || (s!=o[normado].buffer && !cruzam(s,o[normado].buffer))),
-                   "W8A16 por vagas: saida de uma vaga separada da entrada e da saida das outras");
+                   "W8A16 per slot: output of one slot separate from the input and output of the others");
         }
     }
 }
@@ -276,9 +276,9 @@ inline bool gdn_densa_forma(const GrafoHost& g,const std::vector<VinculoGPU>& v,
  */
 inline void gdn_densa_bloco(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
     static_assert(dimensoes_modelo::PLE_DIM==dimensoes_modelo::OCULTO,
-        "PLE_DIM != OCULTO: as formas da key e do value da PLE abaixo usam K = OCULTO e N = PLE_DIM; generalizar para "
-        "(HC_LARGURA, PLE_DIM) e (OCULTO, PLE_DIM) aqui, em contrato_gdn_densa_w8a16_bloco (gdn_densa_w8a16.h) e no "
-        "despacho do corpo do in_proj por K == OCULTO (gdn_densa_w8a16.h)");
+        "PLE_DIM != OCULTO: the PLE key and value shapes below use K = OCULTO and N = PLE_DIM; generalize to "
+        "(HC_LARGURA, PLE_DIM) and (OCULTO, PLE_DIM) here, in contrato_gdn_densa_w8a16_bloco (gdn_densa_w8a16.h) and in "
+        "in_proj body dispatch by K == OCULTO (gdn_densa_w8a16.h)");
     const uint64_t m=parametro_host(g,t,Parametro::M),n=parametro_host(g,t,Parametro::N),k=parametro_host(g,t,Parametro::K),
         q=t.quantidade,c0=t.inicio;
     exigir(((n==uint64_t(dimensoes_modelo::GDN_LINHAS_ENTRADA) && k==uint64_t(dimensoes_modelo::OCULTO)) ||
@@ -288,27 +288,27 @@ inline void gdn_densa_bloco(const GrafoHost& g,const std::vector<VinculoGPU>& v,
         !parametro_host(g,t,Parametro::FP8) &&
         parametro_host(g,t,Parametro::SLOT,UINT64_MAX)==UINT64_MAX && ((m>=1 && m<=4) || m==16 || m==32 || m==64) &&
         c0%16==0 && q && q%16==0 && q<=256 && c0+q<=n,
-        "Densa GDN W8A16: forma fora do modelo, M 1-4/16/32/64 e colunas multiplas de 16 ate 256");
-    span(v,a[0],LER,BF16,0,m*k,m*k,"Densa GDN W8A16: x BF16 M*K inteiro");
-    alinhado(v,a[0],"Densa GDN W8A16: x alinhado a 16 B");
-    span(v,a[1],LER,FP8,c0*k,q*k,n*k,"Densa GDN W8A16: peso INT8 com o span das colunas");
-    readonly(v,a[1],"Densa GDN W8A16: peso readonly");
-    alinhado(v,a[1],"Densa GDN W8A16: peso alinhado a 16 B");
-    span(v,a[2],LER,F32,c0,q,n,"Densa GDN W8A16: escala F32 [N] com o span");
-    readonly(v,a[2],"Densa GDN W8A16: escala readonly");
-    exigir(a[3].buffer<v.size(),"Densa GDN W8A16: saida fora dos bindings");
+        "Dense GDN W8A16: shape outside the model, M 1-4/16/32/64 and columns multiple of 16 up to 256");
+    span(v,a[0],LER,BF16,0,m*k,m*k,"Dense GDN W8A16: whole x BF16 M*K");
+    alinhado(v,a[0],"Dense GDN W8A16: x aligned to 16 B");
+    span(v,a[1],LER,FP8,c0*k,q*k,n*k,"Dense GDN W8A16: INT8 weight with the column span");
+    readonly(v,a[1],"Dense GDN W8A16: weight readonly");
+    alinhado(v,a[1],"Dense GDN W8A16: weight aligned to 16 B");
+    span(v,a[2],LER,F32,c0,q,n,"Dense GDN W8A16: scale F32 [N] with the span");
+    readonly(v,a[2],"Dense GDN W8A16: scale readonly");
+    exigir(a[3].buffer<v.size(),"Dense GDN W8A16: output outside the bindings");
     const uint32_t dts=v[a[3].buffer].dtype;
-    exigir(dts==BF16 || dts==F32,"Densa GDN W8A16: saida BF16 ou F32");
+    exigir(dts==BF16 || dts==F32,"Dense GDN W8A16: output BF16 or F32");
     for(uint64_t r=0;r<m;++r) {
-        exigir(a[3+r].buffer==a[3].buffer,"Densa GDN W8A16: saidas no mesmo buffer");
-        span(v,a[3+r],GRAVAR,dts,r*n+c0,q,m*n,"Densa GDN W8A16: saida (r*N + inicio, q) de M*N");
+        exigir(a[3+r].buffer==a[3].buffer,"Dense GDN W8A16: outputs in the same buffer");
+        span(v,a[3+r],GRAVAR,dts,r*n+c0,q,m*n,"Dense GDN W8A16: output (r*N + start, q) of M*N");
     }
     exigir(a[3].buffer!=a[0].buffer && a[3].buffer!=a[1].buffer && a[3].buffer!=a[2].buffer,
-        "Densa GDN W8A16: saida sem alias com x/peso/escala");
+        "Dense GDN W8A16: output without alias with x/weight/scale");
     const auto y=v[a[3].buffer],x=v[a[0].buffer],w=v[a[1].buffer];
     const uint64_t yb=y.elementos*(dts==F32 ? 4 : 2);
     exigir(!(y.endereco<x.endereco+x.elementos*2 && x.endereco<y.endereco+yb) &&
-        !(y.endereco<w.endereco+w.elementos && w.endereco<y.endereco+yb),"Densa GDN W8A16: alias fisico da saida");
+        !(y.endereco<w.endereco+w.elementos && w.endereco<y.endereco+yb),"Dense GDN W8A16: physical output alias");
 }
 
 /**
@@ -326,7 +326,7 @@ inline void gdn_densa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const 
     if(!partes) {gdn_densa_bloco(g,v,t,a);return;}
     for(uint32_t p=0;p<partes;++p) {
         gdn_densa_bloco(g,v,t,a+p*7u);
-        exigir(v[a[p*7u+3].buffer].dtype==v[a[3].buffer].dtype,"Densa GDN W8A16 por vagas: saidas do mesmo dtype");
+        exigir(v[a[p*7u+3].buffer].dtype==v[a[3].buffer].dtype,"Dense GDN W8A16 per slots: outputs of the same dtype");
     }
     conferir_blocos_por_vagas(v,a,partes,7u,3u,UINT32_MAX);
 }
@@ -378,73 +378,73 @@ inline void gdn_rec(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Ta
     const uint64_t T=parametro_host(g,t,Parametro::TAMANHO),B=parametro_host(g,t,Parametro::PARTES),
         M=parametro_host(g,t,Parametro::M),cap=parametro_host(g,t,Parametro::CONTEXTO);
     exigir((T==1 || T==4 || T==16 || T==32 || T==64) && B && M==B*T && M<=64 && t.requisicao>=0 &&
-        uint64_t(t.requisicao)<B,"Recorrencia GDN W8A16 exige T 1/4/16/32/64, M = B*T <= 64 e requisicao < B");
+        uint64_t(t.requisicao)<B,"GDN W8A16 recurrence requires T 1/4/16/32/64, M = B*T <= 64 and request < B");
     const uint64_t b=uint64_t(t.requisicao);
     auto proj=[&](uint32_t i){
         span(v,a[i],LER,F32,b*T*REC_LINHAS,T*REC_LINHAS,M*REC_LINHAS,
-            "Recorrencia GDN W8A16: in_proj F32 [M][16480] nas linhas da requisicao");};
-    auto ctl=[&](uint32_t i){span(v,a[i],LER,I32,b*4,4,B*4,"Recorrencia GDN W8A16: controle I32 [B][4] (b*4, 4)");};
+            "GDN W8A16 recurrence: in_proj F32 [M][16480] in the request rows");};
+    auto ctl=[&](uint32_t i){span(v,a[i],LER,I32,b*4,4,B*4,"GDN W8A16 recurrence: control I32 [B][4] (b*4, 4)");};
     auto distintos=[&](uint32_t de,uint32_t ate){
         for(uint32_t i=de;i<=ate;++i)for(uint32_t k=0;k<i;++k)
-            exigir(a[i].buffer!=a[k].buffer,"Recorrencia GDN W8A16: buffers de saida/estado distintos");};
+            exigir(a[i].buffer!=a[k].buffer,"GDN W8A16 recurrence: distinct output/state buffers");};
     constexpr uint64_t HV=dimensoes_modelo::GDN_CABECAS_V,HK=dimensoes_modelo::GDN_CABECAS_QK,
         DIM_CAB=dimensoes_modelo::GDN_DIM_CABECA,DIM_QK=dimensoes_modelo::GDN_DIM_QK,
         DIM_V=dimensoes_modelo::GDN_DIM_V,CANAIS=dimensoes_modelo::GDN_CANAIS_CONV,
         V_POR_QK=dimensoes_modelo::GDN_V_POR_QK;
     if(classe==REC_PORTA) {
         exigir(t.cabeca>=0 && uint64_t(t.cabeca)<HV && parametro_host(g,t,Parametro::EPS_BITS)==0x358637bdu,
-            "PORTA GDN W8A16 exige cabeca V < HV e EPS_BITS de 1e-6");
+            "GDN W8A16 GATE requires V head < HV and EPS_BITS of 1e-6");
         const uint64_t rh=b*HV+uint64_t(t.cabeca),q=4*T*REC_PARCIAL;
-        span(v,a[0],LER,F32,rh*q,q,B*HV*q,"PORTA GDN W8A16: parcial dos 4 grupos");
+        span(v,a[0],LER,F32,rh*q,q,B*HV*q,"GDN W8A16 GATE: partial of the 4 groups");
         proj(1);
-        gdn_rec_peso(v,a[2],DIM_CAB,"PORTA GDN W8A16: peso da norma F32 [128] readonly");
+        gdn_rec_peso(v,a[2],DIM_CAB,"GDN W8A16 GATE: F32 norm weight [128] readonly");
         for(uint64_t r=0;r<T;++r) {
-            exigir(a[3+r].buffer==a[3].buffer,"PORTA GDN W8A16: saidas no mesmo buffer");
+            exigir(a[3+r].buffer==a[3].buffer,"GDN W8A16 GATE: outputs in the same buffer");
             span(v,a[3+r],GRAVAR,BF16,(b*T+r)*DIM_V+uint64_t(t.cabeca)*DIM_CAB,DIM_CAB,M*DIM_V,
-                "PORTA GDN W8A16: saida BF16 [M][GDN_DIM_V]");
+                "GDN W8A16 GATE: BF16 output [M][GDN_DIM_V]");
         }
         distintos(3,3);
         return;
     }
     exigir(cap && cap<=REC_CAP_MAX && (T>REC_T_REGISTROS || cap>=2*T),
-        "Recorrencia GDN W8A16 exige CONTEXTO (CAP) em [2T, 16] (prefill T > 4: 1..16)");
+        "GDN W8A16 recurrence requires CONTEXTO (CAP) in [2T, 16] (prefill T > 4: 1..16)");
     if(classe==REC_CONV) {
-        exigir(t.cabeca>=0 && uint64_t(t.cabeca)<HK,"CONV-QK GDN W8A16 exige cabeca K < HK");
+        exigir(t.cabeca>=0 && uint64_t(t.cabeca)<HK,"CONV-QK GDN W8A16 requires head K < HK");
         const uint64_t kh=uint64_t(t.cabeca),rk=b*HK+kh,an=DIM_CAB*REC_ANEL;
         proj(0);
-        gdn_rec_peso(v,a[1],CANAIS*4,"CONV-QK GDN W8A16: peso da conv F32 [CANAIS*4] readonly");
+        gdn_rec_peso(v,a[1],CANAIS*4,"CONV-QK GDN W8A16: conv weight F32 [CANAIS*4] readonly");
         ctl(2);
-        span(v,a[3],LER_GRAVAR,F32,(b*CANAIS+kh*DIM_CAB)*REC_ANEL,an,B*CANAIS*REC_ANEL,"CONV-QK GDN W8A16: anel dos canais q");
-        exigir(a[4].buffer==a[3].buffer,"CONV-QK GDN W8A16: anel q/k no mesmo buffer");
-        span(v,a[4],LER_GRAVAR,F32,(b*CANAIS+DIM_QK+kh*DIM_CAB)*REC_ANEL,an,0,"CONV-QK GDN W8A16: anel dos canais k");
-        span(v,a[5],LER_GRAVAR,F32,rk*cap*DIM_CAB,cap*DIM_CAB,B*HK*cap*DIM_CAB,"CONV-QK GDN W8A16: registros de k");
+        span(v,a[3],LER_GRAVAR,F32,(b*CANAIS+kh*DIM_CAB)*REC_ANEL,an,B*CANAIS*REC_ANEL,"CONV-QK GDN W8A16: ring of the q channels");
+        exigir(a[4].buffer==a[3].buffer,"CONV-QK GDN W8A16: q/k ring in the same buffer");
+        span(v,a[4],LER_GRAVAR,F32,(b*CANAIS+DIM_QK+kh*DIM_CAB)*REC_ANEL,an,0,"CONV-QK GDN W8A16: ring of the k channels");
+        span(v,a[5],LER_GRAVAR,F32,rk*cap*DIM_CAB,cap*DIM_CAB,B*HK*cap*DIM_CAB,"CONV-QK GDN W8A16: k records");
         span(v,a[6],GRAVAR,F32,rk*T*(2*DIM_CAB),T*(2*DIM_CAB),B*HK*T*(2*DIM_CAB),"CONV-QK GDN W8A16: qk F32 [B][HK][T][256]");
         distintos(5,6);
         exigir(a[3].buffer!=a[0].buffer && a[3].buffer!=a[1].buffer && a[3].buffer!=a[2].buffer,
-            "CONV-QK GDN W8A16: anel sem alias");
+            "CONV-QK GDN W8A16: ring without alias");
         p.estados.insert(p.estados.end(),{a[3].buffer,a[5].buffer});
         return;
     }
     exigir(t.cabeca>=0 && uint64_t(t.cabeca)<HV && t.inicio%32==0 && t.inicio<DIM_CAB && t.quantidade==32 &&
         parametro_host(g,t,Parametro::HEADS_V)==HV,
-        "COLUNAS GDN W8A16 exige cabeca V < HV, inicio = 32*g < 128, quantidade 32 e HEADS_V = HV");
+        "COLUNAS GDN W8A16 requires head V < HV, start = 32*g < 128, count 32 and HEADS_V = HV");
     const uint64_t h=uint64_t(t.cabeca),gr=t.inicio/32,rk=b*HK+h/V_POR_QK,rg=(b*HV+h)*4+gr;
     proj(0);
-    gdn_rec_peso(v,a[1],CANAIS*4,"COLUNAS GDN W8A16: peso da conv readonly");
+    gdn_rec_peso(v,a[1],CANAIS*4,"COLUNAS GDN W8A16: conv weight readonly");
     gdn_rec_peso(v,a[2],HV,"COLUNAS GDN W8A16: A_log F32 [HV] readonly");
     gdn_rec_peso(v,a[3],HV,"COLUNAS GDN W8A16: dt_bias F32 [HV] readonly");
     ctl(4);
     span(v,a[5],LER_GRAVAR,F32,(b*CANAIS+2*DIM_QK+h*DIM_CAB+gr*32)*REC_ANEL,32*REC_ANEL,B*CANAIS*REC_ANEL,
-        "COLUNAS GDN W8A16: anel dos 32 canais v do grupo");
-    span(v,a[6],LER,F32,rk*T*(2*DIM_CAB),T*(2*DIM_CAB),B*HK*T*(2*DIM_CAB),"COLUNAS GDN W8A16: qk da cabeca K h/V_POR_QK");
-    span(v,a[7],LER,F32,rk*cap*DIM_CAB,cap*DIM_CAB,B*HK*cap*DIM_CAB,"COLUNAS GDN W8A16: registros de k da cabeca K");
-    span(v,a[8],LER_GRAVAR,F32,rg*DIM_CAB*32,DIM_CAB*32,B*HV*4*DIM_CAB*32,"COLUNAS GDN W8A16: checkpoint do grupo");
-    span(v,a[9],LER_GRAVAR,F32,rg*cap*32,cap*32,B*HV*4*cap*32,"COLUNAS GDN W8A16: registros de erro do grupo");
-    span(v,a[10],LER_GRAVAR,F32,rg*cap,cap,B*HV*4*cap,"COLUNAS GDN W8A16: decaimentos do grupo");
-    span(v,a[11],GRAVAR,F32,rg*T*REC_PARCIAL,T*REC_PARCIAL,B*HV*4*T*REC_PARCIAL,"COLUNAS GDN W8A16: parcial do grupo");
+        "COLUNAS GDN W8A16: ring of the group's 32 v channels");
+    span(v,a[6],LER,F32,rk*T*(2*DIM_CAB),T*(2*DIM_CAB),B*HK*T*(2*DIM_CAB),"COLUNAS GDN W8A16: qk of head K h/V_POR_QK");
+    span(v,a[7],LER,F32,rk*cap*DIM_CAB,cap*DIM_CAB,B*HK*cap*DIM_CAB,"COLUNAS GDN W8A16: k records of head K");
+    span(v,a[8],LER_GRAVAR,F32,rg*DIM_CAB*32,DIM_CAB*32,B*HV*4*DIM_CAB*32,"COLUNAS GDN W8A16: group checkpoint");
+    span(v,a[9],LER_GRAVAR,F32,rg*cap*32,cap*32,B*HV*4*cap*32,"COLUNAS GDN W8A16: group error records");
+    span(v,a[10],LER_GRAVAR,F32,rg*cap,cap,B*HV*4*cap,"COLUNAS GDN W8A16: group decays");
+    span(v,a[11],GRAVAR,F32,rg*T*REC_PARCIAL,T*REC_PARCIAL,B*HV*4*T*REC_PARCIAL,"COLUNAS GDN W8A16: group partial");
     distintos(8,11);
     exigir(a[5].buffer!=a[0].buffer && a[5].buffer!=a[4].buffer && a[5].buffer!=a[6].buffer &&
-        a[5].buffer!=a[7].buffer,"COLUNAS GDN W8A16: anel sem alias");
+        a[5].buffer!=a[7].buffer,"COLUNAS GDN W8A16: ring without alias");
     p.estados.insert(p.estados.end(),{a[5].buffer,a[7].buffer,a[8].buffer,a[9].buffer,a[10].buffer});
 }
 
@@ -505,41 +505,41 @@ inline void moe_banco(const std::vector<VinculoGPU>& v,const AcessoGPU& w,const 
 inline void moe(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a,uint64_t corpo,
     Papel& p) {
     const uint64_t m=parametro_host(g,t,Parametro::M),H=MOE_OCULTO,I=MOE_INTER,K=MOE_TOPK,linhas=m*MOE_LINHAS_TOKEN;
-    exigir(m>=1 && m<=MOE_M_MAX,"MoE W4A16 exige M 1-64");
+    exigir(m>=1 && m<=MOE_M_MAX,"MoE W4A16 requires M 1-64");
     exigir(parametro_host(g,t,Parametro::PARTES,UINT64_MAX)==UINT64_MAX &&
         parametro_host(g,t,Parametro::SLOT,UINT64_MAX)==UINT64_MAX && parametro_host(g,t,Parametro::FP8,UINT64_MAX)==UINT64_MAX,
-        "MoE W4A16 nao leva PARTES, SLOT nem FP8");
+        "MoE W4A16 does not take PARTES, SLOT or FP8");
     const uint64_t tpw=parametro_host(g,t,Parametro::TAMANHO);
     switch(corpo) {
     case 40: {
         const uint32_t partes=(m==4 && (t.acessos_quantidade==14 || t.acessos_quantidade==21 || t.acessos_quantidade==28))
             ? (t.acessos_quantidade/7u) : 1u;
         exigir(t.inicio<MOE_BLOCOS_ROTEADOR && t.quantidade==MOE_BLOCOS_ROTEADOR && t.acessos_quantidade==partes*7u,
-            "ROTEADOR MoE W4A16 exige inicio = bloco < blocos(M), quantidade = blocos(M) e 7*V acessos");
+            "MoE W4A16 ROUTER requires start = block < blocks(M), count = blocks(M) and 7*V accesses");
         for(uint32_t v0=0;v0<partes;++v0) {
             const AcessoGPU* av=a+v0*7u;
-            span(v,av[0],LER,BF16,0,m*H,0,"ROTEADOR MoE W4A16: x BF16 [M*2560]");
-            alinhado(v,av[0],"ROTEADOR MoE W4A16: x alinhado");
-            span(v,av[1],LER,BF16,0,MOE_EXPERTS*H,MOE_EXPERTS*H,"ROTEADOR MoE W4A16: router BF16 [512*2560]");
-            readonly(v,av[1],"ROTEADOR MoE W4A16: router readonly");
-            alinhado(v,av[1],"ROTEADOR MoE W4A16: router alinhado");
-            span(v,av[2],LER,BF16,0,H,H,"ROTEADOR MoE W4A16: shared_expert_gate BF16 [2560]");
-            readonly(v,av[2],"ROTEADOR MoE W4A16: shared_expert_gate readonly");
-            alinhado(v,av[2],"ROTEADOR MoE W4A16: shared_expert_gate alinhado");
-            span(v,av[3],LER_GRAVAR,F32,0,MOE_TRAB_F32,MOE_TRAB_F32,"ROTEADOR MoE W4A16: trabalho F32 inteiro (modo 3)");
-            alinhado(v,av[3],"ROTEADOR MoE W4A16: trabalho alinhado");
-            span(v,av[4],GRAVAR,I32,0,m*K,0,"ROTEADOR MoE W4A16: ids I32 [M*10]");
-            span(v,av[5],GRAVAR,F32,0,m*K,0,"ROTEADOR MoE W4A16: pesos F32 [M*10]");
-            span(v,av[6],GRAVAR,I32,0,MOE_TAB_I32,MOE_TAB_I32,"ROTEADOR MoE W4A16: tabela I32 inteira");
-            alinhado(v,av[6],"ROTEADOR MoE W4A16: tabela alinhada");
+            span(v,av[0],LER,BF16,0,m*H,0,"MoE W4A16 ROUTER: x BF16 [M*2560]");
+            alinhado(v,av[0],"MoE W4A16 ROUTER: aligned x");
+            span(v,av[1],LER,BF16,0,MOE_EXPERTS*H,MOE_EXPERTS*H,"MoE W4A16 ROUTER: router BF16 [512*2560]");
+            readonly(v,av[1],"MoE W4A16 ROUTER: readonly router");
+            alinhado(v,av[1],"MoE W4A16 ROUTER: aligned router");
+            span(v,av[2],LER,BF16,0,H,H,"MoE W4A16 ROUTER: shared_expert_gate BF16 [2560]");
+            readonly(v,av[2],"MoE W4A16 ROUTER: readonly shared_expert_gate");
+            alinhado(v,av[2],"MoE W4A16 ROUTER: aligned shared_expert_gate");
+            span(v,av[3],LER_GRAVAR,F32,0,MOE_TRAB_F32,MOE_TRAB_F32,"MoE W4A16 ROUTER: whole F32 work (mode 3)");
+            alinhado(v,av[3],"MoE W4A16 ROUTER: aligned work");
+            span(v,av[4],GRAVAR,I32,0,m*K,0,"MoE W4A16 ROUTER: ids I32 [M*10]");
+            span(v,av[5],GRAVAR,F32,0,m*K,0,"MoE W4A16 ROUTER: weights F32 [M*10]");
+            span(v,av[6],GRAVAR,I32,0,MOE_TAB_I32,MOE_TAB_I32,"MoE W4A16 ROUTER: whole I32 table");
+            alinhado(v,av[6],"MoE W4A16 ROUTER: aligned table");
             if(v0>0) {
                 exigir(av[1].buffer==a[1].buffer && av[2].buffer==a[2].buffer,
-                    "ROTEADOR MoE W4A16 por vagas exige mesmo router e shared_expert_gate");
+                    "MoE W4A16 ROUTER by slots requires the same router and shared_expert_gate");
                 for(uint32_t j=0;j<v0;++j) {
                     const AcessoGPU* aj=a+j*7u;
                     exigir(av[3].buffer!=aj[3].buffer && av[4].buffer!=aj[4].buffer &&
                            av[5].buffer!=aj[5].buffer && av[6].buffer!=aj[6].buffer,
-                           "ROTEADOR MoE W4A16 por vagas exige trabalho/ids/pesos/tabela disjuntos");
+                           "MoE W4A16 ROUTER by slots requires disjoint work/ids/weights/table");
                 }
             }
             p.estados.push_back(av[3].buffer);
@@ -551,25 +551,25 @@ inline void moe(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tarefa
         const uint32_t partes=(m==4 && (t.acessos_quantidade==14 || t.acessos_quantidade==21 || t.acessos_quantidade==28))
             ? (t.acessos_quantidade/7u) : 1u;
         exigir(t.quantidade>=1 && t.inicio<t.quantidade && tpw>=1 && tpw<=MOE_TPW_MAX && t.acessos_quantidade==partes*7u,
-            "GATE_UP MoE W4A16 exige inicio = p < quantidade = P, TAMANHO 1-40 e 7*V acessos");
+            "GATE_UP MoE W4A16 requires start = p < count = P, TAMANHO 1-40 and 7*V accesses");
         for(uint32_t v0=0;v0<partes;++v0) {
             const AcessoGPU* av=a+v0*7u;
             span(v,av[0],LER,BF16,0,m*H,0,"GATE_UP MoE W4A16: x BF16 [M*2560]");
-            alinhado(v,av[0],"GATE_UP MoE W4A16: x alinhado");
-            span(v,av[1],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"GATE_UP MoE W4A16: tabela I32 inteira");
-            alinhado(v,av[1],"GATE_UP MoE W4A16: tabela alinhada");
-            moe_banco(v,av[2],av[3],"GATE_UP MoE W4A16: banco do gate");
-            moe_banco(v,av[4],av[5],"GATE_UP MoE W4A16: banco do up");
+            alinhado(v,av[0],"GATE_UP MoE W4A16: x aligned");
+            span(v,av[1],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"GATE_UP MoE W4A16: full I32 table");
+            alinhado(v,av[1],"GATE_UP MoE W4A16: aligned table");
+            moe_banco(v,av[2],av[3],"GATE_UP MoE W4A16: gate bank");
+            moe_banco(v,av[4],av[5],"GATE_UP MoE W4A16: up bank");
             span(v,av[6],GRAVAR,BF16,0,linhas*I,0,"GATE_UP MoE W4A16: h BF16 [M*11*640]");
-            alinhado(v,av[6],"GATE_UP MoE W4A16: h alinhado");
+            alinhado(v,av[6],"GATE_UP MoE W4A16: h aligned");
             if(v0>0) {
                 exigir(av[2].buffer==a[2].buffer && av[3].buffer==a[3].buffer &&
                        av[4].buffer==a[4].buffer && av[5].buffer==a[5].buffer,
-                       "GATE_UP MoE W4A16 por vagas exige mesmo banco gate/up");
+                       "GATE_UP MoE W4A16 per slot requires the same gate/up bank");
                 for(uint32_t j=0;j<v0;++j) {
                     const AcessoGPU* aj=a+j*7u;
                     exigir(av[1].buffer!=aj[1].buffer && av[6].buffer!=aj[6].buffer,
-                           "GATE_UP MoE W4A16 por vagas exige tabela e h disjuntos");
+                           "GATE_UP MoE W4A16 per slot requires disjoint table and h");
                 }
             }
             membro(p,g,t,av[6],t.inicio,t.inicio+1,t.quantidade);
@@ -580,22 +580,22 @@ inline void moe(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tarefa
         const uint32_t partes=(m==4 && (t.acessos_quantidade==10 || t.acessos_quantidade==15 || t.acessos_quantidade==20))
             ? (t.acessos_quantidade/5u) : 1u;
         exigir(t.quantidade>=1 && t.inicio<t.quantidade && tpw>=1 && tpw<=MOE_TPW_MAX && t.acessos_quantidade==partes*5u,
-            "DOWN MoE W4A16 exige inicio = p < quantidade = P, TAMANHO 1-40 e 5*V acessos");
+            "DOWN MoE W4A16 requires start = p < count = P, TAMANHO 1-40 and 5*V accesses");
         for(uint32_t v0=0;v0<partes;++v0) {
             const AcessoGPU* av=a+v0*5u;
-            span(v,av[0],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"DOWN MoE W4A16: tabela I32 inteira");
-            alinhado(v,av[0],"DOWN MoE W4A16: tabela alinhada");
+            span(v,av[0],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"DOWN MoE W4A16: whole I32 table");
+            alinhado(v,av[0],"DOWN MoE W4A16: aligned table");
             span(v,av[1],LER,BF16,0,linhas*I,0,"DOWN MoE W4A16: h BF16 [M*11*640]");
-            alinhado(v,av[1],"DOWN MoE W4A16: h alinhado");
-            moe_banco(v,av[2],av[3],"DOWN MoE W4A16: banco do down");
+            alinhado(v,av[1],"DOWN MoE W4A16: aligned h");
+            moe_banco(v,av[2],av[3],"DOWN MoE W4A16: down bank");
             span(v,av[4],GRAVAR,F32,0,linhas*H,0,"DOWN MoE W4A16: y_slot F32 [M*11*2560]");
             if(v0>0) {
                 exigir(av[2].buffer==a[2].buffer && av[3].buffer==a[3].buffer,
-                       "DOWN MoE W4A16 por vagas exige mesmo banco down");
+                       "DOWN MoE W4A16 per slots requires the same down bank");
                 for(uint32_t j=0;j<v0;++j) {
                     const AcessoGPU* aj=a+j*5u;
                     exigir(av[0].buffer!=aj[0].buffer && av[1].buffer!=aj[1].buffer && av[4].buffer!=aj[4].buffer,
-                           "DOWN MoE W4A16 por vagas exige tabela, h e y_slot disjuntos");
+                           "DOWN MoE W4A16 per slots requires disjoint table, h and y_slot");
                 }
             }
             membro(p,g,t,av[4],t.inicio,t.inicio+1,t.quantidade);
@@ -607,25 +607,25 @@ inline void moe(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tarefa
             ? (t.acessos_quantidade/3u) : 1u;
         exigir(t.cabeca>=0 && uint64_t(t.cabeca)<m && t.quantidade>=1 && uint64_t(t.inicio)+t.quantidade<=H &&
                t.acessos_quantidade==partes*3u,
-            "COMBINAR MoE W4A16 exige cabeca = token < M, inicio + quantidade <= 2560 e 3*V acessos");
+            "COMBINAR MoE W4A16 requires head = token < M, start + count <= 2560 and 3*V accesses");
         for(uint32_t v0=0;v0<partes;++v0) {
             const AcessoGPU* av=a+v0*3u;
-            span(v,av[0],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"COMBINAR MoE W4A16: tabela I32 inteira");
-            alinhado(v,av[0],"COMBINAR MoE W4A16: tabela alinhada");
+            span(v,av[0],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"COMBINAR MoE W4A16: whole I32 table");
+            alinhado(v,av[0],"COMBINAR MoE W4A16: aligned table");
             span(v,av[1],LER,F32,0,linhas*H,0,"COMBINAR MoE W4A16: y_slot F32 [M*11*2560]");
             span(v,av[2],GRAVAR,F32,uint64_t(t.cabeca)*H+t.inicio,t.quantidade,m*H,
-                "COMBINAR MoE W4A16: y F32 (token*2560 + inicio, quantidade) de [M*2560]");
+                "COMBINAR MoE W4A16: y F32 (token*2560 + start, count) of [M*2560]");
             if(v0>0) {
                 for(uint32_t j=0;j<v0;++j) {
                     const AcessoGPU* aj=a+j*3u;
                     exigir(av[1].buffer!=aj[1].buffer && av[2].buffer!=aj[2].buffer,
-                           "COMBINAR MoE W4A16 por vagas exige y_slot e y disjuntos");
+                           "COMBINAR MoE W4A16 per slots requires disjoint y_slot and y");
                 }
             }
         }
         return;
     }
-    default: exigir(false,"MoE W4A16 sem contrato para o CORPO");
+    default: exigir(false,"MoE W4A16 without a contract for CORPO");
     }
 }
 
@@ -687,26 +687,26 @@ inline void moe_w8(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tar
     const uint64_t m=parametro_host(g,t,Parametro::M),H=MOE_OCULTO,I=MOE_INTER,linhas=m*MOE_LINHAS_TOKEN,
         tpw=parametro_host(g,t,Parametro::TAMANHO);
     exigir(m>=1 && m<=MOE_W8_M_MAX && t.quantidade>=1 && t.inicio<t.quantidade && tpw>=1,
-        "MoE W8A16 exige M 1-8, inicio = p < quantidade = P e TAMANHO >= 1");
+        "MoE W8A16 requires M 1-8, start = p < count = P and TAMANHO >= 1");
     if(corpo==43) {
-        exigir(tpw<=MOE_W8_TPW_MAX_GATE_UP,"GATE_UP MoE W8A16 exige TAMANHO 1-160");
+        exigir(tpw<=MOE_W8_TPW_MAX_GATE_UP,"GATE_UP MoE W8A16 requires TAMANHO 1-160");
         span(v,a[0],LER,BF16,0,m*H,0,"GATE_UP MoE W8A16: x BF16 [M*2560]");
-        alinhado(v,a[0],"GATE_UP MoE W8A16: x alinhado");
-        span(v,a[1],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"GATE_UP MoE W8A16: tabela I32 inteira");
-        alinhado(v,a[1],"GATE_UP MoE W8A16: tabela alinhada");
-        moe_w8_banco(v,a[2],a[3],MOE_W8_ESC_GATE_UP,"GATE_UP MoE W8A16: banco INT8 do gate com escala F32 [513*640]");
-        moe_w8_banco(v,a[4],a[5],MOE_W8_ESC_GATE_UP,"GATE_UP MoE W8A16: banco INT8 do up com escala F32 [513*640]");
+        alinhado(v,a[0],"GATE_UP MoE W8A16: x aligned");
+        span(v,a[1],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"GATE_UP MoE W8A16: full I32 table");
+        alinhado(v,a[1],"GATE_UP MoE W8A16: aligned table");
+        moe_w8_banco(v,a[2],a[3],MOE_W8_ESC_GATE_UP,"GATE_UP MoE W8A16: INT8 gate bank with F32 scale [513*640]");
+        moe_w8_banco(v,a[4],a[5],MOE_W8_ESC_GATE_UP,"GATE_UP MoE W8A16: INT8 up bank with F32 scale [513*640]");
         span(v,a[6],GRAVAR,BF16,0,linhas*I,0,"GATE_UP MoE W8A16: h BF16 [M*11*640]");
-        alinhado(v,a[6],"GATE_UP MoE W8A16: h alinhado");
+        alinhado(v,a[6],"GATE_UP MoE W8A16: h aligned");
         membro(p,g,t,a[6],t.inicio,t.inicio+1,t.quantidade);
         return;
     }
-    exigir(tpw<=MOE_W8_TPW_MAX_DOWN,"DOWN MoE W8A16 exige TAMANHO 1-640");
-    span(v,a[0],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"DOWN MoE W8A16: tabela I32 inteira");
-    alinhado(v,a[0],"DOWN MoE W8A16: tabela alinhada");
+    exigir(tpw<=MOE_W8_TPW_MAX_DOWN,"DOWN MoE W8A16 requires TAMANHO 1-640");
+    span(v,a[0],LER,I32,0,MOE_TAB_I32,MOE_TAB_I32,"DOWN MoE W8A16: whole I32 table");
+    alinhado(v,a[0],"DOWN MoE W8A16: aligned table");
     span(v,a[1],LER,BF16,0,linhas*I,0,"DOWN MoE W8A16: h BF16 [M*11*640]");
-    alinhado(v,a[1],"DOWN MoE W8A16: h alinhado");
-    moe_w8_banco(v,a[2],a[3],MOE_W8_ESC_DOWN,"DOWN MoE W8A16: banco INT8 do down com escala F32 [513*2560]");
+    alinhado(v,a[1],"DOWN MoE W8A16: aligned h");
+    moe_w8_banco(v,a[2],a[3],MOE_W8_ESC_DOWN,"DOWN MoE W8A16: INT8 down bank with scale F32 [513*2560]");
     span(v,a[4],GRAVAR,F32,0,linhas*H,0,"DOWN MoE W8A16: y_slot F32 [M*11*2560]");
     membro(p,g,t,a[4],t.inicio,t.inicio+1,t.quantidade);
 }
@@ -771,31 +771,31 @@ inline void gemv_bloco(const GrafoHost& g,const std::vector<VinculoGPU>& v,const
     const bool cima=cls==Gemv::HC_CIMA;
     exigir(cls!=Gemv::NENHUM && t.opcode==uint32_t(Opcode::GEMM) && !parametro_host(g,t,Parametro::FP8) && m && m<=64 &&
         q && ini%4==0 && q%4==0 && ini+q<=n && nacessos==(cima ? 4 : 3)+m,
-        "GEMV W8A16 exige M 1-64, linhas multiplas de 4 dentro de N e 3 + M (up: 4 + M) acessos");
+        "GEMV W8A16 requires M 1-64, rows multiple of 4 within N and 3 + M (up: 4 + M) accesses");
     exigir(cls!=Gemv::HC_BAIXO || ini+q<=QH_LOWRANK || (ini==QH_LOWRANK && q==QH_HC),
-        "GEMV W8A16 down: linhas < 320 (silu) ou a tarefa do inject (inicio 320, quantidade 4)");
-    span(v,a[0],LER,BF16,0,m*k,m*k,"GEMV W8A16: x BF16 [M][K] inteiro");
-    alinhado(v,a[0],"GEMV W8A16: x alinhado a 16 B");
-    span(v,a[1],LER,FP8,ini*k,q*k,n*k,"GEMV W8A16: peso INT8 (inicio*K, q*K) de N*K");
-    readonly(v,a[1],"GEMV W8A16: peso readonly");
-    alinhado(v,a[1],"GEMV W8A16: peso alinhado a 16 B");
-    span(v,a[2],LER,F32,ini,q,n,"GEMV W8A16: escala F32 (inicio, q) de N");
-    readonly(v,a[2],"GEMV W8A16: escala readonly");
+        "GEMV W8A16 down: rows < 320 (silu) or the inject task (start 320, count 4)");
+    span(v,a[0],LER,BF16,0,m*k,m*k,"GEMV W8A16: full x BF16 [M][K]");
+    alinhado(v,a[0],"GEMV W8A16: x aligned to 16 B");
+    span(v,a[1],LER,FP8,ini*k,q*k,n*k,"GEMV W8A16: INT8 weight (start*K, q*K) of N*K");
+    readonly(v,a[1],"GEMV W8A16: readonly weight");
+    alinhado(v,a[1],"GEMV W8A16: weight aligned to 16 B");
+    span(v,a[2],LER,F32,ini,q,n,"GEMV W8A16: F32 scale (start, q) of N");
+    readonly(v,a[2],"GEMV W8A16: readonly scale");
     const uint32_t s0=cima ? 4u : 3u;
-    if(cima)span(v,a[3],LER,BF16,0,m*QH_RESIDUO,m*QH_RESIDUO,"GEMV W8A16 up: normado BF16 [M][10240] inteiro");
+    if(cima)span(v,a[3],LER,BF16,0,m*QH_RESIDUO,m*QH_RESIDUO,"GEMV W8A16 up: full normalized BF16 [M][10240]");
     for(uint64_t r=0;r<m;++r) {
         const auto& o=a[s0+r];
-        exigir(o.buffer==a[s0].buffer,"GEMV W8A16: saidas no mesmo buffer");
+        exigir(o.buffer==a[s0].buffer,"GEMV W8A16: outputs in the same buffer");
         if(cima)span(v,o,GRAVAR,BF16,r*QH_HIDDEN+ini/QH_HC,q/QH_HC,m*QH_HIDDEN,
-            "GEMV W8A16 up: misturado BF16 (r*2560 + inicio/4, q/4)");
+            "GEMV W8A16 up: mixed BF16 (r*2560 + start/4, q/4)");
         else if((cls==Gemv::HC_BAIXO && ini<QH_LOWRANK) || cls==Gemv::HC_FINAL)
-            span(v,o,GRAVAR,BF16,r*QH_LOWRANK+ini,q,m*QH_LOWRANK,"GEMV W8A16 down: silu BF16 (r*320 + inicio, q)");
+            span(v,o,GRAVAR,BF16,r*QH_LOWRANK+ini,q,m*QH_LOWRANK,"GEMV W8A16 down: silu BF16 (r*320 + start, q)");
         else if(cls==Gemv::HC_BAIXO)span(v,o,GRAVAR,F32,r*QH_HC,QH_HC,m*QH_HC,"GEMV W8A16 inject: logits F32 (r*4, 4)");
-        else span(v,o,GRAVAR,F32,r*n+ini,q,m*n,"GEMV W8A16: saida F32 (r*N + inicio, q) de [M][N]");
+        else span(v,o,GRAVAR,F32,r*n+ini,q,m*n,"GEMV W8A16: F32 output (r*N + start, q) of [M][N]");
     }
     const uint32_t s=a[s0].buffer;
     exigir(s!=a[0].buffer && s!=a[1].buffer && s!=a[2].buffer && (!cima || s!=a[3].buffer),
-        "GEMV W8A16: saida sem buffer comum com x/peso/escala");
+        "GEMV W8A16: output without a buffer shared with x/weight/scale");
 }
 
 /**
@@ -830,35 +830,35 @@ inline void gemv(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Taref
 inline void qsa_preparar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a,Papel& p) {
     const uint64_t m=parametro_host(g,t,Parametro::M),it=t.inicio,nit=t.quantidade;
     exigir(t.acessos_quantidade==14 && m && m<=64 && nit && it+nit<=m*QH_ITENS,
-        "QSA_PREPARAR W8A16 exige 14 acessos, M 1-64 e itens dentro de M*33");
+        "QSA_PREPARAR W8A16 requires 14 accesses, M 1-64 and items within M*33");
     exigir(parametro_host(g,t,Parametro::ROPE_DESLOCAMENTO)<=1,
-        "QSA_PREPARAR W8A16: ROPE_DESLOCAMENTO 0 (alvo) ou 1 (draft do MTP)");
+        "QSA_PREPARAR W8A16: ROPE_DESLOCAMENTO 0 (target) or 1 (MTP draft)");
     const uint64_t r0=it/QH_ITENS,q=(it+nit-1)/QH_ITENS-r0+1;
-    exigir(a[8].buffer<v.size(),"QSA_PREPARAR W8A16: cache K fora dos bindings");
+    exigir(a[8].buffer<v.size(),"QSA_PREPARAR W8A16: K cache outside the bindings");
     const uint64_t pag=v[a[8].buffer].elementos/QH_PAG_KV;
-    exigir(pag>0,"QSA_PREPARAR W8A16: cache K sem pagina");
-    span(v,a[0],LER,F32,0,m*QH_LINHAS_ENTRADA,m*QH_LINHAS_ENTRADA,"QSA_PREPARAR W8A16: entrada F32 [M][13952]");
+    exigir(pag>0,"QSA_PREPARAR W8A16: K cache without page");
+    span(v,a[0],LER,F32,0,m*QH_LINHAS_ENTRADA,m*QH_LINHAS_ENTRADA,"QSA_PREPARAR W8A16: F32 input [M][13952]");
     span(v,a[1],LER,F32,0,QH_DIM,QH_DIM,"QSA_PREPARAR W8A16: q_norm F32 [256]");
     span(v,a[2],LER,F32,0,QH_DIM,QH_DIM,"QSA_PREPARAR W8A16: k_norm F32 [256]");
     span(v,a[3],LER,F32,0,QH_DIM_IDX,QH_DIM_IDX,"QSA_PREPARAR W8A16: iq_norm F32 [128]");
     span(v,a[4],LER,F32,0,QH_DIM_IDX,QH_DIM_IDX,"QSA_PREPARAR W8A16: ik_norm F32 [128]");
-    span(v,a[5],LER,F32,0,QH_ROTARY/2,QH_ROTARY/2,"QSA_PREPARAR W8A16: frequencias F32 [32]");
-    span(v,a[6],LER,I32,0,m,m,"QSA_PREPARAR W8A16: comprimentos I32 [M]");
-    inteiro(v,a[7],LER,I32,"QSA_PREPARAR W8A16: tabela I32 inteira");
-    span(v,a[8],LER_GRAVAR,BF16,0,pag*QH_PAG_KV,pag*QH_PAG_KV,"QSA_PREPARAR W8A16: cache K BF16 inteiro");
-    span(v,a[9],LER_GRAVAR,BF16,0,pag*QH_PAG_KV,pag*QH_PAG_KV,"QSA_PREPARAR W8A16: cache V BF16 inteiro");
+    span(v,a[5],LER,F32,0,QH_ROTARY/2,QH_ROTARY/2,"QSA_PREPARAR W8A16: F32 frequencies [32]");
+    span(v,a[6],LER,I32,0,m,m,"QSA_PREPARAR W8A16: lengths I32 [M]");
+    inteiro(v,a[7],LER,I32,"QSA_PREPARAR W8A16: whole I32 table");
+    span(v,a[8],LER_GRAVAR,BF16,0,pag*QH_PAG_KV,pag*QH_PAG_KV,"QSA_PREPARAR W8A16: whole BF16 K cache");
+    span(v,a[9],LER_GRAVAR,BF16,0,pag*QH_PAG_KV,pag*QH_PAG_KV,"QSA_PREPARAR W8A16: whole BF16 V cache");
     {
-        exigir(a[10].buffer<v.size(),"QSA_PREPARAR W8A16: cache raw fora dos bindings");
+        exigir(a[10].buffer<v.size(),"QSA_PREPARAR W8A16: raw cache outside the bindings");
         const auto& bRaw=v[a[10].buffer];
         const uint64_t iRaw=inicio_acesso_hc(a[10]),qRaw=quantidade_acesso_hc(a[10]);
         exigir(a[10].modo==LER_GRAVAR && bRaw.dtype==BF16 && bRaw.endereco && !bRaw.imutavel &&
                iRaw==0 && qRaw==pag*QH_PAG_RAW &&
                (bRaw.elementos==pag*QH_PAG_RAW || bRaw.elementos==QH_ANEL_RAW_ELEMENTOS),
-               "QSA_PREPARAR W8A16: cache raw BF16 inteiro ou anel 128 tokens");
+               "QSA_PREPARAR W8A16: whole BF16 raw cache or 128-token ring");
     }
-    span(v,a[11],LER_GRAVAR,BF16,0,pag*QH_PAG_COMP,pag*QH_PAG_COMP,"QSA_PREPARAR W8A16: comprimidas BF16 inteiras");
-    span(v,a[12],GRAVAR,BF16,r0*QH_Q,q*QH_Q,m*QH_Q,"QSA_PREPARAR W8A16: Q BF16 das linhas r0..r1");
-    span(v,a[13],GRAVAR,F32,r0*QH_IQ,q*QH_IQ,m*QH_IQ,"QSA_PREPARAR W8A16: IQ F32 das linhas r0..r1");
+    span(v,a[11],LER_GRAVAR,BF16,0,pag*QH_PAG_COMP,pag*QH_PAG_COMP,"QSA_PREPARAR W8A16: whole BF16 compressed");
+    span(v,a[12],GRAVAR,BF16,r0*QH_Q,q*QH_Q,m*QH_Q,"QSA_PREPARAR W8A16: Q BF16 of rows r0..r1");
+    span(v,a[13],GRAVAR,F32,r0*QH_IQ,q*QH_IQ,m*QH_IQ,"QSA_PREPARAR W8A16: IQ F32 of rows r0..r1");
     for(uint32_t i=8;i<12;++i) {p.estados.push_back(a[i].buffer);membro(p,g,t,a[i],it,it+nit,m*QH_ITENS);}
     membro(p,g,t,a[12],it,it+nit,m*QH_ITENS);
     membro(p,g,t,a[13],it,it+nit,m*QH_ITENS);
@@ -876,13 +876,13 @@ inline void qsa_preparar(const GrafoHost& g,const std::vector<VinculoGPU>& v,con
 inline void qsa_pontuar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a,Papel& p) {
     const uint64_t m=parametro_host(g,t,Parametro::M),G=parametro_host(g,t,Parametro::GRUPOS),ini=t.inicio,q=t.quantidade;
     exigir(t.acessos_quantidade==5 && m && m<=64 && t.requisicao>=0 && uint64_t(t.requisicao)<m && G && G<=QH_GRUPOS_MAX &&
-        q && ini+q<=G,"QSA_PONTUAR W8A16 exige 5 acessos, linha < M, GRUPOS 1-65536 e grupos dentro de G");
+        q && ini+q<=G,"QSA_PONTUAR W8A16 requires 5 accesses, row < M, GRUPOS 1-65536 and groups within G");
     const uint64_t r=uint64_t(t.requisicao);
-    span(v,a[0],LER,F32,0,m*QH_IQ,m*QH_IQ,"QSA_PONTUAR W8A16: IQ F32 [M][512] inteiro");
-    inteiro(v,a[1],LER,BF16,"QSA_PONTUAR W8A16: comprimidas BF16 inteiras");
-    span(v,a[2],LER,I32,0,m,m,"QSA_PONTUAR W8A16: comprimentos I32 [M]");
-    inteiro(v,a[3],LER,I32,"QSA_PONTUAR W8A16: tabela I32 inteira");
-    span(v,a[4],GRAVAR,F32,r*G+ini,q,m*G,"QSA_PONTUAR W8A16: escores F32 (r*G + inicio, q) de [M][G]");
+    span(v,a[0],LER,F32,0,m*QH_IQ,m*QH_IQ,"QSA_PONTUAR W8A16: IQ F32 [M][512] whole");
+    inteiro(v,a[1],LER,BF16,"QSA_PONTUAR W8A16: whole BF16 compressed");
+    span(v,a[2],LER,I32,0,m,m,"QSA_PONTUAR W8A16: lengths I32 [M]");
+    inteiro(v,a[3],LER,I32,"QSA_PONTUAR W8A16: whole I32 table");
+    span(v,a[4],GRAVAR,F32,r*G+ini,q,m*G,"QSA_PONTUAR W8A16: F32 scores (r*G + start, q) of [M][G]");
     p.estados.push_back(a[1].buffer);
 }
 
@@ -896,11 +896,11 @@ inline void qsa_pontuar(const GrafoHost& g,const std::vector<VinculoGPU>& v,cons
 inline void qsa_selecionar(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
     const uint64_t m=parametro_host(g,t,Parametro::M),G=parametro_host(g,t,Parametro::GRUPOS),r=t.inicio;
     exigir(t.acessos_quantidade==4 && m && m<=64 && r<m && t.quantidade==1 && G && G<=QH_GRUPOS_MAX,
-        "QSA_SELECIONAR W8A16 exige 4 acessos, inicio = linha < M, quantidade 1 e GRUPOS 1-65536");
-    span(v,a[0],LER,F32,r*G,G,m*G,"QSA_SELECIONAR W8A16: escores F32 (r*G, G)");
-    span(v,a[1],LER,I32,0,m,m,"QSA_SELECIONAR W8A16: comprimentos I32 [M]");
+        "QSA_SELECIONAR W8A16 requires 4 accesses, start = row < M, count 1 and GRUPOS 1-65536");
+    span(v,a[0],LER,F32,r*G,G,m*G,"QSA_SELECIONAR W8A16: F32 scores (r*G, G)");
+    span(v,a[1],LER,I32,0,m,m,"QSA_SELECIONAR W8A16: lengths I32 [M]");
     span(v,a[2],GRAVAR,I32,r*QH_TOKENS_MAX,QH_TOKENS_MAX,m*QH_TOKENS_MAX,"QSA_SELECIONAR W8A16: ids I32 (r*2051, 2051)");
-    span(v,a[3],GRAVAR,I32,r,1,m,"QSA_SELECIONAR W8A16: contagem I32 (r, 1)");
+    span(v,a[3],GRAVAR,I32,r,1,m,"QSA_SELECIONAR W8A16: count I32 (r, 1)");
 }
 
 /**
@@ -923,18 +923,18 @@ inline void qsa_atender(const GrafoHost& g,const std::vector<VinculoGPU>& v,cons
     const uint64_t O=QH_Q_POR_KV*QH_DIM;
     exigir(t.acessos_quantidade==8 && m && m<=64 && q && ini+q<=m && t.cabeca>=0 && uint64_t(t.cabeca)<QH_CAB_KV && P &&
         P<=256 && tp && P*tp*QH_TILE>=QH_TOKENS_MAX && np && p0+np<=P,
-        "QSA_ATENDER W8A16 exige 8 acessos, linhas dentro de M, cabeca KV < 2, P <= 256 com P*tp*16 >= 2051 e partes dentro de P");
-    exigir(tp==(m<=4 ? 2u : m<=16 ? 4u : m<=32 ? 8u : 16u),"QSA_ATENDER W8A16: QSA_BLOCK_N tem de ser o da primitiva para o M");
-    span(v,a[0],LER,BF16,0,m*QH_Q,m*QH_Q,"QSA_ATENDER W8A16: Q BF16 [M][6144] inteiro");
-    inteiro(v,a[1],LER,BF16,"QSA_ATENDER W8A16: cache K inteiro");
-    inteiro(v,a[2],LER,BF16,"QSA_ATENDER W8A16: cache V inteiro");
-    exigir(v[a[1].buffer].elementos==v[a[2].buffer].elementos,"QSA_ATENDER W8A16: caches K e V do mesmo tamanho");
-    inteiro(v,a[3],LER,I32,"QSA_ATENDER W8A16: tabela I32 inteira");
+        "QSA_ATENDER W8A16 requires 8 accesses, rows within M, KV head < 2, P <= 256 with P*tp*16 >= 2051 and parts within P");
+    exigir(tp==(m<=4 ? 2u : m<=16 ? 4u : m<=32 ? 8u : 16u),"QSA_ATENDER W8A16: QSA_BLOCK_N must be the primitive's for the M");
+    span(v,a[0],LER,BF16,0,m*QH_Q,m*QH_Q,"QSA_ATENDER W8A16: Q BF16 [M][6144] whole");
+    inteiro(v,a[1],LER,BF16,"QSA_ATENDER W8A16: whole K cache");
+    inteiro(v,a[2],LER,BF16,"QSA_ATENDER W8A16: whole V cache");
+    exigir(v[a[1].buffer].elementos==v[a[2].buffer].elementos,"QSA_ATENDER W8A16: K and V caches of the same size");
+    inteiro(v,a[3],LER,I32,"QSA_ATENDER W8A16: whole I32 table");
     span(v,a[4],LER,I32,0,m*QH_TOKENS_MAX,m*QH_TOKENS_MAX,"QSA_ATENDER W8A16: ids I32 [M][2051]");
-    span(v,a[5],LER,I32,0,m,m,"QSA_ATENDER W8A16: contagem I32 [M]");
-    span(v,a[6],GRAVAR,F32,0,m*QH_CAB_KV*P*O,m*QH_CAB_KV*P*O,"QSA_ATENDER W8A16: parciais O F32 inteiros");
+    span(v,a[5],LER,I32,0,m,m,"QSA_ATENDER W8A16: count I32 [M]");
+    span(v,a[6],GRAVAR,F32,0,m*QH_CAB_KV*P*O,m*QH_CAB_KV*P*O,"QSA_ATENDER W8A16: whole F32 O partials");
     span(v,a[7],GRAVAR,F32,0,m*QH_CAB_KV*P*QH_Q_POR_KV*2,m*QH_CAB_KV*P*QH_Q_POR_KV*2,
-        "QSA_ATENDER W8A16: maximos/denominadores F32 inteiros");
+        "QSA_ATENDER W8A16: whole F32 maxima/denominators");
     p.estados.insert(p.estados.end(),{a[1].buffer,a[2].buffer});
     // Itens: (cabeça, parte, linha) linearizados como (cabeça·P + parte)·M + linha. A tarefa cobre o retângulo
     // partes [p0, p0+np) × linhas [ini, ini+q); registra-se uma faixa por parte (a admissão confere a disjunção).
@@ -956,12 +956,12 @@ inline void qsa_combinar(const GrafoHost& g,const std::vector<VinculoGPU>& v,con
     const uint64_t m=parametro_host(g,t,Parametro::M),P=parametro_host(g,t,Parametro::PARTES),
         tp=parametro_host(g,t,Parametro::QSA_BLOCK_N),ini=t.inicio,q=t.quantidade,O=QH_Q_POR_KV*QH_DIM;
     exigir(t.acessos_quantidade==5 && m && m<=64 && P && P<=256 && tp && P*tp*QH_TILE>=QH_TOKENS_MAX && q &&
-        ini+q<=m*QH_CAB_Q,"SOMAR_PARCIAIS W8A16 exige 5 acessos, P <= 256 com P*tp*16 >= 2051 e pares dentro de M*24");
-    span(v,a[0],LER,F32,0,m*QH_CAB_KV*P*O,m*QH_CAB_KV*P*O,"SOMAR_PARCIAIS W8A16: parciais O F32 inteiros");
-    span(v,a[1],LER,F32,0,m*QH_CAB_KV*P*QH_Q_POR_KV*2,m*QH_CAB_KV*P*QH_Q_POR_KV*2,"SOMAR_PARCIAIS W8A16: ml F32 inteiros");
-    span(v,a[2],LER,I32,0,m,m,"SOMAR_PARCIAIS W8A16: contagem I32 [M]");
-    span(v,a[3],LER,F32,0,m*QH_LINHAS_ENTRADA,m*QH_LINHAS_ENTRADA,"SOMAR_PARCIAIS W8A16: entrada F32 (gate) inteira");
-    span(v,a[4],GRAVAR,BF16,ini*QH_DIM,q*QH_DIM,m*QH_Q,"SOMAR_PARCIAIS W8A16: y BF16 (inicio*256, q*256) de [M][6144]");
+        ini+q<=m*QH_CAB_Q,"SOMAR_PARCIAIS W8A16 requires 5 accesses, P <= 256 with P*tp*16 >= 2051 and pairs within M*24");
+    span(v,a[0],LER,F32,0,m*QH_CAB_KV*P*O,m*QH_CAB_KV*P*O,"SOMAR_PARCIAIS W8A16: whole F32 O partials");
+    span(v,a[1],LER,F32,0,m*QH_CAB_KV*P*QH_Q_POR_KV*2,m*QH_CAB_KV*P*QH_Q_POR_KV*2,"SOMAR_PARCIAIS W8A16: whole ml F32");
+    span(v,a[2],LER,I32,0,m,m,"SOMAR_PARCIAIS W8A16: count I32 [M]");
+    span(v,a[3],LER,F32,0,m*QH_LINHAS_ENTRADA,m*QH_LINHAS_ENTRADA,"SOMAR_PARCIAIS W8A16: whole F32 input (gate)");
+    span(v,a[4],GRAVAR,BF16,ini*QH_DIM,q*QH_DIM,m*QH_Q,"SOMAR_PARCIAIS W8A16: y BF16 (start*256, q*256) of [M][6144]");
 }
 
 /**
@@ -974,20 +974,20 @@ inline void qsa_combinar(const GrafoHost& g,const std::vector<VinculoGPU>& v,con
 inline void hc_norma(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaGPU& t,const AcessoGPU* a) {
     const uint64_t m=parametro_host(g,t,Parametro::M),ini=t.inicio,q=t.quantidade,H=QH_HIDDEN,R=m*QH_RESIDUO;
     exigir(t.opcode==uint32_t(Opcode::NORMA) && m && m<=64 && q && ini+q<=m*QH_HC,
-        "Norma HC W8A16 exige M 1-64 e pares (linha*4 + ramo) dentro de M*4");
-    span(v,a[0],LER,F32,ini*H,q*H,R,"Norma HC W8A16: residuo F32 (inicio*2560, q*2560) de [M][10240]");
+        "HC W8A16 norm requires M 1-64 and pairs (row*4 + branch) within M*4");
+    span(v,a[0],LER,F32,ini*H,q*H,R,"HC W8A16 norm: F32 residual (start*2560, q*2560) of [M][10240]");
     if(t.acessos_quantidade==3) {
-        span(v,a[1],LER,F32,0,QH_RESIDUO,QH_RESIDUO,"Norma HC W8A16: peso da norma F32 [10240]");
-        span(v,a[2],GRAVAR,BF16,ini*H,q*H,R,"Norma HC W8A16: normado BF16 (span) de [M][10240]");
+        span(v,a[1],LER,F32,0,QH_RESIDUO,QH_RESIDUO,"HC W8A16 norm: F32 norm weight [10240]");
+        span(v,a[2],GRAVAR,BF16,ini*H,q*H,R,"HC W8A16 norm: BF16 normed (span) of [M][10240]");
         return;
     }
-    exigir(t.acessos_quantidade==6,"Norma HC W8A16 exige 3 ou 6 acessos");
-    span(v,a[1],LER,F32,0,m*H,m*H,"Combine HC W8A16: saida do bloco F32 [M][2560] inteira");
-    span(v,a[2],LER,F32,0,m*QH_HC,m*QH_HC,"Combine HC W8A16: inject F32 [M][4] inteiro");
-    span(v,a[3],GRAVAR,F32,ini*H,q*H,R,"Combine HC W8A16: residuo novo F32 (span)");
-    exigir(a[3].buffer!=a[0].buffer,"Combine HC W8A16: residuo novo noutro buffer");
-    span(v,a[4],LER,F32,0,QH_RESIDUO,QH_RESIDUO,"Combine HC W8A16: peso da norma F32 [10240]");
-    span(v,a[5],GRAVAR,BF16,ini*H,q*H,R,"Combine HC W8A16: normado BF16 (span)");
+    exigir(t.acessos_quantidade==6,"HC W8A16 norm requires 3 or 6 accesses");
+    span(v,a[1],LER,F32,0,m*H,m*H,"Combine HC W8A16: whole block output F32 [M][2560]");
+    span(v,a[2],LER,F32,0,m*QH_HC,m*QH_HC,"Combine HC W8A16: whole inject F32 [M][4]");
+    span(v,a[3],GRAVAR,F32,ini*H,q*H,R,"Combine HC W8A16: new residual F32 (span)");
+    exigir(a[3].buffer!=a[0].buffer,"Combine HC W8A16: new residual in another buffer");
+    span(v,a[4],LER,F32,0,QH_RESIDUO,QH_RESIDUO,"Combine HC W8A16: norm weight F32 [10240]");
+    span(v,a[5],GRAVAR,BF16,ini*H,q*H,R,"Combine HC W8A16: normed BF16 (span)");
 }
 
 /**
@@ -1003,7 +1003,7 @@ inline void qsa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tarefa
     switch(static_cast<Opcode>(t.opcode)) {
     case Opcode::GEMM: {
         const Gemv cls=gemv_classe(parametro_host(g,t,Parametro::N),parametro_host(g,t,Parametro::K));
-        exigir(cls==Gemv::QSA_ENTRADA || cls==Gemv::QSA_SAIDA,"GEMM QSA W8A16 (CORPO 37) exige 13952x2560 ou 2560x6144");
+        exigir(cls==Gemv::QSA_ENTRADA || cls==Gemv::QSA_SAIDA,"QSA W8A16 GEMM (CORPO 37) requires 13952x2560 or 2560x6144");
         gemv(g,v,t,a,cls);
         return;
     }
@@ -1012,7 +1012,7 @@ inline void qsa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tarefa
     case Opcode::QSA_SELECIONAR: qsa_selecionar(g,v,t,a); return;
     case Opcode::QSA_ATENDER: qsa_atender(g,v,t,a,p); return;
     case Opcode::SOMAR_PARCIAIS: qsa_combinar(g,v,t,a); return;
-    default: exigir(false,"QSA W8A16 (CORPO 37) sem contrato para o opcode");
+    default: exigir(false,"QSA W8A16 (CORPO 37) without contract for the opcode");
     }
 }
 
@@ -1028,7 +1028,7 @@ inline void hc(const GrafoHost& g,const std::vector<VinculoGPU>& v,const TarefaG
     if(t.opcode==uint32_t(Opcode::GEMM)) {
         const Gemv cls=gemv_classe(parametro_host(g,t,Parametro::N),parametro_host(g,t,Parametro::K));
         exigir(cls==Gemv::HC_BAIXO || cls==Gemv::HC_FINAL || cls==Gemv::HC_CIMA,
-            "GEMM HC W8A16 (CORPO 2) exige 324x10240, 320x10240 ou 10240x320");
+            "HC W8A16 GEMM (CORPO 2) requires 324x10240, 320x10240 or 10240x320");
         gemv(g,v,t,a,cls);
         return;
     }
@@ -1077,7 +1077,7 @@ inline void derivar_instancias(const GrafoHost& g,std::vector<MembroGrupo>& memb
         size_t j=i;
         while(j<membros.size() && membros[j].buffer==membros[i].buffer && membros[j].chave==membros[i].chave)++j;
         for(size_t k=i;k<j;++k) {
-            exigir(membros[k].tarefa<g.tarefas.size(),"Membro de grupo cooperativo W8A16 fora da lista de tarefas");
+            exigir(membros[k].tarefa<g.tarefas.size(),"W8A16 cooperative group member outside the task list");
             const auto& t=g.tarefas[membros[k].tarefa];
             uint64_t nivel=0;
             for(uint32_t d=0;d<t.deps_quantidade;++d) {
@@ -1120,21 +1120,21 @@ inline Grupos conferir_grupos(const GrafoHost& g,std::vector<MembroGrupo> membro
         for(;j<membros.size() && membros[j].buffer==membros[i].buffer && membros[j].chave==membros[i].chave &&
                 membros[j].instancia==membros[i].instancia;++j) {
             const auto& x=membros[j];
-            exigir(x.total==membros[i].total,"Grupo cooperativo W8A16 com totais divergentes");
+            exigir(x.total==membros[i].total,"W8A16 cooperative group with mismatched totals");
             exigir(x.item_ini==cursor,x.item_ini<cursor ?
-                "Grupo cooperativo W8A16 com itens sobrepostos (buffer de grupo compartilhado sem dependencia direta?)" :
-                "Grupo cooperativo W8A16 com lacuna de itens");
-            exigir(x.item_fim>x.item_ini,"Grupo cooperativo W8A16 com faixa vazia");
+                "W8A16 cooperative group with overlapping items (shared group buffer without direct dependency?)" :
+                "W8A16 cooperative group with a gap in items");
+            exigir(x.item_fim>x.item_ini,"W8A16 cooperative group with empty range");
             cursor=x.item_fim;
             r.indice.push_back({(uint64_t(x.tarefa)<<32)|x.buffer,id});
         }
-        exigir(cursor==membros[i].total,"Grupo cooperativo W8A16 nao cobre todos os itens");
+        exigir(cursor==membros[i].total,"W8A16 cooperative group does not cover all items");
         ++id;i=j;
     }
     std::sort(r.indice.begin(),r.indice.end());
     r.indice.erase(std::unique(r.indice.begin(),r.indice.end()),r.indice.end());
     for(size_t k=1;k<r.indice.size();++k)
-        exigir(r.indice[k].first!=r.indice[k-1].first,"Tarefa W8A16 em dois grupos cooperativos do mesmo buffer");
+        exigir(r.indice[k].first!=r.indice[k-1].first,"W8A16 task in two cooperative groups of the same buffer");
     return r;
 }
 

@@ -2,7 +2,7 @@
  * PORTE-395 HOST-MODO-SERVE: laço do `mk395_host modo=serve` (M = 1/16/32/64, B1 greedy), sem HIP.
  *
  * Responsabilidades:
- * - achar, no manifesto ligado (programa_mkg1.h::Ligacao), os buffers que o host escreve ou lê por nome a cada passo:
+ * - achar, no descritor ligado (estado_vaga_qwen_hip.h::Ligacao), os buffers que o host escreve ou lê por nome a cada passo:
  *   o token de entrada (`global.token_entrada`, I32 ou I64, e o espelho I64 `global.token_entrada.i64`), o argmax da
  *   cabeça (`global.argmax`, I32 [M]), os comprimentos e as tabelas de páginas da QSA (sufixos `.qsa.comprimentos` e
  *   `.qsa.tabela`), os controles da GDN (sufixo `.controle`, ControlesGDN), a tabela do passo e o nível quente do
@@ -73,7 +73,7 @@
 #include <string>
 #include <vector>
 #include "laco_tokens.h"
-#include "programa_mkg1.h"
+#include "estado_vaga_qwen_hip.h"
 #include "planejamento_draft_prefill.h"
 #include "draft_prefill_bloco.h"
 #include "multimodal_requisicao.h"
@@ -150,7 +150,7 @@ inline void responder_recusa(std::FILE* saida,const std::string& motivo) {
     std::fprintf(stderr,"recusa_protocolo estado=sem_mudanca motivo=\"%s\"\n",texto.c_str());
     std::fflush(stderr);
     if(std::fprintf(saida,"recusado %s\n",texto.c_str())<0 || std::fflush(saida))
-        throw std::runtime_error("protocolo fechado ao publicar a recusa");
+        throw std::runtime_error("protocol closed while publishing the refusal");
 }
 
 /**
@@ -218,7 +218,7 @@ constexpr uint32_t ZERAGEM_FOLGA_MTP=5;
  */
 inline uint32_t calcular_alcance_zeragem(uint32_t total,uint32_t maximo,uint32_t contexto) {
     if(!total || !maximo || !contexto || contexto%QSA_TOKENS_PAGINA || uint64_t(total)+maximo>contexto)
-        throw std::runtime_error("alcance da zeragem com prompt, saída ou contexto fora do contrato");
+        throw std::runtime_error("zeroing range with prompt, output or context outside the contract");
     const uint64_t bruto=uint64_t(total)+maximo+ZERAGEM_FOLGA_MTP;
     const uint64_t arredondado=(bruto+QSA_TOKENS_PAGINA-1)/QSA_TOKENS_PAGINA*QSA_TOKENS_PAGINA;
     return arredondado>=contexto ? 0u : uint32_t(arredondado);
@@ -462,7 +462,7 @@ struct ExecutorServe {
      */
     virtual void zerar_inicio(uint32_t buffer,uint64_t bytes) {
         (void)buffer;(void)bytes;
-        throw std::runtime_error("zeragem parcial da abertura não implementada neste executor");
+        throw std::runtime_error("partial opening zeroing not implemented in this executor");
     }
     /**
      * Lê bytes do início de um buffer do programa.
@@ -493,7 +493,7 @@ struct ExecutorServe {
      * @llmdoc O padrão preserva executores M1; o ExecutorHIP resolve o bloco inteiro antes do replay.
      */
     virtual void preparar_engram_bloco(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) {
-        if(tokens.size()!=1) throw std::runtime_error("executor sem Engram em bloco");
+        if(tokens.size()!=1) throw std::runtime_error("executor without block Engram");
         preparar_engram(tokens[0],contexto);
     }
     /**
@@ -510,7 +510,7 @@ struct ExecutorServe {
      */
     virtual void preparar_engram_bloco_no_fluxo(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) {
         (void)tokens;(void)contexto;
-        throw std::runtime_error("executor sem Engram no fluxo do lote");
+        throw std::runtime_error("executor without Engram in the batch stream");
     }
     /**
      * ENGRAM-ANTECIPADO: começa, sem esperar, a leitura das linhas Engram de um prefixo já conhecido do próximo bloco.
@@ -542,7 +542,7 @@ struct ExecutorServe {
      * @llmdoc Publica somente os primeiros comprometidos (âncora incluída) do último target M4. O padrão recusa.
      */
     virtual void publicar_ple(int32_t comprometidos) {
-        (void)comprometidos;throw std::runtime_error("executor sem publicação PLE MTP");
+        (void)comprometidos;throw std::runtime_error("executor without PLE MTP publication");
     }
     /**
      * Enfileira um lançamento do programa no lote aberto do dispositivo, sem cerca nem auditoria.
@@ -553,7 +553,7 @@ struct ExecutorServe {
      *   então o lançamento as vê concluídas. A cerca e a auditoria são do dono do lote (LoteDecodeMTP). O padrão
      *   recusa explicitamente.
      */
-    virtual void enfileirar_execucao() { throw std::runtime_error("executor sem execução enfileirada"); }
+    virtual void enfileirar_execucao() { throw std::runtime_error("executor without queued execution"); }
     /**
      * Enfileira as entradas de um lançamento e o lançamento, com as entradas gravadas por um kernel na fila de
      * compute antes do programa.
@@ -569,7 +569,7 @@ struct ExecutorServe {
      *   (que no HIP sobre PAL força uma espera da CPU a cada troca de motor). O padrão recusa explicitamente.
      */
     virtual void enfileirar_execucao_com_entradas(const EscritaImediataMTP (&escritas)[2],const CopiaDispositivoMTP& copia) {
-        (void)escritas;(void)copia;throw std::runtime_error("executor sem execução enfileirada com entradas");
+        (void)escritas;(void)copia;throw std::runtime_error("executor without queued execution with inputs");
     }
     /**
      * A1.3a: enfileira até N escritas imediatas (até 8) e M cópias D2D (até 4) no kernel mk_copias_lancamento.
@@ -586,7 +586,7 @@ struct ExecutorServe {
     virtual void enfileirar_execucao_com_entradas_n(const EscritaImediataMTP* escritas,size_t n_escritas,
                                                     const CopiaDispositivoMTP* copias,size_t n_copias) {
         if(n_escritas>2 || n_copias>1)
-            throw std::runtime_error("executor sem tabela ampliada de entradas do lote (A1.3a)");
+            throw std::runtime_error("executor without the extended batch input table (A1.3a)");
         EscritaImediataMTP e2[2]={};
         for(size_t i=0;i<n_escritas;++i) e2[i]=escritas[i];
         CopiaDispositivoMTP c1=n_copias ? copias[0] : CopiaDispositivoMTP{};
@@ -637,7 +637,7 @@ struct ExecutorServe {
      *   passar pelo HOST. O padrão recusa explicitamente.
      */
     virtual void enfileirar_copia(uint32_t destino,uint32_t origem,uint64_t bytes) {
-        (void)destino;(void)origem;(void)bytes;throw std::runtime_error("executor sem cópia enfileirada");
+        (void)destino;(void)origem;(void)bytes;throw std::runtime_error("executor without queued copy");
     }
     /**
      * Enfileira a leitura device→HOST de um buffer do programa, na fila do lote.
@@ -651,7 +651,7 @@ struct ExecutorServe {
      *   explicitamente.
      */
     virtual void enfileirar_leitura(uint32_t buffer,void* destino,uint64_t bytes) {
-        (void)buffer;(void)destino;(void)bytes;throw std::runtime_error("executor sem leitura enfileirada");
+        (void)buffer;(void)destino;(void)bytes;throw std::runtime_error("executor without queued read");
     }
     /**
      * Endereço GPU de um buffer do programa, para servir de origem de uma cópia device→device enfileirada por outro
@@ -664,7 +664,7 @@ struct ExecutorServe {
      *   cópia tem de vir depois do lançamento que escreve o buffer e antes do que o reescreve). O padrão recusa.
      */
     virtual uint64_t endereco_dispositivo(uint32_t buffer) const {
-        (void)buffer;throw std::runtime_error("executor sem endereço de dispositivo");
+        (void)buffer;throw std::runtime_error("executor without a device address");
     }
     /**
      * Enfileira a publicação PLE do último target M4 no lote aberto.
@@ -677,7 +677,7 @@ struct ExecutorServe {
      *   o valor que a escrita do `publicar_ple` gravaria, então os bits publicados são os mesmos. O padrão recusa.
      */
     virtual void enfileirar_publicacao_ple(const int32_t* bonus) {
-        (void)bonus;throw std::runtime_error("executor sem publicação PLE enfileirada");
+        (void)bonus;throw std::runtime_error("executor without queued PLE publication");
     }
     /**
      * Indica se o executor suporta fundir `publicar_ple` no próprio grafo do verify (δ = 0, somente B1).
@@ -782,9 +782,9 @@ inline uint64_t bytes_zeragem_alcance(const Ligacao& l,uint32_t alcance,uint32_t
     else if(termina_com(l.nome,".compressed_key_cache")) porToken=32;
     else return 0;
     if(l.categoria!="estado" || l.tipo!=2 || l.elementos!=uint64_t(contexto)*porToken || l.bytes!=l.elementos*2)
-        throw std::runtime_error("cache da QSA fora do leiaute paginado BF16 do contexto: "+l.nome);
+        throw std::runtime_error("QSA cache outside the context's paged BF16 layout: "+l.nome);
     if(!alcance || alcance%QSA_TOKENS_PAGINA || alcance>=contexto)
-        throw std::runtime_error("alcance da zeragem fora do contrato para "+l.nome);
+        throw std::runtime_error("zeroing range outside the contract for "+l.nome);
     if(ehRaw) return std::min(l.bytes,dimensoes_modelo::QSA_ANEL_RAW_BYTES);
     return uint64_t(alcance)*porToken*2;
 }
@@ -803,50 +803,50 @@ inline uint64_t bytes_zeragem_alcance(const Ligacao& l,uint32_t alcance,uint32_t
 inline BuffersServe achar_buffers_serve(const std::vector<Ligacao>& ls,uint32_t M_esperado=0) {
     BuffersServe r;
     auto unico=[&](const Ligacao*& alvo,const Ligacao& l) {
-        if(alvo) throw std::runtime_error("buffer do serve repetido no manifesto: "+l.nome);
+        if(alvo) throw std::runtime_error("serve buffer repeated in the manifest: "+l.nome);
         alvo=&l;
     };
     auto exigir=[](bool ok,const Ligacao& l,const char* o_que) {
-        if(!ok) throw std::runtime_error("buffer do serve fora do contrato ("+std::string(o_que)+"): "+l.nome+" tipo="+
+        if(!ok) throw std::runtime_error("serve buffer outside the contract ("+std::string(o_que)+"): "+l.nome+" tipo="+
                                          std::to_string(l.tipo)+" elementos="+std::to_string(l.elementos)+" categoria="+l.categoria);
     };
     for(const auto& l:ls) {
         const bool entrada=l.categoria=="entrada";
-        if(l.nome=="global.token_entrada") { unico(r.token,l); exigir(entrada && (l.tipo==4 || l.tipo==5),l,"entrada I32 ou I64"); }
-        else if(l.nome=="global.token_entrada.i64") { unico(r.token_i64,l); exigir(entrada && l.tipo==5,l,"entrada I64"); }
-        else if(l.nome=="global.argmax") { unico(r.argmax,l); exigir(l.categoria!="peso" && l.tipo==4,l,"I32 fora de peso"); }
-        else if(l.nome=="global.engram.ids") { unico(r.engram_ids,l); exigir(entrada && l.tipo==5,l,"entrada I64"); }
-        else if(l.nome=="global.engram.slots") { unico(r.engram_slots,l); exigir(entrada && l.tipo==4,l,"entrada I32"); }
+        if(l.nome=="global.token_entrada") { unico(r.token,l); exigir(entrada && (l.tipo==4 || l.tipo==5),l,"I32 or I64 input"); }
+        else if(l.nome=="global.token_entrada.i64") { unico(r.token_i64,l); exigir(entrada && l.tipo==5,l,"I64 input"); }
+        else if(l.nome=="global.argmax") { unico(r.argmax,l); exigir(l.categoria!="peso" && l.tipo==4,l,"I32 outside weights"); }
+        else if(l.nome=="global.engram.ids") { unico(r.engram_ids,l); exigir(entrada && l.tipo==5,l,"I64 input"); }
+        else if(l.nome=="global.engram.slots") { unico(r.engram_slots,l); exigir(entrada && l.tipo==4,l,"I32 input"); }
         else if(l.nome=="global.engram.nivel_quente") {
             unico(r.engram_quente,l);
-            exigir(entrada && l.tipo==3 && l.elementos%ENGRAM_LARGURA==0,l,"entrada FP8 [S·160]");
-        } else if(l.nome=="global.engram.escala") { unico(r.engram_escala,l); exigir(entrada && l.tipo==1 && l.elementos==1,l,"entrada F32 [1]"); }
-        else if(l.nome=="global.engram.contexto") { unico(r.engram_contexto,l); exigir(entrada && l.tipo==5,l,"entrada I64"); }
-        else if(l.nome=="global.engram.inicios") { unico(r.engram_inicios,l); exigir(entrada && l.tipo==4,l,"entrada I32"); }
-        else if(termina_com(l.nome,".qsa.comprimentos")) { exigir(entrada && l.tipo==4,l,"entrada I32"); r.comprimentos.push_back(&l); }
-        else if(termina_com(l.nome,".qsa.tabela")) { exigir(entrada && l.tipo==4,l,"entrada I32"); r.tabelas.push_back(&l); }
+            exigir(entrada && l.tipo==3 && l.elementos%ENGRAM_LARGURA==0,l,"FP8 input [S·160]");
+        } else if(l.nome=="global.engram.escala") { unico(r.engram_escala,l); exigir(entrada && l.tipo==1 && l.elementos==1,l,"F32 input [1]"); }
+        else if(l.nome=="global.engram.contexto") { unico(r.engram_contexto,l); exigir(entrada && l.tipo==5,l,"I64 input"); }
+        else if(l.nome=="global.engram.inicios") { unico(r.engram_inicios,l); exigir(entrada && l.tipo==4,l,"I32 input"); }
+        else if(termina_com(l.nome,".qsa.comprimentos")) { exigir(entrada && l.tipo==4,l,"I32 input"); r.comprimentos.push_back(&l); }
+        else if(termina_com(l.nome,".qsa.tabela")) { exigir(entrada && l.tipo==4,l,"I32 input"); r.tabelas.push_back(&l); }
         if(l.categoria=="estado") r.estados.push_back(&l);
     }
-    if(!r.token || !r.argmax) throw std::runtime_error("programa sem global.token_entrada ou global.argmax no manifesto");
+    if(!r.token || !r.argmax) throw std::runtime_error("program without global.token_entrada or global.argmax in the manifest");
     const uint64_t m=r.token_i64 ? r.token_i64->elementos : r.argmax->elementos;
     if(m!=1 && m!=4 && m!=16 && m!=32 && m!=64)
-        throw std::runtime_error("modo=serve admite M = 1, 4, 16, 32 ou 64, veio "+std::to_string(m));
+        throw std::runtime_error("modo=serve admits M = 1, 4, 16, 32 or 64, got "+std::to_string(m));
     r.M=uint32_t(m);
     if(M_esperado && (r.M!=M_esperado || r.argmax->elementos!=r.M))
-        throw std::runtime_error("argmax fora da forma esperada do serve: "+std::to_string(r.argmax->elementos));
-    exigir(r.argmax->elementos==1 || r.argmax->elementos==r.M,*r.argmax,"1 ou M elementos");
-    exigir(r.token->elementos==r.M || r.token->elementos==r.M+1,*r.token,"M ou M + 1 elementos");
-    if(r.token_i64) exigir(r.token_i64->elementos==r.M,*r.token_i64,"M elementos");
-    for(const auto* c:r.comprimentos) exigir(c->elementos==r.M,*c,"M elementos");
+        throw std::runtime_error("argmax outside the expected serve shape: "+std::to_string(r.argmax->elementos));
+    exigir(r.argmax->elementos==1 || r.argmax->elementos==r.M,*r.argmax,"1 or M elements");
+    exigir(r.token->elementos==r.M || r.token->elementos==r.M+1,*r.token,"M or M + 1 elements");
+    if(r.token_i64) exigir(r.token_i64->elementos==r.M,*r.token_i64,"M elements");
+    for(const auto* c:r.comprimentos) exigir(c->elementos==r.M,*c,"M elements");
     const int engram=int(!!r.engram_ids)+int(!!r.engram_slots)+int(!!r.engram_quente)+int(!!r.engram_escala);
-    if(engram && engram!=4) throw std::runtime_error("Engram incompleto no manifesto: ids, slots, nivel_quente e escala vão juntos");
+    if(engram && engram!=4) throw std::runtime_error("incomplete Engram in the manifest: ids, slots, nivel_quente and escala go together");
     if(engram) {
-        exigir(r.engram_ids->elementos==uint64_t(ENGRAM_CABECAS)*r.M,*r.engram_ids,"16·M elementos");
-        exigir(r.engram_slots->elementos==uint64_t(ENGRAM_CABECAS)*r.M,*r.engram_slots,"16·M elementos");
+        exigir(r.engram_ids->elementos==uint64_t(ENGRAM_CABECAS)*r.M,*r.engram_ids,"16·M elements");
+        exigir(r.engram_slots->elementos==uint64_t(ENGRAM_CABECAS)*r.M,*r.engram_slots,"16·M elements");
         exigir(r.slots_engram()>=uint64_t(ENGRAM_CABECAS)*r.M,*r.engram_quente,"S ≥ 16·M slots");
     }
-    if(r.engram_contexto) exigir(r.engram_contexto->elementos==2,*r.engram_contexto,"B1: dois tokens de contexto");
-    if(r.engram_inicios) exigir(r.engram_inicios->elementos==2,*r.engram_inicios,"B1: dois limites de sequência");
+    if(r.engram_contexto) exigir(r.engram_contexto->elementos==2,*r.engram_contexto,"B1: two context tokens");
+    if(r.engram_inicios) exigir(r.engram_inicios->elementos==2,*r.engram_inicios,"B1: two sequence limits");
     return r;
 }
 
@@ -873,11 +873,11 @@ inline int32_t cap_do_programa(const std::vector<Ligacao>& ls) {
         const Ligacao* controle=nullptr;
         for(const auto& c:ls) if(c.nome==camada+".gdn.controle") controle=&c;
         if(!controle || controle->elementos%4 || !controle->elementos)
-            throw std::runtime_error("registros de k sem o controle I32 [B][4] da camada: "+l.nome);
+            throw std::runtime_error("k records without the layer's I32 [B][4] control: "+l.nome);
         const uint64_t b=controle->elementos/4, por_cap=b*CABECAS_K*LARGURA_K;
-        if(l.elementos%por_cap || !l.elementos) throw std::runtime_error("registros de k fora de [B][16][CAP][128]: "+l.nome);
+        if(l.elementos%por_cap || !l.elementos) throw std::runtime_error("k records outside [B][16][CAP][128]: "+l.nome);
         const int32_t c=int32_t(l.elementos/por_cap);
-        if(cap && c!=cap) throw std::runtime_error("CAP da GDN diferente entre camadas: "+l.nome);
+        if(cap && c!=cap) throw std::runtime_error("GDN CAP differs between layers: "+l.nome);
         cap=c;
     }
     return cap;
@@ -978,7 +978,7 @@ struct ExecutorPrefillGrandeServe {
      */
     virtual void copiar_residuo_sem_espera(uint64_t destino, uint64_t bytes) {
         (void)destino; (void)bytes;
-        throw std::runtime_error("cópia do resíduo sem espera não implementada neste executor");
+        throw std::runtime_error("residual copy without wait not implemented in this executor");
     }
     /**
      * Agenda a zeragem da abertura para depois da frente da camada 0 do próximo bloco (prefill_zeragem=apos_entrada_camada0).
@@ -990,7 +990,7 @@ struct ExecutorPrefillGrandeServe {
      */
     virtual void agendar_zeragem_abertura(std::function<void()> zeragem) {
         (void)zeragem;
-        throw std::runtime_error("zeragem adiada da abertura não implementada neste executor");
+        throw std::runtime_error("deferred opening zeroing not implemented in this executor");
     }
     /**
      * Liga (ou, com nulo, desliga) a entrada multimodal da requisição aberta para os próximos executar.
@@ -1000,7 +1000,7 @@ struct ExecutorPrefillGrandeServe {
      * @llmdoc O padrão aceita só o nulo: um executor que não passa o descritor ao nativo nunca recebe imagem.
      */
     virtual void definir_multimodal(const prefill_grande::EntradaMultimodalPrefill* multimodal) {
-        if (multimodal) throw std::runtime_error("entrada multimodal não implementada neste executor do prefill grande");
+        if (multimodal) throw std::runtime_error("multimodal input not implemented in this large prefill executor");
     }
     /**
      * Libera o resíduo depois de seus consumidores terminarem.
@@ -1053,16 +1053,16 @@ inline PlanoPublicacaoVetores planejar_publicacao_vetores(const FonteVetoresImag
     const bool porPixels=!fonte.pixels.empty(), porIds=!fonte.ids.empty();
     const uint32_t prefixo=fonte.linhas_prefixo;
     if((porPixels && porIds) || (porIds && prefixo) || prefixo>linhas || (!porPixels && !porIds && prefixo!=linhas))
-        throw std::runtime_error("fonte de vetores de imagem ausente ou misturada");
+        throw std::runtime_error("image vector source missing or mixed");
     PlanoPublicacaoVetores plano;
     plano.linha_inicial=prefixo;
     if(porPixels) {
         for(const auto& g:fonte.grades) plano.patches+=uint64_t(g[0])*g[1]*g[2];
         if(plano.patches!=uint64_t(linhas-prefixo)*patchesPorLinha || fonte.pixels.size()!=plano.patches*valoresPorPatch)
-            throw std::runtime_error("pixels de imagem com outro número de linhas");
+            throw std::runtime_error("image pixels with another row count");
         plano.torre=true;
     } else if(porIds) {
-        if(fonte.ids.size()!=linhas) throw std::runtime_error("fonte de vetores com outro número de linhas");
+        if(fonte.ids.size()!=linhas) throw std::runtime_error("vector source with another row count");
         plano.ids=true;
     }
     return plano;
@@ -1132,10 +1132,10 @@ public:
               int64_t vocabulario,int64_t eos_ple)
         :ls_(ligacoes),ex_(executor),b_(achar_buffers_serve(ligacoes)),cap_(cap),contexto_maximo_(contexto_maximo),
          vocab_(vocabulario),eos_(eos_ple) {
-        if(vocabulario<=0) throw std::runtime_error("vocabulário vazio");
+        if(vocabulario<=0) throw std::runtime_error("empty vocabulary");
         const int32_t cap_programa=cap_do_programa(ligacoes);
         if(cap_programa && cap!=cap_programa)
-            throw std::runtime_error("CAP da GDN do host ("+std::to_string(cap)+") diferente do programa ("+
+            throw std::runtime_error("host GDN CAP ("+std::to_string(cap)+") differs from the program ("+
                                      std::to_string(cap_programa)+")");
         qsa_.preparar(contexto_maximo);
         for(const auto* t:b_.tabelas) (void)qsa_.tabela_programa(t->elementos,contexto_maximo-1);
@@ -1160,7 +1160,7 @@ public:
     void registrar_prefill_grande(ExecutorPrefillGrandeServe& executor) {
         if (prefillGrande_ || aberta_ || tabelas_escritas_ || !executor.capacidade() ||
             executor.capacidade() > uint32_t(contexto_maximo_))
-            throw std::runtime_error("rota prefill grande incompatível com o laço M1");
+            throw std::runtime_error("large prefill route incompatible with the M1 loop");
         prefillGrande_ = &executor;
     }
 
@@ -1176,24 +1176,24 @@ public:
     void continuar_de(const LacoServe& origem) {
         if(this==&origem) return;
         if(cap_!=origem.cap_ || contexto_maximo_!=origem.contexto_maximo_ || vocab_!=origem.vocab_ || eos_!=origem.eos_)
-            throw std::runtime_error("formas do serve com configuração de requisição diferente");
+            throw std::runtime_error("serve shapes with different request configuration");
         if(gdn_.camadas.size()!=origem.gdn_.camadas.size())
-            throw std::runtime_error("formas do serve com camadas GDN diferentes");
+            throw std::runtime_error("serve shapes with different GDN layers");
         // @llmdoc Indexar a origem uma vez evita varrer todas as ligações para cada par de camadas na troca.
         auto nome_controle=[](const std::vector<Ligacao>& ligacoes,uint32_t buffer)->const std::string& {
             for(const auto& l:ligacoes) if(l.buffer==buffer) return l.nome;
-            throw std::runtime_error("controle GDN sem ligação");
+            throw std::runtime_error("GDN control without a binding");
         };
         std::map<std::string,const ControlesGDN::Camada*> fontes;
         for(const auto& c:origem.gdn_.camadas) {
             const auto& nome=nome_controle(origem.ls_,c.buffer);
-            if(!fontes.emplace(nome,&c).second) throw std::runtime_error("controle GDN repetido na origem: "+nome);
+            if(!fontes.emplace(nome,&c).second) throw std::runtime_error("GDN control repeated at the source: "+nome);
         }
         auto novas=gdn_.camadas;
         for(auto& destino:novas) {
             const auto it=fontes.find(nome_controle(ls_,destino.buffer));
             if(it==fontes.end() || it->second->estado.size()!=destino.estado.size())
-                throw std::runtime_error("controle GDN sem par compatível entre formas");
+                throw std::runtime_error("GDN control without a compatible pair across shapes");
             destino.estado=it->second->estado;
             destino.atual.clear();
         }
@@ -1218,18 +1218,18 @@ public:
         if(linha.compare(0,6,"bloco ")==0) {
             const uint32_t limite = blocoGrande ? prefillGrande_->capacidade() : b_.M;
             std::istringstream entrada(linha.substr(6));
-            if(!(entrada>>posicao)) throw std::runtime_error("linha fora do protocolo do serve: "+linha);
+            if(!(entrada>>posicao)) throw std::runtime_error("line outside the serve protocol: "+linha);
             for(;;) {
                 entrada>>std::ws;
                 if(entrada.eof()) break;
                 int64_t token=-1;
                 if(!(entrada>>token) || tokens.size()>=limite)
-                    throw std::runtime_error("linha fora do protocolo do serve: "+linha);
+                    throw std::runtime_error("line outside the serve protocol: "+linha);
                 tokens.push_back(token);
             }
         } else {
             const PedidoPasso p=ler_pedido(linha);
-            if(b_.M!=1) throw std::runtime_error("passo exige a forma M1");
+            if(b_.M!=1) throw std::runtime_error("passo requires the M1 shape");
             posicao=p.posicao;tokens.push_back(p.token);
         }
         validar_bloco(tokens,posicao,blocoGrande || (gdnMxfp4_ && prefillGrande_ != nullptr));
@@ -1260,7 +1260,7 @@ public:
         std::string linha;
         while(std::getline(entrada,linha)) {
             const std::string r=atender(linha);
-            if(std::fprintf(saida,"%s\n",r.c_str())<0 || std::fflush(saida)) throw std::runtime_error("saída do protocolo fechada");
+            if(std::fprintf(saida,"%s\n",r.c_str())<0 || std::fflush(saida)) throw std::runtime_error("protocol output closed");
         }
         return n_;
     }
@@ -1321,16 +1321,16 @@ private:
      */
     void validar_bloco(const std::vector<int64_t>& tokens,int64_t posicao,bool externo=false) const {
         if(tokens.empty() || (externo ? !prefillGrande_ || tokens.size()>prefillGrande_->capacidade() : tokens.size()!=b_.M))
-            throw std::runtime_error("bloco com tamanho diferente da rota reservada");
+            throw std::runtime_error("bloco with a size different from the reserved route");
         for(const auto token:tokens)
             if(token<0 || token>=vocab_ || token>INT32_MAX)
-                throw std::runtime_error("token "+std::to_string(token)+" fora do vocabulário ou de I32");
+                throw std::runtime_error("token "+std::to_string(token)+" outside the vocabulary or I32");
         if(posicao<0 || posicao>=contexto_maximo_ || int64_t(tokens.size())>int64_t(contexto_maximo_)-posicao)
-            throw std::runtime_error("bloco além do contexto reservado");
+            throw std::runtime_error("bloco beyond the reserved context");
         if(!aberta_ && posicao!=0)
-            throw std::runtime_error("requisição nova tem de começar na posição 0, veio "+std::to_string(posicao));
+            throw std::runtime_error("new request must start at position 0, got "+std::to_string(posicao));
         if(aberta_ && posicao!=proxima_)
-            throw std::runtime_error("posição "+std::to_string(posicao)+" fora da ordem: esperava "+std::to_string(proxima_));
+            throw std::runtime_error("position "+std::to_string(posicao)+" out of order: expected "+std::to_string(proxima_));
         if(externo) prefillGrande_->validar_forma(uint32_t(tokens.size()),posicao);
     }
 
@@ -1346,11 +1346,11 @@ private:
      *   uma com a mesma publicação e liberação; a resposta é o argmax da última.
      */
     int32_t passo_prefill_grande(const std::vector<int64_t>& tokens,int32_t posicao) {
-        if (!prefillGrande_) throw std::runtime_error("executor de prefill grande ausente");
+        if (!prefillGrande_) throw std::runtime_error("large prefill executor missing");
         preparar_forma();
         const auto paginas = qsa_.tabela_programa(uint64_t((contexto_maximo_ + 15) / 16), contexto_maximo_ - 1);
         const size_t primeira = prefillGrande_->linhas_primeira_chamada(uint32_t(tokens.size()));
-        if (!primeira || primeira > tokens.size()) throw std::runtime_error("divisão da linha do prefill grande inválida");
+        if (!primeira || primeira > tokens.size()) throw std::runtime_error("invalid large prefill line split");
         int32_t argmax = -1;
         for (size_t inicio = 0; inicio < tokens.size();) {
             const size_t fim = inicio ? tokens.size() : primeira;
@@ -1358,7 +1358,7 @@ private:
             const auto resultado = prefillGrande_->executar(n_.requisicoes - 1,parte,posicao + int32_t(inicio),gdn_,
                                                             paginas,contexto_,proxima_);
             if (resultado.argmax < 0 || resultado.argmax >= vocab_ || resultado.linhas != parte.size())
-                throw std::runtime_error("resultado de prefill grande fora do contrato");
+                throw std::runtime_error("large prefill result outside the contract");
             prefillGrande_->liberar_residuo();
             ex_.depois_prefill_externo(proxima_ - 1);
             argmax = resultado.argmax;
@@ -1378,7 +1378,7 @@ private:
      * @llmdoc GDN usa T=M e aceitos=M; o helper mantém a dobra modo 2 com p+3. O gancho recebe a posição final.
      */
     int32_t passo(const std::vector<int64_t>& tokens,int32_t posicao) {
-        if(gdnMxfp4_) throw std::runtime_error("passo M1 W8A16 proibido com gdn_mxfp4=sim (exige prefill_grande)");
+        if(gdnMxfp4_) throw std::runtime_error("passo M1 W8A16 forbidden with gdn_mxfp4=sim (requires prefill_grande)");
         preparar_forma();
         std::vector<int32_t> comp(b_.M);
         for(uint32_t i=0;i<b_.M;++i) comp[i]=posicao+int32_t(i);
@@ -1401,7 +1401,7 @@ private:
         std::vector<int32_t> ids(static_cast<size_t>(b_.argmax->elementos),-1);
         ex_.ler(b_.argmax->buffer,ids.data(),ids.size()*4);
         const int32_t id=ids.back();
-        if(id<0 || id>=vocab_) throw std::runtime_error("argmax "+std::to_string(id)+" fora do vocabulário");
+        if(id<0 || id>=vocab_) throw std::runtime_error("argmax "+std::to_string(id)+" outside the vocabulary");
         ex_.depois_do_passo(comp.back());
         gdn_.depois(std::vector<int32_t>(gdn_.camadas.empty() ? 0 : gdn_.camadas[0].estado.size(),int32_t(b_.M)));
         for(const auto token:tokens) contexto_={contexto_[1],token};
@@ -1451,7 +1451,7 @@ struct AreaFixadaDecodeMTP {
 };
 static_assert(offsetof(AreaFixadaDecodeMTP,verify_bonus)==offsetof(AreaFixadaDecodeMTP,verify_argmax)+16u &&
               offsetof(AreaFixadaDecodeMTP,verify_saidas)==offsetof(AreaFixadaDecodeMTP,verify_argmax)+20u,
-              "AreaFixadaDecodeMTP: resumo do verify deve ser contíguo em 36 bytes");
+              "AreaFixadaDecodeMTP: the verify summary must be contiguous in 36 bytes");
 
 /**
  * Fronteira do lote do decode MTP: uma abertura, lançamentos e cópias ordenados numa fila, uma cerca e uma auditoria.
@@ -1816,10 +1816,10 @@ private:
         const Ligacao* achado=nullptr;
         for(const auto& l:ls) if(l.nome==nome) {
             if(achado || l.tipo!=tipo || l.elementos!=n || l.categoria=="peso")
-                throw std::runtime_error("binding MTP fora do contrato: "+nome);
+                throw std::runtime_error("MTP binding outside the contract: "+nome);
             achado=&l;
         }
-        if(!achado) throw std::runtime_error("binding MTP ausente: "+nome);
+        if(!achado) throw std::runtime_error("missing MTP binding: "+nome);
         return *achado;
     }
     /**
@@ -1830,7 +1830,7 @@ private:
      * @llmdoc Valida token antes de qualquer escrita no estado.
      */
     void validar_token(int64_t token) const {
-        if(token<0 || token>=vocab_) throw std::runtime_error("token MTP fora do vocabulário");
+        if(token<0 || token>=vocab_) throw std::runtime_error("MTP token outside the vocabulary");
     }
     /**
      * Escreve as tabelas de páginas da QSA de um programa.
@@ -1885,7 +1885,7 @@ private:
                 auto it=vistos.find(end);
                 if(it!=vistos.end()) {
                     if(it->second!=e.bytes)
-                        throw std::runtime_error("alias de estado com tamanho divergente: "+e.nome);
+                        throw std::runtime_error("state alias with a mismatched size: "+e.nome);
                     return;
                 }
                 vistos.emplace(end,e.bytes);
@@ -1908,8 +1908,8 @@ private:
      */
     void conferir_alcance(int64_t maiorPosicao,const char* origem) const {
         if(alcanceAberto_ && maiorPosicao>=int64_t(alcanceAberto_))
-            throw std::runtime_error(std::string(origem)+" toca a posição "+std::to_string(maiorPosicao)+
-                                     ", fora do alcance zerado da requisição ("+std::to_string(alcanceAberto_)+
+            throw std::runtime_error(std::string(origem)+" touches position "+std::to_string(maiorPosicao)+
+                                     ", outside the request's zeroed range ("+std::to_string(alcanceAberto_)+
                                      ", lote_zeragem=alcance)");
     }
     /**
@@ -1932,7 +1932,7 @@ private:
         alcanceProximo_=0;
         alcanceAberto_=alcance;
         if(alcance)
-            std::fprintf(stderr,"zeragem_alcance requisicao=%llu alcance=%u paginas=%u contexto=%d%s\n",
+            std::fprintf(stderr,"zeroing_range request=%llu range=%u pages=%u contexto=%d%s\n",
                          (unsigned long long)contagem_.requisicoes,alcance,alcance/uint32_t(QSA_TOKENS_PAGINA),
                          contexto_maximo_,marca_sequencia_stderr());
         if(adiarZeragem) {
@@ -1966,7 +1966,7 @@ private:
     void materializar_anterior() {
         if(linhaAnteriorNaGPU_<0) return;
         if(loteDecode_ && loteDecode_->aberto())
-            throw std::runtime_error("hidden da âncora na GPU lido com o lote do decode aberto");
+            throw std::runtime_error("anchor hidden on the GPU read with the decode batch open");
         std::vector<float> h(size_t(linhaAnteriorNaGPU_+1)*LARGURA_HIDDEN);
         a4_.ex.ler(a4_.hidden.buffer,h.data(),h.size()*sizeof(float));
         std::copy_n(h.data()+size_t(linhaAnteriorNaGPU_)*LARGURA_HIDDEN,LARGURA_HIDDEN,anterior_.begin());
@@ -1986,7 +1986,7 @@ private:
             const auto it=std::find_if(origem.gdn.camadas.begin(),origem.gdn.camadas.end(),[&](const auto& o) {
                 return origem.ls[o.buffer].nome==nome;
             });
-            if(it==origem.gdn.camadas.end()) throw std::runtime_error("controle MTP sem par: "+nome);
+            if(it==origem.gdn.camadas.end()) throw std::runtime_error("MTP control without a pair: "+nome);
             d.estado=it->estado;
         }
     }
@@ -2002,7 +2002,7 @@ private:
      */
     std::vector<int32_t> conferir_bloco_alvo(const Alvo& a,const std::vector<int64_t>& tokens,int32_t posicao) const {
         if(tokens.size()!=a.b.M || posicao<0 || int64_t(posicao)+a.b.M>contexto_maximo_)
-            throw std::runtime_error("bloco target além da forma/contexto");
+            throw std::runtime_error("target block beyond the shape/context");
         for(auto t:tokens) validar_token(t);
         std::vector<int32_t> comprimentos(a.b.M);
         for(size_t j=0;j<tokens.size();++j) comprimentos[j]=posicao+int32_t(j);
@@ -2081,7 +2081,7 @@ private:
      */
     template<class Enfileirar>
     void enfileirar_no_lote(Enfileirar enfileirar) {
-        if(antecipados_.ativos) throw std::runtime_error("enfileiramento no lote do decode já fechado com drafts antecipados");
+        if(antecipados_.ativos) throw std::runtime_error("enqueue into an already closed decode batch with early drafts");
         if(!loteDecode_->aberto()) loteDecode_->iniciar();
         try { enfileirar(); }
         catch(...) {
@@ -2106,7 +2106,7 @@ private:
             case EtapaLote::Tipo::PUBLICACAO: return "publicacao";
             case EtapaLote::Tipo::REDRAFT: return "redraft";
         }
-        throw std::runtime_error("etapa de lote desconhecida");
+        throw std::runtime_error("unknown batch stage");
     }
     /**
      * Enfileira uma etapa (entradas, um lançamento e as leituras dela) no lote aberto e a registra em etapas_.
@@ -2233,7 +2233,7 @@ private:
      */
     void concluir_lote(const char* nome) {
         try {
-            concluir_lote_com_relancamento("do decode MTP",nome,
+            concluir_lote_com_relancamento("of the MTP decode",nome,
                 [&] { return loteDecode_->concluir(); },
                 [&] { return etapas_.size(); },
                 [&](uint32_t lancamento) { return nome_etapa(etapas_.at(lancamento)); },
@@ -2316,7 +2316,7 @@ private:
     bool enfileirar_drafts(int32_t token,const float* hidden,int32_t comprimento,int32_t quantidade) {
         validar_token(token);
         if(quantidade<1 || quantidade>3 || comprimento<0 || int64_t(comprimento)+quantidade>contexto_maximo_)
-            throw std::runtime_error("comprimento draft fora do contexto");
+            throw std::runtime_error("draft length outside the context");
         auto& area=loteDecode_->area();
         const bool unidos=unidos_ && quantidade==3;
         // REDRAFT-FUNDIDO: o re-draft adiado vai no mesmo lançamento quando a âncora é a linha k do hidden do verify.
@@ -2327,12 +2327,12 @@ private:
         area.draft_token=token;
         if(fundido) origemHiddenUnidos_=0;
         else if(hidden) {
-            if(linhaAnteriorNaGPU_>=0) throw std::runtime_error("hidden da âncora do HOST com a linha do verify na GPU pendente");
+            if(linhaAnteriorNaGPU_>=0) throw std::runtime_error("HOST anchor hidden with the verify line on the GPU pending");
             std::copy_n(hidden,LARGURA_HIDDEN,area.draft_hidden);
             origemHiddenUnidos_=0;
         } else {
             if(!unidos || linhaAnteriorNaGPU_<0)
-                throw std::runtime_error("hidden da âncora na GPU sem drafts unidos ou sem linha do verify");
+                throw std::runtime_error("anchor hidden on the GPU without joined drafts or without a verify line");
             origemHiddenUnidos_=a4_.ex.endereco_dispositivo(a4_.hidden.buffer)+
                                 uint64_t(linhaAnteriorNaGPU_)*LARGURA_HIDDEN*sizeof(float);
         }
@@ -2386,11 +2386,11 @@ private:
      */
     int32_t draft(int32_t token,const float* hidden,int32_t comprimento,std::vector<float>* residuo=nullptr) {
         if(loteDecode_) {
-            if(residuo) throw std::runtime_error("draft em lote não devolve resíduo ao HOST");
+            if(residuo) throw std::runtime_error("batched draft does not return a residual to the HOST");
             return drafts_encadeados(token,hidden,comprimento,1)[0];
         }
         validar_token(token);
-        if(comprimento<0 || comprimento>=contexto_maximo_) throw std::runtime_error("comprimento draft fora do contexto");
+        if(comprimento<0 || comprimento>=contexto_maximo_) throw std::runtime_error("draft length outside the context");
         ed_.escrever(entrada_d_.buffer,&token,4);
         ed_.escrever(hidden_d_.buffer,hidden,LARGURA_HIDDEN*4);
         ed_.escrever(comprimento_d_.buffer,&comprimento,4);
@@ -2429,18 +2429,18 @@ private:
         concluir_lote_decode();
         if(passo_pelo_prefill_grande()) {
             validar_token(token);
-            if(posicao>=contexto_maximo_) throw std::runtime_error("passo além do contexto");
+            if(posicao>=contexto_maximo_) throw std::runtime_error("passo beyond the context");
             conferir_alcance(posicao,"passo M1");
             const int32_t id=bloco_prefill_grande({int64_t(token)},posicao);
             concluir_draft_prefill_pendente();
             return id;
         }
         if(gdnMxfp4_) {
-            throw std::runtime_error("passo M1 W8A16 proibido com gdn_mxfp4=sim sem prefill_grande");
+            throw std::runtime_error("passo M1 W8A16 forbidden with gdn_mxfp4=sim without prefill_grande");
         }
         materializar_anterior();
         validar_token(token);
-        if(posicao>=contexto_maximo_) throw std::runtime_error("passo além do contexto");
+        if(posicao>=contexto_maximo_) throw std::runtime_error("passo beyond the context");
         conferir_alcance(posicao,"passo M1");
         if(posicao>0) (void)draft(token,anterior_.data(),posicao-1);
         const auto ids=executar_alvo(a1_,{token},posicao);
@@ -2497,10 +2497,10 @@ private:
      *   sub-bloco de 2048 (planejar_draft_prefill_subblocos_mtp); a resposta é o argmax da última chamada.
      */
     int32_t bloco_prefill_grande(const std::vector<int64_t>& tokens,int32_t posicao,bool pularCabeca=false) {
-        if (!prefillGrande_) throw std::runtime_error("rota grande MTP não registrada");
-        if (draftPendente_.ativo) throw std::runtime_error("bloco grande MTP com draft-prefill anterior pendente");
+        if (!prefillGrande_) throw std::runtime_error("large MTP route not registered");
+        if (draftPendente_.ativo) throw std::runtime_error("large MTP block with a previous draft-prefill pending");
         const size_t primeira = prefillGrande_->linhas_primeira_chamada(uint32_t(tokens.size()));
-        if (!primeira || primeira > tokens.size()) throw std::runtime_error("divisão da linha do prefill grande MTP inválida");
+        if (!primeira || primeira > tokens.size()) throw std::runtime_error("invalid large MTP prefill line split");
         const auto paginas = poolPaginas_
             ? poolPaginas_->tabela_vaga(vagaPool_)
             : qsa_.tabela_programa(uint64_t((contexto_maximo_ + 15) / 16),contexto_maximo_ - 1);
@@ -2518,7 +2518,7 @@ private:
             const auto resultado = prefillGrande_->executar(contagem_.requisicoes - 1,parte,posicaoParte,
                 a1_.gdn,paginas,contexto_,proxima_,pularCabecaParte);
             if (resultado.linhas != parte.size() || !resultado.residuoHC)
-                throw std::runtime_error("resíduo do prefill grande MTP fora do contrato");
+                throw std::runtime_error("large MTP prefill residual outside the contract");
             if (pularCabecaParte) {
                 if (resultado.argmax != -1) validar_token(resultado.argmax);
             } else {
@@ -2785,10 +2785,10 @@ private:
             std::snprintf(envio,sizeof envio,"%.6f",tempos.envio_ms);
             std::snprintf(conclusao,sizeof conclusao,"%.6f",tempos.conclusao_ms);
         }
-        std::fprintf(stderr,"mtp prefill_grande posicao=%d tokens=%zu microjanelas=%zu parede_ms=%.6f "
-            "draft_modo=%s draft=%s resposta_ate_draft_ms=%.6f draft_parede_ms=%.6f draft_envio_ms=%s "
-            "draft_conclusao_ms=%s draft_relancamentos=%u draft_GPU_ms=%s estacionamento_ms=%.6f\n",
-            posicao,tokens,microjanelas,ms_desde(inicio),!emLote ? "sincrono" : draftBloco_ ? "bloco" : "lote",momento,
+        std::fprintf(stderr,"mtp prefill_grande position=%d tokens=%zu microwindows=%zu wall_ms=%.6f "
+            "draft_mode=%s draft=%s response_to_draft_ms=%.6f draft_wall_ms=%.6f draft_send_ms=%s "
+            "draft_completion_ms=%s draft_relaunches=%u draft_GPU_ms=%s parking_ms=%.6f\n",
+            posicao,tokens,microjanelas,ms_desde(inicio),!emLote ? "synchronous" : draftBloco_ ? "block" : "batch",momento,
             respostaAteDraft,
             draftParede,envio,conclusao,tempos.relancamentos,draftGPU,estacionamento);
     }
@@ -2817,7 +2817,7 @@ private:
             return false;
         const uint64_t bytes = uint64_t(draftPendente_.tokens) * LARGURA_HIDDEN * sizeof(float);
         if (bytes > bytesResiduoEstacionado_)
-            throw std::runtime_error("resíduo do draft-prefill acima do banco de estacionamento");
+            throw std::runtime_error("draft-prefill residual above the parking bank");
         const auto inicioAnterior = std::chrono::steady_clock::now();
         materializar_anterior();
         ler_anteriores_subblocos_pendente();
@@ -2846,13 +2846,13 @@ private:
         const auto emMs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
             return std::chrono::duration<double,std::milli>(b - a).count();
         };
-        if (std::fprintf(stderr,"estacionamento_partes posicao=%d anterior_ms=%.6f copia_residuo_ms=%.6f "
-                "ultimo_hidden_ms=%.6f fechamento_ms=%.6f inicio_HOST_ns=%llu copia=cercada escopo=parede_HOST_por_parte\n",
+        if (std::fprintf(stderr,"parking_parts position=%d previous_ms=%.6f copy_residual_ms=%.6f "
+                "last_hidden_ms=%.6f close_ms=%.6f start_HOST_ns=%llu copy=fenced scope=wall_HOST_per_part\n",
                 estacionado.posicao,emMs(inicioAnterior,inicio),emMs(inicioCopia,fimCopia),emMs(inicioHidden,fimHidden),
                 emMs(fimPartes,std::chrono::steady_clock::now()),
                 (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
                     inicioAnterior.time_since_epoch()).count()) < 0)
-            throw std::runtime_error("linha estacionamento_partes não publicável");
+            throw std::runtime_error("parking_parts line cannot be published");
         estacionados_.push_back(std::move(estacionado));
         return true;
     }
@@ -2934,22 +2934,22 @@ private:
      */
     std::vector<int32_t> mtp(int32_t ancora,int32_t posicao,int32_t limite,Forcado* forcado=nullptr) {
         if(posicao<1 || limite<1 || limite>4 || posicao>=contexto_maximo_)
-            throw std::runtime_error("pedido MTP fora do contexto/limite");
+            throw std::runtime_error("MTP request outside the context/limit");
         validar_token(ancora);
         conferir_alcance(int64_t(posicao)+ZERAGEM_FOLGA_MTP,"passo MTP");
         const auto transicao=transicao_m1(posicao);
         if(transicao.cauda_contexto) {
-            if(forcado) throw std::runtime_error("replay forçado na cauda do contexto (exige M4)");
-            std::fprintf(stderr,"mtp transicao_m1 posicao=%d motivo=cauda_contexto\n",posicao);
+            if(forcado) throw std::runtime_error("forced replay at the context tail (requires M4)");
+            std::fprintf(stderr,"mtp transition_m1 position=%d reason=tail_context\n",posicao);
             const int32_t id=passo(ancora,posicao);
             historicoTokens_.push_back(ancora);
             if(dflash2B1_ && !dflash2B1_->usar_dflash2()) dflash2B1_->registrar_passo_mtp3();
             return {id};
         }
         if(transicao.anel_gdn) {
-            if(forcado) throw std::runtime_error("replay forçado exige M4, mas o anel da GDN pede transição M1 (w="+
+            if(forcado) throw std::runtime_error("forced replay requires M4, but the GDN ring asks for an M1 transition (w="+
                                                  std::to_string(transicao.w)+")");
-            std::fprintf(stderr,"mtp transicao_m1 posicao=%d motivo=anel_gdn w=%d cap=%d\n",posicao,transicao.w,cap_);
+            std::fprintf(stderr,"mtp transition_m1 position=%d reason=ring_gdn w=%d cap=%d\n",posicao,transicao.w,cap_);
             const int32_t id=passo(ancora,posicao);
             historicoTokens_.push_back(ancora);
             if(dflash2B1_ && !dflash2B1_->usar_dflash2()) dflash2B1_->registrar_passo_mtp3();
@@ -2975,7 +2975,7 @@ private:
             validar_token(forcado->propostas[size_t(j)]);
             entradas[size_t(j+1)]=forcado->propostas[size_t(j)];
         }
-        if(forcado->comprometidos<1 || forcado->comprometidos>4) throw std::runtime_error("n forçado fora de 1..4");
+        if(forcado->comprometidos<1 || forcado->comprometidos>4) throw std::runtime_error("forced n outside 1..4");
     }
     /**
      * Confere o CORPO64 do verify contra o argmax e as propostas e devolve o compromisso n.
@@ -2993,12 +2993,12 @@ private:
      */
     int32_t conferir_CORPO64(const std::vector<int64_t>& entradas,const std::vector<int32_t>& greedy,int32_t bonus,
                              const std::vector<int32_t>& saidas,int32_t limite,const Forcado* forcado) const {
-        if(bonus<0 || bonus>3) throw std::runtime_error("num_bonus fora de 0..3");
+        if(bonus<0 || bonus>3) throw std::runtime_error("num_bonus outside 0..3");
         int32_t prefixo=0;
         while(prefixo<3 && entradas[size_t(prefixo+1)]==greedy[size_t(prefixo)]) ++prefixo;
-        if(prefixo!=bonus) throw std::runtime_error("CORPO64 divergiu do prefixo guloso");
+        if(prefixo!=bonus) throw std::runtime_error("CORPO64 diverged from the greedy prefix");
         for(int32_t j=0;j<4;++j)
-            if(saidas[size_t(j)]!=(j<=bonus?greedy[size_t(j)]:-1)) throw std::runtime_error("tokens do CORPO64 divergentes");
+            if(saidas[size_t(j)]!=(j<=bonus?greedy[size_t(j)]:-1)) throw std::runtime_error("CORPO64 tokens differ");
         return forcado ? forcado->comprometidos : std::min(bonus+1,limite);
     }
     /**
@@ -3113,7 +3113,7 @@ private:
      *   Chama a.gdn.antes(): `atual` passa a ser o do passo desta posição.
      */
     EntradasVerify montar_entradas_verify(Alvo& a,int32_t posicao) {
-        if(a.b.M>AreaFixadaDecodeMTP::LINHAS_VERIFY) throw std::runtime_error("verify maior que as linhas da memória fixada");
+        if(a.b.M>AreaFixadaDecodeMTP::LINHAS_VERIFY) throw std::runtime_error("verify larger than the pinned memory rows");
         EntradasVerify r;
         for(size_t j=0;j<a.b.M;++j) r.comprimentos[j]=posicao+int32_t(j);
         r.contexto[0]=contexto_[0];r.contexto[1]=contexto_[1];
@@ -3121,7 +3121,7 @@ private:
         a.gdn.antes();
         for(const auto& c:a.gdn.camadas) for(const auto& controle:c.atual) r.controles.insert(r.controles.end(),controle.begin(),controle.end());
         if(r.controles.size()>AreaFixadaDecodeMTP::MAXIMO_CONTROLES_GDN*4)
-            throw std::runtime_error("controles GDN do verify acima da memória fixada");
+            throw std::runtime_error("verify GDN controls above the pinned memory");
         return r;
     }
     /**
@@ -3221,7 +3221,7 @@ private:
                            bool entradas_antecipadas) {
         Alvo& a=a4_;
         (void)conferir_bloco_alvo(a,tokens,posicao);
-        if(redraftAdiado_) throw std::runtime_error("verify com re-draft adiado não consumido pelos drafts");
+        if(redraftAdiado_) throw std::runtime_error("verify with a deferred re-draft not consumed by the drafts");
         preparar_engram_alvo(a,tokens,true);
         auto& area=loteDecode_->area();
         std::fill_n(area.verify_token_i32,AreaFixadaDecodeMTP::MAXIMO_TOKEN,0);
@@ -3334,7 +3334,7 @@ private:
         const auto preparar_cpu=[&]() {
             for(auto& cam:a4_.gdn.camadas) {
                 const auto& e=cam.estado.at(0);
-                if(e[1]+8>cap_) throw std::runtime_error("adaptativo T=8 com w+8 > cap");
+                if(e[1]+8>cap_) throw std::runtime_error("adaptive T=8 with w+8 > cap");
                 const ControleGDN c={e[0],e[1],e[1]>0 ? 1 : 0,e[2]};
                 cam.atual={c};
                 controles.push_back(c);
@@ -3382,12 +3382,12 @@ private:
         for(int j=0;j<8;++j) validar_token(res.greedy[size_t(j)]);
         int32_t prefixo=0;
         while(prefixo<7 && entradas[size_t(prefixo+1)]==res.greedy[size_t(prefixo)]) ++prefixo;
-        if(prefixo!=res.bonus) throw std::runtime_error("CORPO64 adaptativo T=8 divergiu do prefixo guloso");
+        if(prefixo!=res.bonus) throw std::runtime_error("adaptive T=8 CORPO64 diverged from the greedy prefix");
         for(int32_t j=0;j<8;++j)
             if(res.saidas[size_t(j)]!=(j<=res.bonus ? res.greedy[size_t(j)] : -1))
-                throw std::runtime_error("tokens CORPO64 adaptativo T=8 divergentes");
+                throw std::runtime_error("tokens CORPO64 adaptive T=8 mismatch");
         const int32_t n=std::min(res.bonus+1,limite_t8);
-        if(n!=res.comprometidos) throw std::runtime_error("comprometidos adaptativo T=8 divergente");
+        if(n!=res.comprometidos) throw std::runtime_error("adaptive T=8 committed count differs");
 
         // 5) Avança estado lógico HOST (GDN, contexto Engram, posição, histórico, hidden na GPU em linha 0).
         for(auto& cam:a4_.gdn.camadas) cam.estado[0]=controle_gdn_depois(cam.atual[0],n,8,cap_);
@@ -3734,7 +3734,7 @@ public:
          tokens_(exigir(l4,"mtp.tokens",4,4)),bonus_(exigir(l4,"mtp.num_bonus",4,1)),
          contexto_maximo_(contexto),cap_(cap),vocab_(vocab),eos_(eos) {
         if(cap<8 || cap_do_programa(l1)!=cap || cap_do_programa(l4)!=cap || vocab<=0)
-            throw std::runtime_error("CAP/vocabulário incompatível com MTP");
+            throw std::runtime_error("CAP/vocabulary incompatible with MTP");
         qsa_.preparar(contexto);validar_token(eos);
     }
     /**
@@ -3746,9 +3746,9 @@ public:
      */
     void registrar_redraft(const std::map<uint32_t,ExecutorRedraftMTP*>& executores) {
         if (aberta_ || tabelas_ || !executoresRedraft_.empty() || executores.size() != 3)
-            throw std::runtime_error("registro redraft fora da fase de inicialização");
+            throw std::runtime_error("redraft registration outside the initialization phase");
         for (uint32_t m=1;m<=3;++m)
-            if (!executores.count(m) || !executores.at(m)) throw std::runtime_error("forma redraft exata ausente");
+            if (!executores.count(m) || !executores.at(m)) throw std::runtime_error("exact redraft shape missing");
         executoresRedraft_ = executores;
     }
 
@@ -3768,14 +3768,14 @@ public:
         const std::map<uint32_t,ExecutorDraftPrefillMTP*>& executores) {
         if (aberta_ || tabelas_ || prefillGrande_ ||
             !executor.capacidade() || executor.capacidade()>uint32_t(contexto_maximo_))
-            throw std::runtime_error("rota grande MTP incompatível com o contexto");
+            throw std::runtime_error("large MTP route incompatible with the context");
         for (uint32_t m=1;m<=8;++m)
-            if (!executores.count(m) || !executores.at(m)) throw std::runtime_error("forma draft-prefill exata ausente");
+            if (!executores.count(m) || !executores.at(m)) throw std::runtime_error("exact draft-prefill shape missing");
         std::vector<uint32_t> largas;
         for (const auto& [m,forma]:executores) {
             if (m<=8) continue;
             if (!forma_draft_prefill_valida(m) || !forma)
-                throw std::runtime_error("forma larga de draft-prefill fora dos múltiplos de 8 até 64");
+                throw std::runtime_error("wide draft-prefill shape outside the multiples of 8 up to 64");
             largas.push_back(m);
         }
         executoresDraftPrefill_ = executores;
@@ -3793,7 +3793,7 @@ public:
      */
     void registrar_lote_draft_prefill(LoteDraftPrefillMTP& lote) {
         if (aberta_ || tabelas_ || loteDraftPrefill_ || !prefillGrande_ || executoresDraftPrefill_.size() < 8)
-            throw std::runtime_error("lote draft-prefill registrado fora da fase de inicialização");
+            throw std::runtime_error("draft-prefill batch registered outside the initialization phase");
         loteDraftPrefill_ = &lote;
     }
 
@@ -3809,7 +3809,7 @@ public:
      */
     void registrar_draft_prefill_bloco(ExecutorDraftPrefillBlocoMTP& executor) {
         if (aberta_ || tabelas_ || draftBloco_ || !prefillGrande_)
-            throw std::runtime_error("caminho de bloco do draft-prefill registrado fora da fase de inicialização");
+            throw std::runtime_error("draft-prefill block path registered outside the initialization phase");
         draftBloco_ = &executor;
     }
 
@@ -3825,9 +3825,9 @@ public:
     void registrar_residuos_draft_estacionado(const std::vector<uint64_t>& enderecos,uint64_t bytes) {
         if (aberta_ || tabelas_ || !prefillGrande_ || !residuosEstacionados_.empty() || enderecos.empty() ||
             bytes < uint64_t(prefillGrande_->capacidade()) * LARGURA_HIDDEN * sizeof(float))
-            throw std::runtime_error("bancos do draft-prefill estacionado fora da fase de inicialização ou curtos");
+            throw std::runtime_error("parked draft-prefill banks outside the initialization phase or too short");
         for (const uint64_t endereco : enderecos)
-            if (!endereco || endereco % alignof(float)) throw std::runtime_error("banco do draft-prefill estacionado nulo");
+            if (!endereco || endereco % alignof(float)) throw std::runtime_error("null parked draft-prefill bank");
         residuosEstacionados_ = enderecos;
         bytesResiduoEstacionado_ = bytes;
     }
@@ -3854,7 +3854,7 @@ public:
      */
     void registrar_guarda_prefixo(GuardaPrefixoServe& guarda) {
         if (aberta_ || tabelas_ || guardaPrefixo_ || !prefillGrande_)
-            throw std::runtime_error("guarda do prefixo fora da fase de inicialização, repetida ou sem rota grande");
+            throw std::runtime_error("prefix guard outside the initialization phase, repeated or without the large route");
         guardaPrefixo_ = &guarda;
     }
 
@@ -3868,8 +3868,8 @@ public:
      */
     void registrar_multimodal(PublicadorMultimodalServe& publicador) {
         if (aberta_ || tabelas_ || publicadorMultimodal_ || !prefillGrande_ || !draftBloco_)
-            throw std::runtime_error("entrada multimodal fora da fase de inicialização, repetida, sem rota grande ou sem "
-                                     "draft-prefill de bloco");
+            throw std::runtime_error("multimodal input outside the initialization phase, repeated, without the large route or without "
+                                     "block draft-prefill");
         publicadorMultimodal_ = &publicador;
     }
 
@@ -3901,15 +3901,15 @@ public:
      *   antes do `fim`, ainda com ele.
      */
     void definir_multimodal(RequisicaoMultimodal requisicao, const FonteVetoresImagem& fonte) {
-        if (aberta_) throw std::runtime_error("entrada multimodal com a requisição aberta");
+        if (aberta_) throw std::runtime_error("multimodal input with the request open");
         limpar_multimodal();
         if (requisicao.vazia()) return;
-        if (!publicadorMultimodal_) throw std::runtime_error("imagem numa troca sem imagem_linhas_max");
+        if (!publicadorMultimodal_) throw std::runtime_error("imagem in an exchange without imagem_linhas_max");
         descritorMultimodal_ = publicadorMultimodal_->publicar(requisicao, fonte);
         multimodal_ = std::move(requisicao);
         prefillGrande_->definir_multimodal(&descritorMultimodal_);
         draftBloco_->definir_multimodal(&descritorMultimodal_);
-        std::fprintf(stderr,"multimodal publicado imagens=%zu linhas_vetores=%u total=%u deslocamento_rope=%lld%s\n",
+        std::fprintf(stderr,"multimodal published images=%zu rows_vectors=%u total=%u offset_rope=%lld%s\n",
                      multimodal_.imagens().size(),multimodal_.linhas_vetores(),multimodal_.total(),
                      (long long)multimodal_.deslocamento_rope(),marca_sequencia_stderr());
         std::fflush(stderr);
@@ -3983,13 +3983,13 @@ public:
     void guardar_prefixo(int32_t posicao,const std::vector<int32_t>& ids) {
         if (!guardaPrefixo_ || !aberta_ || posicao<=0 || posicao%SUBBLOCO_PREFIXO_GUARDADO || posicao!=proxima_ ||
             ids.size()!=size_t(posicao))
-            throw std::runtime_error("guarda do prefixo fora do contrato (registro, requisição aberta, posição ou ids)");
-        if (loteDecode_ && loteDecode_->aberto()) throw std::runtime_error("guarda do prefixo com o lote do decode aberto");
+            throw std::runtime_error("prefix guard outside the contract (registration, open request, position or ids)");
+        if (loteDecode_ && loteDecode_->aberto()) throw std::runtime_error("prefix guard with the decode batch open");
         PrefixoGuardado novo;
         novo.anterior.assign(LARGURA_HIDDEN,0.0f);
         if (draftPendente_.ativo) {
             if (draftPendente_.posicao+int32_t(draftPendente_.tokens)!=posicao || !draftPendente_.tokens)
-                throw std::runtime_error("guarda do prefixo com draft-prefill pendente que não termina na posição guardada");
+                throw std::runtime_error("prefix guard with a pending draft-prefill that does not end at the saved position");
             prefillGrande_->ler_linha_hidden(uint32_t(draftPendente_.tokens-1),novo.anterior.data(),LARGURA_HIDDEN);
         } else {
             materializar_anterior();
@@ -4004,7 +4004,7 @@ public:
         for (const auto& camada : a1_.gdn.camadas) novo.controles.push_back(camada.estado);
         if (poolPaginas_) poolPaginas_->fixar_prefixo_local(vagaPool_,uint32_t(posicao/int32_t(QSA_TOKENS_PAGINA)));
         prefixo_ = std::move(novo);
-        std::fprintf(stderr,"prefixo_KV guardado posicao=%d fnv=%016llx camadas_GDN=%zu\n",posicao,
+        std::fprintf(stderr,"prefix_KV saved position=%d fnv=%016llx layers_GDN=%zu\n",posicao,
                      (unsigned long long)prefixo_.fnv,prefixo_.controles.size());
         std::fflush(stderr);
     }
@@ -4028,18 +4028,18 @@ public:
      */
     void retomar_prefixo_externo(const PrefixoGuardado& externo) {
         if (!guardaPrefixo_ || aberta_ || zeragemAdiadaPendente_ || draftPendente_.ativo || !estacionados_.empty())
-            throw std::runtime_error("retomada radix fora do contrato (registro, requisição aberta ou pendências)");
+            throw std::runtime_error("radix resume outside the contract (registration, open request or pending work)");
         if (!externo.posicao || externo.ids.size() != size_t(externo.posicao))
-            throw std::runtime_error("retomada radix com metadados incompletos");
+            throw std::runtime_error("radix resume with incomplete metadata");
         concluir_lote_decode();
         materializar_anterior();
         for (auto* a:{&a1_,&a4_}) a->gdn.preparar(a->ls,int32_t(a->b.M),cap_);
         for (auto& [m,a]:formas_prefill_) a->gdn.preparar(a->ls,int32_t(m),cap_);
         if (a1_.gdn.camadas.size()!=externo.controles.size())
-            throw std::runtime_error("controles GDN radix com outro número de camadas");
+            throw std::runtime_error("radix GDN controls with another layer count");
         for (size_t i=0;i<externo.controles.size();++i) {
             if (a1_.gdn.camadas[i].estado.size()!=externo.controles[i].size())
-                throw std::runtime_error("controles GDN radix com outro número de requisições");
+                throw std::runtime_error("radix GDN controls with another request count");
             a1_.gdn.camadas[i].estado = externo.controles[i];
         }
         sincronizar_gdn(a4_,a1_);
@@ -4062,7 +4062,7 @@ public:
         lookupCooldown_=0;
         if(dflash2B1_) dflash2B1_->resetar_requisicao();
         prefixo_ = PrefixoGuardado{};
-        std::fprintf(stderr,"prefixo_KV retomado_radix posicao=%d fnv=%016llx requisicao=%llu\n",externo.posicao,
+        std::fprintf(stderr,"prefix_KV resumed_radix position=%d fnv=%016llx request=%llu\n",externo.posicao,
                      (unsigned long long)externo.fnv,(unsigned long long)(contagem_.requisicoes-1));
         std::fflush(stderr);
     }
@@ -4084,18 +4084,18 @@ public:
      */
     void retomar_prefixo(int32_t posicao,uint64_t fnv) {
         if (!guardaPrefixo_ || aberta_ || zeragemAdiadaPendente_ || draftPendente_.ativo || !estacionados_.empty())
-            throw std::runtime_error("retomada do prefixo fora do contrato (registro, requisição aberta ou pendências)");
+            throw std::runtime_error("prefix resume outside the contract (registration, open request or pending work)");
         if (!prefixo_.posicao || posicao!=prefixo_.posicao || fnv!=prefixo_.fnv)
-            throw std::runtime_error("retomada fora do prefixo guardado: posição ou hash dos ids divergentes");
+            throw std::runtime_error("resume outside the saved prefix: position or ids hash differ");
         concluir_lote_decode();
         materializar_anterior();
         for (auto* a:{&a1_,&a4_}) a->gdn.preparar(a->ls,int32_t(a->b.M),cap_);
         for (auto& [m,a]:formas_prefill_) a->gdn.preparar(a->ls,int32_t(m),cap_);
         if (a1_.gdn.camadas.size()!=prefixo_.controles.size())
-            throw std::runtime_error("controles GDN guardados com outro número de camadas");
+            throw std::runtime_error("saved GDN controls with another layer count");
         for (size_t i=0;i<prefixo_.controles.size();++i) {
             if (a1_.gdn.camadas[i].estado.size()!=prefixo_.controles[i].size())
-                throw std::runtime_error("controles GDN guardados com outro número de requisições");
+                throw std::runtime_error("saved GDN controls with another request count");
             a1_.gdn.camadas[i].estado = prefixo_.controles[i];
         }
         sincronizar_gdn(a4_,a1_);
@@ -4119,7 +4119,7 @@ public:
         streakAlta_=0;
         lookupCooldown_=0;
         if(dflash2B1_) dflash2B1_->recuar_swa(posicao);
-        std::fprintf(stderr,"prefixo_KV retomado posicao=%d fnv=%016llx requisicao=%llu\n",posicao,
+        std::fprintf(stderr,"prefix_KV resumed position=%d fnv=%016llx request=%llu\n",posicao,
                      (unsigned long long)fnv,(unsigned long long)(contagem_.requisicoes-1));
         std::fflush(stderr);
     }
@@ -4135,7 +4135,7 @@ public:
      *   alcance chega ao contexto, fica 0 e a requisição zera os buffers inteiros, como sem a opção.
      */
     void definir_alcance_zeragem(uint32_t total,uint32_t maximo) {
-        if(aberta_) throw std::runtime_error("alcance da zeragem declarado com a requisição aberta");
+        if(aberta_) throw std::runtime_error("zeroing range declared with the request open");
         alcanceProximo_=calcular_alcance_zeragem(total,maximo,uint32_t(contexto_maximo_));
     }
 
@@ -4155,7 +4155,7 @@ public:
      * @throws std::runtime_error se chamado com requisição aberta ou após publicar_tabelas
      */
     void registrar_pool_paginas(PoolPaginasQSAServe& pool,uint32_t vaga) {
-        if(aberta_ || tabelas_) throw std::runtime_error("pool de páginas QSA registrado fora da fase de inicialização");
+        if(aberta_ || tabelas_) throw std::runtime_error("QSA page pool registered outside the initialization phase");
         poolPaginas_=&pool;
         vagaPool_=vaga;
     }
@@ -4172,17 +4172,17 @@ public:
      */
     void registrar_lote_decode(LoteDecodeMTP& lote) {
         if(aberta_ || tabelas_ || loteDecode_ || executoresRedraft_.size()!=3)
-            throw std::runtime_error("lote do decode MTP registrado fora da fase de inicialização ou sem re-draft");
+            throw std::runtime_error("MTP decode batch registered outside the initialization phase or without re-draft");
         std::vector<const Ligacao*> escritas{&entrada_d_,&hidden_d_,&comprimento_d_,a4_.b.token};
         for(const auto* opcional:{a4_.b.token_i64,a4_.b.engram_contexto,a4_.b.engram_inicios})
             if(opcional) escritas.push_back(opcional);
         escritas.insert(escritas.end(),a4_.b.comprimentos.begin(),a4_.b.comprimentos.end());
         for(const auto* l:escritas)
             if(l->categoria!="entrada" || !l->proprio || termina_com(l->nome,".qsa.tabela"))
-                throw std::runtime_error("decode em lote exige entrada própria: "+l->nome);
+                throw std::runtime_error("batched decode requires its own input: "+l->nome);
         if(a4_.b.M!=AreaFixadaDecodeMTP::LINHAS_VERIFY || a4_.b.token->elementos>AreaFixadaDecodeMTP::MAXIMO_TOKEN ||
            a4_.b.argmax->elementos!=AreaFixadaDecodeMTP::LINHAS_VERIFY)
-            throw std::runtime_error("forma do verify fora da memória fixada do decode em lote");
+            throw std::runtime_error("verify shape outside the batched decode pinned memory");
         loteDecode_ = &lote;
     }
 
@@ -4208,12 +4208,12 @@ public:
      */
     void registrar_cabeca_texto(std::function<void(const std::vector<int32_t>&)> f) {
         if(aberta_ || !unidos_ || cabecaTexto_ || !f)
-            throw std::runtime_error("cauda guiada da cabeça draft registrada fora da inicialização ou sem drafts unidos");
+            throw std::runtime_error("guided draft head tail registered outside initialization or without joined drafts");
         cabecaTexto_=std::move(f);
     }
     void registrar_drafts_unidos(const std::vector<Ligacao>& ls,ExecutorServe& ex) {
         if(aberta_ || tabelas_ || unidos_)
-            throw std::runtime_error("drafts unidos registrados fora da fase de inicialização");
+            throw std::runtime_error("joined drafts registered outside the initialization phase");
         auto u=std::make_unique<DraftsUnidos>(DraftsUnidos{ls,ex,exigir(ls,"global.argmax",4,1),
             exigir(ls,"global.hyper_connection_mixer.hyper_input",1,LARGURA_HIDDEN)});
         for(size_t j=0;j<3;++j) {
@@ -4225,17 +4225,17 @@ public:
         escritas.insert(escritas.end(),u->comprimentos.begin(),u->comprimentos.end());
         for(const auto* l:escritas)
             if(l->categoria!="entrada" || !l->proprio || termina_com(l->nome,".qsa.tabela"))
-                throw std::runtime_error("drafts unidos exigem entrada própria: "+l->nome);
+                throw std::runtime_error("joined drafts require their own input: "+l->nome);
         size_t estados=0;
         for(const auto& l:ls) if(l.categoria=="estado") {
             const auto par=std::find_if(ld_.begin(),ld_.end(),[&](const Ligacao& d) { return d.nome==l.nome; });
             if(par==ld_.end() || par->categoria!="estado" || par->tipo!=l.tipo || par->elementos!=l.elementos)
-                throw std::runtime_error("estado dos drafts unidos sem par no draft M1: "+l.nome);
+                throw std::runtime_error("joined drafts state without a pair in draft M1: "+l.nome);
             ++estados;
         }
         if(!estados || estados!=size_t(std::count_if(ld_.begin(),ld_.end(),
                                                       [](const Ligacao& l) { return l.categoria=="estado"; })))
-            throw std::runtime_error("drafts unidos não preservam o conjunto de estados do draft M1");
+            throw std::runtime_error("joined drafts do not preserve the draft M1 state set");
         unidos_=std::move(u);
     }
 
@@ -4256,11 +4256,11 @@ public:
      */
     void registrar_drafts_unidos_redraft(uint32_t k,const std::vector<Ligacao>& ls,ExecutorServe& ex) {
         if(aberta_ || tabelas_ || !unidos_ || executoresRedraft_.size()!=3 || k<1 || k>3 || unidosRedraft_.count(k))
-            throw std::runtime_error("drafts unidos com re-draft registrados fora da fase de inicialização");
+            throw std::runtime_error("joined drafts with re-draft registered outside the initialization phase");
         const auto& hidden=exigir(ls,"global.hyper_connection_mixer.hyper_input",1,LARGURA_HIDDEN);
         const auto& residuo=exigir(ls,"global.redraft.hyper_input",1,uint64_t(k)*LARGURA_HIDDEN);
         if(hidden.categoria!="entrada" || residuo.categoria!="entrada")
-            throw std::runtime_error("drafts unidos com re-draft: hidden e resíduo têm de ser entradas");
+            throw std::runtime_error("joined drafts with re-draft: hidden and residual must be inputs");
         auto v=std::make_unique<DraftsUnidosRedraft>(DraftsUnidosRedraft{ls,ex,exigir(ls,"global.argmax",4,1),
             exigir(ls,"global.redraft.argmax",4,k),exigir(ls,"global.redraft.qsa.comprimentos",4,k)});
         for(size_t j=0;j<3;++j) {
@@ -4272,17 +4272,17 @@ public:
         escritas.insert(escritas.end(),v->comprimentos.begin(),v->comprimentos.end());
         for(const auto* l:escritas)
             if(l->categoria!="entrada" || !l->proprio || termina_com(l->nome,".qsa.tabela"))
-                throw std::runtime_error("drafts unidos com re-draft exigem entrada própria: "+l->nome);
+                throw std::runtime_error("joined drafts with re-draft require their own input: "+l->nome);
         size_t estados=0;
         for(const auto& l:ls) if(l.categoria=="estado") {
             const auto par=std::find_if(ld_.begin(),ld_.end(),[&](const Ligacao& d) { return d.nome==l.nome; });
             if(par==ld_.end() || par->categoria!="estado" || par->tipo!=l.tipo || par->elementos!=l.elementos)
-                throw std::runtime_error("estado dos drafts unidos com re-draft sem par no draft M1: "+l.nome);
+                throw std::runtime_error("joined drafts with re-draft state without a pair in draft M1: "+l.nome);
             ++estados;
         }
         if(!estados || estados!=size_t(std::count_if(ld_.begin(),ld_.end(),
                                                       [](const Ligacao& l) { return l.categoria=="estado"; })))
-            throw std::runtime_error("drafts unidos com re-draft não preservam o conjunto de estados do draft M1");
+            throw std::runtime_error("joined drafts with re-draft do not preserve the draft M1 state set");
         unidosRedraft_.emplace(k,std::move(v));
     }
 
@@ -4302,11 +4302,11 @@ public:
     void concluir_lote_decode() {
         if(!loteDecode_) return;
         if(antecipados_.ativos && redraftAdiado_)
-            throw std::runtime_error("drafts antecipados com re-draft adiado fora do lançamento");
+            throw std::runtime_error("early drafts with a deferred re-draft outside the launch");
         if(!antecipados_.ativos) liberar_redraft_adiado();
         if(!loteDecode_->aberto()) return;
         if(antecipados_.ativos)
-            std::fprintf(stderr,"mtp drafts_antecipados descartados ancora=%d posicao=%d\n",antecipados_.ancora,
+            std::fprintf(stderr,"mtp drafts_early discarded anchor=%d position=%d\n",antecipados_.ancora,
                          antecipados_.posicao);
         antecipados_={};
         try { concluir_lote("pendente"); }
@@ -4328,11 +4328,11 @@ public:
         if(aberta_ || tabelas_ || (b.M!=16 && b.M!=32 && b.M!=64) || formas_prefill_.count(b.M) ||
            cap_do_programa(ls)!=cap_ || b.engram()!=a1_.b.engram() || b.slots_engram()!=a1_.b.slots_engram() ||
            b.estados.size()!=a1_.b.estados.size())
-            throw std::runtime_error("forma de prefill incompatível com o laço MTP");
+            throw std::runtime_error("prefill shape incompatible with the MTP loop");
         for(const auto* e:b.estados) {
             const auto it=std::find_if(a1_.b.estados.begin(),a1_.b.estados.end(),[&](const Ligacao* l) { return l->nome==e->nome; });
             if(it==a1_.b.estados.end() || (*it)->tipo!=e->tipo || (*it)->elementos!=e->elementos || (*it)->bytes!=e->bytes)
-                throw std::runtime_error("estado de prefill incompatível com MTP: "+e->nome);
+                throw std::runtime_error("prefill state incompatible with MTP: "+e->nome);
         }
         formas_prefill_.emplace(b.M,std::make_unique<Alvo>(Alvo{ls,ex,b,
             exigir(ls,"global.hyper_connection_mixer.hyper_input",1,uint64_t(b.M)*LARGURA_HIDDEN),{}}));
@@ -4347,7 +4347,7 @@ public:
      *   capturar; depois disso nenhum registro de forma é aceito (tabelas_). Não zera estados.
      */
     void publicar_tabelas() {
-        if(tabelas_ || aberta_) throw std::runtime_error("tabelas MTP publicadas fora da fase de inicialização");
+        if(tabelas_ || aberta_) throw std::runtime_error("MTP tables published outside the initialization phase");
         if(!poolPaginas_) {
             iniciar_tabelas(a1_.ls,a1_.ex);iniciar_tabelas(a4_.ls,a4_.ex);iniciar_tabelas(ld_,ed_);
             if(unidos_) iniciar_tabelas(unidos_->ls,unidos_->ex);
@@ -4394,7 +4394,7 @@ public:
      */
     std::string atender_bloco_parseado(int64_t posicao,const std::vector<int32_t>& tokens_i32,bool pularCabeca=false) {
         if(zeragemAdiadaPendente_)
-            throw std::logic_error("zeragem adiada da abertura não executada; requisição sem estado novo");
+            throw std::logic_error("deferred opening zeroing not executed; request without a fresh state");
         const bool recusavel=!aberta_;
         if(!(prefillGrande_ && estacionar_draft_prefill_pendente()))
             concluir_draft_prefill_pendente();
@@ -4404,7 +4404,7 @@ public:
         validar_recusavel(recusavel,[&] {
             const size_t limiteCap=prefillGrande_ ? prefillGrande_->capacidade() : 64;
             if(tokens_i32.size()>limiteCap)
-                throw std::runtime_error("bloco MTP inválido ou acima da reserva");
+                throw std::runtime_error("MTP block invalid or above the reservation");
             for(const int32_t tk:tokens_i32) {
                 validar_token(int64_t(tk));
                 tokens.push_back(int64_t(tk));
@@ -4413,12 +4413,12 @@ public:
                 if(tokens.empty() || posicao<0 || posicao>=contexto_maximo_ ||
                    int64_t(tokens.size())>int64_t(contexto_maximo_)-posicao ||
                    (aberta_ ? posicao!=proxima_ : posicao!=0))
-                    throw std::runtime_error("bloco grande MTP fora do contexto ou da ordem");
+                    throw std::runtime_error("large MTP block outside the context or the order");
                 prefillGrande_->validar_forma(uint32_t(tokens.size()),posicao);
             } else if(!formas_prefill_.count(uint32_t(tokens.size())) || posicao<0 || posicao>=contexto_maximo_ ||
                       int64_t(tokens.size())>int64_t(contexto_maximo_)-posicao ||
                       (aberta_ ? posicao!=proxima_ : posicao!=0))
-                throw std::runtime_error("bloco MTP fora da forma, contexto ou ordem");
+                throw std::runtime_error("MTP block outside the shape, context or order");
         });
         if(prefillGrande_) {
             if(!aberta_) abrir(true);
@@ -4441,7 +4441,7 @@ public:
     std::string atender(std::string linha) {
         if(!linha.empty() && linha.back()=='\r') linha.pop_back();
         if(zeragemAdiadaPendente_)
-            throw std::logic_error("zeragem adiada da abertura não executada; requisição sem estado novo");
+            throw std::logic_error("deferred opening zeroing not executed; request without a fresh state");
         const bool recusavel=!aberta_;  ///< antes dos drenos: com a requisição fechada eles não fazem nada
         if(!(linha.compare(0,6,"bloco ")==0 && prefillGrande_ && estacionar_draft_prefill_pendente()))
             concluir_draft_prefill_pendente();
@@ -4452,7 +4452,7 @@ public:
         }
         if(linha=="fim") {
             if(statLookupHits_ || statAdaptT8Passos_) {
-                std::fprintf(stderr,"frente_g_resumo lookup_hits=%llu lookup_aceitos=%llu adapt_t8_passos=%llu "
+                std::fprintf(stderr,"front_g_summary lookup_hits=%llu lookup_accepted=%llu adapt_t8_steps=%llu "
                              "adapt_t8_tokens=%llu%s\n",
                              (unsigned long long)statLookupHits_,(unsigned long long)statLookupAceitos_,
                              (unsigned long long)statAdaptT8Passos_,(unsigned long long)statAdaptT8Tokens_,
@@ -4471,24 +4471,24 @@ public:
             std::vector<int64_t> tokens;
             validar_recusavel(recusavel,[&] {
                 std::istringstream entrada(linha.substr(6));
-                if(!(entrada>>posicao)) throw std::runtime_error("bloco MTP sem posição");
+                if(!(entrada>>posicao)) throw std::runtime_error("MTP block without a position");
                 for(;;) {
                     entrada>>std::ws;if(entrada.eof()) break;
                     int64_t token=-1;
                     if(!(entrada>>token) || tokens.size()>=(prefillGrande_ ? prefillGrande_->capacidade() : 64))
-                        throw std::runtime_error("bloco MTP inválido ou acima da reserva");
+                        throw std::runtime_error("MTP block invalid or above the reservation");
                     validar_token(token);tokens.push_back(token);
                 }
                 if (prefillGrande_) {
                     if (tokens.empty() || posicao<0 || posicao>=contexto_maximo_ ||
                         int64_t(tokens.size())>int64_t(contexto_maximo_)-posicao ||
                         (aberta_ ? posicao!=proxima_ : posicao!=0))
-                        throw std::runtime_error("bloco grande MTP fora do contexto ou da ordem");
+                        throw std::runtime_error("large MTP block outside the context or the order");
                     prefillGrande_->validar_forma(uint32_t(tokens.size()),posicao);
                 } else if(!formas_prefill_.count(uint32_t(tokens.size())) || posicao<0 || posicao>=contexto_maximo_ ||
                           int64_t(tokens.size())>int64_t(contexto_maximo_)-posicao ||
                           (aberta_ ? posicao!=proxima_ : posicao!=0))
-                    throw std::runtime_error("bloco MTP fora da forma, contexto ou ordem");
+                    throw std::runtime_error("MTP block outside the shape, context or order");
             });
             if (prefillGrande_) {
                 if (!aberta_) abrir(true);
@@ -4508,10 +4508,10 @@ public:
                 if(std::sscanf(linha.c_str(),"forcar %lld %lld %lld %lld %lld %lld %c",&t,&p,&q[0],&q[1],&q[2],&n,&resto)!=6 ||
                    t<0 || t>INT32_MAX || p<1 || p>INT32_MAX || n<1 || n>4 || q[0]<0 || q[1]<0 || q[2]<0 ||
                    q[0]>INT32_MAX || q[1]>INT32_MAX || q[2]>INT32_MAX)
-                    throw std::runtime_error("linha forcar fora do protocolo");
-                if(!aberta_) throw std::runtime_error("forcar exige prefill M1 na mesma requisição");
+                    throw std::runtime_error("forcar line outside the protocol");
+                if(!aberta_) throw std::runtime_error("forcar requires an M1 prefill in the same request");
             });
-            if(int32_t(p)!=proxima_) throw std::runtime_error("posição fora da ordem no forcar");
+            if(int32_t(p)!=proxima_) throw std::runtime_error("position out of order in forcar");
             Forcado f;f.propostas={int32_t(q[0]),int32_t(q[1]),int32_t(q[2])};f.comprometidos=int32_t(n);
             preparar_cabeca_texto();
             (void)mtp(int32_t(t),int32_t(p),4,&f);
@@ -4526,12 +4526,12 @@ public:
             if(pedido_mtp) {
                 long long t=-1,p=-1,l=-1;char resto=0;
                 if(std::sscanf(linha.c_str(),"mtp %lld %lld %lld %c",&t,&p,&l,&resto)!=3 || t<0 || t>INT32_MAX ||
-                   p<1 || p>INT32_MAX || l<1 || l>4) throw std::runtime_error("linha MTP fora do protocolo");
+                   p<1 || p>INT32_MAX || l<1 || l>4) throw std::runtime_error("MTP line outside the protocol");
                 token=int32_t(t);posicao=int32_t(p);limite=int32_t(l);
-                if(!aberta_) throw std::runtime_error("MTP exige prefill M1 na mesma requisição");
+                if(!aberta_) throw std::runtime_error("MTP requires an M1 prefill in the same request");
             } else {
                 const auto p=ler_pedido(linha);token=p.token;posicao=p.posicao;
-                if(!aberta_ && posicao!=0) throw std::runtime_error("requisição deve começar em zero");
+                if(!aberta_ && posicao!=0) throw std::runtime_error("request must start at zero");
             }
         });
         if(!pedido_mtp && !aberta_) abrir();
@@ -4553,7 +4553,7 @@ public:
             for(auto id:entregues) r+=" "+std::to_string(id);
             return r;
         }
-        if(posicao!=proxima_) throw std::runtime_error("posição fora da ordem no MTP");
+        if(posicao!=proxima_) throw std::runtime_error("position out of order in MTP");
         if(!pedido_mtp) {
             if(passo_pelo_prefill_grande()) {
                 if(!aberta_) abrir(true);
@@ -4592,7 +4592,7 @@ public:
                 ++recusas_;
                 continue;
             }
-            if(std::fprintf(saida,"%s\n",r.c_str())<0 || std::fflush(saida)) throw std::runtime_error("protocolo MTP fechado");
+            if(std::fprintf(saida,"%s\n",r.c_str())<0 || std::fflush(saida)) throw std::runtime_error("MTP protocol closed");
             depois_da_resposta();
         }
         return contagem_;
@@ -4668,7 +4668,7 @@ inline bool destino_entrada_enfileiravel(const Ligacao& l) {
  */
 inline void exigir_escrita_enfileirada(const Ligacao& l,const void* dados,uint64_t bytes,const char* prefixo) {
     if(!destino_entrada_enfileiravel(l) || !dados || !bytes || bytes>l.bytes)
-        throw std::runtime_error(std::string(prefixo)+"escrita enfileirada fora do contrato: "+l.nome);
+        throw std::runtime_error(std::string(prefixo)+"queued write outside the contract: "+l.nome);
 }
 
 /**
@@ -4688,7 +4688,7 @@ inline void exigir_copia_enfileirada(const Ligacao& d,uint32_t destino,const Lig
                                      const char* prefixo) {
     if(!destino_entrada_enfileiravel(d) || o.categoria=="peso" || destino==origem || !bytes || bytes>d.bytes ||
        bytes>o.bytes)
-        throw std::runtime_error(std::string(prefixo)+"cópia enfileirada fora do contrato: "+o.nome+" -> "+d.nome);
+        throw std::runtime_error(std::string(prefixo)+"queued copy outside the contract: "+o.nome+" -> "+d.nome);
 }
 
 /**
@@ -4705,7 +4705,7 @@ inline void exigir_copia_enfileirada(const Ligacao& d,uint32_t destino,const Lig
  */
 inline void exigir_escrita_imediata(const Ligacao& l,const void* dados,uint64_t bytes,uint64_t teto,const char* prefixo) {
     if(!destino_entrada_enfileiravel(l) || !dados || !bytes || bytes%4 || bytes>teto || bytes>l.bytes)
-        throw std::runtime_error(std::string(prefixo)+"escrita imediata enfileirada fora do contrato: "+l.nome);
+        throw std::runtime_error(std::string(prefixo)+"queued immediate write outside the contract: "+l.nome);
 }
 
 /**
@@ -4721,7 +4721,7 @@ inline void exigir_escrita_imediata(const Ligacao& l,const void* dados,uint64_t 
  */
 inline void exigir_copia_entrada(const Ligacao& d,uint64_t origem,uint64_t bytes,const char* prefixo) {
     if(!destino_entrada_enfileiravel(d) || !origem || !bytes || bytes%4 || bytes>d.bytes)
-        throw std::runtime_error(std::string(prefixo)+"cópia de entrada enfileirada fora do contrato: "+d.nome);
+        throw std::runtime_error(std::string(prefixo)+"queued input copy outside the contract: "+d.nome);
 }
 
 /**
@@ -4736,7 +4736,7 @@ inline void exigir_copia_entrada(const Ligacao& d,uint64_t origem,uint64_t bytes
  */
 inline uint64_t exigir_endereco_dispositivo(const Ligacao& l,uint64_t endereco,const char* prefixo) {
     if(l.categoria=="peso" || !endereco)
-        throw std::runtime_error(std::string(prefixo)+"endereço de dispositivo fora do contrato: "+l.nome);
+        throw std::runtime_error(std::string(prefixo)+"device address outside the contract: "+l.nome);
     return endereco;
 }
 
@@ -4752,7 +4752,7 @@ inline uint64_t exigir_endereco_dispositivo(const Ligacao& l,uint64_t endereco,c
  */
 inline void exigir_leitura_enfileirada(const Ligacao& l,const void* destino,uint64_t bytes,const char* prefixo) {
     if(l.categoria=="peso" || !destino || !bytes || bytes>l.bytes)
-        throw std::runtime_error(std::string(prefixo)+"leitura enfileirada fora do contrato: "+l.nome);
+        throw std::runtime_error(std::string(prefixo)+"queued read outside the contract: "+l.nome);
 }
 
 }  // namespace megakernel::host_win

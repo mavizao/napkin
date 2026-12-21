@@ -88,7 +88,7 @@ class TestesProtocoloPrefixo(unittest.TestCase):
 
     def test_argv_com_e_sem_a_opcao(self):
         """Com a opção, o argv termina em `lote_prefixo_reaproveitado=vaga`; sem ela, fica igual ao de antes."""
-        argv = ["h.exe", "x.hsaco", "modo=serve", "prefill_grande=2048"]
+        argv = ["h.exe", "modo=serve", "prefill_grande=2048"]
         sem = argv_troca_lote(argv, 2, "C:\\p")
         self.assertEqual(sem, argv + ["serve_lote=2", "lote_programas=C:\\p"])
         self.assertEqual(argv_troca_lote(argv, 2, "C:\\p", prefixo="vaga"), sem + ["lote_prefixo_reaproveitado=vaga"])
@@ -148,7 +148,7 @@ class TestesHOSTSimuladoPrefixo(unittest.TestCase):
         self.assertEqual(motor.comando("fim 0"), "fim 0")
         c = ids_de(3, 3000)
         self.assertEqual(motor.comando("entrar 0 3000 10"), "entrou 0")
-        self.assertEqual(motor.prefixos[0], a[:4096], "o prefixo vale até a primeira linha aceita")
+        self.assertEqual(motor.prefixos[0], a[:4096], "the prefix holds up to the first accepted line")
         self.assertTrue(motor.comando(linha_bloco(0, 0, c[:2048])).startswith("argmax 0 "))
         self.assertEqual(motor.prefixos[0], c[:2048])
         self.assertIsNone(motor.morto)
@@ -158,7 +158,7 @@ class TestesHOSTSimuladoPrefixo(unittest.TestCase):
         motor = ResidenteLoteSimulado(1, (5, 5))
         self.assertTrue(motor.linha_prontidao().endswith(" lote=1"))
         self.assertTrue(motor.comando("entrar 0 5000 10 reaproveitar=4096 fnv=%016x" % 1).startswith(
-            "recusado_seq 0 entrar malformado"))
+            "recusado_seq 0 malformed entrar"))
 
 
 class TestesCondutorPrefixo(unittest.TestCase):
@@ -264,7 +264,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
         self.assertEqual((seq_b.vaga, seq_b.base), (0, 4096))
         inicio = len(self.motor.linhas)
         seq_d, itens_d = self.correr("d", d)
-        self.assertEqual((seq_d.vaga, seq_d.base), (1, 0), "a vaga 1 foi usada antes da reutilização da vaga 0")
+        self.assertEqual((seq_d.vaga, seq_d.base), (1, 0), "slot 1 was used before slot 0 was reused")
         self.assertEqual(self.linhas_desde(inicio)[0], "entrar 1 2500 50")
         self.assertEqual(tokens_de(itens_d), esperados(d, self.FAIXA))
         prefixo = self.condutor.telemetria_prefixo()
@@ -288,7 +288,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
             """
             if linha.startswith("entrar ") and "reaproveitar=" in linha and not injetadas:
                 injetadas.append(linha)
-                return "recusado_seq 0 teste de recusa"
+                return "recusado_seq 0 rejection test"
             return None
 
         self.interceptar = recusar
@@ -297,7 +297,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
         prefixo = self.condutor.telemetria_prefixo()
         self.assertEqual((prefixo["posicoes_por_vaga"], prefixo["invalidacoes"], prefixo["ultimo_motivo_invalidacao"],
                           prefixo["reaproveitamentos"]), ([0, 0], 1, "recusa", 0))
-        self.assertEqual(self.motor.prefixos[0], a[:4096], "a recusa não muda o prefixo no HOST")
+        self.assertEqual(self.motor.prefixos[0], a[:4096], "the refusal does not change the prefix on the HOST")
         inicio = len(self.motor.linhas)
         seq_n, itens_n = self.correr("n", b)
         self.assertEqual((seq_n.vaga, seq_n.base), (0, 0))
@@ -331,7 +331,10 @@ class TestesCondutorPrefixo(unittest.TestCase):
             """
             if linha.startswith("entrar ") and "reaproveitar=" in linha:
                 recusadas.append(linha)
-                return "recusado_seq %s nó despejado" % linha.split()[1]
+                vaga = linha.split()[1]
+                base = linha.split("reaproveitar=")[1].split()[0]
+                return "recusado_seq %s reaproveitar=%s outside the saved prefix (%d)" % (
+                    vaga, base, len(self.motor.prefixos[int(vaga)]))
             return None
 
         chamadas = []
@@ -346,7 +349,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
             """
             chamadas.append(base)
             if len(chamadas) > 1:
-                raise RuntimeError("pré-aquecimento recusado")
+                raise RuntimeError("prewarm refused")
             return None
 
         self.interceptar = recusar

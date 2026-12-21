@@ -88,7 +88,7 @@ namespace observacaoHOST = ::megakernel::prefill_grande;
  * @throws std::logic_error rota não qualificada
  * @llmdoc Nenhum lease, callback ou resultado de parser remove esta guarda. */
 [[noreturn]] inline void recusar_execucao_por_lifetime_E3() {
-  throw std::logic_error("E3 bloqueado: rota sem admissão privada GDN camada0 M2048 e plano finito; nenhum recurso foi admitido");
+  throw std::logic_error("E3 blocked: route without private GDN admission layer0 M2048 and finite plan; no resource was admitted");
 }
 
 /** Confere o resultado de uma chamada HIP.
@@ -249,7 +249,7 @@ public:
   LeaseRegiaoE3(std::shared_ptr<const void> proprietario, const void *endereco, size_t tamanho)
       : dono(std::move(proprietario)), inicio(reinterpret_cast<uintptr_t>(endereco)), bytes(tamanho) {
     if (!dono || !inicio || !bytes || bytes > UINTPTR_MAX - inicio)
-      throw std::invalid_argument("lease E3 sem dono/faixa válida");
+      throw std::invalid_argument("E3 lease without valid owner/range");
   }
   LeaseRegiaoE3(const LeaseRegiaoE3 &) = delete;
   LeaseRegiaoE3 &operator=(const LeaseRegiaoE3 &) = delete;
@@ -315,11 +315,11 @@ class AdmissaoNormalEntradaE3 final {
   explicit AdmissaoNormalEntradaE3(std::vector<DonoAlocacaoE3> donos, uint32_t quantidade)
       : alocacoes(std::move(donos)), comandos(quantidade) {
     if (quantidade < 1 || quantidade > COMANDOS_ENTRADA_E3_MAX)
-      throw std::invalid_argument("admissão E3 sem plano finito reconhecido");
-    if (alocacoes.empty()) throw std::invalid_argument("admissão NORMAL E3 sem donos reais");
+      throw std::invalid_argument("E3 admission without a recognized finite plan");
+    if (alocacoes.empty()) throw std::invalid_argument("NORMAL E3 admission without real owners");
     for (const auto &alocacao : alocacoes)
       if (!alocacao.dono || !alocacao.inicio || !alocacao.bytes)
-        throw std::invalid_argument("admissão NORMAL E3 sem dono/faixa integral");
+        throw std::invalid_argument("NORMAL E3 admission without full owner/range");
   }
   /** Emite capacidade específica do lote inteiro sem renovação durante a execução.
    * @param donos alocações reais do mesmo HOST, pesos e arena
@@ -332,18 +332,18 @@ class AdmissaoNormalEntradaE3 final {
                                    uint32_t operacoes_por_bloco = 1u)
       : alocacoes(std::move(donos)), comandos(0) {
     if(totais.empty() || totais.size()>4 || !operacoes_por_bloco)
-      throw std::invalid_argument("admissão do lote E3 exige1..4 requisições e >=1 operação por bloco");
+      throw std::invalid_argument("E3 batch admission requires1..4 requests and >=1 operation per block");
     uint32_t soma=0;
     for(const auto total:totais) {
       if(total<2048 || total>32768 || total%2048)
-        throw std::invalid_argument("admissão do lote E3 com prompt fora do contrato M2048");
+        throw std::invalid_argument("E3 batch admission with prompt outside the M2048 contract");
       soma+=(total/2048)*operacoes_por_bloco;
     }
     comandos.store(soma);
-    if(alocacoes.empty()) throw std::invalid_argument("admissão lote E3 sem donos reais");
+    if(alocacoes.empty()) throw std::invalid_argument("E3 batch admission without real owners");
     for(const auto& alocacao:alocacoes)
       if(!alocacao.dono || !alocacao.inicio || !alocacao.bytes)
-        throw std::invalid_argument("admissão lote E3 sem dono/faixa integral");
+        throw std::invalid_argument("E3 batch admission without full owner/range");
   }
   /** Emite a capacidade da sessão aberta, sem comando admitido até o primeiro cabeçalho.
    * @param donos alocações reais do mesmo HOST, pesos e arena
@@ -355,10 +355,10 @@ class AdmissaoNormalEntradaE3 final {
   AdmissaoNormalEntradaE3(std::vector<DonoAlocacaoE3> donos, SessaoAbertaEntradaE3 marca)
       : alocacoes(std::move(donos)), comandos(0), sessaoAberta(true) {
     (void)marca;
-    if(alocacoes.empty()) throw std::invalid_argument("admissão da sessão E3 sem donos reais");
+    if(alocacoes.empty()) throw std::invalid_argument("E3 session admission without real owners");
     for(const auto& alocacao:alocacoes)
       if(!alocacao.dono || !alocacao.inicio || !alocacao.bytes)
-        throw std::invalid_argument("admissão da sessão E3 sem dono/faixa integral");
+        throw std::invalid_argument("E3 session admission without full owner/range");
   }
   /** Acrescenta à capacidade os comandos do prefixo de uma nova requisição da sessão aberta.
    * @param quantidade blocos M2048 do prefixo da requisição, de1 a COMANDOS_ENTRADA_E3_MAX
@@ -369,10 +369,10 @@ class AdmissaoNormalEntradaE3 final {
    *   antes do primeiro bloco da requisição; o contador nunca reinicia. O teto por requisição é o do prompt
    *   único (128 comandos, contexto de 262144 tokens). */
   void ampliar_sessao(uint32_t quantidade) {
-    if(!sessaoAberta) throw std::logic_error("ampliação de capacidade E3 fora da sessão aberta");
+    if(!sessaoAberta) throw std::logic_error("E3 capacity expansion outside the open session");
     const uint32_t atual=comandos.load();
     if(quantidade<1 || quantidade>COMANDOS_ENTRADA_E3_MAX || atual>UINT32_MAX-quantidade)
-      throw std::invalid_argument("ampliação da sessão E3 fora de1..128 comandos ou com estouro");
+      throw std::invalid_argument("E3 session expansion outside1..128 commands or with overflow");
     comandos.store(atual+quantidade);
   }
   /** Devolve os comandos de uma requisição da sessão aberta recusada antes do primeiro bloco.
@@ -384,10 +384,10 @@ class AdmissaoNormalEntradaE3 final {
    * @llmdoc O coordenador só chama sem nenhum comando da requisição submetido (identidade igual aos
    *   consumidos anteriores); a capacidade volta exatamente ao valor de antes do cabeçalho. */
   void recolher_sessao(uint32_t quantidade) {
-    if(!sessaoAberta) throw std::logic_error("recolhimento de capacidade E3 fora da sessão aberta");
+    if(!sessaoAberta) throw std::logic_error("E3 capacity collection outside the open session");
     const uint32_t atual=comandos.load();
     if(quantidade<1 || quantidade>COMANDOS_ENTRADA_E3_MAX || quantidade>atual)
-      throw std::invalid_argument("recolhimento da sessão E3 fora de1..128 comandos ou acima da capacidade");
+      throw std::invalid_argument("E3 session collection outside 1..128 commands or above capacity");
     comandos.store(atual-quantidade);
   }
 public:
@@ -421,18 +421,18 @@ inline LeaseRegiaoE3 arrendar_regiao_E3(const std::vector<DonoAlocacaoE3> &aloca
     const void *ponteiro, size_t bytes) {
   const auto valor = reinterpret_cast<uintptr_t>(ponteiro);
   if (!valor || !bytes || bytes > UINTPTR_MAX - valor)
-    throw std::invalid_argument("faixa E3 nula, vazia ou com overflow");
+    throw std::invalid_argument("E3 range null, empty or overflowing");
   const DonoAlocacaoE3 *encontrada = nullptr;
   for (const auto &alocacao : alocacoes) {
     const auto inicio = reinterpret_cast<uintptr_t>(alocacao.inicio);
     if (!alocacao.dono || !inicio || !alocacao.bytes || alocacao.bytes > UINTPTR_MAX - inicio)
-      throw std::invalid_argument("alocação E3 declarada sem dono/faixa válida");
+      throw std::invalid_argument("E3 allocation declared without valid owner/range");
     if (valor >= inicio && valor - inicio <= alocacao.bytes && bytes <= alocacao.bytes - (valor - inicio)) {
-      if (encontrada) throw std::invalid_argument("faixa E3 contida em duas alocações declaradas");
+      if (encontrada) throw std::invalid_argument("E3 range contained in two declared allocations");
       encontrada = &alocacao;
     }
   }
-  if (!encontrada) throw std::invalid_argument("faixa E3 fora de toda alocação com dono");
+  if (!encontrada) throw std::invalid_argument("E3 range outside every owned allocation");
   return LeaseRegiaoE3(encontrada->dono, ponteiro, bytes);
 }
 
@@ -554,9 +554,9 @@ class ControleSessaoE3 {
     const char *valor = std::getenv("MEGAKERNEL_E3_SONDA_GPU_RETORNO_WAIT2");
     if (!valor || (valor[0] == '0' && valor[1] == '\0')) return false;
     if (valor[0] != '1' || valor[1] != '\0')
-      throw std::invalid_argument("MEGAKERNEL_E3_SONDA_GPU_RETORNO_WAIT2 exige0 ou1");
+      throw std::invalid_argument("MEGAKERNEL_E3_SONDA_GPU_RETORNO_WAIT2 requires0 or1");
     if (!sonda_primeiro_comando)
-      throw std::invalid_argument("sonda GPU RETORNO_WAIT2 exige sondaGPUPrimeiroComando explícita");
+      throw std::invalid_argument("GPU probe RETORNO_WAIT2 requires explicit sondaGPUPrimeiroComando");
     return true;
   }
 
@@ -570,9 +570,9 @@ class ControleSessaoE3 {
     const char *valor = std::getenv("MEGAKERNEL_E3_OBSERVADOR_GPU_RETORNO");
     if (!valor || (valor[0] == '0' && valor[1] == '\0')) return false;
     if (valor[0] != '1' || valor[1] != '\0')
-      throw std::invalid_argument("MEGAKERNEL_E3_OBSERVADOR_GPU_RETORNO exige0 ou1");
+      throw std::invalid_argument("MEGAKERNEL_E3_OBSERVADOR_GPU_RETORNO requires0 or1");
     if (!sonda_primeiro_comando || retorno_wait2)
-      throw std::invalid_argument("observador GPU exige sonda-base e RETORNO_WAIT2 desligada");
+      throw std::invalid_argument("GPU observer requires base-probe and RETORNO_WAIT2 disabled");
     return true;
   }
 
@@ -588,11 +588,11 @@ class ControleSessaoE3 {
    *   chamada HIP nova. */
   static ModoPreparoBE3 validar_modo_preparo_B(ModoPreparoBE3 modo) {
     if (std::getenv("MEGAKERNEL_E3_PREPARO_B_ANTECIPADO"))
-      throw std::invalid_argument("MEGAKERNEL_E3_PREPARO_B_ANTECIPADO foi substituída pela opção HOST "
-                                  "prefill_preparo_B=antecipado|antecipado_faixa_apos_X; remova a variável");
+      throw std::invalid_argument("MEGAKERNEL_E3_PREPARO_B_ANTECIPADO was replaced by the HOST option "
+                                  "prefill_preparo_B=antecipado|antecipado_faixa_apos_X; remove the variable");
     if (modo != ModoPreparoBE3::NORMAL && modo != ModoPreparoBE3::ANTECIPADO &&
         modo != ModoPreparoBE3::ANTECIPADO_FAIXA_APOS_X)
-      throw std::invalid_argument("modo de preparo de B E3 desconhecido");
+      throw std::invalid_argument("unknown E3 B preparation mode");
     return modo;
   }
 
@@ -605,7 +605,7 @@ class ControleSessaoE3 {
   void montar_observador_GPU() {
     if (!observador_GPU_retorno) return;
     if (frequencia_marcas_nativas_kHz != 100000 || dispositivo_marcas_nativas_GPU < 0)
-      throw std::runtime_error("observador GPU exige domínio wall_clock64 do dispositivo E3 a100000kHz");
+      throw std::runtime_error("GPU observer requires the E3 device wall_clock64 domain at100000kHz");
     verificar_orquestracao_HIP(hipStreamCreateWithFlags(&fluxo_observador_GPU, hipStreamNonBlocking));
     verificar_orquestracao_HIP(hipEventCreateWithFlags(&evento_observador_GPU, hipEventDisableTiming));
     void *memoria = nullptr;
@@ -613,12 +613,12 @@ class ControleSessaoE3 {
         hipHostMallocMapped | hipHostMallocCoherent));
     observador_HOST = static_cast<RegistroObservadorE3 *>(memoria);
     if (reinterpret_cast<uintptr_t>(memoria) % alignof(RegistroObservadorE3))
-      throw std::runtime_error("memória HOST do observador GPU sem alinhamento exigido");
+      throw std::runtime_error("GPU observer HOST memory without required alignment");
     ::new (memoria) RegistroObservadorE3{};
     void *alias = nullptr;
     verificar_orquestracao_HIP(hipHostGetDevicePointer(&alias, memoria, 0));
     if (!alias || reinterpret_cast<uintptr_t>(alias) % alignof(RegistroObservadorE3))
-      throw std::runtime_error("alias GPU do observador ausente ou desalinhado");
+      throw std::runtime_error("observer GPU alias missing or misaligned");
     observador_GPU = static_cast<RegistroObservadorE3 *>(alias);
   }
 
@@ -637,7 +637,7 @@ class ControleSessaoE3 {
         observador_submetido || !observador_HOST || !observador_GPU ||
         !fluxo_observador_GPU || !evento_observador_GPU || runs_em_voo.size() != 1 ||
         transferencia_pendente || start_pendente || estado.load() != EstadoOperacaoE3::NPU_EM_VOO)
-      throw std::logic_error("observador GPU fora do comando1 com P3 comprovado");
+      throw std::logic_error("GPU observer outside comando1 with proven P3");
     origem = "observador_GPU_prontidao_antes_wait2";
     try {
       int dispositivo = -1, frequencia = 0;
@@ -645,11 +645,11 @@ class ControleSessaoE3 {
       verificar_orquestracao_HIP(hipDeviceGetAttribute(&frequencia,
           hipDeviceAttributeWallClockRate, dispositivo));
       if (dispositivo != dispositivo_marcas_nativas_GPU || frequencia != 100000)
-        throw std::runtime_error("domínio/taxa do observador GPU divergiu da montagem E3");
-      if (std::fprintf(stderr, "sonda_NPU_GPU_observador modo=preparo commandID=1 fluxo=observador_proprio dispositivo=%d frequencia_kHz=%d orcamento_ticks=%llu origem_orcamento=2x1005688ticks_P3_P4_medido439 espera_prontidao_adicional=1 prazo_controle_ms=%u controle_HOST_nao_e_medicao=sim blocos=1 tamanho_bloco=1 consequencia=ocupa_recursos_GPU_e_acessa_memoria_compartilhada submissao_e_progresso_podem_mudar=sim neutralidade=nao_comprovada prazo_fisico=nao_garantido expiracao_nao_e_fence=sim\n",
+        throw std::runtime_error("GPU observer domain/rate diverged from the E3 assembly");
+      if (std::fprintf(stderr, "sonda_NPU_GPU_observer modo=preparo commandID=1 stream=observer_own device=%d frequency_kHz=%d budget_ticks=%llu origin_budget=2x1005688ticks_P3_P4_medido439 wait_readiness_additional=1 prazo_control_ms=%u control_HOST_is_not_measurement=yes blocks=1 size_block=1 consequence=occupies_resources_GPU_and_accesses_memory_shared submission_and_progress_can_change=yes neutrality=not_proven prazo_physical=not_guaranteed expiry_is_not_fence=yes\n",
           dispositivo, frequencia, (unsigned long long)orcamento_observador_E3_ticks,
           prazo_controle_E3_ms) < 0 || std::fflush(stderr))
-        throw std::runtime_error("falha ao publicar preparo do observador GPU");
+        throw std::runtime_error("failed to publish GPU observer setup");
       observador_submetido = true;
       void *argumentos[] = {&observador_GPU};
       verificar_orquestracao_HIP(hipLaunchKernel(reinterpret_cast<const void *>(observar_retorno_HOST_E3),
@@ -661,7 +661,7 @@ class ControleSessaoE3 {
       ReferenciaAtomicaObservadorE3 prontidao(observador_HOST->prontidao);
       while (prontidao.load(cuda::memory_order_acquire) != 1u) {
         if (std::chrono::steady_clock::now() >= limite_controle)
-          throw std::runtime_error("timeout de prontidão do observador GPU não comprova fence; owner retido");
+          throw std::runtime_error("GPU observer readiness timeout does not prove fence; owner retained");
         std::this_thread::yield();
       }
       observador_inicio_comprovado = true;
@@ -694,7 +694,7 @@ class ControleSessaoE3 {
     if (!observador_GPU_retorno || observador_comprovado) return;
     try {
       if (!observador_submetido || !observador_evento_gravado || !observador_inicio_comprovado || !observador_publicado)
-        throw std::logic_error("observador GPU sem início/publicação/evento próprios");
+        throw std::logic_error("GPU observer without own start/publication/event");
       ++esperas_GPU;
       verificar_orquestracao_HIP(hipEventSynchronize(evento_observador_GPU));
       observador_comprovado = true;
@@ -715,7 +715,7 @@ class ControleSessaoE3 {
   void coletar_observador_GPU_normal() {
     if (!observador_GPU_retorno) return;
     if (!observador_submetido || !observador_comprovado || !observador_inicio_comprovado || !observador_publicado)
-      throw std::logic_error("coleta do observador GPU sem comprovação independente");
+      throw std::logic_error("GPU observer collection without independent proof");
     const auto &registro = *observador_HOST;
     ReferenciaAtomicaObservadorE3 desfecho(observador_HOST->desfecho);
     const uint32_t publicado = desfecho.load(cuda::memory_order_acquire);
@@ -734,15 +734,15 @@ class ControleSessaoE3 {
         (registro.saida == SaidaObservadorE3::ORCAMENTO_ESGOTADO &&
          (registro.observacao != UINT64_MAX ||
           registro.ultima_amostra - registro.inicio < orcamento_observador_E3_ticks)))
-      throw std::runtime_error("resultado do observador GPU ausente ou incoerente");
-    if (std::fprintf(stderr, "sonda_NPU_GPU_observador modo=resultado commandID=1 fluxo=observador_proprio inicio_ticks=%llu ultimo_zero_ticks=%llu observacao_ticks=%llu ultima_amostra_ticks=%llu fim_ticks=%llu desfecho_HOST=%u valor_final_GPU=%u saida=%s orcamento_ticks=%llu frequencia_kHz=100000 dominio=wall_clock64 inicio_antes_wait2=comprovado pronto_nao_prova_residencia=sim evento_proprio=comprovado provas_XRT_FROM_DEVICE_HIP_join=normais retorno_publicado_sem_novo_enqueue=sim ultimo_zero_tardio_expiracao_nao_provam_retorno_tardio=sim nao_e_fence_NPU=sim neutralidade=nao_comprovada prazo_fisico=nao_garantido ordenacao_load_contador_ISA=pendente\n",
+      throw std::runtime_error("GPU observer result missing or inconsistent");
+    if (std::fprintf(stderr, "sonda_NPU_GPU_observer modo=resultado commandID=1 stream=observer_own start_ticks=%llu last_zero_ticks=%llu observation_ticks=%llu last_sample_ticks=%llu end_ticks=%llu outcome_HOST=%u value_final_GPU=%u output=%s budget_ticks=%llu frequency_kHz=100000 domain=wall_clock64 start_before_wait2=proven ready_not_proof_residency=yes event_own=proven proofs_XRT_FROM_DEVICE_HIP_join=normal return_published_without_new_enqueue=yes last_zero_late_expiry_not_prove_return_late=yes is_not_fence_NPU=yes neutrality=not_proven prazo_physical=not_guaranteed ordering_load_counter_ISA=pending\n",
         (unsigned long long)registro.inicio, (unsigned long long)registro.ultimo_zero,
         (unsigned long long)registro.observacao, (unsigned long long)registro.ultima_amostra,
         (unsigned long long)registro.fim,
         publicado, registro.valor_final,
-        registro.saida == SaidaObservadorE3::RETORNO_OBSERVADO ? "retorno_observado" : "orcamento_esgotado",
+        registro.saida == SaidaObservadorE3::RETORNO_OBSERVADO ? "return_observed" : "budget_exhausted",
         (unsigned long long)orcamento_observador_E3_ticks) < 0 || std::fflush(stderr))
-      throw std::runtime_error("falha ao publicar resultado do observador GPU");
+      throw std::runtime_error("failed to publish GPU observer result");
   }
 
   /** Consulta a quantidade efetiva de recursos da variante escolhida.
@@ -776,30 +776,30 @@ class ControleSessaoE3 {
         if (retorno == hipSuccess) evento = nullptr;
         else if (!falha_diagnostico)
           falha_diagnostico = std::make_exception_ptr(std::runtime_error(
-              std::string("liberação parcial da sonda GPU E3: ") + hipGetErrorString(retorno)));
+              std::string("partial release of the GPU E3 probe: ") + hipGetErrorString(retorno)));
       }
       std::rethrow_exception(original);
     }
     auto &par = par_ligado_sonda_GPU;
     if (par.inicio || par.fim || par.preparado)
-      throw std::logic_error("par ligado da sonda GPU E3 já reservado");
+      throw std::logic_error("GPU E3 probe bound pair already reserved");
     verificar_orquestracao_HIP(hipEventCreate(&par.inicio));
     verificar_orquestracao_HIP(hipEventCreate(&par.fim));
     if (par.inicio == par.fim)
-      throw std::logic_error("par ligado da sonda GPU E3 com handles iguais");
+      throw std::logic_error("GPU E3 probe bound pair with equal handles");
     for (const auto evento : eventos_sonda_GPU)
       if (evento == par.inicio || evento == par.fim)
-        throw std::logic_error("par ligado da sonda GPU E3 reutiliza uma das marcas");
+        throw std::logic_error("GPU E3 probe bound pair reuses one of the marks");
     if (evento_entrada == par.inicio || evento_entrada == par.fim)
-      throw std::logic_error("par ligado da sonda GPU E3 reutiliza prova de entrada");
+      throw std::logic_error("GPU E3 probe bound pair reuses input proof");
     for (const auto &fluxo : fluxos)
       if (fluxo.evento == par.inicio || fluxo.evento == par.fim)
-        throw std::logic_error("par ligado da sonda GPU E3 reutiliza prova de fluxo");
+        throw std::logic_error("GPU E3 probe bound pair reuses stream proof");
     verificar_orquestracao_HIP(hipGetDevice(&dispositivo_marcas_nativas_GPU));
     verificar_orquestracao_HIP(hipDeviceGetAttribute(&frequencia_marcas_nativas_kHz,
         hipDeviceAttributeWallClockRate, dispositivo_marcas_nativas_GPU));
     if (frequencia_marcas_nativas_kHz <= 0)
-      throw std::runtime_error("taxa wall_clock64 da sonda GPU E3 não positiva");
+      throw std::runtime_error("E3 GPU probe wall_clock64 rate not positive");
     void *memoria = nullptr;
     verificar_orquestracao_HIP(hipHostMalloc(&memoria,
         sizeof(MarcaNativaSondaGPU) * quantidade_marcas_sonda_GPU(), hipHostMallocMapped | hipHostMallocCoherent));
@@ -808,7 +808,7 @@ class ControleSessaoE3 {
       marcas_nativas_HOST[indice] = {UINT64_MAX, UINT64_MAX};
     void *alias_GPU = nullptr;
     verificar_orquestracao_HIP(hipHostGetDevicePointer(&alias_GPU, marcas_nativas_HOST, 0));
-    if (!alias_GPU) throw std::runtime_error("alias device das marcas nativas GPU E3 nulo");
+    if (!alias_GPU) throw std::runtime_error("null device alias of the E3 GPU native marks");
     marcas_nativas_GPU = static_cast<MarcaNativaSondaGPU *>(alias_GPU);
     par.preparado = true;
     montar_observador_GPU();
@@ -827,38 +827,38 @@ class ControleSessaoE3 {
       const std::array<const char *, size_t(MarcoSondaGPUE3::TOTAL)> &nomes,
       const std::array<const char *, size_t(MarcoSondaGPUE3::TOTAL)> &fluxos_marcos) {
     if (!marcas_nativas_HOST || !marcas_nativas_GPU || frequencia_marcas_nativas_kHz <= 0)
-      throw std::logic_error("sonda GPU E3 sem memória/taxa nativas reservadas");
+      throw std::logic_error("E3 GPU probe without reserved native memory/rate");
     if (!sonda_GPU_P3_comprovada_antes_wait2)
-      throw std::logic_error("sonda GPU E3 sem comprovar P3 antes de wait2");
-    if (std::fprintf(stderr, "sonda_NPU_GPU_intervencao commandID=%llu modo=P3_comprovado_antes_wait2 evento_pos_kernel_P3=concluido esperas_adicionais=1 sem_sincronizacao_global=sim nao_equivale_fence_NPU=sim submissao_pode_mudar=sim\n",
+      throw std::logic_error("E3 GPU probe without proving P3 before wait2");
+    if (std::fprintf(stderr, "sonda_NPU_GPU_intervention commandID=%llu modo=P3_comprovado_antes_wait2 event_post_kernel_P3=completed waits_additional=1 without_sync_global=yes not_equals_fence_NPU=yes submission_can_change=yes\n",
         (unsigned long long)identidade_sonda_GPU) < 0)
-      throw std::runtime_error("falha ao publicar intervenção P3 da sonda GPU E3");
+      throw std::runtime_error("failed to publish P3 intervention of the GPU E3 probe");
     bool completas = true;
     for (size_t indice = 0; indice < quantidade_marcas_sonda_GPU(); ++indice) {
       const volatile auto &origem_marca = marcas_nativas_HOST[indice];
       const uint64_t instante = origem_marca.instante, identidade = origem_marca.identidade;
       const bool escrita = instante != UINT64_MAX && identidade == indice + 1;
       completas = completas && escrita;
-      if (std::fprintf(stderr, "sonda_NPU_GPU_nativa commandID=%llu marco=%s indice=%zu fluxo=%s contador=%llu identidade=%llu escrita=%d frequencia_kHz=%d dispositivo=%d origem=wall_clock64 kernel=gravar_instante_sonda_GPU sem_hipEventElapsedTime=sim nao_equivale_fence=sim\n",
+      if (std::fprintf(stderr, "sonda_NPU_GPU_native commandID=%llu milestone=%s index=%zu stream=%s counter=%llu identity=%llu write=%d frequency_kHz=%d device=%d origin=wall_clock64 kernel=record_instant_probe_GPU without_hipEventElapsedTime=yes not_equals_fence=yes\n",
           (unsigned long long)identidade_sonda_GPU, nomes[indice], indice, fluxos_marcos[indice],
           (unsigned long long)instante, (unsigned long long)identidade, int(escrita),
           frequencia_marcas_nativas_kHz, dispositivo_marcas_nativas_GPU) < 0)
-        throw std::runtime_error("falha ao publicar marca nativa GPU E3");
+        throw std::runtime_error("failed to publish GPU E3 native mark");
     }
-    if (std::fprintf(stderr, "sonda_NPU_GPU_nativa resumo=1 marcas=%zu todas_escritas=%d memoria=Mapped_Coherent lancamentos_adicionais=%zu submissao_pode_mudar=sim qualificacao_temporal_RGP=pendente escopo=GPU_nao_NPU_ativa_nao_DMA_isolada_nao_CPU\n",
+    if (std::fprintf(stderr, "sonda_NPU_GPU_native summary=1 marks=%zu all_writes=%d memory=Mapped_Coherent launches_additional=%zu submission_can_change=yes qualification_temporal_RGP=pending scope=GPU_not_NPU_active_not_DMA_isolated_not_CPU\n",
         quantidade_marcas_sonda_GPU(), int(completas), quantidade_marcas_sonda_GPU()) < 0 || std::fflush(stderr))
-      throw std::runtime_error("falha ao publicar resumo das marcas nativas GPU E3");
-    if (!completas) throw std::runtime_error("marcas nativas GPU E3 incompletas ou com identidade divergente");
+      throw std::runtime_error("failed to publish summary of GPU E3 native marks");
+    if (!completas) throw std::runtime_error("GPU E3 native marks incomplete or with mismatched identity");
     if (sonda_GPU_retorno_wait2) {
       const uint64_t P3 = marcas_nativas_HOST[size_t(MarcoSondaGPUE3::COMANDO_SUBMETIDO)].instante;
       const uint64_t retorno_wait2 = marcas_nativas_HOST[size_t(MarcoSondaGPUE3::RETORNO_WAIT2)].instante;
       const uint64_t P4 = marcas_nativas_HOST[size_t(MarcoSondaGPUE3::COMANDO_CONCLUIDO)].instante;
       if (retorno_wait2 < P3 || P4 < retorno_wait2)
-        throw std::runtime_error("ordem nativa GPU inválida em P3/RETORNO_WAIT2/P4");
-      if (std::fprintf(stderr, "sonda_NPU_GPU_retorno_wait2 commandID=%llu indice=9 fluxo=E3_0 retorno_bruto=no_timeout registro=antes_wrapper_e_validacao_COMPLETED esperas_adicionais=0 P3_retorno_ticks=%llu retorno_P4_ticks=%llu qualificacao_temporal_RGP=pendente nao_equivale_fence_NPU=sim atraso_publicacao_versus_execucao=nao_separado\n",
+        throw std::runtime_error("invalid GPU native order in P3/RETORNO_WAIT2/P4");
+      if (std::fprintf(stderr, "sonda_NPU_GPU_return_wait2 commandID=%llu index=9 stream=E3_0 return_raw=no_timeout record=before_wrapper_and_validation_COMPLETED waits_additional=0 P3_return_ticks=%llu return_P4_ticks=%llu qualification_temporal_RGP=pending not_equals_fence_NPU=yes delay_publication_versus_execution=not_separate\n",
           (unsigned long long)identidade_sonda_GPU, (unsigned long long)(retorno_wait2 - P3),
           (unsigned long long)(P4 - retorno_wait2)) < 0)
-        throw std::runtime_error("falha ao publicar diagnóstico RETORNO_WAIT2 da sonda GPU E3");
+        throw std::runtime_error("failed to publish RETORNO_WAIT2 diagnostic of the GPU E3 probe");
     }
   }
 
@@ -876,8 +876,8 @@ class ControleSessaoE3 {
     const size_t indice = size_t(marco);
     try {
       if (indice >= quantidade_marcas_sonda_GPU() || !eventos_sonda_GPU[indice] || marcas_sonda_GPU[indice])
-        throw std::logic_error("marca da sonda GPU E3 ausente ou repetida");
-      if (!marcas_nativas_GPU) throw std::logic_error("sonda GPU E3 sem destino das marcas nativas");
+        throw std::logic_error("GPU E3 probe mark missing or repeated");
+      if (!marcas_nativas_GPU) throw std::logic_error("E3 GPU probe without destination for native marks");
       const std::array<const void *, size_t(MarcoSondaGPUE3::TOTAL)> funcoes{{
           reinterpret_cast<const void *>(gravar_instante_sonda_GPU<MarcoSondaGPUE3::ORIGEM>),
           reinterpret_cast<const void *>(gravar_instante_sonda_GPU<MarcoSondaGPUE3::PREPARO_COMPROVADO>),
@@ -892,7 +892,7 @@ class ControleSessaoE3 {
       if (fluxo == fluxos[0].identificador) marcar(0);
       else if (fluxo == fluxos[1].identificador) marcar(1);
       else if (marco != MarcoSondaGPUE3::ORIGEM || !sonda_GPU_origem_pendente)
-        throw std::logic_error("marca nativa GPU E3 fora dos fluxos próprios/origem retida");
+        throw std::logic_error("GPU E3 native mark outside own streams/retained origin");
       void *argumentos[] = {&marcas_nativas_GPU};
       verificar_orquestracao_HIP(hipLaunchKernel(funcoes[indice], dim3(1), dim3(1), argumentos, 0, fluxo));
       verificar_orquestracao_HIP(hipEventRecord(eventos_sonda_GPU[indice], fluxo));
@@ -920,7 +920,7 @@ class ControleSessaoE3 {
         !marcas_sonda_GPU[indice] || !eventos_sonda_GPU[indice] ||
         sonda_GPU_P3_comprovada_antes_wait2 || runs_em_voo.size() != 1 ||
         transferencia_pendente || start_pendente || estado.load() != EstadoOperacaoE3::NPU_EM_VOO)
-      throw std::logic_error("prova P3 da sonda GPU E3 fora do primeiro run submetido");
+      throw std::logic_error("E3 GPU probe proof P3 outside the first submitted run");
     origem = "sonda_GPU_P3_antes_wait2";
     ++esperas_GPU;
     try {
@@ -1041,7 +1041,7 @@ class ControleSessaoE3 {
         identidade_comando != 1 || !sonda_GPU_P3_comprovada_antes_wait2 ||
         runs_em_voo.size() != 1 || runs_em_voo.front() != &comando ||
         transferencia_pendente || start_pendente || estado.load() != EstadoOperacaoE3::NPU_EM_VOO)
-      throw std::logic_error("marca RETORNO_WAIT2 fora do comando1 opt-in com P3 comprovado");
+      throw std::logic_error("RETORNO_WAIT2 mark outside opt-in comando1 with proven P3");
     registrar_marco_sonda_GPU(MarcoSondaGPUE3::RETORNO_WAIT2);
   }
 
@@ -1061,7 +1061,7 @@ class ControleSessaoE3 {
     std::cv_status retorno;
     try {
       if (observar_retorno && (!observador_GPU_retorno || !observador_inicio_comprovado || observador_publicado))
-        throw std::logic_error("publicação do observador fora da espera bruta única");
+        throw std::logic_error("observer publication outside the single raw wait");
       /** Preserva a fronteira bruta antes de retornar ao wrapper diagnóstico.
        * @return std::cv_status desfecho bruto da espera XRT
        * @throws std::exception erro XRT ou falha da marca9 quando habilitada
@@ -1107,8 +1107,8 @@ class ControleSessaoE3 {
     estado_ERT = lido;
     if (lido != ERT_CMD_STATE_COMPLETED) {
       prova_falhou = true;
-      throw std::runtime_error("run E3 retornou de wait2 sem COMPLETED (ERT=" +
-                               std::to_string(static_cast<int>(lido)) + "); dono retido");
+      throw std::runtime_error("E3 run returned from wait2 without COMPLETED (ERT=" +
+                               std::to_string(static_cast<int>(lido)) + "); owner retained");
     }
   }
 
@@ -1172,7 +1172,7 @@ protected:
       // Reserva antes de qualquer usuário: a retenção posterior não pode alocar.
       if (!montagem) leases_aguardando.reserve(leases_aguardando.size() + 1);
       corpo();
-      if (usuario_pendente()) throw std::logic_error("etapa E3 retornou com usuário não comprovado");
+      if (usuario_pendente()) throw std::logic_error("E3 stage returned with unproven user");
       if (montagem) montada = true;
       else publicacao_pronta = true;
       estado = EstadoOperacaoE3::QUIESCENTE;
@@ -1233,7 +1233,7 @@ protected:
       unir_fluxo1();
       esperar_fluxo0();
       if (usuario_pendente() || publicado(0) || publicado(1))
-        throw std::logic_error("fechamento E3 sem comprovar os dois fluxos");
+        throw std::logic_error("E3 close without proving both streams");
     } catch (...) {
       if (!falha) falha = std::current_exception();
       else if (!falha_diagnostico) falha_diagnostico = std::current_exception();
@@ -1268,7 +1268,7 @@ protected:
    *   Liberação do armazenamento encerra lifetime do registro trivial. */
   void finalizar_fechamento() {
     if (observador_submetido && !observador_comprovado)
-      throw std::logic_error("fechamento do observador GPU sem evento próprio comprovado");
+      throw std::logic_error("GPU observer close without its own proven event");
     if (observador_HOST) {
       verificar_orquestracao_HIP(hipHostFree(observador_HOST));
       observador_HOST = nullptr;
@@ -1365,7 +1365,7 @@ public:
    * @throws std::logic_error admissão fechada
    * @llmdoc Não há produtor concorrente autorizado pelos métodos desta sessão. */
   void exigir_escopo() const {
-    if (!escopo || !admissao) throw std::logic_error("E3 fora do escopo proprietário exclusivo");
+    if (!escopo || !admissao) throw std::logic_error("E3 outside the exclusive owner scope");
   }
 
   /** Exige lease da operação corrente cobrindo todos os bytes de uma região.
@@ -1377,7 +1377,7 @@ public:
   void exigir_lease(const void *ponteiro, size_t bytes) const {
     exigir_escopo();
     for (const auto &lease : leases_operacao) if (lease.cobre(ponteiro, bytes)) return;
-    throw std::invalid_argument("ponteiro externo E3 sem lease integral");
+    throw std::invalid_argument("E3 external pointer without full lease");
   }
 
   /** Obtém um fluxo da sessão.
@@ -1387,7 +1387,7 @@ public:
    * @llmdoc O pipeline nunca lança por este identificador. */
   hipStream_t obter_fluxo(size_t indice = 0) const {
     exigir_escopo();
-    if (indice >= fluxos.size() || !fluxos[indice].identificador) throw std::logic_error("fluxo E3 não montado");
+    if (indice >= fluxos.size() || !fluxos[indice].identificador) throw std::logic_error("E3 stream not assembled");
     return fluxos[indice].identificador;
   }
 
@@ -1402,9 +1402,9 @@ public:
     bool gravada = false;
     try {
       if (!montada || estado.load() != EstadoOperacaoE3::QUIESCENTE || escopo || entrada_gravada || publicacao_pronta)
-        throw std::logic_error("entrada E3 fora de sessão quiescente e livre");
+        throw std::logic_error("E3 input outside a quiescent and free session");
       if (fluxo_pipeline == fluxos[0].identificador || fluxo_pipeline == fluxos[1].identificador)
-        throw std::invalid_argument("fluxo do pipeline não pode ser fluxo E3");
+        throw std::invalid_argument("pipeline stream cannot be the E3 stream");
       if (sonda_GPU_primeiro_comando && !sonda_GPU_armada && !identidade_comando) {
         sonda_GPU_armada = true;
         sonda_GPU_origem_pendente = true;
@@ -1432,7 +1432,7 @@ public:
     if (controle.test_and_set(std::memory_order_acquire)) return estado.load();
     try {
       if (estado.load() != EstadoOperacaoE3::QUIESCENTE || escopo || !publicacao_pronta)
-        throw std::logic_error("publicação E3 sem operação concluída a encadear");
+        throw std::logic_error("E3 publication without a completed operation to chain");
       verificar_orquestracao_HIP(hipStreamWaitEvent(fluxo_pipeline, fluxos[0].evento, 0));
       publicacao_pronta = false;
     } catch (...) {
@@ -1473,7 +1473,7 @@ public:
       unir_fluxo1();
       esperar_fluxo0();
       if (usuario_pendente() || publicado(0) || publicado(1))
-        throw std::logic_error("dreno E3 sem comprovar os dois fluxos");
+        throw std::logic_error("E3 drain without proving both streams");
       leases_operacao.clear();
       estado = EstadoOperacaoE3::QUIESCENTE_COM_FALHA;
     } catch (...) {
@@ -1492,7 +1492,7 @@ public:
    *   cedidas até encadear a publicação. */
   void aguardar_entrada(bool usar_fluxo1) {
     exigir_escopo();
-    if (!entrada_gravada) throw std::logic_error("operação E3 sem evento de entrada gravado");
+    if (!entrada_gravada) throw std::logic_error("E3 operation without recorded input event");
     entrada_gravada = false;
     marcar(0);
     verificar_orquestracao_HIP(hipStreamWaitEvent(fluxos[0].identificador, evento_entrada, 0));
@@ -1542,7 +1542,7 @@ public:
    *   fluxo 0 e as provas de consumo seguem inalteradas. Usado só por ANTECIPADO_FAIXA_APOS_X. */
   void ordenar_fluxo1_apos_fluxo0() {
     exigir_escopo();
-    if (!enfileirado(0)) throw std::logic_error("ordem fluxo1 após fluxo0 sem trabalho enfileirado no fluxo 0");
+    if (!enfileirado(0)) throw std::logic_error("fluxo1 order after fluxo0 without work enqueued on stream 0");
     gravar(0);
     marcar(1);
     verificar_orquestracao_HIP(hipStreamWaitEvent(fluxos[1].identificador, fluxos[0].evento, 0));
@@ -1606,7 +1606,7 @@ public:
     if (!sonda_GPU_primeiro_comando || sonda_GPU_comprovada) return;
     exigir_escopo();
     if (!sonda_GPU_armada || marco == MarcoSondaGPUE3::ORIGEM)
-      throw std::logic_error("fronteira da sonda GPU E3 sem origem válida");
+      throw std::logic_error("GPU E3 probe boundary without valid origin");
     registrar_evento_sonda_GPU(marco, obter_fluxo(indice_fluxo));
   }
 
@@ -1625,7 +1625,7 @@ public:
         par.emprestado || par.tentativa || par.retornou || par.aceita ||
         identidade_comando || comandos_consumidos || comando_sincronizado ||
         !obter_admissao_normal()->obter_comandos_previstos() || fluxo != obter_fluxo(1))
-      throw std::logic_error("empréstimo do par ligado E3 fora da primeira entrada densa");
+      throw std::logic_error("E3 bound pair loan outside the first dense input");
     par.fluxo = fluxo;
     par.emprestado = true;
     return &par;
@@ -1654,22 +1654,22 @@ public:
    *   certifica validade física. */
   void coletar_sonda_GPU_normal() {
     if (!sonda_GPU_primeiro_comando) return;
-    if (sonda_GPU_coletada) throw std::logic_error("sonda GPU E3 já coletada");
+    if (sonda_GPU_coletada) throw std::logic_error("E3 GPU probe already collected");
     if (escopo || estado.load() != EstadoOperacaoE3::QUIESCENTE || falha || falha_diagnostico ||
         !sonda_GPU_comprovada || sonda_GPU_origem_pendente || identidade_sonda_GPU != 1 ||
         comandos_consumidos != obter_admissao_normal()->obter_comandos_previstos() ||
         entrada_gravada || publicacao_pronta || usuario_pendente() || publicado(0) || publicado(1))
-      throw std::logic_error("sonda GPU E3 sem término normal, plano inteiro e provas HIP do comando1");
+      throw std::logic_error("E3 GPU probe without normal termination, whole plan and HIP proofs of comando1");
     const size_t efetivas = size_t(std::count(marcas_sonda_GPU.begin(),
         marcas_sonda_GPU.begin() + quantidade_marcas_sonda_GPU(), true));
     if (efetivas != quantidade_marcas_sonda_GPU())
-      throw std::logic_error("sonda GPU E3 sem todas as marcas efetivas da variante");
+      throw std::logic_error("E3 GPU probe without all effective marks of the variant");
     const auto &par_ligado = par_ligado_sonda_GPU;
     if (!par_ligado.preparado || !par_ligado.emprestado || !par_ligado.tentativa ||
         !par_ligado.retornou || !par_ligado.aceita || par_ligado.retorno != hipSuccess ||
         par_ligado.identidadeComando != identidade_sonda_GPU || !par_ligado.funcao ||
         !par_ligado.simbolo || par_ligado.fluxo != fluxos[1].identificador)
-      throw std::logic_error("sonda GPU E3 sem identidade e aceite do par ligado");
+      throw std::logic_error("E3 GPU probe without identity and acceptance of the linked pair");
     const std::array<const char *, size_t(MarcoSondaGPUE3::TOTAL)> nomes{{
         "O", "P0", "P1", "P2", "P3", "P4", "P5", "G0", "G1", "RETORNO_WAIT2"}};
     const std::array<const char *, 6> fases{{"A_publicacao_dispositivo", "B_publicacao_dispositivo", "submissao_comando",
@@ -1691,10 +1691,10 @@ public:
           std::isinf(valor) ? (std::signbit(valor) ? "infinito_negativo" : "infinito_positivo") :
           valor == 0.0f ? "zero" : valor < 0.0f ? "finito_negativo" : "finito_positivo";
       char texto[128];
-      const int escritos = std::snprintf(texto, sizeof(texto), "valor_GPU_ms=%a classificacao=%s",
+      const int escritos = std::snprintf(texto, sizeof(texto), "value_GPU_ms=%a classification=%s",
           double(valor), classificacao);
       if (escritos < 0 || size_t(escritos) >= sizeof(texto))
-        throw std::runtime_error("falha ao representar valor nativo da sonda GPU E3");
+        throw std::runtime_error("failed to represent GPU E3 probe native value");
       return std::string(texto, size_t(escritos));
     };
     /** Identifica a consulta recusada e as posições cuja API já retornou sucesso.
@@ -1710,11 +1710,11 @@ public:
      *   obtidas não são intervalos substitutos nem prova de validade numérica. */
     const auto montar_diagnostico = [&](const char *operacao, size_t indice, size_t inicio,
         size_t fim, const char *fase, hipError_t retorno) -> std::string {
-      std::string texto = "operacao=" + std::string(operacao) + " indice=" + std::to_string(indice) +
-          " inicio=" + nomes[inicio] + " fim=" + nomes[fim] + " fase=" + fase +
-          " fluxo_inicial=" + fluxos_marcos[inicio] + " fluxo_final=" + fluxos_marcos[fim] +
-          " retorno_HIP=" + std::to_string(static_cast<int>(retorno)) +
-          " nome_HIP=" + hipGetErrorName(retorno) + " posicoes_desde_O_obtidas={";
+      std::string texto = "operation=" + std::string(operacao) + " index=" + std::to_string(indice) +
+          " start=" + nomes[inicio] + " end=" + nomes[fim] + " phase=" + fase +
+          " initial_stream=" + fluxos_marcos[inicio] + " final_stream=" + fluxos_marcos[fim] +
+          " return_HIP=" + std::to_string(static_cast<int>(retorno)) +
+          " name_HIP=" + hipGetErrorName(retorno) + " positions_since_O_obtained={";
       for (size_t posicao = 0; posicao < quantidade_posicoes_obtidas; ++posicao) {
         if (posicao) texto += ";";
         texto += std::string(nomes[posicao]) + ":" + descrever_valor(posicoes[posicao]);
@@ -1724,7 +1724,7 @@ public:
     try {
       coletar_observador_GPU_normal();
       coletar_marcas_nativas_GPU_normal(nomes, fluxos_marcos);
-      if (std::fprintf(stderr, "sonda_NPU_GPU_ligada commandID=%llu preparado=%d tentativa=%d retornou=%d aceita=%d retorno_HIP=%d nome_HIP=%s G0=%p G1=%p K0=%p K1=%p fluxo=E3_1 stream=%p kernel=%p simbolo=\"%s\" grade_blocos=%u,1,1 bloco_threads=%u,1,1 M=%d N=%d K=%d Ntotal=%d inicioN=%d quantidadeN=%d passoX=%d passoY=%d flags=0 shared_bytes=0 handles_distintos=sim relogio_independente=nao par_nao_e_fence=sim\n",
+      if (std::fprintf(stderr, "sonda_NPU_GPU_on commandID=%llu prepared=%d attempt=%d returned=%d accepted=%d return_HIP=%d name_HIP=%s G0=%p G1=%p K0=%p K1=%p stream_name=E3_1 stream=%p kernel=%p symbol=\"%s\" grid_blocks=%u,1,1 block_threads=%u,1,1 M=%d N=%d K=%d Ntotal=%d startN=%d quantidadeN=%d stepX=%d stepY=%d flags=0 shared_bytes=0 handles_distinct=yes clock_independent=no pair_is_not_fence=yes\n",
           (unsigned long long)par_ligado.identidadeComando, int(par_ligado.preparado), int(par_ligado.tentativa),
           int(par_ligado.retornou), int(par_ligado.aceita), int(par_ligado.retorno), hipGetErrorName(par_ligado.retorno),
           reinterpret_cast<void*>(eventos_sonda_GPU[size_t(MarcoSondaGPUE3::INICIO_FAIXA_GPU)]),
@@ -1733,7 +1733,7 @@ public:
           reinterpret_cast<void*>(par_ligado.fluxo), par_ligado.funcao, par_ligado.simbolo,
           par_ligado.blocos, par_ligado.tamanhoBloco, par_ligado.m, par_ligado.n, par_ligado.k,
           par_ligado.canaisTotais, par_ligado.inicioN, par_ligado.n, par_ligado.passoX, par_ligado.passoY) < 0)
-        throw std::runtime_error("falha ao publicar identidade do par ligado GPU E3");
+        throw std::runtime_error("failed to publish GPU E3 bound pair identity");
       std::exception_ptr primeira_falha;
       /** Conserva a primeira exceção e relata separadamente cada coleta recusada.
        * @param coleta identidade do recorte diagnóstico
@@ -1745,9 +1745,9 @@ public:
         if (!primeira_falha) primeira_falha = atual;
         try { std::rethrow_exception(atual); }
         catch (const std::exception &erro) {
-          std::fprintf(stderr, "sonda_NPU_GPU coleta=%s valido=0 erro=\"%s\"\n", coleta, erro.what());
+          std::fprintf(stderr, "sonda_NPU_GPU collection=%s valid=0 error=\"%s\"\n", coleta, erro.what());
         } catch (...) {
-          std::fprintf(stderr, "sonda_NPU_GPU coleta=%s valido=0 erro=excecao_nao_padrao\n", coleta);
+          std::fprintf(stderr, "sonda_NPU_GPU collection=%s valid=0 error=exception_not_default\n", coleta);
         }
       };
       /** Coleta um par exclusivo sem depender da validade da decomposição completa.
@@ -1771,26 +1771,26 @@ public:
             prova_falhou = true;
             estado = EstadoOperacaoE3::INDETERMINADO;
           }
-          if (std::fprintf(stderr, "sonda_NPU_GPU_par commandID=%llu operacao=hipEventQuery inicio=%s fim=%s marco=%s retorno_HIP=%d nome_HIP=%s saida_numerica=nao_aplicavel\n",
+          if (std::fprintf(stderr, "sonda_NPU_GPU_pair commandID=%llu operation=hipEventQuery start=%s end=%s milestone=%s return_HIP=%d name_HIP=%s output_numeric=not_applicable\n",
               (unsigned long long)identidade_sonda_GPU, nome_inicio, nome_fim, nomes_par[indice],
               int(retorno), hipGetErrorName(retorno)) < 0)
-            throw std::runtime_error("falha ao publicar consulta do par GPU E3");
+            throw std::runtime_error("failed to publish GPU E3 pair query");
           if (retorno != hipSuccess)
-            throw std::runtime_error("consulta do par GPU E3 recusada: marco=" + std::string(nomes_par[indice]) +
-                " retorno_HIP=" + std::to_string(int(retorno)) + " nome_HIP=" + hipGetErrorName(retorno));
+            throw std::runtime_error("E3 GPU pair query rejected: milestone=" + std::string(nomes_par[indice]) +
+                " return_HIP=" + std::to_string(int(retorno)) + " name_HIP=" + hipGetErrorName(retorno));
         }
         float intervalo;
         const auto retorno = hipEventElapsedTime(&intervalo, inicio, fim);
         const std::string valor = retorno == hipSuccess ? descrever_valor(intervalo) :
-            "saida_numerica=nao_interpretada classificacao=nao_disponivel";
+            "output_numeric=not_interpreted classification=not_available";
         const bool valido = retorno == hipSuccess && std::isfinite(intervalo) && intervalo >= 0.0f;
-        if (std::fprintf(stderr, "sonda_NPU_GPU_par commandID=%llu operacao=hipEventElapsedTime inicio=%s fim=%s retorno_HIP=%d nome_HIP=%s %s valido=%d relogio_independente=nao par_nao_e_fence=sim\n",
+        if (std::fprintf(stderr, "sonda_NPU_GPU_pair commandID=%llu operation=hipEventElapsedTime start=%s end=%s return_HIP=%d name_HIP=%s %s valid=%d clock_independent=no pair_is_not_fence=yes\n",
             (unsigned long long)identidade_sonda_GPU, nome_inicio, nome_fim, int(retorno),
             hipGetErrorName(retorno), valor.c_str(), int(valido)) < 0)
-          throw std::runtime_error("falha ao publicar intervalo do par GPU E3");
+          throw std::runtime_error("failed to publish GPU E3 pair interval");
         if (!valido)
-          throw std::runtime_error("intervalo do par GPU E3 recusado: inicio=" + std::string(nome_inicio) +
-              " fim=" + nome_fim + " retorno_HIP=" + std::to_string(int(retorno)) + " " + valor);
+          throw std::runtime_error("GPU E3 pair interval rejected: start=" + std::string(nome_inicio) +
+              " end=" + nome_fim + " return_HIP=" + std::to_string(int(retorno)) + " " + valor);
         return intervalo;
       };
       float intervalo_ligado;
@@ -1811,21 +1811,21 @@ public:
           if (retorno != hipSuccess) {
             prova_falhou = true;
             estado = EstadoOperacaoE3::INDETERMINADO;
-            throw std::runtime_error("consulta GPU recusada na sonda E3 " +
+            throw std::runtime_error("GPU query rejected in E3 probe " +
                 montar_diagnostico("hipEventQuery", indice, indice, indice, "consulta_marco", retorno));
           }
         }
         if (!registro_valido)
-          throw std::runtime_error("decomposição GPU E3 sem par G0/G1 válido");
+          throw std::runtime_error("E3 GPU decomposition without valid G0/G1 pair");
         for (size_t indice = 0; indice < quantidade_marcas_sonda_GPU(); ++indice) {
           const auto retorno = hipEventElapsedTime(&posicoes[indice], eventos_sonda_GPU[0], eventos_sonda_GPU[indice]);
           if (retorno != hipSuccess)
-            throw std::runtime_error("consulta de posição GPU recusada na sonda E3 " +
+            throw std::runtime_error("GPU position query rejected in E3 probe " +
                 montar_diagnostico("hipEventElapsedTime", indice, 0, indice, "posicao_desde_O", retorno) +
-                " saida_numerica=nao_interpretada");
+                " output_numeric=not_interpreted");
           quantidade_posicoes_obtidas = indice + 1;
           if (!std::isfinite(posicoes[indice]) || posicoes[indice] < 0.0f)
-            throw std::runtime_error("posição GPU inválida na sonda E3 " +
+            throw std::runtime_error("invalid GPU position in E3 probe " +
                 montar_diagnostico("hipEventElapsedTime", indice, 0, indice, "posicao_desde_O", retorno) +
                 " " + descrever_valor(posicoes[indice]));
         }
@@ -1833,38 +1833,38 @@ public:
           const auto retorno = hipEventElapsedTime(&intervalos[indice],
               eventos_sonda_GPU[pares[indice][0]], eventos_sonda_GPU[pares[indice][1]]);
           if (retorno != hipSuccess)
-            throw std::runtime_error("consulta de intervalo GPU recusada na sonda E3 " +
+            throw std::runtime_error("GPU interval query rejected in E3 probe " +
                 montar_diagnostico("hipEventElapsedTime", indice, pares[indice][0], pares[indice][1], fases[indice], retorno) +
-                " saida_numerica=nao_interpretada");
+                " output_numeric=not_interpreted");
           if (!std::isfinite(intervalos[indice]) || intervalos[indice] < 0.0f)
-            throw std::runtime_error("intervalo GPU inválido na sonda E3 " +
+            throw std::runtime_error("invalid GPU interval in E3 probe " +
                 montar_diagnostico("hipEventElapsedTime", indice, pares[indice][0], pares[indice][1], fases[indice], retorno) +
                 " " + descrever_valor(intervalos[indice]));
         }
       } catch (...) { preservar_falha(sonda_GPU_retorno_wait2 ? "dez_marcas" : "nove_marcas"); }
       if (primeira_falha) std::rethrow_exception(primeira_falha);
       if (!registro_valido || !ligado_valido)
-        throw std::logic_error("comparação GPU E3 sem os dois pares válidos");
-      if (std::fprintf(stderr, "sonda_NPU_GPU_ligada commandID=%llu inicio=K0 fim=K1 intervalo_GPU_ms=%.9g intervalo_GPU_ms_hex=%a Dligado_us=%.9g Dregistro_us=%.9g Dregistro_ms_hex=%a zero_nao_certifica_validade_fisica=sim\n",
+        throw std::logic_error("E3 GPU comparison without the two valid pairs");
+      if (std::fprintf(stderr, "sonda_NPU_GPU_on commandID=%llu start=K0 end=K1 interval_GPU_ms=%.9g interval_GPU_ms_hex=%a Dligado_us=%.9g Dregistro_us=%.9g Dregistro_ms_hex=%a zero_not_certifies_validity_physical=yes\n",
           (unsigned long long)par_ligado.identidadeComando, double(intervalo_ligado), double(intervalo_ligado),
           1000.0 * double(intervalo_ligado), 1000.0 * double(intervalos[5]), double(intervalos[5])) < 0)
-        throw std::runtime_error("falha ao publicar intervalo ligado GPU E3");
+        throw std::runtime_error("failed to publish GPU E3 bound interval");
       for (size_t indice = 0; indice < quantidade_marcas_sonda_GPU(); ++indice)
-        if (std::fprintf(stderr, "sonda_NPU_GPU commandID=%llu marco=%s desde_O_GPU_ms=%.6f\n",
+        if (std::fprintf(stderr, "sonda_NPU_GPU commandID=%llu milestone=%s since_O_GPU_ms=%.6f\n",
             (unsigned long long)identidade_sonda_GPU, nomes[indice], double(posicoes[indice])) < 0)
-          throw std::runtime_error("falha ao publicar marca da sonda GPU E3");
+          throw std::runtime_error("failed to publish GPU E3 probe mark");
       for (size_t indice = 0; indice < pares.size(); ++indice)
-        if (std::fprintf(stderr, "sonda_NPU_GPU commandID=%llu fase=%s inicio=%s fim=%s intervalo_GPU_ms=%.6f escopo=envelope_GPU_observavel_nao_DMA_isolada_nao_NPU_ativa_nao_duracao_CPU\n",
+        if (std::fprintf(stderr, "sonda_NPU_GPU commandID=%llu phase=%s start=%s end=%s interval_GPU_ms=%.6f scope=envelope_GPU_observable_not_DMA_isolated_not_NPU_active_not_duration_CPU\n",
             (unsigned long long)identidade_sonda_GPU, fases[indice], nomes[pares[indice][0]],
             nomes[pares[indice][1]], double(intervalos[indice])) < 0)
-          throw std::runtime_error("falha ao publicar intervalo da sonda GPU E3");
-      if (std::fprintf(stderr, "sonda_NPU_GPU resumo=1 modo=primeiro_comando commandID=%llu marcas_esperadas=%zu marcas_efetivas=%zu valido=1 consumo_HIP=comprovado trabalhador=join plano=consumido registros_podem_alterar_submissao=sim zero_GPU_valido=se_API_sucesso marcas_agrupadas_ou_represadas=atribuicao_XRT_inconclusiva correspondencia_CmdBarrier=nao_estabelecida\n",
+          throw std::runtime_error("failed to publish GPU E3 probe interval");
+      if (std::fprintf(stderr, "sonda_NPU_GPU summary=1 modo=primeiro_comando commandID=%llu marks_expected=%zu marks_effective=%zu valid=1 consumption_HIP=proven worker=join plan=consumed records_can_change_submission=yes zero_GPU_valid=if_API_success marks_grouped_or_held=assignment_XRT_inconclusive correspondence_CmdBarrier=not_established\n",
           (unsigned long long)identidade_sonda_GPU, quantidade_marcas_sonda_GPU(), efetivas) < 0 || std::fflush(stderr))
-        throw std::runtime_error("falha ao publicar recibo da sonda GPU E3");
+        throw std::runtime_error("failed to publish GPU E3 probe receipt");
       sonda_GPU_coletada = true;
     } catch (...) {
       if (!falha_diagnostico) falha_diagnostico = std::current_exception();
-      std::fprintf(stderr, "sonda_NPU_GPU resumo=1 modo=primeiro_comando commandID=%llu marcas_esperadas=%zu marcas_efetivas=%zu valido=0 intervalos=nao_publicaveis falha=consulta_intervalo_ou_saida\n",
+      std::fprintf(stderr, "sonda_NPU_GPU summary=1 modo=primeiro_comando commandID=%llu marks_expected=%zu marks_effective=%zu valid=0 intervals=not_publishable failure=query_interval_or_output\n",
           (unsigned long long)identidade_sonda_GPU, quantidade_marcas_sonda_GPU(), efetivas);
       throw;
     }
@@ -1899,7 +1899,7 @@ public:
     const auto previstos = obter_admissao_normal()->obter_comandos_previstos();
     if (identidade_comando >= previstos || identidade_comando != comandos_consumidos ||
         comando_sincronizado != comandos_consumidos || usuario_pendente() || publicado(0) || publicado(1))
-      throw std::logic_error("reuso denso E3 sem plano disponível e consumo anterior comprovado");
+      throw std::logic_error("E3 dense reuse without available plan and proven prior consumption");
   }
 
   /** Comprova o consumidor HIP do C antes de permitir outra operação.
@@ -1914,12 +1914,12 @@ public:
     if (!identidade_comando || comando_sincronizado != identidade_comando ||
         estado_ERT != ERT_CMD_STATE_COMPLETED || !runs_em_voo.empty() ||
         transferencia_pendente || start_pendente || comandos_consumidos + 1 != identidade_comando)
-      throw std::logic_error("consumo denso E3 sem COMPLETED/FROM_DEVICE do comando esperado");
+      throw std::logic_error("E3 dense consumption without COMPLETED/FROM_DEVICE of the expected command");
     unir_fluxo1();
     esperar_fluxo0();
     comprovar_observador_GPU_normal();
     if (usuario_pendente() || publicado(0) || publicado(1))
-      throw std::logic_error("consumo denso E3 ainda possui usuário HIP não comprovado");
+      throw std::logic_error("E3 dense consumption still has an unproven HIP user");
     comandos_consumidos = identidade_comando;
     if (sonda_GPU_primeiro_comando && identidade_comando == 1) {
       identidade_sonda_GPU = identidade_comando;
@@ -1941,7 +1941,7 @@ public:
     origem = "sync_XRT";
     if (sentido == XCL_BO_SYNC_BO_FROM_DEVICE && (!identidade_comando ||
         estado_ERT != ERT_CMD_STATE_COMPLETED || !runs_em_voo.empty() || start_pendente))
-      throw std::logic_error("FROM_DEVICE denso E3 antes de COMPLETED");
+      throw std::logic_error("Dense FROM_DEVICE E3 before COMPLETED");
     estado = sentido == XCL_BO_SYNC_BO_FROM_DEVICE ? EstadoOperacaoE3::PUBLICACAO_C : EstadoOperacaoE3::PUBLICACAO_XRT;
     transferencia_pendente = true;
     observacaoHOST::medir_HOST_prefill("E3_sync_BO_HOST", [&] {
@@ -1963,16 +1963,16 @@ public:
     exigir_escopo();
     if (identidade_comando >= previstos || identidade_comando != comandos_consumidos ||
         comando_sincronizado != comandos_consumidos || !runs_em_voo.empty())
-      throw std::logic_error("start E3 fora da contagem finita ou antes de concluir o comando anterior");
+      throw std::logic_error("E3 start outside the finite count or before completing the previous command");
     // @llmdoc Reserva antes do latch/start: registrar o usuário submetido não pode alocar.
     runs_em_voo.reserve(runs_em_voo.size() + 1);
-    if (transferencia_pendente) throw std::logic_error("start E3 com transferência pendente");
-    for (const auto *run : runs_em_voo) if (run == &comando) throw std::logic_error("run E3 já em voo");
+    if (transferencia_pendente) throw std::logic_error("E3 start with pending transfer");
+    for (const auto *run : runs_em_voo) if (run == &comando) throw std::logic_error("E3 run already in flight");
     if (sonda_GPU_primeiro_comando && !sonda_GPU_comprovada) {
       const auto &par = par_ligado_sonda_GPU;
       if (!sonda_GPU_armada || !par.emprestado || !par.tentativa || !par.retornou ||
           !par.aceita || par.retorno != hipSuccess || par.identidadeComando || identidade_comando)
-        throw std::logic_error("primeiro comando NPU E3 sem lançamento ligado aceito e único");
+        throw std::logic_error("first E3 NPU command without linked launch accepted and unique");
     }
     ++identidade_comando;
     if (sonda_GPU_primeiro_comando && !sonda_GPU_comprovada)
@@ -2007,15 +2007,15 @@ public:
     exigir_escopo();
     size_t posicao = 0;
     while (posicao < runs_em_voo.size() && runs_em_voo[posicao] != &comando) ++posicao;
-    if (posicao == runs_em_voo.size()) throw std::logic_error("espera E3 sem run submetido");
+    if (posicao == runs_em_voo.size()) throw std::logic_error("E3 wait without a submitted run");
     comprovar_P3_sonda_GPU_antes_wait2();
     iniciar_observador_GPU_antes_wait2();
     origem = "wait2_XRT";
     if (!esperar_run(comando, sonda_GPU_retorno_wait2 && !sonda_GPU_comprovada && identidade_comando == 1,
         observador_GPU_retorno && !sonda_GPU_comprovada && identidade_comando == 1))
       throw std::runtime_error(observador_GPU_retorno && observador_submetido && !observador_comprovado
-          ? "timeout HOST E3 não comprova término; observador não comprovado, dono retido sem dreno"
-          : "timeout HOST E3 não comprova término; admissão invalidada, drenável");
+          ? "E3 HOST timeout does not prove termination; observer not proven, owner retained without drain"
+          : "E3 HOST timeout does not prove termination; admission invalidated, drainable");
     exigir_run_concluido(comando);
     runs_em_voo.erase(runs_em_voo.begin() + static_cast<std::ptrdiff_t>(posicao));
     registrar_marco_sonda_GPU(MarcoSondaGPUE3::COMANDO_CONCLUIDO);
@@ -2073,7 +2073,7 @@ struct ProgramaEmprestado {
     const size_t bytes_C = static_cast<size_t>(forma.linhas) * forma.colunas * 2;
     if (!A_GPU || !B_GPU || !C_GPU || A.size() < bytes_A || B.size() < bytes_B ||
         C.size() < bytes_C || reinterpret_cast<uintptr_t>(C_GPU) % 4)
-      throw std::invalid_argument("recursos insuficientes para programa E3");
+      throw std::invalid_argument("insufficient resources for E3 program");
   }
 
   /** Publica A/B e submete o run; o preparo GPU já foi comprovado pela espera do lote.

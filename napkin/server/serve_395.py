@@ -58,7 +58,7 @@ def validar_prefill_m(prefill_m):
       parcial só na GPU, e cauda menor usa M1, sem supor formas MKG1 pequenas.
     """
     if type(prefill_m) is not int or prefill_m not in (1, BLOCO_PREFILL_EXTERNO) + BLOCOS_PREFILL:
-        raise ValueError('prefill_m deve ser um inteiro entre 1/16/32/64/2048')
+        raise ValueError('prefill_m must be an integer among 1/16/32/64/2048')
 
 
 def carregar_tokenizador(pasta_pesos):
@@ -72,7 +72,7 @@ def carregar_tokenizador(pasta_pesos):
     from tokenizers import Tokenizer
     caminho = Path(pasta_pesos) / 'tokenizer.json'
     if not caminho.is_file():
-        raise FileNotFoundError('tokenizer.json ausente: %s' % caminho)
+        raise FileNotFoundError('tokenizer.json missing: %s' % caminho)
     return Tokenizer.from_file(str(caminho))
 
 
@@ -94,7 +94,7 @@ def _carregar_eos_em_cache(caminho_resolvido, mtime_ns, tamanho):
     cfg = json.loads(Path(caminho_resolvido).read_text(encoding='utf-8'))
     eos = cfg.get('eos_token_id')
     if eos is None:
-        raise ValueError('generation_config sem eos_token_id')
+        raise ValueError('generation_config without eos_token_id')
     return frozenset(eos if isinstance(eos, list) else [eos])
 
 
@@ -115,7 +115,7 @@ def _carregar_template_em_cache(caminho_resolvido, mtime_ns, tamanho):
     cfg = json.loads(Path(caminho_resolvido).read_text(encoding='utf-8'))
     modelo = cfg.get('chat_template')
     if not modelo:
-        raise ValueError('tokenizer_config sem chat_template')
+        raise ValueError('tokenizer_config without chat_template')
 
     class _ExtensaoGeracao(jinja2.ext.Extension):
         """Suporta blocos {% generation %}...{% endgeneration %} dos chat templates Qwen4/HF.
@@ -205,7 +205,7 @@ def variaveis_template(enable_thinking=None, reasoning_effort=None):
         variaveis['enable_thinking'] = bool(enable_thinking)
     if reasoning_effort is not None:
         if reasoning_effort not in ESFORCOS_RACIOCINIO:
-            raise ValueError('reasoning_effort %r fora de %s' % (reasoning_effort, '/'.join(ESFORCOS_RACIOCINIO)))
+            raise ValueError('reasoning_effort %r outside %s' % (reasoning_effort, '/'.join(ESFORCOS_RACIOCINIO)))
         variaveis['reasoning_effort'] = reasoning_effort
     return variaveis
 
@@ -232,7 +232,7 @@ def tabela_paginas(posicao, contexto_maximo=CONTEXTO_MAXIMO):
     @llmdoc Mesmo número de páginas que `emissor_w8a16_395.cadeia_qsahc(M=1, contexto=posicao, sequencia=True)`.
     """
     if posicao < 0 or posicao >= contexto_maximo:
-        raise ValueError('posição %d fora do contexto %d' % (posicao, contexto_maximo))
+        raise ValueError('position %d outside context %d' % (posicao, contexto_maximo))
     return list(range(ceil((posicao + 1) / QSA_TOKENS_PAGINA)))
 
 
@@ -249,7 +249,7 @@ def controle_gdn_antes(ini, w, p, T, cap):
     @llmdoc modo 2 se T > 4 (prefill); senão modo 1 se w + 2T > CAP (dobra antes dos tokens), modo 0 nos demais casos.
     """
     if not (0 <= ini < cap and 0 <= w <= cap and 0 <= p < GDN_ANEL and cap <= GDN_CAP_MAX):
-        raise ValueError('Controle GDN fora das faixas: ini=%d w=%d p=%d CAP=%d' % (ini, w, p, cap))
+        raise ValueError('GDN control outside the ranges: ini=%d w=%d p=%d CAP=%d' % (ini, w, p, cap))
     if T > 4:
         return ini, w, 2, p
     if cap < 2 * T:
@@ -271,7 +271,7 @@ def controle_gdn_depois(controle, aceitos, T, cap):
     """
     ini, w, modo, p = controle
     if not 1 <= aceitos <= T:
-        raise ValueError('aceitos=%d fora de 1..%d' % (aceitos, T))
+        raise ValueError('aceitos=%d outside 1..%d' % (aceitos, T))
     if modo == 2:
         return 0, 0, (p + 3) % GDN_ANEL
     if modo == 1:
@@ -354,9 +354,9 @@ class ProcessoHost:
         """
         validar_prefill_m(self.prefill_m)
         if self.antes_primeiro_bloco is not None and (not callable(self.antes_primeiro_bloco) or self.prefill_m == 1):
-            raise ValueError('barreira de primeiro bloco exige gancho chamável e prefill em blocos')
+            raise ValueError('first-block barrier requires a callable hook and block prefill')
         if self.antes_primeiro_mtp is not None and (not callable(self.antes_primeiro_mtp) or not self.mtp):
-            raise ValueError('barreira de primeiro MTP exige gancho chamável e decode MTP')
+            raise ValueError('first-MTP barrier requires a callable hook and MTP decode')
 
     def iniciar(self):
         """Sobe o processo filho.
@@ -384,7 +384,7 @@ class ProcessoHost:
         @llmdoc M1 serve ao prefill, à cauda e ao braço explícito de comparação; MTP usa `passo_mtp`.
         """
         if self.antes_primeiro_bloco is not None and not self.primeiro_bloco_liberado:
-            raise RuntimeError('diagnóstico exige primeiro bloco antes de qualquer passo')
+            raise RuntimeError('diagnostic requires the first block before any step')
         self.processo.stdin.write('passo %d %d\n' % (token, posicao))
         return self._ler_argmax(posicao + 1)
 
@@ -403,7 +403,7 @@ class ProcessoHost:
         externo = self.prefill_m == BLOCO_PREFILL_EXTERNO
         if not (len(tokens) in BLOCOS_PREFILL + (BLOCO_PREFILL_EXTERNO,) or
                 (externo and CAUDA_EXTERNA_MINIMA <= len(tokens) < BLOCO_PREFILL_EXTERNO)):
-            raise ValueError('bloco de prefill deve conter 16, 32, 64 ou 2048 tokens, ou cauda externa de 16 a 2047')
+            raise ValueError('prefill block must hold 16, 32, 64 or 2048 tokens, or an external tail of 16 to 2047')
         linha = 'bloco %d %s\n' % (posicao, ' '.join('%d' % token for token in tokens))
         if not self.primeiro_bloco_liberado:
             if self.antes_primeiro_bloco is not None:
@@ -426,7 +426,7 @@ class ProcessoHost:
         resposta = self.processo.stdout.readline().strip()
         partes = resposta.split()
         if len(partes) != 2 or partes[0] != 'argmax':
-            raise RuntimeError('resposta fora do protocolo do serve: %r' % resposta)
+            raise RuntimeError('out-of-protocol serve response: %r' % resposta)
         saida = int(partes[1])
         self.proxima, self.ancora = proxima, saida
         return saida
@@ -448,7 +448,7 @@ class ProcessoHost:
         """
         if (type(ancora) is not int or ancora < 0 or type(posicao) is not int or posicao < 0 or
                 type(limite) is not int or not 1 <= limite <= 4):
-            raise ValueError('MTP exige âncora/posição inteiras >= 0 e limite inteiro de 1 a 4')
+            raise ValueError('MTP requires integer anchor/position >= 0 and an integer limit from 1 to 4')
         if not self.primeiro_mtp_liberado:
             if self.antes_primeiro_mtp is not None:
                 self.antes_primeiro_mtp()
@@ -460,13 +460,13 @@ class ProcessoHost:
         partes = resposta.split()
         if (len(partes) < 3 or partes[0] != 'aceitos' or
                 any(not p.isascii() or not p.isdecimal() for p in partes[1:])):
-            raise RuntimeError('resposta fora do protocolo MTP: %r' % resposta)
+            raise RuntimeError('out-of-protocol MTP response: %r' % resposta)
         try:
             n, *tokens = map(int, partes[1:])
         except ValueError as erro:
-            raise RuntimeError('resposta fora do protocolo MTP: %r' % resposta) from erro
+            raise RuntimeError('out-of-protocol MTP response: %r' % resposta) from erro
         if not 1 <= n <= limite or len(tokens) != n:
-            raise RuntimeError('contagem fora do protocolo MTP: %r' % resposta)
+            raise RuntimeError('out-of-protocol MTP count: %r' % resposta)
         tempo_ns = perf_counter_ns() - inicio
         self.passos_mtp.append({'ancora': ancora, 'posicao': posicao, 'limite': limite,
                                 'aceitos': n, 'tokens': tokens.copy(), 'tempo_ns': tempo_ns,
@@ -486,7 +486,7 @@ class ProcessoHost:
         """
         total_tokens = sum(p['aceitos'] for p in self.passos_mtp)
         total_ns = sum(p['tempo_ns'] for p in self.passos_mtp)
-        registro = {'informativo': True, 'escopo': 'ida e volta dos passos MTP; sem prefill/M1/fim',
+        registro = {'informativo': True, 'escopo': 'MTP step round trips; no prefill/M1/end',
                     'passos_mtp': self.passos_mtp,
                     'tokens_por_passo': [p['aceitos'] for p in self.passos_mtp],
                     'tempos_por_token_ns': [p['tempo_por_token_ns'] for p in self.passos_mtp],
@@ -505,7 +505,7 @@ class ProcessoHost:
         self.processo.stdin.write('fim\n')
         self.processo.stdin.flush()
         if self.processo.stdout.readline().strip() != 'fim':
-            raise RuntimeError('host não confirmou o fim da requisição')
+            raise RuntimeError('host did not confirm the end of the request')
         self.proxima, self.ancora = 0, None
 
     def encerrar(self, prazo=60):
@@ -521,7 +521,7 @@ class ProcessoHost:
         codigo = self.processo.wait(prazo)
         self.processo.stdout.close()
         if codigo != 0:
-            raise RuntimeError('host saiu com código %d' % codigo)
+            raise RuntimeError('host exited with code %d' % codigo)
 
 
 def gerar(host, ids_prompt, eos, maximo_tokens, contexto_maximo=CONTEXTO_MAXIMO, continuacao=False, encerrar=True):
@@ -551,19 +551,19 @@ def gerar(host, ids_prompt, eos, maximo_tokens, contexto_maximo=CONTEXTO_MAXIMO,
     prefill_m = getattr(host, 'prefill_m', 1)
     validar_prefill_m(prefill_m)
     if not ids_prompt or maximo_tokens < 1:
-        raise ValueError('prompt vazio ou máximo de tokens < 1')
+        raise ValueError('empty prompt or max tokens < 1')
     inicio = 0
     if continuacao:
         if host.ancora is None or not host.proxima:
-            raise ValueError('continuação exige requisição aberta com âncora não consumida')
+            raise ValueError('continuation requires an open request with an unconsumed anchor')
         if prefill_m != BLOCO_PREFILL_EXTERNO or not getattr(host, 'mtp', False):
-            raise ValueError('continuação exige rota externa M2048 e decode MTP')
+            raise ValueError('continuation requires the external M2048 route and MTP decode')
         if len(ids_prompt) + 1 >= BLOCO_PREFILL_EXTERNO:
-            raise ValueError('continuação exige menos de 2048 entradas (âncora + sufixo), fora do plano NPU')
+            raise ValueError('continuation requires fewer than 2048 inputs (anchor + suffix), outside the NPU plan')
         inicio = host.proxima
         ids_prompt = [host.ancora] + list(ids_prompt)
     if inicio + len(ids_prompt) + maximo_tokens > contexto_maximo:
-        raise ValueError('prompt + máximo além do contexto %d' % contexto_maximo)
+        raise ValueError('prompt + maximum beyond context %d' % contexto_maximo)
     try:
         lidos = 0
         while lidos < len(ids_prompt):
@@ -729,49 +729,49 @@ def preparar_comando_texto(comando, quantidade_prompt, maximo_tokens, prefill_m,
     validar_prefill_m(prefill_m)
     quantidades = list(quantidade_prompt) if isinstance(quantidade_prompt, (list, tuple)) else [quantidade_prompt]
     if not 1 <= len(quantidades) <= 4:
-        raise ValueError('texto admite de 1 a 4 requisições por processo')
+        raise ValueError('text allows 1 to 4 requests per process')
     if continuacao_GPU and not usar_MTP:
-        raise ValueError('continuação textual exige decode MTP')
+        raise ValueError('text continuation requires MTP decode')
     opcoes = {}
     for argumento in comando[2:]:
         if '=' in argumento:
             chave, valor = argumento.split('=', 1)
             if chave in opcoes:
-                raise ValueError('opção HOST repetida: ' + chave)
+                raise ValueError('repeated HOST option: ' + chave)
             opcoes[chave] = valor
     contexto = opcoes.get('contexto', '32768')
     if contexto not in CONTEXTOS_TEXTO:
-        raise ValueError('contexto do HOST fora de %s: %s' % (sorted(CONTEXTOS_TEXTO), contexto))
+        raise ValueError('HOST context outside %s: %s' % (sorted(CONTEXTOS_TEXTO), contexto))
     limite_contexto = int(contexto)
     if (any(type(q) is not int or q < 1 or q + maximo_tokens > limite_contexto for q in quantidades) or
             maximo_tokens < 1):
-        raise ValueError('prompt ou orçamento além do contexto %s' % contexto)
+        raise ValueError('prompt or budget beyond context %s' % contexto)
     if usar_MTP and not all(opcoes.get(chave) for chave in (
             'programa_mtp', 'manifesto_mtp', 'programa_draft', 'manifesto_draft',
             'programa_publicar', 'manifesto_publicar')):
-        raise ValueError('MTP3 exige os três pares programa/manifesto no comando HOST')
+        raise ValueError('MTP3 requires the three program/manifest pairs in the HOST command')
     if opcoes.get('prefill_grande', '0') != '2048':
         if opcoes.get('prefill_NPU') or prefill_m == BLOCO_PREFILL_EXTERNO:
-            raise ValueError('texto NPU/bloco2048 exige prefill_grande=2048')
+            raise ValueError('NPU/bloco2048 text requires prefill_grande=2048')
         if len(quantidades) > 1 or continuacao_GPU:
-            raise ValueError('várias requisições textuais ou continuação exigem prefill_grande=2048')
+            raise ValueError('multiple text requests or continuation require prefill_grande=2048')
         return list(comando), prefill_m, 'GPU_declarada'
     if any(chave in opcoes for chave in ('prefill_lote', 'pedidos', 'prefill_NPU_tokens',
                                          'prefill_prompt_tokens', 'prefill_total_tokens', 'prefill_continuacao')):
-        raise ValueError('texto interativo não admite protocolo congelado ou plano duplicado')
+        raise ValueError('interactive text does not allow a frozen protocol or a duplicate plan')
     if (opcoes.get('modo') != 'serve' or opcoes.get('draft_cabeca', 'inteira') != 'inteira' or
             opcoes.get('quente_linhas') != CONTEXTOS_TEXTO[contexto]):
-        raise ValueError('texto externo exige serve, cabeça inteira e o par contexto/S de %s' % CONTEXTOS_TEXTO)
+        raise ValueError('external text requires serve, full head and the context/S pair from %s' % CONTEXTOS_TEXTO)
     if usar_MTP and not opcoes.get('redraft_diretorio'):
         raise ValueError('prefill externo MTP exige prefixos redraft M1..M8')
     rotas = {descrever_rota_texto(q, bool(opcoes.get('prefill_NPU'))) for q in quantidades}
     if len(rotas) != 1:
-        raise ValueError('requisições textuais do mesmo processo exigem a mesma rota: %s' % sorted(rotas))
+        raise ValueError('text requests of the same process require the same route: %s' % sorted(rotas))
     prefixo = quantidades[0] // BLOCO_PREFILL_EXTERNO * BLOCO_PREFILL_EXTERNO
     chaves_NPU = ('prefill_NPU', 'prefill_NPU_camadas', 'prefill_NPU_diretorio', 'prefill_NPU_fontes')
     if opcoes.get('prefill_NPU') and (opcoes['prefill_NPU'] != 'entrada' or
                                       opcoes.get('prefill_NPU_camadas') != '0'):
-        raise ValueError('texto NPU admite somente entrada GDN camada0 explícita')
+        raise ValueError('NPU text allows only an explicit GDN layer-0 input')
     comando_preparado = [argumento for argumento in comando
                          if prefixo or argumento.split('=', 1)[0] not in chaves_NPU]
     comando_preparado.append('prefill_prompt_tokens=%s' % ','.join('%d' % q for q in quantidades))
@@ -798,45 +798,45 @@ def ler_opcoes(argv):
       `--prefill-m` limita os blocos de prefill; o padrão 1 não exige suporte a `bloco` no host.
     """
     p = argparse.ArgumentParser(prog='python -m napkin.server.serve_395',
-                                description='Serve gfx1151: MTP=3/k=3 por padrão, M1 como comparação explícita.')
-    p.add_argument('--pesos', required=True, help='pasta do checkpoint (tokenizer.json, tokenizer_config.json, generation_config.json)')
+                                description='Serve gfx1151: MTP=3/k=3 by default, M1 as an explicit comparison.')
+    p.add_argument('--pesos', required=True, help='checkpoint folder (tokenizer.json, tokenizer_config.json, generation_config.json)')
     origem_comando = p.add_mutually_exclusive_group()
-    origem_comando.add_argument('--comando', default='', help='lista JSON de argumentos ou linha shlex legada com caminhos entre aspas')
-    origem_comando.add_argument('--comando-JSON', type=Path, help='arquivo UTF-8 com array JSON de argumentos Windows; ambiente herdado do launcher')
-    p.add_argument('--texto', help='mensagem do usuário (um turno)')
-    p.add_argument('--system', help='mensagem de system (só com --texto)')
-    p.add_argument('--mensagens', help='JSON com a lista de mensagens (multi-turno)')
+    origem_comando.add_argument('--comando', default='', help='JSON list of arguments or a legacy shlex line with quoted paths')
+    origem_comando.add_argument('--comando-JSON', type=Path, help='UTF-8 file with a JSON array of Windows arguments; environment inherited from the launcher')
+    p.add_argument('--texto', help='user message (one turn)')
+    p.add_argument('--system', help='system message (only with --texto)')
+    p.add_argument('--mensagens', help='JSON with the message list (multi-turn)')
     p.add_argument('--maximo-tokens', type=int, default=MAXIMO_TOKENS_PADRAO, dest='maximo_tokens')
     p.add_argument('--prefill-m', type=int, choices=(1,) + tuple(reversed(BLOCOS_PREFILL)) + (BLOCO_PREFILL_EXTERNO,), default=1,
-                   help='maior bloco de prefill; 2048 seleciona rota externa com cauda M1')
+                   help='largest prefill block; 2048 selects the external route with an M1 tail')
     p.add_argument('--enable-thinking', choices=('true', 'false'), dest='enable_thinking',
-                   help='enable_thinking do template; ausente = indefinido (pensa)')
+                   help='template enable_thinking; absent = undefined (thinks)')
     p.add_argument('--reasoning-effort', choices=ESFORCOS_RACIOCINIO, dest='reasoning_effort',
-                   help='reasoning_effort do template; ausente = indefinido (xhigh)')
+                   help='template reasoning_effort; absent = undefined (xhigh)')
     perfil = p.add_mutually_exclusive_group()
-    perfil.add_argument('--mtp', action='store_true', dest='mtp', help='MTP=3/k=3 (padrão de produção D42)')
-    perfil.add_argument('--m1', action='store_false', dest='mtp', help='M1 explícito para comparação')
+    perfil.add_argument('--mtp', action='store_true', dest='mtp', help='MTP=3/k=3 (D42 production default)')
+    perfil.add_argument('--m1', action='store_false', dest='mtp', help='explicit M1 for comparison')
     p.set_defaults(mtp=True)
-    p.add_argument('--registro-mtp', type=Path, help='destino JSON informativo após a sessão (exige --mtp)')
+    p.add_argument('--registro-mtp', type=Path, help='informational JSON destination after the session (requires --mtp)')
     p.add_argument('--so-prompt', action='store_true', dest='so_prompt', help='imprime o prompt renderizado e sai')
     o = p.parse_args(argv)
     if o.registro_mtp is not None and (not o.mtp or o.so_prompt):
-        raise ValueError('--registro-mtp exige --mtp e uma sessão do host (sem --so-prompt)')
+        raise ValueError('--registro-mtp requires --mtp and a host session (without --so-prompt)')
     if (o.texto is None) == (o.mensagens is None):
-        raise ValueError('informe --texto ou --mensagens (um dos dois)')
+        raise ValueError('give --texto or --mensagens (one of the two)')
     if o.mensagens is not None:
         if o.system is not None:
-            raise ValueError('--system só com --texto')
+            raise ValueError('--system only with --texto')
         o.mensagens = json.loads(Path(o.mensagens).read_text(encoding='utf-8'))
         if not isinstance(o.mensagens, list):
-            raise ValueError('--mensagens tem de ser uma lista JSON')
+            raise ValueError('--mensagens must be a JSON list')
     else:
         o.mensagens = ([{'role': 'system', 'content': o.system}] if o.system is not None else []) + \
             [{'role': 'user', 'content': o.texto}]
     if o.enable_thinking is not None:
         o.enable_thinking = o.enable_thinking == 'true'
     if not o.so_prompt and not (o.comando or o.comando_JSON):
-        raise ValueError('--comando ou --comando-JSON é obrigatório sem --so-prompt')
+        raise ValueError('--comando or --comando-JSON is required without --so-prompt')
     return o
 
 
@@ -864,7 +864,7 @@ def principal(argv=None, saida=None):
     else:
         comando = json.loads(o.comando) if o.comando.lstrip().startswith('[') else shlex.split(o.comando)
     if not isinstance(comando, list) or len(comando) < 2 or any(not isinstance(item, str) or not item for item in comando):
-        raise ValueError('--comando exige lista não vazia de argumentos HOST e core')
+        raise ValueError('--comando requires a non-empty list of HOST and core arguments')
     comando, bloco, rota = preparar_comando_texto(comando, len(ids), o.maximo_tokens, o.prefill_m, o.mtp)
     print('serve_texto prompt_tokens=%d rota=%s MTP3=%d cabeca=inteira' % (len(ids), rota, o.mtp), file=sys.stderr)
     host = ProcessoHost(comando, mtp=o.mtp, prefill_m=bloco)

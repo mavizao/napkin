@@ -38,9 +38,9 @@ struct Valor {
      * @throws std::runtime_error: não é objeto ou não tem a chave
      */
     const Valor& operator[](const std::string& chave) const {
-        if(tipo!=Tipo::OBJETO) throw std::runtime_error("JSON: '"+chave+"' pedido de um valor que não é objeto");
+        if(tipo!=Tipo::OBJETO) throw std::runtime_error("JSON: '"+chave+"' requested from a value that is not an object");
         for(size_t i=0;i<chaves.size();++i) if(chaves[i]==chave) return valores[i];
-        throw std::runtime_error("JSON: chave ausente '"+chave+"'");
+        throw std::runtime_error("JSON: missing key '"+chave+"'");
     }
     /**
      * Existência de um membro.
@@ -61,7 +61,7 @@ struct Valor {
      */
     int64_t inteiro() const {
         if(tipo!=Tipo::NUMERO || std::floor(numero)!=numero || std::fabs(numero)>9007199254740992.0)
-            throw std::runtime_error("JSON: inteiro esperado");
+            throw std::runtime_error("JSON: integer expected");
         return int64_t(numero);
     }
     /**
@@ -71,7 +71,7 @@ struct Valor {
      * @throws std::runtime_error: não é texto
      */
     const std::string& str() const {
-        if(tipo!=Tipo::TEXTO) throw std::runtime_error("JSON: texto esperado");
+        if(tipo!=Tipo::TEXTO) throw std::runtime_error("JSON: string expected");
         return texto;
     }
 };
@@ -94,38 +94,38 @@ public:
     Valor documento() {
         Valor v=valor();
         espaco();
-        if(i!=s.size()) falhar("dados depois do valor raiz");
+        if(i!=s.size()) falhar("data after the root value");
         return v;
     }
 private:
     const std::string& s;
     size_t i=0;
     /** @param m mensagem @return void @throws std::runtime_error sempre */
-    [[noreturn]] void falhar(const char* m) { throw std::runtime_error(std::string("JSON malformado (")+m+") na posição "+std::to_string(i)); }
+    [[noreturn]] void falhar(const char* m) { throw std::runtime_error(std::string("malformed JSON (")+m+") at position "+std::to_string(i)); }
     /** Pula espaços. @return void */
     void espaco() { while(i<s.size() && (s[i]==' ' || s[i]=='\n' || s[i]=='\r' || s[i]=='\t')) ++i; }
     /** @param c caractere exigido @return void @throws std::runtime_error ausente */
-    void exigir(char c) { espaco(); if(i>=s.size() || s[i]!=c) falhar("caractere esperado"); ++i; }
+    void exigir(char c) { espaco(); if(i>=s.size() || s[i]!=c) falhar("expected character"); ++i; }
     /** @return std::string texto entre aspas @throws std::runtime_error malformado */
     std::string texto() {
         exigir('"');
         std::string r;
         while(i<s.size() && s[i]!='"') {
             if(s[i]=='\\') {
-                if(++i>=s.size()) falhar("escape truncado");
+                if(++i>=s.size()) falhar("truncated escape");
                 const char e=s[i++];
-                if(e=='u') { if(i+4>s.size()) falhar("escape \\u truncado"); i+=4; r+='?'; continue; }
+                if(e=='u') { if(i+4>s.size()) falhar("truncated \\u escape"); i+=4; r+='?'; continue; }
                 r+=e=='n' ? '\n' : e=='t' ? '\t' : e=='r' ? '\r' : e=='b' ? '\b' : e=='f' ? '\f' : e;
             } else r+=s[i++];
         }
-        if(i>=s.size()) falhar("texto sem fim");
+        if(i>=s.size()) falhar("unterminated string");
         ++i;
         return r;
     }
     /** @return Valor próximo valor @throws std::runtime_error malformado */
     Valor valor() {
         espaco();
-        if(i>=s.size()) falhar("fim inesperado");
+        if(i>=s.size()) falhar("unexpected end");
         Valor v;
         const char c=s[i];
         if(c=='{') {
@@ -159,7 +159,7 @@ private:
         if(s.compare(i,4,"null")==0) { i+=4; return v; }
         const size_t ini=i;
         while(i<s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i]=='-' || s[i]=='+' || s[i]=='.' || s[i]=='e' || s[i]=='E')) ++i;
-        if(i==ini) falhar("valor desconhecido");
+        if(i==ini) falhar("unknown value");
         v.tipo=Valor::Tipo::NUMERO;v.numero=std::stod(s.substr(ini,i-ini));
         return v;
     }

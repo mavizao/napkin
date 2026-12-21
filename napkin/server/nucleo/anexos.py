@@ -68,7 +68,8 @@ EXTENSOES_BINARIAS_BLOQUEADAS = {
 class ErroAnexo(Exception):
     """Erro explícito de validação ou extração de anexo, com status HTTP correspondente.
 
-    @llmdoc Traduzido diretamente para `{"erro": erro.mensagem}` na rota `POST /api/anexos/extrair`.
+    @llmdoc Traduzido diretamente para `{"erro": erro.mensagem}` na rota `POST /api/anexos/extrair`, que sai como
+            `{"error": ...}` pela conversão das chaves públicas (`chaves_api`).
     """
 
     def __init__(self, status: int, mensagem: str) -> None:

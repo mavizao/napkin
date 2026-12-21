@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -81,17 +82,22 @@ def modelo_carregado() -> tuple[str, str] | None:
     return dados["modelo"], ("normal" if estado["gdn_mxfp4_modo"] == 0 else "fast")
 
 
-def escrever_catalogo(vagas_atuais: int) -> Path:
+def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool: int | None = None,
+                      usar_yarn: bool = False) -> Path:
     """Grava o catálogo da troca para o servidor que vai subir.
 
     @param vagas_atuais Vagas do servidor que vai subir: o perfil padrão de cada modelo é o de mesmas vagas com o maior
            contexto (sem ele, o de mais vagas que houver, com o maior contexto).
+    @param kv_cache Formato do KV cache da sessão viva (`"bf16"`/`"fp8"` ou None = padrão de cada molde).
+    @param kv_pool Capacidade do pool KV da sessão viva em tokens (`--kv-pool`), aplicada apenas ao modelo carregado.
+    @param usar_yarn Verdadeiro quando `--yarn` está ativo na sessão viva, aplicado apenas ao modelo carregado.
     @return Path CAMINHO_CATALOGO.
     @throws SystemExit Sem residente vivo, ou registro sem a memória livre da GPU.
     @llmdoc Entra cada modelo com os pesos em `weights\\<id>`, o molde e o motor instalado completo
             (`pacote.conferir_pacote`), nos modos `normal` e, com `fast_mode` no catálogo, `fast`. No modelo e modo
             carregados, cada combinação medida leva `cabe` pelo mesmo critério do `serve` (`pacote.escolher_combinacao`
-            com a GPU livre do registro e a RAM livre agora) e, sem caber, o motivo; nos outros, `cabe` fica None: a
+            com a GPU livre do registro, a RAM livre agora e as flags ativas de KV/pool/YaRN) e, sem caber, o motivo;
+            nos outros, `cabe` fica None (e `--kv-pool`/`--yarn` do modelo carregado não vazam para outros modelos): a
             memória deles só se sabe depois da carga, e a troca confere de novo (`configuracao_do_modelo`).
     """
     from . import cli, pacote
@@ -107,21 +113,31 @@ def escrever_catalogo(vagas_atuais: int) -> Path:
     livre_host = pacote.memoria_host_livre()
     producoes: dict[str, dict[str, Any]] = {}
     padroes: dict[str, str] = {}
+    raiz_pesos = cli.pasta_pesos_raiz()
     for modelo in cli.carregar_catalogo():
         modelo_id = modelo["id"]
-        if not (cli.PASTA_PESOS_PADRAO / modelo_id).is_dir() or not pacote.caminho_molde(modelo_id).is_file():
+        if not (raiz_pesos / modelo_id).is_dir() or not pacote.caminho_molde(modelo_id).is_file():
             continue
         molde = pacote.carregar_molde(modelo_id)
         pasta_pacote = cli.PASTA_KERNELS_PADRAO / modelo_id
         if pacote.conferir_pacote(molde, pasta_pacote):
             continue
+        suportados = pacote.kv_caches_suportados(molde)
+        kv_efetivo = kv_cache if (kv_cache is not None and kv_cache in suportados) else pacote.kv_cache_padrao(molde)
+        eh_modelo_carregado = (modelo_id == carregado[0])
+        pool_efetivo = kv_pool if eh_modelo_carregado else None
+        yarn_efetivo = bool(usar_yarn) if eh_modelo_carregado else False
         for modo in ("normal", "fast") if modelo.get("fast_mode") is not None else ("normal",):
             oferecidas = []
-            for vagas, contexto in pacote.combinacoes_medidas(molde):
+            for vagas, contexto in pacote.combinacoes_medidas(molde, kv_cache=kv_efetivo,
+                                                              kv_pool_tokens=pool_efetivo,
+                                                              incluir_yarn=yarn_efetivo):
                 cabe, motivo = None, None
                 if carregado == (modelo_id, modo):
                     try:
-                        pacote.escolher_combinacao(molde, vagas, contexto, livre_gpu, livre_host)
+                        pacote.escolher_combinacao(molde, vagas, contexto, livre_gpu, livre_host,
+                                                   kv_cache=kv_efetivo, kv_pool_tokens=pool_efetivo,
+                                                   incluir_yarn=yarn_efetivo)
                         cabe = True
                     except SystemExit as erro:
                         cabe, motivo = False, str(erro)
@@ -163,13 +179,14 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
     @param modelo_id Id do catálogo dos modelos. @param modo `normal` ou `fast`.
     @param vagas Vagas (None = as do molde). @param contexto Tokens por vaga (None = o maior que cabe).
     @param argumentos Opções do `napkin serve`: `modelo_servido`, `motor_configuracao`, `vagas` e `contexto` saem
-           atualizados; `kv_cache` e `no_memory_check` são mantidos.
+           atualizados; `kv_cache`, `no_memory_check` e `no_npu` são mantidos (quando o modelo destino não aceita o
+           `kv_cache` da sessão, aplica `kv_cache_padrao` do molde destino sem alterar `argumentos.kv_cache`).
     @return None
     @throws SystemExit Falha ao parar ou subir o residente, ou combinação que não cabe (`configuracao_do_modelo`).
     @llmdoc O residente só é parado e subido quando o modelo ou o modo mudam; a troca de perfil do mesmo modelo só
             monta a configuração nova.
     """
-    from . import cli
+    from . import cli, pacote
     from . import residente as modulo_residente
     if modelo_carregado() != (modelo_id, modo):
         _gravar_fase(estado, "pausando_atual")
@@ -181,12 +198,73 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
         if codigo != 0:
             raise SystemExit(f"the resident of {modelo_id} did not start (code {codigo})")
     _gravar_fase(estado, "subindo_destino")
+    molde_destino = pacote.carregar_molde(modelo_id)
+    suportados = pacote.kv_caches_suportados(molde_destino)
+    padrao_destino = pacote.kv_cache_padrao(molde_destino)
+    if argumentos.kv_cache is not None and argumentos.kv_cache not in suportados:
+        aviso_kv = (f"napkin: notice: {modelo_id} only supports {', '.join(suportados)} KV cache; "
+                    f"using {padrao_destino} instead of {argumentos.kv_cache} for this model.")
+        print(aviso_kv, file=sys.stderr, flush=True)
+        _gravar_fase(estado, "subindo_destino", kv_cache_adaptado=padrao_destino)
+        kv_destino = padrao_destino
+    else:
+        kv_destino = argumentos.kv_cache if argumentos.kv_cache is not None else padrao_destino
+    mesmo_modelo = (modelo_id == getattr(argumentos, "modelo_servido", None))
+    kv_pool_atual = getattr(argumentos, "kv_pool", None)
+    yarn_atual = bool(getattr(argumentos, "yarn", False))
+    if mesmo_modelo:
+        kv_pool_destino = kv_pool_atual
+        yarn_destino = yarn_atual
+    else:
+        kv_pool_destino = None
+        yarn_destino = False
+        if kv_pool_atual is not None or yarn_atual:
+            descartadas = []
+            if kv_pool_atual is not None:
+                descartadas.append(f"--kv-pool {kv_pool_atual}")
+            if yarn_atual:
+                descartadas.append("--yarn")
+            print(f"napkin: notice: dropping {', '.join(descartadas)} when switching to {modelo_id} "
+                  "(model-specific options are not carried across different models).",
+                  file=sys.stderr, flush=True)
     configuracao, vagas_servidas = cli.configuracao_do_modelo(
-        modelo_id, vagas, contexto, not argumentos.no_memory_check, kv_cache=argumentos.kv_cache or "bf16")
+        modelo_id, vagas, contexto, not argumentos.no_memory_check, kv_cache=kv_destino,
+        no_npu=bool(getattr(argumentos, "no_npu", False)),
+        kv_pool=kv_pool_destino,
+        usar_yarn=yarn_destino)
     argumentos.modelo_servido = modelo_id
     argumentos.motor_configuracao = configuracao
     argumentos.vagas = vagas_servidas
     argumentos.contexto = contexto
+    argumentos.kv_pool = kv_pool_destino
+    argumentos.yarn = yarn_destino
+
+
+def _modo_origem_config(argumentos: argparse.Namespace) -> str:
+    """Recupera o modo (`normal` ou `fast`) da configuração atual quando o residente morreu antes da troca.
+
+    @param argumentos Opções do `napkin serve` com `motor_configuracao`.
+    @return str `"fast"` ou `"normal"`.
+    @llmdoc Inspeciona o manifesto referenciado (`gdn_mxfp4=0` -> normal, `!= 0` -> fast) ou o nome do arquivo de
+            configuração (`-fast-` vs `-normal-`), caindo em `"normal"` apenas se indisponível.
+    """
+    cfg_raw = getattr(argumentos, "motor_configuracao", None)
+    if not cfg_raw:
+        return "normal"
+    cfg_path = Path(str(cfg_raw))
+    try:
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            man_raw = cfg.get("manifesto_referencia")
+            if man_raw and Path(man_raw).is_file():
+                man = json.loads(Path(man_raw).read_text(encoding="utf-8"))
+                for arg in man.get("argumentos_HOST") or []:
+                    if isinstance(arg, str) and arg.startswith("gdn_mxfp4="):
+                        return "normal" if arg.partition("=")[2] == "0" else "fast"
+    except (OSError, ValueError, TypeError):
+        pass
+    nome = cfg_path.name.lower()
+    return "fast" if "-fast-" in nome else "normal"
 
 
 def executar_troca(argumentos: argparse.Namespace) -> None:
@@ -208,8 +286,8 @@ def executar_troca(argumentos: argparse.Namespace) -> None:
         raise SystemExit(f"the server stopped for a model switch, but {CAMINHO_ESTADO} has none in progress")
     modelo_id, modo, vagas, contexto = ler_codigo_producao(estado.get("producao"))
     carregado = modelo_carregado()
-    origem = (argumentos.modelo_servido, carregado[1] if carregado else "normal", argumentos.vagas,
-              argumentos.contexto)
+    modo_origem = carregado[1] if carregado else _modo_origem_config(argumentos)
+    origem = (argumentos.modelo_servido, modo_origem, argumentos.vagas, argumentos.contexto)
     print(f"Switching to {modelo_id} ({modo} mode, {vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens), "
           "requested from the chat ...", flush=True)
     try:

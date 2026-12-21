@@ -1385,7 +1385,7 @@ class TesteFioHTTP(unittest.TestCase):
         try:
             import anthropic
         except ImportError:
-            self.skipTest("pacote 'anthropic' ausente neste Python; teste com o SDK oficial pulado")
+            self.skipTest("package 'anthropic' missing in this Python; official SDK test skipped")
         cliente = anthropic.Anthropic(base_url=self.url, api_key="qualquer")
         mensagem = cliente.messages.create(**CORPO)
         self.assertEqual(mensagem.content[0].text, "Olá, mundo")

@@ -216,7 +216,7 @@ class AmostradorVazao:
         @llmdoc Nenhuma leitura acontece aqui.
         """
         if intervalo_s <= 0 or janela_ticks < 1 or pontos_por_pedido < 1 or concluidos < 0:
-            raise ValueError("amostrador de vazão exige intervalo, janela e limites positivos")
+            raise ValueError("throughput sampler requires positive interval, window and limits")
         self._ler_estado = ler_estado
         self.intervalo_s = intervalo_s
         self._pontos_por_pedido = pontos_por_pedido

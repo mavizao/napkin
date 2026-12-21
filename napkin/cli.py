@@ -34,9 +34,11 @@ Responsabilidades:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import secrets
+import shlex
 import shutil
 import signal
 import struct
@@ -47,6 +49,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .plataforma import eh_windows, memoria_host_total_gb, nomes_artefatos_build
+
 RAIZ = Path(__file__).resolve().parent.parent
 """Pasta do NAPKIN (onde o repositório foi clonado)."""
 
@@ -56,22 +60,29 @@ CATALOGO = RAIZ / "models" / "catalog.json"
 PASTA_PESOS_PADRAO = RAIZ / "weights"
 """Raiz padrão dos pesos (fora do Git): o `pull` grava cada modelo em `weights/<id>` e o `resident` procura lá."""
 
+CAMINHO_CONFIG_LOCAL = RAIZ / "dados" / "config.json"
+"""Arquivo JSON local de preferências do usuário (fora do Git, em `/dados/`; imune a `git pull`)."""
+
+VARIAVEL_PESOS_DIR = "NAPKIN_WEIGHTS_DIR"
+"""Variável de ambiente opcional que sobrescreve a pasta raiz de pesos (`weights_dir`)."""
+
+TENSORES_MISTRAL5_OBRIGATORIOS = (
+    "tok_embeddings.weight",
+    "layers.0.attention.wq.weight",
+    "mtp_linear.weight",
+)
+"""Tensores mínimos esperados em `consolidated.safetensors.index.json` de um checkpoint Mistral 5 Nano."""
+
 PASTA_KERNELS_PADRAO = RAIZ / "kernels"
 """Raiz das fontes do motor e dos builds (`kernels/<id>`, fora do Git): o `build` grava cada modelo em `kernels/<id>`
 e o `resident` procura lá. O build é por modelo (objeto de código, DLL e residente compilados com as dimensões dele),
 por isso os três ficam juntos na pasta do modelo."""
 
-NOME_EXECUTAVEL_RESIDENTE = "napkin-resident.exe"
-"""Nome público do residente dos pesos dentro de `kernels/<id>`; o compilador gera `residente_pesos.exe`."""
-
-NOME_CODIGO_GPU = "napkin.hsaco"
-"""Nome público do objeto de código da GPU dentro de `kernels/<id>`; o compilador gera `persistente.hsaco`."""
+NOME_DLL_MOTOR, NOME_EXECUTAVEL_RESIDENTE = nomes_artefatos_build()
+"""Nomes públicos dos artefatos de build em `kernels/<id>` para o SO atual."""
 
 PASTA_DADOS_RESIDENTE = RAIZ / "dados" / "residente"
 """Pasta do registro da carga (`compartilhado.json`) e dos logs de `napkin resident` (fora do Git)."""
-
-NOME_DLL_MOTOR = "napkin-engine.dll"
-"""Nome público da DLL do motor dentro de `kernels/<id>`; o compilador gera `mk395_motor.dll`."""
 
 PASTA_DADOS_DOWNLOADS = RAIZ / "dados" / "downloads"
 """Pasta dos temporários do download do pacote do motor (`dados/downloads/<id>`, fora do Git)."""
@@ -137,8 +148,8 @@ def texto_nao_vazio(valor: str) -> str:
     @param valor Texto da linha de comando.
     @return str O próprio texto, sem normalizar: o motor compara caminhos pelo texto exato.
     @throws argparse.ArgumentTypeError Se o texto for vazio.
-    @llmdoc O residente grava `pesos=` e `hsaco=` na assinatura da carga como escritos, e o servidor exige o mesmo
-            texto no argv do motor; por isso nada aqui resolve nem normaliza o caminho.
+    @llmdoc O residente grava `pesos=` na assinatura da carga como escrito, e o servidor usa o mesmo texto no argv
+            do motor; por isso nada aqui resolve nem normaliza o caminho.
     """
     if not valor:
         raise argparse.ArgumentTypeError("must not be empty")
@@ -223,8 +234,8 @@ TRADUCOES_RESIDENTE = (
 )
 """Opções públicas de `napkin resident` → chaves `chave=valor` do residente (`ler_opcoes` de residente_pesos.hip).
 
-`pesos=` e `hsaco=` não estão na tabela: saem de `resolver_pesos` e `resolver_kernels` (`--model`, `--weights`,
-`--kernels`). O `contexto=` sem `--context` recebe o `context_max` do modelo e o `controle=` sem `--control` recebe um
+`pesos=` não está na tabela: sai de `resolver_pesos` (`--model`, `--weights`), enquanto o executável do residente
+sai de `resolver_kernels` (`--kernels`), sem `hsaco=`. O `contexto=` sem `--context` recebe o `context_max` do modelo e o `controle=` sem `--control` recebe um
 nome aleatório em `argv_residente`, que também liga por padrão `manter_vivo=1` e `mxfp4_delta_e8m0=1` (desligáveis
 por `--no-keep-alive` e `--no-delta-e8m0`). As opções de diagnóstico do residente (`rastrear_hip`, `fio_motor`) não
 têm forma pública."""
@@ -391,23 +402,161 @@ def _shard_safetensors_completo(caminho: Path) -> bool:
         return False
 
 
+def ler_config_local() -> dict:
+    """Lê `dados/config.json` (configuração local não versionada), devolvendo `{}` quando ausente.
+
+    @return dict Objeto JSON de configuração local.
+    @throws SystemExit Se `dados/config.json` existir e estiver corrompido ou não for um objeto JSON.
+    @llmdoc `/dados/` está no `.gitignore`, portanto `dados/config.json` sobrevive intacto a qualquer `git pull`.
+    """
+    if not CAMINHO_CONFIG_LOCAL.is_file():
+        return {}
+    try:
+        dados = json.loads(CAMINHO_CONFIG_LOCAL.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as erro:
+        raise SystemExit(f"could not read {CAMINHO_CONFIG_LOCAL}: {erro}") from None
+    if not isinstance(dados, dict):
+        raise SystemExit(f"{CAMINHO_CONFIG_LOCAL} must contain a JSON object")
+    return dados
+
+
+def salvar_config_local(dados: dict) -> None:
+    """Grava `dados/config.json` de forma atômica (ou remove o arquivo quando `dados` fica vazio).
+
+    @param dados Mapeamento a gravar em `dados/config.json`.
+    @return None
+    @llmdoc Usa escrita em `.tmp` + `os.replace` para evitar corrupção por queda de energia ou interrupção.
+    """
+    if not dados:
+        CAMINHO_CONFIG_LOCAL.unlink(missing_ok=True)
+        return
+    CAMINHO_CONFIG_LOCAL.parent.mkdir(parents=True, exist_ok=True)
+    temporario = CAMINHO_CONFIG_LOCAL.with_name(CAMINHO_CONFIG_LOCAL.name + ".tmp")
+    temporario.write_text(json.dumps(dados, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(temporario, CAMINHO_CONFIG_LOCAL)
+
+
+def _eh_wsl() -> bool:
+    """Indica se o processo roda sob WSL2 no Linux.
+
+    @return bool Verdadeiro em kernel Linux sob WSL2 (`/dev/dxg` presente ou `"microsoft"` em `uname().release`).
+    @llmdoc Usado por `resolver_pasta_pesos_raiz` (tradução de `G:\\...` compartilhado em `dados/config.json` para
+            `/mnt/g/...`) e por `conferir_memoria` (orientação de `.wslconfig` em vez de falso erro de RAM física).
+    """
+    if eh_windows():
+        return False
+    if Path("/dev/dxg").exists():
+        return True
+    try:
+        return "microsoft" in os.uname().release.lower()
+    except AttributeError:
+        return False
+
+
+def _normalizar_caminho_pesos(valor: str, origem: str) -> Path:
+    """Valida e normaliza um caminho absoluto de `weights_dir` (com tradução Windows → `/mnt/<letra>` no WSL2).
+
+    @param valor Valor cru vindo de `NAPKIN_WEIGHTS_DIR` ou `dados/config.json`.
+    @param origem Rótulo da fonte para mensagens de erro.
+    @return Path Caminho absoluto válido no SO corrente.
+    @throws SystemExit Se o caminho não for absoluto (ou for caminho Windows fora do Windows/WSL2).
+    @llmdoc Permite compartilhar o mesmo `dados/config.json` (`G:\\NAPKIN\\weights`) entre Windows 11 e WSL2 sem
+            editar o arquivo a cada troca de ambiente; no Linux bare-metal exige caminho POSIX absoluto.
+    """
+    texto = valor.strip()
+    if not eh_windows() and len(texto) >= 3 and texto[0].isalpha() and texto[1] == ":" and texto[2] in ("\\", "/"):
+        if _eh_wsl():
+            letra = texto[0].lower()
+            resto = texto[3:].replace("\\", "/").lstrip("/")
+            return Path(f"/mnt/{letra}") / resto if resto else Path(f"/mnt/{letra}")
+        raise SystemExit(f"{origem}: Windows drive path {valor!r} is not valid on native Linux; "
+                         "set a POSIX path with 'napkin config --weights-dir /path/to/weights' or NAPKIN_WEIGHTS_DIR")
+    caminho = Path(texto).expanduser()
+    if not caminho.is_absolute():
+        raise SystemExit(f"{origem}: must be an absolute path (got {valor!r})")
+    return caminho
+
+
+def resolver_pasta_pesos_raiz() -> tuple[Path, str]:
+    """Resolve a pasta raiz efetiva dos pesos e a fonte que a definiu.
+
+    @return tuple[Path, str] `(caminho, origem)` onde `origem` é `NAPKIN_WEIGHTS_DIR`, o caminho de `dados/config.json`
+            ou `"default"`.
+    @throws SystemExit Se `weights_dir` em `dados/config.json` não for string não vazia ou não for caminho absoluto.
+    @llmdoc Precedência: `NAPKIN_WEIGHTS_DIR` > `dados/config.json["weights_dir"]` > `PASTA_PESOS_PADRAO`. Flags
+            explícitas na CLI (`--weights` / `--weights-root`) sempre têm prioridade acima desta função. Em WSL2,
+            caminhos Windows `X:\\...` de `dados/config.json` são traduzidos automaticamente para `/mnt/x/...`.
+    """
+    env_dir = os.environ.get(VARIAVEL_PESOS_DIR, "").strip()
+    if env_dir:
+        return _normalizar_caminho_pesos(env_dir, VARIAVEL_PESOS_DIR), VARIAVEL_PESOS_DIR
+    cfg = ler_config_local()
+    if "weights_dir" in cfg:
+        valor = cfg["weights_dir"]
+        if not isinstance(valor, str) or not valor.strip():
+            raise SystemExit(f"{CAMINHO_CONFIG_LOCAL}: 'weights_dir' must be a non-empty string")
+        return _normalizar_caminho_pesos(valor, str(CAMINHO_CONFIG_LOCAL)), str(CAMINHO_CONFIG_LOCAL)
+    return PASTA_PESOS_PADRAO, "default"
+
+
+def pasta_pesos_raiz() -> Path:
+    """Pasta raiz efetiva dos pesos (`NAPKIN_WEIGHTS_DIR` > `dados/config.json` > `PASTA_PESOS_PADRAO`).
+
+    @return Path Diretório raiz onde ficam as subpastas `<id>` de cada modelo.
+    @llmdoc Fonte única consultada por `doctor`, `pull`, `resident`, `package`, `serve` e `napkin.troca`.
+    """
+    return resolver_pasta_pesos_raiz()[0]
+
+
 def conferir_pesos(pasta: Path, como_corrigir: str) -> dict:
     """Confere uma pasta de pesos e diz de que modelo ela é.
 
     @param pasta Pasta do checkpoint que o motor carrega.
-    @param como_corrigir Frase com a correção para pasta ou `config.json` ausente.
-    @return dict Entrada do catálogo do modelo dos pesos (pelo `model_type` do `config.json`).
-    @throws SystemExit Pasta ausente; `config.json` ou índice ausente ou ilegível; `model_type` fora do catálogo;
-            checkpoint que não é Quark ou não está no formato do motor (sem os `TENSORES_FORMATO_MOTOR`); arquivo de
-            peso citado no índice e ausente na pasta.
-    @llmdoc Espelha a detecção que o motor faz antes de carregar (quantização Quark e os tensores do formato), para a
-            pessoa receber o motivo em inglês antes de o residente subir. Não lê os pesos: só os dois JSON e a
-            existência dos shards, então roda em segundos mesmo com 123 GB.
+    @param como_corrigir Frase com a correção para pasta ou manifesto ausente.
+    @return dict Entrada do catálogo do modelo dos pesos.
+    @throws SystemExit Pasta ausente; manifesto/índice ausente ou ilegível; modelo fora do catálogo; checkpoint fora
+            do formato do motor; arquivo de peso ausente ou truncado.
+    @llmdoc Suporta dois formatos oficiais:
+            1. Qwen/Quark (`config.json` com `quant_method == "quark"` + `model.safetensors.index.json` +
+               `TENSORES_FORMATO_MOTOR`);
+            2. Mistral 5 Nano (`params.json` + `tekken.json` + `consolidated.safetensors.index.json` +
+               `TENSORES_MISTRAL5_OBRIGATORIOS`).
+            Não lê os pesos: só JSONs e conferência estrutural dos cabeçalhos safetensors.
     """
     if not pasta.is_dir():
         raise SystemExit(f"weights folder {pasta} not found: {como_corrigir}")
-    config = ler_json_pesos(pasta / "config.json", como_corrigir)
     modelos = carregar_catalogo()
+    if not (pasta / "config.json").is_file() and (pasta / "params.json").is_file():
+        params = ler_json_pesos(pasta / "params.json", como_corrigir)
+        modelo = next((m for m in modelos if m["model_type"] == "nemochonk"), None)
+        if modelo is None:
+            raise SystemExit(f"{pasta / 'params.json'} looks like Mistral 5 Nano, which is not listed in {CATALOGO}")
+        if params.get("dim") != 3072 or params.get("vocab_size") != 262144 or params.get("n_layers") != 72:
+            raise SystemExit(f"{pasta / 'params.json'} dimensions do not match {modelo['id']} (expected dim=3072, "
+                             "vocab_size=262144, n_layers=72)")
+        if not (pasta / "tekken.json").is_file():
+            raise SystemExit(f"{pasta} is missing tekken.json for {modelo['id']}")
+        indice = ler_json_pesos(pasta / "consolidated.safetensors.index.json",
+                                f"the download is incomplete; check the {modelo['id']} shards in {pasta}")
+        mapa = indice.get("weight_map")
+        if not isinstance(mapa, dict):
+            raise SystemExit(f"{pasta / 'consolidated.safetensors.index.json'} has no weight_map")
+        faltam_tensores = [t for t in TENSORES_MISTRAL5_OBRIGATORIOS if t not in mapa]
+        if faltam_tensores:
+            raise SystemExit(f"{pasta} is not a complete {modelo['id']} checkpoint "
+                             f"(missing {', '.join(faltam_tensores)})")
+        arquivos = sorted(set(mapa.values()))
+        faltam = [a for a in arquivos if not (pasta / a).is_file()]
+        if faltam:
+            raise SystemExit(f"{pasta} is incomplete: {len(faltam)} of {len(arquivos)} weight files are missing "
+                             f"(first: {faltam[0]})")
+        incompletos = [a for a in arquivos if a.endswith(".safetensors") and not _shard_safetensors_completo(pasta / a)]
+        if incompletos:
+            raise SystemExit(f"{pasta} is incomplete: {len(incompletos)} of {len(arquivos)} weight files are truncated "
+                             f"or headers-only (first: {incompletos[0]})")
+        return modelo
+
+    config = ler_json_pesos(pasta / "config.json", como_corrigir)
     tipo = config.get("model_type")
     modelo = next((m for m in modelos if m["model_type"] == tipo), None)
     if modelo is None:
@@ -456,7 +605,7 @@ def pesos_prontos(pasta: Path, modelo: dict) -> bool:
 
 
 def escolher_modelo_baixado() -> dict:
-    """Escolhe um dos modelos baixados em `weights\\<id>` quando o comando veio sem `--model`.
+    """Escolhe um dos modelos baixados na pasta raiz de pesos (`pasta_pesos_raiz()`) quando o comando veio sem `--model`.
 
     @return dict Entrada do catálogo do modelo escolhido.
     @throws SystemExit Nenhum modelo baixado; vários modelos sem terminal interativo para perguntar; resposta que não
@@ -465,14 +614,15 @@ def escolher_modelo_baixado() -> dict:
             catálogo e pergunta, com Enter escolhendo o primeiro. Sem terminal interativo (entrada redirecionada),
             não adivinha: falha listando os ids para o `--model`.
     """
-    baixados = [m for m in carregar_catalogo() if (PASTA_PESOS_PADRAO / m["id"]).is_dir()]
+    raiz_pesos = pasta_pesos_raiz()
+    baixados = [m for m in carregar_catalogo() if (raiz_pesos / m["id"]).is_dir()]
     if not baixados:
-        raise SystemExit(f"no downloaded model found in {PASTA_PESOS_PADRAO}: download one with 'napkin pull', "
+        raise SystemExit(f"no downloaded model found in {raiz_pesos}: download one with 'napkin pull', "
                          "or pass the weights folder with --weights <folder>")
     if len(baixados) == 1:
         return baixados[0]
     if not sys.stdin.isatty():
-        raise SystemExit(f"several models found in {PASTA_PESOS_PADRAO} "
+        raise SystemExit(f"several models found in {raiz_pesos} "
                          f"({', '.join(m['id'] for m in baixados)}): choose one with --model <id>")
     print("Models downloaded in this folder:")
     for numero, m in enumerate(baixados, start=1):
@@ -504,7 +654,7 @@ def resolver_pesos(modelo_pedido: str | None, pesos_dados: str | None) -> tuple[
     else:
         if pedido is None:
             pedido = escolher_modelo_baixado()
-        pasta = PASTA_PESOS_PADRAO / pedido["id"]
+        pasta = pasta_pesos_raiz() / pedido["id"]
         modelo = conferir_pesos(pasta, f"download the model with 'napkin pull {pedido['id']}', or pass the weights "
                                        "folder with --weights <folder>")
         pasta_texto = str(pasta)
@@ -514,42 +664,39 @@ def resolver_pesos(modelo_pedido: str | None, pesos_dados: str | None) -> tuple[
     return modelo, pasta_texto
 
 
-def resolver_kernels(modelo: dict, kernels_dados: str | None) -> tuple[str, str]:
-    """Acha o residente e o objeto de código da GPU do build de um modelo.
+def resolver_kernels(modelo: dict, kernels_dados: str | None) -> str:
+    """Acha o executável do residente no build de um modelo (100% sem HSACO externo).
 
     @param modelo Entrada do catálogo.
     @param kernels_dados Texto de `--kernels`, ou None para `kernels/<id>`.
-    @return tuple[str, str] Caminho do `napkin-resident.exe` e do `napkin.hsaco`.
-    @throws SystemExit Se algum dos dois faltar, com a pasta procurada e as duas formas de corrigir.
-    @llmdoc O caminho do objeto de código é montado por `os.path.join` sobre o texto dado, sem normalizar: o residente
-            o grava como escrito e recusa o motor cujo argv traga outro texto.
+    @return str Caminho do executável residente (`napkin-resident.exe` / `napkin-resident`).
+    @throws SystemExit Se o executável residente faltar, com a pasta procurada e as duas formas de corrigir.
+    @llmdoc Todos os kernels gfx1151 residem diretamente na biblioteca compartilhada do motor e no residente;
+            nenhum arquivo `.hsaco` é exigido no NAPKIN.
     """
     pasta = kernels_dados if kernels_dados is not None else str(PASTA_KERNELS_PADRAO / modelo["id"])
     executavel = os.path.join(pasta, NOME_EXECUTAVEL_RESIDENTE)
-    codigo = os.path.join(pasta, NOME_CODIGO_GPU)
-    faltam = [os.path.basename(c) for c in (executavel, codigo) if not os.path.isfile(c)]
-    if faltam:
-        raise SystemExit(f"engine build for {modelo['id']} not found in {pasta} (missing {', '.join(faltam)}): install "
-                         f"it with 'napkin pull {modelo['id']}', or pass the folder with --kernels <folder>")
-    return executavel, codigo
+    if not os.path.isfile(executavel):
+        raise SystemExit(f"engine build for {modelo['id']} not found in {pasta} (missing {NOME_EXECUTAVEL_RESIDENTE}): "
+                         f"install it with 'napkin pull {modelo['id']}', or pass the folder with --kernels <folder>")
+    return executavel
 
 
 def argv_residente(argumentos: argparse.Namespace) -> tuple[list[str], dict, int]:
     """Monta o argv interno do residente dos pesos.
 
     @param argumentos Opções de `napkin resident`.
-    @return tuple[list[str], dict, int] Argv (`napkin-resident.exe` do build do modelo seguido das chaves
+    @return tuple[list[str], dict, int] Argv (`napkin-resident` do build do modelo seguido das chaves
             `chave=valor`), a entrada do catálogo do modelo e o modo `gdn_mxfp4` pedido (0 sem `--fast`).
     @throws SystemExit Pelas resoluções de pesos e de build, quando algo falta ou `--fast` não tem `fast_mode` no catálogo.
-    @llmdoc `pesos=` e `hsaco=` vêm primeiro, depois as opções da tabela; sem `--context`, o contexto é o
-            `context_max` do modelo no catálogo, e sem `--control` o pipe recebe um nome `napkin-<hex>` aleatório.
-            `manter_vivo=1` (o servidor só se anexa a um residente que fica vivo) e `mxfp4_delta_e8m0=1` (o que o
-            catálogo mede nos dois modos) entram por padrão, salvo `--no-keep-alive` e `--no-delta-e8m0`. Com `--fast`,
-            adiciona `gdn_mxfp4=<fast_mode>` conforme o modo validado do modelo em `models/catalog.json` (6 para
-            Flash-Next, 3 para Qwen4-35B-A3B).
+    @llmdoc `pesos=` vem primeiro, depois as opções da tabela (sem `hsaco=`, pois o NAPKIN executa 100% na biblioteca
+            nativa do motor). Sem `--context`, o contexto é o `context_max` do modelo no catálogo, e sem `--control` o
+            pipe recebe um nome `napkin-<hex>` aleatório. `manter_vivo=1` e `mxfp4_delta_e8m0=1` entram por padrão,
+            salvo `--no-keep-alive` e `--no-delta-e8m0`. Com `--fast`, adiciona `gdn_mxfp4=<fast_mode>` conforme o modo
+            validado em `models/catalog.json`.
     """
     modelo, pesos = resolver_pesos(argumentos.model, argumentos.weights)
-    executavel, codigo = resolver_kernels(modelo, argumentos.kernels)
+    executavel = resolver_kernels(modelo, argumentos.kernels)
     if argumentos.contexto is None:
         argumentos.contexto = modelo["context_max"]
     if argumentos.controle is None:
@@ -566,7 +713,7 @@ def argv_residente(argumentos: argparse.Namespace) -> tuple[list[str], dict, int
             raise SystemExit(f"--fast is not configured for {modelo['id']} in {CATALOGO}")
         opcoes.append(f"gdn_mxfp4={modo_fast}")
         modo_gdn = modo_fast
-    return [executavel, f"pesos={pesos}", f"hsaco={codigo}", *opcoes], modelo, modo_gdn
+    return [executavel, f"pesos={pesos}", *opcoes], modelo, modo_gdn
 
 
 def argv_servidor(argumentos: argparse.Namespace) -> list[str]:
@@ -579,6 +726,15 @@ def argv_servidor(argumentos: argparse.Namespace) -> list[str]:
     return [sys.executable, "-m", MODULO_SERVIDOR, *traduzir_opcoes(TRADUCOES_SERVIDOR, argumentos)]
 
 
+def _formatar_comando(argv: list[str]) -> str:
+    """Formata um argv como linha de comando nativa do sistema operacional atual.
+
+    @param argv Lista de argumentos.
+    @return str Linha formatada (`subprocess.list2cmdline` no Windows, `shlex.join` no Linux/POSIX).
+    """
+    return subprocess.list2cmdline(argv) if eh_windows() else shlex.join(argv)
+
+
 def executar_ou_mostrar(argv: list[str], exigido: Path, ausente: str, diretorio: Path | None,
                         mostrar: bool, ambiente: dict[str, str] | None = None) -> int:
     """Mostra o argv interno ou executa o processo.
@@ -587,15 +743,15 @@ def executar_ou_mostrar(argv: list[str], exigido: Path, ausente: str, diretorio:
     @param exigido Arquivo que precisa existir para executar.
     @param ausente Mensagem quando `exigido` falta.
     @param diretorio Diretório de trabalho do processo, ou None para o atual.
-    @param mostrar Verdadeiro com `--dry-run`: imprime a linha de comando do Windows e não executa nada.
+    @param mostrar Verdadeiro com `--dry-run`: imprime a linha de comando nativa e não executa nada.
     @param ambiente Ambiente do processo, ou None para herdar o desta CLI.
     @return int 0 no `--dry-run`; senão o código de saída do processo.
     @throws SystemExit Se `exigido` não existir (só fora do `--dry-run`).
-    @llmdoc A linha impressa usa as regras de aspas do Windows (`subprocess.list2cmdline`). A espera é a de
+    @llmdoc A linha impressa usa as regras de aspas do SO atual (`_formatar_comando`). A espera é a de
             `esperar_processo`, que não mata o filho no primeiro Ctrl+C.
     """
     if mostrar:
-        print(subprocess.list2cmdline(argv))
+        print(_formatar_comando(argv))
         return 0
     if not exigido.is_file():
         raise SystemExit(f"{exigido} not found: {ausente}")
@@ -646,7 +802,7 @@ def resident(argumentos: argparse.Namespace) -> int:
         return modulo_residente.parar_residente(PASTA_DADOS_RESIDENTE)
     argv, modelo, modo_gdn = argv_residente(argumentos)
     if argumentos.dry_run:
-        print(subprocess.list2cmdline(argv))
+        print(_formatar_comando(argv))
         return 0
     motor_dll = os.path.join(os.path.dirname(argv[0]), NOME_DLL_MOTOR)
     return modulo_residente.rodar_residente(argv, modelo=modelo, pasta_dados=PASTA_DADOS_RESIDENTE,
@@ -654,8 +810,48 @@ def resident(argumentos: argparse.Namespace) -> int:
                                             gdn_mxfp4=modo_gdn, primeiro_plano=argumentos.foreground)
 
 
+def npu_disponivel(estado_residente: dict | None = None) -> tuple[bool, str]:
+    """Verifica se a NPU e o runtime XRT estão disponíveis para a rota `NPU_entrada`.
+
+    @param estado_residente Bloco `estado` do registro do residente vivo, ou None.
+    @return tuple[bool, str] `(True, "")` quando NPU e XRT estão presentes; `(False, motivo)` quando comprovadamente
+            ausentes (sem driver/dispositivo NPU, sem `xrt-smi.exe` ou sem `xrt_coreutil.dll`).
+    @throws SystemExit Se `xrt-smi.exe` e `xrt_coreutil.dll` estiverem presentes mas a consulta WMI/PowerShell falhar
+            (erro transitório), recusando degradar silenciosamente para `GPU_declarada`.
+    @llmdoc Primeiro checa sinais locais baratos e determinísticos: `npu_xrt_disponivel` do residente, plataforma
+            Windows, existência de `System32\\AMD\\xrt-smi.exe` e carga de `xrt_coreutil.dll` (quando o registro veio
+            de um residente antigo sem o campo `npu_xrt_disponivel`). Só com ambos presentes consulta `conferir_npu()`
+            via WMI: ausência do dispositivo NPU devolve `(False, motivo)`, enquanto erro transitório do PowerShell/WMI
+            falha alto (`SystemExit`) orientando passar `--no-npu` se quiser forçar GPU pura.
+    """
+    if isinstance(estado_residente, dict) and estado_residente.get("npu_xrt_disponivel") is False:
+        return False, "xrt_coreutil.dll was not loaded by the resident"
+    if os.name != "nt":
+        return False, "AMD NPU XRT runtime is only available on Windows"
+    xrt = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "AMD" / "xrt-smi.exe"
+    if not xrt.exists():
+        return False, f"{xrt} is missing"
+    if not isinstance(estado_residente, dict) or estado_residente.get("npu_xrt_disponivel") is not True:
+        try:
+            ctypes.WinDLL("xrt_coreutil.dll")
+        except OSError as erro:
+            return False, f"xrt_coreutil.dll could not be loaded ({erro})"
+    try:
+        resultado = conferir_npu()
+    except (RuntimeError, OSError, json.JSONDecodeError, KeyError, ValueError, AttributeError, TypeError) as erro:
+        raise SystemExit(
+            f"could not verify NPU availability via Windows WMI ({erro}); "
+            "retry or pass --no-npu to run GPU-only (GPU_declarada)"
+        )
+    if resultado.estado == "fail":
+        return False, resultado.mensagem
+    return True, ""
+
+
 def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_pedido: int | None,
-                           conferir_memoria: bool, kv_cache: str = "bf16") -> tuple[Path, int]:
+                           conferir_memoria: bool, kv_cache: str | None = None,
+                           no_npu: bool = False, kv_pool: int | None = None,
+                           usar_yarn: bool = False) -> tuple[Path, int]:
     """Monta a configuração do motor real de `serve --model` para o residente vivo.
 
     @param modelo_id Id do catálogo.
@@ -663,6 +859,9 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     @param contexto_pedido `--context`, ou None para o maior contexto que cabe com essas vagas.
     @param conferir_memoria Falso com `--no-memory-check` (quem mede uma combinação nova).
     @param kv_cache Formato do KV cache QSA (`"bf16"` padrão δ=0 ou `"fp8"` opt-in OCP FP8 E4M3FN).
+    @param no_npu Verdadeiro com `--no-npu` (força `GPU_declarada` sem consultar a NPU); falso (padrão) detecta
+           automaticamente via `npu_disponivel(estado)` e cai para `GPU_declarada` com aviso em `stderr` quando a NPU
+           estiver ausente.
     @return tuple[Path, int] A configuração gerada em `dados/motor` e as vagas.
     @throws SystemExit Modelo sem molde ou com o pacote incompleto, sem residente vivo, residente de outro modelo, sem
             `manter_vivo` ou Delta-E8M0, com um modo `gdn_mxfp4` que não é o normal nem o `fast_mode` do catálogo, ou
@@ -671,17 +870,27 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
             do catálogo = fast. O residente vivo é conferido pelo PID e pela criação (`residente_registrado_vivo`). A
             memória livre da GPU é a do `estado.pronto.livre_GPU` do registro (o residente logo depois da carga). Sem
             a conferência, a combinação ainda precisa existir nos programas, e o contexto padrão é o maior delas.
+            Na rota `GPU_declarada` (`no_npu=True` ou fallback), o motor não reserva `extrasE3` nem BOs XRT na GPU
+            (`mk395_host.cpp:3371`), reutilizando os buffers de prefill GPU já existentes; portanto a memória medida no
+            molde para `NPU_entrada` é um teto conservador válido para `GPU_declarada`.
     """
     from . import pacote
     from . import residente as modulo_residente
     modelo = modelo_por_id(modelo_id)
     molde = pacote.carregar_molde(modelo["id"])
     pasta_pacote = PASTA_KERNELS_PADRAO / modelo["id"]
-    faltas = pacote.conferir_pacote(molde, pasta_pacote)
+    registro = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+    pasta_pesos_reg = None
+    if modulo_residente.residente_registrado_vivo(registro) is not None:
+        dados_pre = json.loads(registro.read_text(encoding="utf-8"))
+        if dados_pre.get("modelo") == modelo["id"]:
+            pesos_str = (dados_pre.get("contrato_carga") or {}).get("pesos")
+            if pesos_str:
+                pasta_pesos_reg = Path(pesos_str)
+    faltas = pacote.conferir_pacote(molde, pasta_pacote, pasta_pesos=pasta_pesos_reg)
     if faltas:
         raise SystemExit(f"the engine of {modelo['id']} is incomplete in {pasta_pacote} ({len(faltas)} missing, e.g. "
                          f"{faltas[0]}): install it with 'napkin pull {modelo['id']}'")
-    registro = PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
     if modulo_residente.residente_registrado_vivo(registro) is None:
         raise SystemExit(f"no resident is running: load the weights first with 'napkin resident --model "
                          f"{modelo['id']}' (add --fast for the fast mode)")
@@ -703,26 +912,45 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     else:
         raise SystemExit(f"the running resident uses gdn_mxfp4={gdn}, which is neither the normal mode (0) nor the "
                          f"fast mode of {modelo['id']} ({modelo.get('fast_mode')})")
+    kv_efetivo = kv_cache if kv_cache is not None else pacote.kv_cache_padrao(molde)
     if conferir_memoria:
         livre_gpu = (estado.get("pronto") or {}).get("livre_GPU")
         if not isinstance(livre_gpu, int):
             raise SystemExit(f"the registry {registro} has no free GPU memory (estado.pronto.livre_GPU): restart the "
                              "resident with this version")
         vagas, contexto = pacote.escolher_combinacao(molde, vagas_pedidas, contexto_pedido, livre_gpu,
-                                                     pacote.memoria_host_livre())
+                                                     pacote.memoria_host_livre(), kv_cache=kv_efetivo,
+                                                     kv_pool_tokens=kv_pool, incluir_yarn=usar_yarn)
     else:
         vagas = vagas_pedidas if vagas_pedidas is not None else molde["vagas_padrao"]
-        candidatas = [c for v, c in pacote.combinacoes(molde)
+        candidatas = [c for v, c in pacote.combinacoes(molde, incluir_yarn=usar_yarn)
                       if v == vagas and (contexto_pedido is None or c == contexto_pedido)]
         if not candidatas:
-            raise SystemExit(f"{modelo['id']} has no engine programs for {vagas} slot(s)"
+            raise SystemExit(f"{modelo['id']} has no engine profile for {vagas} slot(s)"
                              f"{f' of {contexto_pedido} tokens' if contexto_pedido else ''}")
         contexto = candidatas[0]
+    molde_usa_npu = (molde.get("lote") or {}).get("lote_rota") == "NPU_entrada"
+    if no_npu:
+        efetivo_npu = False
+    elif molde_usa_npu:
+        disponivel, motivo = npu_disponivel(estado)
+        if not disponivel:
+            print(f"napkin: warning: NPU unavailable ({motivo}); falling back to GPU-only prefill (GPU_declarada). "
+                  "Pass --no-npu to skip this check.", file=sys.stderr, flush=True)
+            efetivo_npu = False
+        else:
+            efetivo_npu = True
+    else:
+        efetivo_npu = True
     configuracao = pacote.montar_configuracao(molde, registro, dados, vagas, contexto, pasta_pacote,
-                                              PASTA_DADOS_MOTOR, gdn, modo, kv_cache=kv_cache)
-    etiqueta_kv = ", FP8 KV cache" if kv_cache == "fp8" else ""
-    print(f"Serving {modelo['name']} ({modo} mode{etiqueta_kv}, {vagas} slot{'s' if vagas > 1 else ''} of "
-          f"{contexto:,} tokens) with {configuracao}", flush=True)
+                                              PASTA_DADOS_MOTOR, gdn, modo, kv_cache=kv_efetivo, usar_npu=efetivo_npu,
+                                              kv_pool_tokens=kv_pool, usar_yarn=usar_yarn)
+    etiqueta_kv = ", FP8 KV cache" if kv_efetivo == "fp8" else ""
+    etiqueta_pool = f", KV pool {kv_pool:,}" if kv_pool is not None else ""
+    etiqueta_yarn = ", YaRN" if usar_yarn else ""
+    etiqueta_npu = ", no NPU" if not efetivo_npu else ""
+    print(f"Serving {modelo['name']} ({modo} mode{etiqueta_kv}{etiqueta_pool}{etiqueta_yarn}{etiqueta_npu}, "
+          f"{vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens) with {configuracao}", flush=True)
     return configuracao, vagas
 
 
@@ -798,7 +1026,7 @@ def package(argumentos: argparse.Namespace) -> int:
         if argumentos.weights is not None:
             raise SystemExit("--weights cannot be combined with --record")
         return pacote.registrar_artefatos(modelo["id"], origem)
-    pasta_pesos = argumentos.weights if argumentos.weights is not None else PASTA_PESOS_PADRAO / modelo["id"]
+    pasta_pesos = argumentos.weights if argumentos.weights is not None else pasta_pesos_raiz() / modelo["id"]
     return pacote.instalar_pacote(modelo["id"], origem, PASTA_KERNELS_PADRAO / modelo["id"],
                                   pasta_pesos, modelo=modelo)
 
@@ -885,17 +1113,37 @@ def perguntar_vagas(modelo_id: str) -> int:
     return cabem[int(resposta) - 1]
 
 
-def perguntar_kv_cache() -> str:
-    """Pergunta o formato do KV cache do `serve` sem `--model`.
+def perguntar_kv_cache(modelo_id: str | None = None) -> str:
+    """Pergunta o formato do KV cache do `serve` sem `--model`, respeitando `kv_cache_padrao` do molde.
 
-    @return str "bf16" (Enter) ou "fp8".
+    @param modelo_id Id do modelo escolhido (quando informado, consulta o molde para padrões e formatos aceitos).
+    @return str Formato selecionado (`"bf16"` ou `"fp8"`).
     @throws SystemExit Resposta fora da lista.
+    @llmdoc Quando o molde aceita apenas um formato (ex.: `mistral-5-nano`, nativo `fp8`), devolve-o direto sem
+            oferecer `bf16` (que o motor recusaria). Quando aceita ambos, coloca `kv_cache_padrao` como opção `[1]`.
     """
-    print("KV cache:\n  1. bf16 - bit-exact (default)\n  2. fp8 - less KV memory, speed not measured")
+    from . import pacote
+    molde = pacote.carregar_molde(modelo_id) if modelo_id else {}
+    suportados = pacote.kv_caches_suportados(molde) if molde else ("bf16", "fp8")
+    padrao = pacote.kv_cache_padrao(molde) if molde else "bf16"
+    if len(suportados) == 1:
+        etiqueta = f" (native for {modelo_id})" if modelo_id else ""
+        print(f"KV cache: {suportados[0]}{etiqueta}")
+        return suportados[0]
+    ordenadas = (padrao,) + tuple(k for k in suportados if k != padrao)
+    descricoes = {
+        "bf16": "bit-exact",
+        "fp8": "less KV memory, speed not measured",
+    }
+    linhas = ["KV cache:"]
+    for idx, formato in enumerate(ordenadas, start=1):
+        sufixo = " (default)" if idx == 1 else ""
+        linhas.append(f"  {idx}. {formato} - {descricoes.get(formato, formato)}{sufixo}")
+    print("\n".join(linhas))
     resposta = input("KV cache [1]: ").strip() or "1"
-    if resposta not in ("1", "2"):
-        raise SystemExit(f"'{resposta}' is not in the list: run again and type 1 or 2")
-    return "bf16" if resposta == "1" else "fp8"
+    if not resposta.isdigit() or not 1 <= int(resposta) <= len(ordenadas):
+        raise SystemExit(f"'{resposta}' is not in the list: run again and type a number from 1 to {len(ordenadas)}")
+    return ordenadas[int(resposta) - 1]
 
 
 def serve(argumentos: argparse.Namespace) -> int:
@@ -919,14 +1167,16 @@ def serve(argumentos: argparse.Namespace) -> int:
             if argumentos.vagas is None and argumentos.contexto is None:
                 argumentos.vagas = perguntar_vagas(argumentos.modelo_servido)
             if argumentos.kv_cache is None:
-                argumentos.kv_cache = perguntar_kv_cache()
+                argumentos.kv_cache = perguntar_kv_cache(argumentos.modelo_servido)
     if argumentos.modelo_servido is None and (argumentos.contexto is not None or argumentos.no_memory_check
-                                              or argumentos.kv_cache is not None):
-        raise SystemExit("--context, --kv-cache and --no-memory-check need --model")
+                                              or argumentos.kv_cache is not None or argumentos.no_npu
+                                              or argumentos.kv_pool is not None or argumentos.yarn):
+        raise SystemExit("--context, --kv-cache, --kv-pool, --yarn, --no-memory-check and --no-npu need --model")
     if argumentos.modelo_servido is not None:
         argumentos.motor_configuracao, argumentos.vagas = configuracao_do_modelo(
             argumentos.modelo_servido, argumentos.vagas, argumentos.contexto, not argumentos.no_memory_check,
-            kv_cache=argumentos.kv_cache or "bf16")
+            kv_cache=argumentos.kv_cache, no_npu=bool(argumentos.no_npu),
+            kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
     principal_servidor = PASTA_SERVIDOR.joinpath(*MODULO_SERVIDOR.split("."), "__main__.py")
     ausente = "the HTTP server is not in this package yet"
     if argumentos.modelo_servido is None or argumentos.dry_run:
@@ -936,7 +1186,8 @@ def serve(argumentos: argparse.Namespace) -> int:
     ambiente = dict(os.environ, **{modulo_troca.VARIAVEL_CATALOGO: str(modulo_troca.CAMINHO_CATALOGO),
                                    modulo_troca.VARIAVEL_LANCADOR: "1"})
     while True:
-        modulo_troca.escrever_catalogo(argumentos.vagas)
+        modulo_troca.escrever_catalogo(argumentos.vagas, kv_cache=argumentos.kv_cache,
+                                       kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn))
         codigo = executar_ou_mostrar(argv_servidor(argumentos), principal_servidor, ausente, PASTA_SERVIDOR, False,
                                      ambiente=ambiente)
         if codigo != modulo_troca.CODIGO_SAIDA_TROCA:
@@ -954,20 +1205,6 @@ def build(argumentos: argparse.Namespace) -> int:
     """
     from . import build as modulo_build
     return modulo_build.build(argumentos.model, argumentos.dry_run)
-
-
-def programs(argumentos: argparse.Namespace) -> int:
-    """Gera na CPU os programas estáticos de um contexto do molde e confere com os SHA-256 dele.
-
-    @param argumentos Opções (`model`, `--context`, `--batch`, `--output`).
-    @return int 0 com todos os arquivos iguais ao molde.
-    @throws SystemExit Modelo desconhecido, contexto fora do molde, destino existente, passo com erro ou SHA-256
-            diferente.
-    @llmdoc O módulo `programas` é importado aqui, só quando o subcomando roda.
-    """
-    modelo = modelo_por_id(argumentos.model)
-    from . import programas as modulo_programas
-    return modulo_programas.programas(modelo["id"], argumentos.contexto, argumentos.batch, Path(argumentos.output))
 
 
 @dataclass
@@ -1038,13 +1275,22 @@ def versao(texto: str) -> tuple[int, ...]:
 
 
 def conferir_windows() -> Resultado:
-    """Confere a edição e o build do Windows.
+    """Confere o sistema operacional (Windows 11 ou Linux).
 
-    @return Resultado Falha fora do Windows e abaixo de `BUILD_WINDOWS_MINIMO` (Windows 10).
-    @llmdoc Lê Win32_OperatingSystem.
+    @return Resultado Ok em Windows 11 (>= build 22000) ou Linux; falha em Windows 10 ou SO não suportado.
+    @llmdoc Windows lê Win32_OperatingSystem; Linux lê `/etc/os-release` e `os.uname().release`.
     """
-    if os.name != "nt":
-        return Resultado("Windows", "fail", f"running on {sys.platform}", "Run NAPKIN with the Windows Python.")
+    if not eh_windows():
+        if sys.platform.startswith("linux"):
+            nome = "Linux"
+            os_rel = Path("/etc/os-release")
+            if os_rel.is_file():
+                for linha in os_rel.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if linha.startswith("PRETTY_NAME="):
+                        nome = linha.split("=", 1)[1].strip().strip('"')
+                        break
+            return Resultado("OS", "ok", f"{nome} (kernel {os.uname().release})")
+        return Resultado("OS", "fail", f"unsupported platform {sys.platform}", "Run NAPKIN on Windows 11 or Linux.")
     so = powershell_json("Get-CimInstance Win32_OperatingSystem | Select-Object Caption, BuildNumber")
     build = int(so["BuildNumber"])
     if build < BUILD_WINDOWS_MINIMO:
@@ -1053,11 +1299,35 @@ def conferir_windows() -> Resultado:
 
 
 def conferir_gpu() -> Resultado:
-    """Confere a GPU Radeon 8060S e a versão do driver de vídeo.
+    """Confere a GPU Radeon 8060S (`gfx1151`) e o driver de vídeo/KFD.
 
     @return Resultado Falha sem a GPU; aviso com driver mais antigo que o testado.
-    @llmdoc Lê Win32_VideoController.
+    @llmdoc Windows lê Win32_VideoController; Linux lê `/dev/kfd` e a topologia KFD em `/sys/class/kfd`.
     """
+    if not eh_windows():
+        if not Path("/dev/kfd").exists():
+            if Path("/dev/dxg").exists():
+                return Resultado("GPU", "warn", "WSL2 GPU via /dev/dxg (no /dev/kfd)",
+                                 "WSL2 works for development/testing; production Linux target is bare-metal amdgpu/ROCm (/dev/kfd).")
+            return Resultado("GPU", "fail", "/dev/kfd not found",
+                             "Run on bare-metal Linux with amdgpu/ROCm (/dev/kfd) and add your user to 'render' and 'video'.")
+        nos = sorted(Path("/sys/class/kfd/kfd/topology/nodes").glob("*/properties"))
+        alvos = []
+        for prop in nos:
+            try:
+                txt = prop.read_text(encoding="ascii", errors="replace")
+            except OSError:
+                continue
+            for ln in txt.splitlines():
+                if ln.startswith("gfx_target_version "):
+                    ver = ln.split()[1]
+                    if ver != "0":
+                        alvos.append(ver)
+        if any(v == "110501" for v in alvos):
+            return Resultado("GPU", "ok", "AMD gfx1151 (Radeon 8060S) via /dev/kfd")
+        encontrados = ", ".join(alvos) or "none"
+        return Resultado("GPU", "fail", f"gfx1151 not found in KFD topology (found: {encontrados})",
+                         "NAPKIN targets AMD Ryzen AI Max (Strix Halo, gfx1151).")
     adaptadores = como_lista(powershell_json("Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion"))
     gpu = next((a for a in adaptadores if "8060S" in (a.get("Name") or "")), None)
     if gpu is None:
@@ -1074,33 +1344,60 @@ def conferir_gpu() -> Resultado:
 def conferir_npu() -> Resultado:
     """Confere a NPU, o driver dela e o XRT.
 
-    @return Resultado Falha sem a NPU ou sem `xrt-smi`; aviso com driver mais antigo que o testado.
-    @llmdoc Lê Win32_PnPSignedDriver pelo nome "NPU Compute Accelerator Device" e procura
-            `C:\\Windows\\System32\\AMD\\xrt-smi.exe`.
+    @return Resultado No Windows, falha sem a NPU ou sem `xrt-smi`, aviso com driver mais antigo que o testado;
+            no Linux, aviso (a Fase 1 opera em GPU pura via `GPU_declarada` sem exigir NPU).
+    @llmdoc Windows lê Win32_PnPSignedDriver + `System32\\AMD\\xrt-smi.exe`; Linux verifica `/dev/accel/accel0`.
     """
+    if not eh_windows():
+        if Path("/dev/accel/accel0").exists():
+            return Resultado("NPU", "warn", "/dev/accel/accel0 present (Linux NPU offload is planned for Phase 2; using GPU_declarada)",
+                             "NAPKIN runs GPU-only on Linux (GPU_declarada) with full bit-exact parity.")
+        return Resultado("NPU", "warn", "no /dev/accel/accel0 (running GPU-only via GPU_declarada)",
+                         "No action needed for Linux GPU-only mode.")
     drivers = como_lista(powershell_json(
         "Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -eq 'NPU Compute Accelerator Device' }"
         " | Select-Object DeviceName, DriverVersion"))
     if not drivers:
         return Resultado("NPU", "fail", "NPU Compute Accelerator Device not found",
                          "Install the AMD NPU driver for Ryzen AI.")
-    driver = drivers[0]["DriverVersion"]
+    driver = drivers[0].get("DriverVersion")
     xrt = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "AMD" / "xrt-smi.exe"
     if not xrt.exists():
         return Resultado("NPU", "fail", f"driver {driver}, but {xrt} is missing", "Reinstall the AMD NPU driver (XRT).")
-    if versao(driver) < DRIVER_NPU_TESTADO:
+    try:
+        versao_driver = versao(driver)
+    except (ValueError, TypeError, AttributeError):
+        return Resultado("NPU", "warn", f"driver {driver!r} (unrecognized version), XRT present",
+                         "Update the AMD NPU driver (tested: " + ".".join(map(str, DRIVER_NPU_TESTADO)) + ").")
+    if versao_driver < DRIVER_NPU_TESTADO:
         return Resultado("NPU", "warn", f"driver {driver}",
                          "Update the AMD NPU driver (tested: " + ".".join(map(str, DRIVER_NPU_TESTADO)) + ").")
     return Resultado("NPU", "ok", f"driver {driver}, XRT present")
 
 
 def memoria_gpu_gb() -> float:
-    """Lê a memória dedicada da GPU (divisão da memória unificada).
+    """Lê a memória dedicada/alocável da GPU (divisão da memória unificada).
 
-    @return float Gigabytes de `HardwareInformation.qwMemorySize`.
-    @throws RuntimeError Se o valor não existir no registro.
-    @llmdoc É o valor que o Windows mostra como memória dedicada da GPU.
+    @return float Gigabytes (`HardwareInformation.qwMemorySize` no Windows; VRAM+GTT no sysfs Linux).
+    @throws RuntimeError Se o valor não existir.
+    @llmdoc No Linux em APUs unificadas soma `mem_info_vram_total` + `mem_info_gtt_total` do adaptador AMD (ou recorre
+            a 50% da RAM física se o sysfs não estiver montado).
     """
+    if not eh_windows():
+        for dev in sorted(Path("/sys/class/drm").glob("card*/device")):
+            vendor = dev / "vendor"
+            if not vendor.is_file():
+                continue
+            if vendor.read_text(encoding="ascii", errors="replace").strip().lower() != "0x1002":
+                continue
+            vram = dev / "mem_info_vram_total"
+            gtt = dev / "mem_info_gtt_total"
+            if vram.is_file() or gtt.is_file():
+                tot = (int(vram.read_text(encoding="ascii").strip()) if vram.is_file() else 0) + \
+                      (int(gtt.read_text(encoding="ascii").strip()) if gtt.is_file() else 0)
+                if tot > 0:
+                    return tot / 2**30
+        return memoria_host_total_gb() * 0.5
     bruto = powershell(f"(Get-ItemProperty '{CHAVE_CLASSE_VIDEO}').'HardwareInformation.qwMemorySize'")
     if not bruto:
         raise RuntimeError("GPU dedicated memory not found in the registry")
@@ -1110,10 +1407,28 @@ def memoria_gpu_gb() -> float:
 def memoria_fisica_gb() -> float:
     """Lê a RAM física instalada.
 
-    @return float Gigabytes somados dos módulos de Win32_PhysicalMemory.
-    @throws RuntimeError Se o PowerShell falhar.
-    @llmdoc Inclui a parte reservada para a GPU: é o total da memória unificada.
+    @return float Gigabytes (Win32_PhysicalMemory no Windows; `/proc/meminfo` `MemTotal` + carveout UMA VRAM no Linux).
+    @throws RuntimeError Se a consulta falhar.
+    @llmdoc Inclui a parte reservada para a GPU: é o total da memória unificada. No Linux bare-metal em APUs AMD
+            (Strix Halo), o carveout UMA da BIOS (`mem_info_vram_total`) sai de `/proc/meminfo` `MemTotal`, então
+            somar `mem_info_vram_total` recupera a RAM física real instalada (ex.: 64 GiB + 64 GiB = 128 GiB).
     """
+    if not eh_windows():
+        ram = memoria_host_total_gb()
+        for dev in sorted(Path("/sys/class/drm").glob("card*/device")):
+            vendor = dev / "vendor"
+            vram = dev / "mem_info_vram_total"
+            if not (vendor.is_file() and vram.is_file()):
+                continue
+            try:
+                if vendor.read_text(encoding="ascii", errors="replace").strip().lower() != "0x1002":
+                    continue
+                vram_gb = int(vram.read_text(encoding="ascii").strip()) / 2**30
+                if vram_gb > 0:
+                    return ram + vram_gb
+            except (OSError, ValueError):
+                continue
+        return ram
     return sum(int(m["Capacity"]) for m in como_lista(powershell_json(
         "Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity"))) / 2**30
 
@@ -1154,13 +1469,20 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
     """Confere a divisão da GPU e a RAM física contra a exigência dos modelos do catálogo.
 
     @param modelo_pedido Id do modelo escolhido em `--model`, ou None para conferir contra todos.
-    @return Resultado Com modelo pedido: ok se cabe, aviso se a exigência dele ainda não foi medida, falha se não
-            cabe. Sem modelo pedido: ok listando os modelos medidos que cabem, falha se nenhum cabe.
+    @return Resultado Com modelo pedido: ok se cabe, aviso se a exigência dele ainda não foi medida (ou sob WSL2 onde
+            a RAM da VM é limitada por `.wslconfig` enquanto a VRAM da GPU vem do host WDDM via `/dev/dxg`), falha se
+            não cabe. Sem modelo pedido: ok listando os modelos medidos que cabem, aviso no WSL2 se a GPU não for
+            exposta pelo `sysfs`, falha em host nativo se nenhum cabe.
     @throws SystemExit Se o modelo pedido não existir no catálogo.
-    @llmdoc A correção sugerida é a divisão da GPU que o modelo pede (Variable Graphics Memory / UMA frame buffer).
+    @llmdoc A correção sugerida é a divisão da GPU que o modelo pede (Variable Graphics Memory / UMA frame buffer) ou,
+            no WSL2, aumentar `memory=` em `%USERPROFILE%\\.wslconfig` e rodar `wsl --shutdown`.
     """
     gpu, fisica = memoria_gpu_gb(), memoria_fisica_gb()
     leitura = f"GPU {gpu:.0f} GB of {fisica:.0f} GB"
+    wsl_dxg = _eh_wsl() and not Path("/dev/kfd").exists()
+    dica_wsl = ("WSL2 exposes host GPU VRAM through /dev/dxg (WDDM) while /proc/meminfo reflects only the WSL2 VM "
+                "RAM cap. Set [wsl2] memory=96GB in %USERPROFILE%\\.wslconfig and run 'wsl --shutdown' if you need "
+                "larger host-side buffers (Engram / weight streaming).")
     modelos = carregar_catalogo()
     if modelo_pedido is not None:
         modelo = modelo_por_id(modelo_pedido)
@@ -1169,6 +1491,10 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
             return Resultado("Memory", "warn", f"{leitura}; {modelo['name']} requirement not measured yet",
                              modelo["memory"].get("pending", ""))
         if not memoria_cabe(exigencia, gpu, fisica):
+            if wsl_dxg:
+                return Resultado("Memory", "warn", f"WSL2 VM RAM {fisica:.0f} GB (GPU VRAM managed by Windows WDDM); "
+                                 f"{modelo['name']} needs GPU {exigencia['gpu']} GB of {exigencia['fisica']} GB",
+                                 dica_wsl)
             return Resultado("Memory", "fail", f"{leitura}; {modelo['name']} needs GPU {exigencia['gpu']} GB of "
                              f"{exigencia['fisica']} GB",
                              f"Assign at least {exigencia['gpu']} GB to the GPU (Variable Graphics Memory / UMA frame "
@@ -1178,19 +1504,29 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
              if (e := exigencia_memoria(m)) is not None and memoria_cabe(e, gpu, fisica)]
     if not cabem:
         menor = min((e for m in modelos if (e := exigencia_memoria(m)) is not None), key=lambda e: e["gpu"])
+        if wsl_dxg:
+            return Resultado("Memory", "warn", f"WSL2 VM RAM {fisica:.0f} GB (GPU VRAM managed by Windows WDDM; "
+                             f"sysfs amdgpu not exposed)", dica_wsl)
         return Resultado("Memory", "fail", f"{leitura}; no measured model fits",
                          f"The smallest measured model needs GPU {menor['gpu']} GB of {menor['fisica']} GB.")
     return Resultado("Memory", "ok", f"{leitura}; fits: {', '.join(cabem)}")
 
 
 def conferir_energia() -> Resultado:
-    """Confere o plano de energia e, com G-Helper, o limite de potência e o boost da CPU.
+    """Confere o plano de energia (Windows: High performance + G-Helper; Linux: cpufreq scaling_governor).
 
-    @return Resultado Aviso fora do plano "High performance", com limite diferente de `LIMITE_POTENCIA_W` ou com
-            boost ligado.
-    @llmdoc Sem G-Helper (outras máquinas usam outra ferramenta), só o plano é conferido e o limite fica informado
-            como não verificado.
+    @return Resultado Aviso fora do perfil de alto desempenho.
+    @llmdoc No Linux lê `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` quando disponível.
     """
+    if not eh_windows():
+        gov = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        if not gov.is_file():
+            return Resultado("Power", "warn", "cpufreq governor not exposed")
+        valor = gov.read_text(encoding="ascii", errors="replace").strip()
+        if valor != "performance":
+            return Resultado("Power", "warn", f"CPU governor is '{valor}'",
+                             "Set CPU governor to 'performance' for peak throughput.")
+        return Resultado("Power", "ok", f"CPU governor '{valor}'")
     plano = powershell("powercfg /getactivescheme")
     avisos = []
     if PLANO_ALTO_DESEMPENHO not in plano:
@@ -1214,11 +1550,18 @@ def conferir_energia() -> Resultado:
 
 
 def conferir_paginacao() -> Resultado:
-    """Confere o tamanho do arquivo de paginação.
+    """Confere o tamanho do arquivo de paginação (Windows) ou swap (Linux).
 
-    @return Resultado Aviso abaixo de `PAGINACAO_MINIMA_GB`.
-    @llmdoc Soma os arquivos de Win32_PageFileUsage (AllocatedBaseSize em MB).
+    @return Resultado Aviso abaixo de `PAGINACAO_MINIMA_GB` no Windows; informativo no Linux.
+    @llmdoc Windows soma Win32_PageFileUsage; Linux lê `SwapTotal` em `/proc/meminfo`.
     """
+    if not eh_windows():
+        total = 0.0
+        for linha in Path("/proc/meminfo").read_text(encoding="ascii", errors="replace").splitlines():
+            if linha.startswith("SwapTotal:"):
+                total = int(linha.split()[1]) / (1024 * 1024)
+                break
+        return Resultado("Swap", "ok", f"{total:.0f} GB")
     arquivos = como_lista(powershell_json("Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize"))
     total = sum(int(a["AllocatedBaseSize"]) for a in arquivos) / 1024
     if total < PAGINACAO_MINIMA_GB:
@@ -1248,27 +1591,39 @@ def conferir_disco(pasta: Path) -> Resultado:
     @llmdoc O `pull` confere de novo, com o modelo escolhido. Com os pesos do modelo de produção já completos em
             `<pasta>\\<id>` (`pesos_prontos`), não há o que baixar e o disco não é aviso.
     """
-    alvo = pasta if pasta.exists() else pasta.anchor or pasta.parent
+    alvo = pasta
+    while not alvo.exists() and alvo.parent != alvo:
+        alvo = alvo.parent
     livre = shutil.disk_usage(alvo).free / 2**30
+    rotulo_unidade = Path(alvo).anchor if eh_windows() else str(alvo)
     producao = next((m for m in carregar_catalogo() if m["status"] == "production"), None)
     if producao and pesos_prontos(pasta / producao["id"], producao):
-        return Resultado("Disk", "ok", f"{livre:.0f} GB free on {Path(alvo).anchor} ({producao['name']} already "
+        return Resultado("Disk", "ok", f"{livre:.0f} GB free on {rotulo_unidade} ({producao['name']} already "
                          "downloaded)")
     if producao and livre < producao["disk_gb"]:
-        return Resultado("Disk", "warn", f"{livre:.0f} GB free on {Path(alvo).anchor}",
+        return Resultado("Disk", "warn", f"{livre:.0f} GB free on {rotulo_unidade}",
                          f"{producao['name']} needs about {producao['disk_gb']} GB of disk.")
-    return Resultado("Disk", "ok", f"{livre:.0f} GB free on {Path(alvo).anchor}")
+    return Resultado("Disk", "ok", f"{livre:.0f} GB free on {rotulo_unidade}")
 
 
 def conferir_python_rocm() -> Resultado:
-    """Confere o Python 3.12, a instalação do NAPKIN e as wheels do ROCm SDK.
+    """Confere Python e o ROCm (wheels Windows ou `/opt/rocm*`, `$ROCM_PATH` ou `.venv` no Linux).
 
-    @return Resultado Falha fora do 3.12 ou, dentro do `.venv` do repositório, sem o ROCm SDK; aviso antes da
-            instalação (fora do `.venv`) e com versão do ROCm diferente da testada.
-    @llmdoc Fora do `.venv` de `RAIZ` (o `napkin doctor` logo após o clone, pelo Python do sistema), o ROCm ainda não
-            foi instalado de propósito: o resultado é aviso com o comando do instalador, não falha. Dentro dele, lê a
-            versão de `rocm-sdk-core` pelos metadados do pacote.
+    @return Resultado Falha sem ROCm; aviso quando fora do `.venv` no Windows ou versão diferente da testada.
+    @llmdoc No Linux aceita Python >= 3.12 e verifica `$ROCM_PATH`, `hipcc`, `/opt/rocm*` e `rocm_sdk` no `.venv`.
     """
+    if not eh_windows():
+        if sys.version_info < (3, 12):
+            return Resultado("Python/ROCm", "fail", f"Python {sys.version.split()[0]}", "Run NAPKIN with Python 3.12+.")
+        from . import build as modulo_build
+        rocm = modulo_build.localizar_rocm_linux(permitir_extrair=False)
+        if rocm is None:
+            if modulo_build.tem_wheel_rocm_sdk():
+                return Resultado("Python/ROCm", "ok",
+                                 f"Python {sys.version.split()[0]}, ROCm SDK wheel (unpacked on first build)")
+            return Resultado("Python/ROCm", "fail", f"Python {sys.version.split()[0]}, ROCm not found",
+                             "Install ROCm in /opt/rocm, run ./installer/install.sh --install-rocm-wheel, or set ROCM_PATH.")
+        return Resultado("Python/ROCm", "ok", f"Python {sys.version.split()[0]}, ROCm {rocm}")
     from importlib import metadata
     if sys.version_info[:2] != (3, 12):
         return Resultado("Python/ROCm", "fail", f"Python {sys.version.split()[0]}", "Run NAPKIN with Python 3.12.")
@@ -1296,8 +1651,73 @@ def conferir_ferramentas_build() -> Resultado:
     faltas = modulo_build.faltas_ferramentas()
     if faltas:
         return Resultado("Build tools", "warn", "missing (only needed for 'napkin build')", "; ".join(faltas))
+    if not eh_windows():
+        rocm = modulo_build.localizar_rocm_linux(permitir_extrair=False)
+        if rocm is None and modulo_build.tem_wheel_rocm_sdk():
+            return Resultado("Build tools", "ok", "ROCm SDK wheel (unpacked on first 'napkin build')")
+        return Resultado("Build tools", "ok", f"ROCm Linux {rocm}")
     return Resultado("Build tools", "ok", f"MSVC {modulo_build.localizar_msvc()}, Windows SDK "
                      f"{modulo_build.localizar_windows_sdk()}, XRT {modulo_build.localizar_xrt()}")
+
+
+def config(argumentos: argparse.Namespace) -> int:
+    """Mostra, define ou redefine a configuração local em `dados/config.json` (ex.: `weights_dir`).
+
+    @param argumentos Opções (`--weights-dir`, `--show`, `--reset`).
+    @return int 0.
+    @throws SystemExit Combinação conflitante de opções (`--weights-dir`, `--reset`, `--show` são mutuamente exclusivas).
+    @llmdoc `dados/config.json` fica sob `/dados/` (fora do Git) e nunca é sobrescrito por `git pull`. A variável de
+            ambiente `NAPKIN_WEIGHTS_DIR`, quando definida, sobrescreve `dados/config.json` para a sessão atual.
+    """
+    acoes = int(argumentos.weights_dir is not None) + int(bool(argumentos.reset)) + int(bool(argumentos.show))
+    if acoes > 1:
+        raise SystemExit("use only one of --weights-dir, --reset, or --show at a time")
+    if argumentos.reset:
+        dados = ler_config_local()
+        dados.pop("weights_dir", None)
+        salvar_config_local(dados)
+        print(f"Reset weights_dir to default ({PASTA_PESOS_PADRAO})", flush=True)
+        return 0
+    if argumentos.weights_dir is not None:
+        bruto = argumentos.weights_dir.strip()
+        eh_drive_win = (len(bruto) >= 3 and bruto[0].isalpha() and bruto[1] == ":" and bruto[2] in ("\\", "/"))
+        if eh_drive_win and not eh_windows():
+            traduzido = _normalizar_caminho_pesos(bruto, "--weights-dir")
+            valor_salvo = bruto.replace("/", "\\")
+        else:
+            destino = Path(bruto).expanduser()
+            if not destino.is_absolute():
+                destino = destino.resolve()
+            traduzido = _normalizar_caminho_pesos(str(destino), "--weights-dir")
+            valor_salvo = str(traduzido)
+        dados = ler_config_local()
+        dados["weights_dir"] = valor_salvo
+        salvar_config_local(dados)
+        if eh_drive_win and not eh_windows():
+            print(f"Saved weights_dir = {valor_salvo} (WSL2 path: {traduzido}) in {CAMINHO_CONFIG_LOCAL}", flush=True)
+        else:
+            print(f"Saved weights_dir = {valor_salvo} in {CAMINHO_CONFIG_LOCAL}", flush=True)
+        if os.environ.get(VARIAVEL_PESOS_DIR, "").strip():
+            print(f"Note: {VARIAVEL_PESOS_DIR} is set in this shell and takes precedence over {CAMINHO_CONFIG_LOCAL}",
+                  flush=True)
+        return 0
+    raiz, origem = resolver_pasta_pesos_raiz()
+    print(f"weights_dir: {raiz} (source: {origem})", flush=True)
+    return 0
+
+
+def _conferir_disco_configurado(weights_root: Path | None) -> Resultado:
+    """Resolve `weights_root` (ou `pasta_pesos_raiz()`) e executa `conferir_disco` sem derrubar `doctor`.
+
+    @param weights_root Pasta de `--weights-root`, ou None para consultar `pasta_pesos_raiz()`.
+    @return Resultado Resultado da conferência de disco ou falha descritiva de `dados/config.json`.
+    """
+    try:
+        raiz_pesos = weights_root if weights_root is not None else pasta_pesos_raiz()
+    except SystemExit as erro:
+        return Resultado("Disk", "fail", f"invalid weights_dir configuration: {erro}",
+                         "Fix or reset dados/config.json with 'napkin config --reset'.")
+    return conferir_disco(raiz_pesos)
 
 
 def doctor(argumentos: argparse.Namespace) -> int:
@@ -1306,10 +1726,12 @@ def doctor(argumentos: argparse.Namespace) -> int:
     @param argumentos Opções da linha de comando (`--weights-root` e `--model`).
     @return int 0 sem falha; 1 com alguma falha.
     @llmdoc Uma conferência que não consegue ler o sistema vira falha com a mensagem do erro, sem parar as demais.
-            Sem `--model`, a memória é conferida contra todos os modelos medidos do catálogo.
+            Sem `--model`, a memória é conferida contra todos os modelos medidos do catálogo. Sem `--weights-root`,
+            usa `pasta_pesos_raiz()` (`NAPKIN_WEIGHTS_DIR` > `dados/config.json` > `weights/`), com erro de
+            `dados/config.json` reportado na conferência de disco sem abortar as demais.
     """
     conferencias = [conferir_windows, conferir_gpu, conferir_npu, lambda: conferir_memoria(argumentos.model),
-                    conferir_energia, conferir_paginacao, lambda: conferir_disco(argumentos.weights_root),
+                    conferir_energia, conferir_paginacao, lambda: _conferir_disco_configurado(argumentos.weights_root),
                     conferir_python_rocm, conferir_ferramentas_build]
     resultados = []
     for conferencia in conferencias:
@@ -1345,10 +1767,10 @@ def pull(argumentos: argparse.Namespace) -> int:
     """
     modelos = carregar_catalogo()
     gpu, fisica = memoria_gpu_gb(), memoria_fisica_gb()
-    raiz = argumentos.weights_root
+    raiz = argumentos.weights_root if argumentos.weights_root is not None else pasta_pesos_raiz()
     raiz.mkdir(parents=True, exist_ok=True)
     livre = shutil.disk_usage(raiz).free / 2**30
-    print(f"GPU memory: {gpu:.0f} GB, RAM: {fisica:.0f} GB, free disk: {livre:.0f} GB\n")
+    print(f"Weights root: {raiz}\nGPU memory: {gpu:.0f} GB, RAM: {fisica:.0f} GB, free disk: {livre:.0f} GB\n")
     cabem = []
     texto_baixados = {m["id"] for m in modelos if pesos_prontos(raiz / m["id"], m)}
     visao_pendentes = {m["id"] for m in modelos
@@ -1582,7 +2004,7 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
                 f"vision tower {shard_visao} is incomplete ({motivo_visao}): "
                 f"run 'napkin pull {escolhido['id']}' again"
             )
-    proximo = (f"napkin resident --model {escolhido['id']}" if raiz.resolve() == PASTA_PESOS_PADRAO.resolve()
+    proximo = (f"napkin resident --model {escolhido['id']}" if raiz.resolve() == pasta_pesos_raiz().resolve()
                else f"napkin resident --weights {destino}")
     print(f"Weights ready in {destino}\nStart the engine with: {proximo}")
 
@@ -1599,15 +2021,24 @@ def montar_argumentos() -> argparse.ArgumentParser:
                                      description="NAPKIN: LLM inference for AMD Ryzen AI Max.")
     sub = parser.add_subparsers(dest="comando", required=True, metavar="COMMAND")
     medico = sub.add_parser("doctor", allow_abbrev=False, help="check this machine")
-    medico.add_argument("--weights-root", type=Path, default=PASTA_PESOS_PADRAO,
-                        help="folder that holds the downloaded models, for the disk check (default: %(default)s)")
+    medico.add_argument("--weights-root", type=Path, default=None,
+                        help="folder that holds the downloaded models, for the disk check "
+                        "(default: NAPKIN_WEIGHTS_DIR, dados/config.json weights_dir, or weights/)")
     medico.add_argument("--model", help="check the memory against this model id only")
     medico.set_defaults(funcao=doctor)
+    cfg_cmd = sub.add_parser("config", allow_abbrev=False,
+                             help="view or set local NAPKIN preferences in dados/config.json (ignored by git pull)")
+    cfg_cmd.add_argument("--weights-dir", dest="weights_dir", action=OpcaoUnica, type=texto_nao_vazio, default=None,
+                         metavar="DIR", help="set the default weights root folder in dados/config.json")
+    cfg_cmd.add_argument("--show", action="store_true", help="print the effective weights_dir and its source")
+    cfg_cmd.add_argument("--reset", action="store_true", help="remove weights_dir from dados/config.json (back to weights/)")
+    cfg_cmd.set_defaults(funcao=config)
     puxar = sub.add_parser("pull", allow_abbrev=False, help="choose and download a model")
     puxar.add_argument("model", nargs="?", help=f"model id from models/catalog.json, or '{TODOS_MODELOS}' for every "
                        "model that fits (without it, a menu lets you choose)")
-    puxar.add_argument("--weights-root", type=Path, default=PASTA_PESOS_PADRAO,
-                       help="download into <folder>\\<model id> (default: %(default)s)")
+    puxar.add_argument("--weights-root", type=Path, default=None,
+                       help="download into <folder>\\<model id> "
+                       "(default: NAPKIN_WEIGHTS_DIR, dados/config.json weights_dir, or weights/)")
     puxar.add_argument("--yes", action="store_true", help="download without asking")
     puxar.add_argument("--recommend-only", action="store_true", help="print the recommendation and stop")
     puxar.set_defaults(funcao=pull)
@@ -1616,19 +2047,6 @@ def montar_argumentos() -> argparse.ArgumentParser:
     compilar.add_argument("model", help="model id from models/catalog.json")
     compilar.add_argument("--dry-run", action="store_true", help="find the tools and print the compiler commands")
     compilar.set_defaults(funcao=build)
-    gerar = sub.add_parser("programs", allow_abbrev=False,
-                           help="generate on the CPU the engine programs of a context and check them against the "
-                           "SHA-256 in models\\engines\\<id>.json (developers)")
-    gerar.add_argument("model", help="model id from models/catalog.json")
-    gerar.add_argument("--context", dest="contexto", type=inteiro_positivo, required=True, metavar="N",
-                       help="tokens per slot (one of the contexts in models\\engines\\<id>.json)")
-    gerar.add_argument("--batch", action="store_true",
-                       help="also generate programs\\batch-<N> (2, 3 and 4 slots), reusing programs\\b1-<N> if it "
-                       "is already in --output")
-    gerar.add_argument("--output", required=True, metavar="DIR",
-                       help="folder that receives programs\\b1-<N> and programs\\batch-<N> (the napkin package "
-                       "--source layout)")
-    gerar.set_defaults(funcao=programs)
     residente = sub.add_parser("resident", allow_abbrev=False,
                                help="load the weights on the GPU and keep them there (napkin-resident.exe)")
     residente.add_argument("--model", dest="model", action=OpcaoUnica, type=texto_nao_vazio, default=None,
@@ -1639,7 +2057,7 @@ def montar_argumentos() -> argparse.ArgumentParser:
                            "verbatim, so the engine config must use the same text")
     residente.add_argument("--kernels", dest="kernels", action=OpcaoUnica, type=texto_nao_vazio, default=None,
                            metavar="DIR", help=f"engine build folder with {NOME_EXECUTAVEL_RESIDENTE} and "
-                           f"{NOME_CODIGO_GPU} (default: {PASTA_KERNELS_PADRAO}\\<model id>)")
+                           f"{NOME_DLL_MOTOR} (default: {PASTA_KERNELS_PADRAO}\\<model id>)")
     registrar_traducoes(residente, TRADUCOES_RESIDENTE)
     residente.add_argument("--fast", dest="fast", action=OpcaoUnica, nargs=0, const=True, default=False,
                            help="opt-in fast mode: requantize validated GDN/QSA/MTP dense projections to MXFP4 W4A16 "
@@ -1681,9 +2099,18 @@ def montar_argumentos() -> argparse.ArgumentParser:
     servir.add_argument("--kv-cache", dest="kv_cache", action=OpcaoUnica, choices=("bf16", "fp8"), default=None,
                         help="with --model: QSA KV cache format: bf16 (default, bit-exact) or fp8 (opt-in OCP FP8 "
                         "E4M3FN, ~50%% KV memory savings); with no --model, the menu asks")
+    servir.add_argument("--kv-pool", dest="kv_pool", action=OpcaoUnica, type=inteiro_positivo, default=None,
+                        metavar="TOKENS", help="with --model: total shared dynamic QSA KV pool capacity in tokens "
+                        "(multiple of 16, e.g. 786432 for Flash-Next 4x262k/4x512k or 2097152 for Qwen4 4x512k/4x1M)")
+    servir.add_argument("--yarn", dest="yarn", action="store_true", default=False,
+                        help="with --model: opt-in YaRN RoPE scaling for contexts above native max_position_embeddings "
+                        "(e.g. 524288 on Qwen3.8-Flash-Next; not needed on Qwen4-35B-A3B which is 1M native)")
     servir.add_argument("--no-memory-check", dest="no_memory_check", action="store_true",
                         help="with --model, package authors: serve a slots x context the template has not measured "
                         "yet (the engine fails at start if it does not fit)")
+    servir.add_argument("--no-npu", dest="no_npu", action="store_true", default=False,
+                        help="with --model: disable NPU prefill offloading and run 100%% on GPU (GPU_declarada route; "
+                        "also selected automatically with a warning when the NPU/XRT driver is unavailable)")
     servir.add_argument("--dry-run", action="store_true", help="print the server command line and stop")
     servir.set_defaults(funcao=serve)
     return parser

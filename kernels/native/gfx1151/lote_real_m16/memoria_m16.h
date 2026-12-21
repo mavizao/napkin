@@ -121,12 +121,13 @@ struct PonteirosVagaVerifyM16 {
  */
 template <int V>
 struct BancoVagasVerifyM16 {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V deve estar entre 1 e 4");
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "V must be between 1 and 4");
     PonteirosVagaVerifyM16 vagas[V];
     const uint8_t* nivel_quente;        ///< global.engram.nivel_quente FP8 [S][160]
     float escala_engram;                ///< valor escalar global.engram.escala
     int32_t cap_gdn;                    ///< CAP do anel de registros ReplaySSM da GDN
     int32_t grupos_max_qsa;             ///< teto de grupos do indexador QSA (contexto / 4)
+    float mscale_yarn = 1.0f;           ///< fator atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
 };
 
 /**
@@ -226,13 +227,13 @@ constexpr uint64_t alinhar_arena_m16(uint64_t bytes) {
  */
 inline ArenaVerifyM16 fatiar_arena_verify_m16(uint64_t base, uint64_t capacidade_bytes) {
     if (!base || (base & (ALINHAMENTO_ARENA - 1u)) != 0u)
-        throw std::runtime_error("verify M16: base da ArenaM8B nula ou desalinhada a 256 B");
+        throw std::runtime_error("verify M16: ArenaM8B base null or misaligned to 256 B");
     ArenaVerifyM16 a{};
     uint64_t desl = 0;
     auto reservar = [&](uint64_t elementos, uint64_t tam_elem) -> uint64_t {
         const uint64_t bytes = alinhar_arena_m16(elementos * tam_elem);
         if (bytes > capacidade_bytes || desl > capacidade_bytes - bytes)
-            throw std::runtime_error("verify M16: ArenaM8B insuficiente para fatiamento do lote");
+            throw std::runtime_error("verify M16: ArenaM8B insufficient for batch slicing");
         const uint64_t end = base + desl;
         desl += bytes;
         return end;

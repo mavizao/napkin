@@ -30,8 +30,8 @@ constexpr uint32_t MW8_TPW_MAX_GATE_UP=::f3moe::INTER/::f3moe::ONDAS;    // linh
 constexpr uint32_t MW8_TPW_MAX_DOWN=::f3moe::OCULTO/::f3moe::ONDAS;      // 640
 static_assert(::f3moe::W8_LDS_GATE_UP<=MK_LDS_COMPART_BYTES &&
               ::f3moe::W8_LDS_GATE_UP_FOLHA<=LDS_FOLHA_BYTES,
-              "gate+up W8: até 3 linhas BF16 de x na arena e a 4a na FOLHA");
-static_assert(::f3moe::W8_LDS_DOWN<=MK_LDS_COMPART_BYTES,"down W8: 8 linhas BF16 de h na arena");
+              "gate+up W8: up to 3 BF16 rows of x in the arena and the 4th in FOLHA");
+static_assert(::f3moe::W8_LDS_DOWN<=MK_LDS_COMPART_BYTES,"W8 down: 8 BF16 rows of h in the arena");
 
 /**
  * Forma W8A16 da tarefa MoE (só GATE_UP e DOWN; ROTEADOR e COMBINAR são os da W4A16).

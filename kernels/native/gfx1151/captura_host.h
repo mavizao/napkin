@@ -35,25 +35,25 @@ inline bool intervalos_captura_separados(IntervaloCaptura a,IntervaloCaptura b) 
 }
 inline const char* validar_alias_mtp(const mtp_capturado::FaixaEstado* faixas,uint32_t nf,
     const IntervaloCaptura* protegidos,uint32_t np) {
-    if(!faixas || !nf || nf>10000 || (np && !protegidos))return "Tabela de intervalos MTP invalida";
-    for(uint32_t i=0;i<np;++i)if(!intervalo_captura_valido(protegidos[i]))return "Intervalo protegido invalido";
+    if(!faixas || !nf || nf>10000 || (np && !protegidos))return "Invalid MTP interval table";
+    for(uint32_t i=0;i<np;++i)if(!intervalo_captura_valido(protegidos[i]))return "Invalid protected interval";
     for(uint32_t i=0;i<nf;++i) {
         const auto& f=faixas[i];
-        if(f.participante>3 || !f.bytes || f.bytes>UINT64_MAX/5)return "Faixa MTP invalida";
+        if(f.participante>3 || !f.bytes || f.bytes>UINT64_MAX/5)return "Invalid MTP range";
         IntervaloCaptura atual{reinterpret_cast<uint64_t>(f.atual),f.bytes},
             backup{reinterpret_cast<uint64_t>(f.checkpoints),5*f.bytes};
-        if(!intervalo_captura_valido(atual) || !intervalo_captura_valido(backup))return "Intervalo MTP invalido";
+        if(!intervalo_captura_valido(atual) || !intervalo_captura_valido(backup))return "Invalid MTP interval";
         for(uint32_t j=0;j<np;++j)if(!intervalos_captura_separados(backup,protegidos[j]))
-            return "Checkpoint MTP toca dados/metadata de outra faixa";
+            return "MTP checkpoint touches data/metadata of another range";
         for(uint32_t j=0;j<nf;++j)if(!intervalos_captura_separados(backup,
             {reinterpret_cast<uint64_t>(faixas[j].atual),faixas[j].bytes}))
-            return "Checkpoint MTP toca estado de outra faixa";
+            return "MTP checkpoint touches state of another range";
         for(uint32_t j=0;j<i;++j) {
             const auto& outro=faixas[j];
             if(!intervalos_captura_separados(backup,{reinterpret_cast<uint64_t>(outro.checkpoints),5*outro.bytes}))
-                return "Checkpoints MTP sobrepostos";
+                return "Overlapping MTP checkpoints";
             if(f.participante<=1 && outro.participante<=1 && !intervalos_captura_separados(atual,
-                {reinterpret_cast<uint64_t>(outro.atual),outro.bytes}))return "Restore MTP tem destinos sobrepostos";
+                {reinterpret_cast<uint64_t>(outro.atual),outro.bytes}))return "MTP restore has overlapping destinations";
         }
     }
     return nullptr;

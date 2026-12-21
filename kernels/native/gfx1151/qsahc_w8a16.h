@@ -56,12 +56,12 @@ inline constexpr uint64_t QSAHC_LINHAS_ENTRADA = uint64_t(q3::LINHAS_ENTRADA), Q
 inline constexpr uint64_t QSAHC_PAG_KV = uint64_t(q3::PAGINA) * q3::CAB_KV * q3::DIM,
     QSAHC_PAG_RAW = uint64_t(q3::PAGINA) * q3::DIM_IDX,
     QSAHC_PAG_COMP = uint64_t(q3::PAGINA / q3::COMPRESSAO) * q3::DIM_IDX;
-static_assert(3u * 4u * 8u * 32u * 4u <= MK_LDS_COMPART_BYTES, "redução WMMA (MT = 4) na arena");
+static_assert(3u * 4u * 8u * 32u * 4u <= MK_LDS_COMPART_BYTES, "WMMA reduction (MT = 4) in the arena");
 static_assert(sizeof(uint16_t) * q3::TILE * q3::DIM + 4u * q3::ONDAS_ATENCAO * q3::TILE * q3::TILE <= MK_LDS_COMPART_BYTES,
-              "Q e P da atenção na arena");
+              "Attention Q and P in the arena");
 static_assert(4u * (256u + 8u + 2u * q3::GRUPOS_SELECAO_MAX / 32u) <= LDS_FOLHA_BYTES,
-              "histograma, prefixo e mapas de bits da seleção na FOLHA");
-static_assert(4u * 4u * 256u <= MK_LDS_COMPART_BYTES, "histogramas privados por wave da seleção na arena");
+              "selection histogram, prefix and bitmaps in FOLHA");
+static_assert(4u * 4u * 256u <= MK_LDS_COMPART_BYTES, "per-wave private selection histograms in the arena");
 
 /** Classe do GEMV W8A16 pela forma (N, K); HC_FINAL é o down do mixer final (hc_mix sem inject). */
 enum class QhGemv : int { NENHUM = -1, QSA_ENTRADA = 0, QSA_SAIDA = 1, HC_BAIXO = 2, HC_CIMA = 3, HC_FINAL = 4 };
@@ -441,7 +441,7 @@ __device__ __noinline__ void qh_gemv_valu_anel(const ConfigRuntime& c, const Tar
 template <int MODO, int K, int D, bool NT = true>
 __device__ __forceinline__ void qh_gemv_valu_anel_corpo(const q3::ParamGemv& p, int lane, int lim, int l_onda, int passo) {
     constexpr int R = QH_ANEL_R, M = QH_ANEL_M, P = K / 512;
-    static_assert(K % 512 == 0 && D >= 2, "anel do GEMV VALU: K múltiplo de 512, D ≥ 2");
+    static_assert(K % 512 == 0 && D >= 2, "VALU GEMV ring: K multiple of 512, D ≥ 2");
     const int blocos = l_onda < lim ? (lim - l_onda + passo - 1) / passo : 0;
     const int passos = blocos * P;
     if (!passos) return;
@@ -591,7 +591,7 @@ __device__ __noinline__ void qh_gemv_valu_anel_partes(const ConfigRuntime& c, co
 template <int MT, int S, int U, int MODO>
 __device__ __noinline__ void qh_gemv_wmma_rodada(const ConfigRuntime& c, const TarefaGPU& t, int nb, int j) {
     constexpr int ACC = MT * 8;
-    static_assert(4 * ACC * 32 * 4 <= int(MK_LDS_COMPART_BYTES), "3 acumuladores e o total na arena");
+    static_assert(4 * ACC * 32 * 4 <= int(MK_LDS_COMPART_BYTES), "3 accumulators and the total in the arena");
     const q3::ParamGemv p = qh_param_gemv(c, t);
     const int lim = qh_uni(int(t.inicio + t.quantidade));
     nb = qh_uni(nb);
@@ -640,7 +640,7 @@ __device__ __noinline__ void qh_gemv_wmma_rodada(const ConfigRuntime& c, const T
  */
 template <int MT, int S, int U, int MODO>
 __device__ __noinline__ void qh_gemv_wmma(const ConfigRuntime& c, const TarefaGPU& t) {
-    static_assert(S % 4 == 0, "rodadas inteiras de 4 trechos");
+    static_assert(S % 4 == 0, "whole rounds of 4 segments");
     const int ini = qh_uni(int(t.inicio)), lim = qh_uni(int(t.inicio + t.quantidade));
     #pragma unroll 1
     for (int nb = ini; nb < lim; nb += q3::TILE)
@@ -695,7 +695,7 @@ __device__ inline void qh_gemv_valu_m(const ConfigRuntime& c, const TarefaGPU& t
 
 /** Pedaços de 16 bytes de uma linha do up+mistura (K = 320): 20 lanes da wave, uma volta só. */
 inline constexpr int QH_CIMA_PEDACOS = q3::LOWRANK / 16;
-static_assert(QH_CIMA_PEDACOS <= 32, "o up+mistura cabe numa volta da wave");
+static_assert(QH_CIMA_PEDACOS <= 32, "up+mix fits in one wave pass");
 
 /**
  * Operandos de um grupo de 4 linhas (os 4 ramos de uma dimensão d) do up+mistura VALU, já pedidos à memória.
@@ -729,7 +729,7 @@ struct QhCimaGrupo {
  */
 template <int M, bool NT = true>
 __device__ __forceinline__ QhCimaGrupo qh_cima_pedir(const q3::ParamGemv& p, int l, int lim, int lane) {
-    static_assert(4 * M <= 32, "um normado (m, r) por lane da wave");
+    static_assert(4 * M <= 32, "one normalized (m, r) per wave lane");
     QhCimaGrupo g;
     const int d = l >> 2;
     #pragma unroll
@@ -1389,7 +1389,7 @@ __device__ __noinline__ void executar_qsahc_selecionar(const ConfigRuntime& c, c
 
 /** Grupos por janela dos mapas de bits da seleção acima de 12288 grupos: os mesmos 2 × 384 palavras da FOLHA. */
 inline constexpr int QSAHC_GRUPOS_JANELA_SELECAO = q3::GRUPOS_SELECAO_MAX;
-static_assert(QSAHC_GRUPOS_JANELA_SELECAO % 32 == 0, "janela em palavras inteiras dos mapas de bits");
+static_assert(QSAHC_GRUPOS_JANELA_SELECAO % 32 == 0, "window in whole words of the bitmaps");
 
 /**
  * Seleção do indexer de uma linha com o teto de grupos do programa acima de 12288 (até 65536), em 128 threads.
@@ -1715,7 +1715,7 @@ __device__ bool qh_contrato_combinar(const ConfigRuntime& c, const TarefaGPU& t)
  *   128 (ver qsa_combinar_cabeca), então os bits não mudam. Barreira antes e depois de cada passo.
  */
 __device__ __noinline__ void executar_qsahc_combinar(const ConfigRuntime& c, const TarefaGPU& t) {
-    static_assert(4u * (256u + 8u) * sizeof(float) <= MK_LDS_COMPART_BYTES, "pesos e somas de 4 pares na arena");
+    static_assert(4u * (256u + 8u) * sizeof(float) <= MK_LDS_COMPART_BYTES, "weights and sums of 4 pairs in the arena");
     const q3::ParamAtencao p = qh_param_combinar(c, t);
     float* peso_s = reinterpret_cast<float*>(mk_lds_compart);
     const uint32_t ini = uint32_t(qh_uni(int(t.inicio))), q = uint32_t(qh_uni(int(t.quantidade)));

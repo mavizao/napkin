@@ -94,10 +94,10 @@ inline constexpr std::array<int, NUM_TAPS_DF2> CAMADAS_TAP_DF2 =
     MODELO_FLASH_NEXT ? std::array<int, NUM_TAPS_DF2>{5, 15, 25, 35, 45}
                       : std::array<int, NUM_TAPS_DF2>{20, 24, 28, 32, 36};
 
-static_assert(OCULTO_DF2 % 256 == 0, "OCULTO_DF2 deve ser múltiplo de 256 para MXFP4 N16xK32");
-static_assert(INTERMEDIARIA_DF2 % 256 == 0, "INTERMEDIARIA_DF2 deve ser múltiplo de 256");
-static_assert(CONV_PROJ_N_DF2 % 16 == 0, "CONV_PROJ_N_DF2 deve ser múltiplo de 16 para MXFP4 N16xK32");
-static_assert(DIM_KV_CTX_DF2 % 16 == 0 && DIM_QKV_DF2 % 16 == 0, "Projeções QKV/KV devem ser múltiplas de 16");
+static_assert(OCULTO_DF2 % 256 == 0, "OCULTO_DF2 must be a multiple of 256 for MXFP4 N16xK32");
+static_assert(INTERMEDIARIA_DF2 % 256 == 0, "INTERMEDIARIA_DF2 must be a multiple of 256");
+static_assert(CONV_PROJ_N_DF2 % 16 == 0, "CONV_PROJ_N_DF2 must be a multiple of 16 for MXFP4 N16xK32");
+static_assert(DIM_KV_CTX_DF2 % 16 == 0 && DIM_QKV_DF2 % 16 == 0, "QKV/KV projections must be multiples of 16");
 
 /**
  * Retorna o índice do tap [0..4] associado à camada `c` do modelo alvo, ou `-1` se a camada não é capturada.

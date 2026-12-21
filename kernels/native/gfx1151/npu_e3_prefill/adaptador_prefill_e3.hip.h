@@ -97,7 +97,7 @@ inline int canais_NPU_padrao_E3(int canais) {
     const int64_t blocos = std::max<int64_t>(1, (int64_t(canais) * numerador * 2 + denominador * 1024) /
                                                 (denominador * 2048));
     const int64_t escolhido = blocos * 1024;
-    if (escolhido >= canais) throw std::invalid_argument("projeção não comporta a faixa NPU padrão");
+    if (escolhido >= canais) throw std::invalid_argument("projection does not fit the default NPU range");
     return int(escolhido);
 }
 
@@ -146,7 +146,7 @@ inline bool aplicar_opcao_prefill_NPU_F4(PoliticaPrefillE3& politica,
     const auto parsear_sim_nao = [&](const char* nome) -> bool {
         if (valor == "sim") return true;
         if (valor == "nao") return false;
-        throw std::invalid_argument(std::string(nome) + " aceita somente sim|nao, recebeu: " + std::string(valor));
+        throw std::invalid_argument(std::string(nome) + " accepts only sim|nao, received: " + std::string(valor));
     };
     if (chave == "prefill_NPU_B_unico") {
         politica.pesosBUnico = parsear_sim_nao("prefill_NPU_B_unico");
@@ -155,7 +155,7 @@ inline bool aplicar_opcao_prefill_NPU_F4(PoliticaPrefillE3& politica,
     if (chave == "prefill_NPU_worker") {
         if (valor == "persistente") politica.modoTrabalhador = e3::ModoTrabalhadorE3::PERSISTENTE;
         else if (valor == "por_bloco") politica.modoTrabalhador = e3::ModoTrabalhadorE3::POR_BLOCO;
-        else throw std::invalid_argument("prefill_NPU_worker aceita somente persistente|por_bloco");
+        else throw std::invalid_argument("prefill_NPU_worker accepts only persistente|por_bloco");
         return true;
     }
     if (chave == "prefill_NPU_engram_paralelo") {
@@ -172,7 +172,7 @@ inline bool aplicar_opcao_prefill_NPU_F4(PoliticaPrefillE3& politica,
     }
     if (chave == "prefill_NPU_politica_lote") {
         if (valor != "sempre" && valor != "agrupar_prefill_d0") {
-            throw std::invalid_argument("prefill_NPU_politica_lote aceita somente sempre|agrupar_prefill_d0");
+            throw std::invalid_argument("prefill_NPU_politica_lote accepts only sempre|agrupar_prefill_d0");
         }
         politica.politicaLote = std::string(valor);
         return true;
@@ -187,7 +187,7 @@ inline bool aplicar_opcao_prefill_NPU_F4(PoliticaPrefillE3& politica,
  */
 inline uint32_t comandos_entrada_E3(uint32_t tokens) {
     if (tokens < 2048 || tokens > e3::BLOCOS_ENTRADA_E3_MAX * 2048 || tokens % 2048)
-        throw std::invalid_argument("entrada E3 exige prefixo múltiplo de 2048 entre 2048 e 262144");
+        throw std::invalid_argument("E3 input requires a prefix multiple of 2048 between 2048 and 262144");
     return tokens / 2048;
 }
 
@@ -228,7 +228,7 @@ inline uint32_t comandos_plano_E3(const PoliticaPrefillE3& politica) {
     const uint32_t ops = std::max<uint32_t>(1u, operacoes_densas_por_bloco_E3(politica));
     if (politica.tokensRequisicoes.empty()) return comandos_entrada_E3(politica.tokensEntrada) * ops;
     if (politica.tokensRequisicoes.size() > 4)
-        throw std::invalid_argument("lote E3 exige de 1 a 4 requisições finitas");
+        throw std::invalid_argument("E3 batch requires 1 to 4 finite requests");
     uint32_t comandos = 0;
     for (const auto total : politica.tokensRequisicoes) comandos += comandos_entrada_E3(total) * ops;
     return comandos;
@@ -248,16 +248,16 @@ inline void validar_selecao_camadas_E3(const PoliticaPrefillE3& politica) {
             bool temCamadaOp = false;
             for (bool camada : politica.camadasPorOperador[op]) temCamadaOp = temCamadaOp || camada;
             if (politica.cedidos[op] && !temCamadaOp)
-                throw std::invalid_argument("operador prefill_NPU cedido sem nenhuma camada selecionada");
+                throw std::invalid_argument("prefill_NPU operator handed over without any selected layer");
             algumaCamada = algumaCamada || temCamadaOp;
         }
         if (!algumaCamada || !algumOperador)
-            throw std::invalid_argument("seleção de camadas por operador E3 exige lista não vazia e operador cedido");
+            throw std::invalid_argument("E3 per-operator layer selection requires a non-empty list and a lent operator");
         return;
     }
     for (bool camada : politica.camadas) algumaCamada = algumaCamada || camada;
     if (politica.selecaoCamadasExplicita ? (!algumaCamada || !algumOperador) : algumaCamada)
-        throw std::invalid_argument("seleção de camadas E3 exige lista explícita não vazia e operador cedido");
+        throw std::invalid_argument("E3 layer selection requires an explicit non-empty list and a lent operator");
 }
 
 /**
@@ -292,18 +292,18 @@ inline void validar_politica_normal_entrada_E3(const PoliticaPrefillE3& politica
         (!politica.selecaoCamadasExplicita && !politica.selecaoCamadasPorOperador) ||
         !temDensa || politica.cedidos[size_t(OperadorPrefillE3::MOE)] ||
         operacoes_densas_por_bloco_E3(politica) == 0u)
-        throw std::invalid_argument("política densa E3 exige bloco M2048, camadas explícitas, operador denso e sem MoE");
+        throw std::invalid_argument("E3 dense policy requires M2048 block, explicit layers, dense operator and no MoE");
     for (size_t i = 0; i < e3::PROJECOES_DENSAS_E3.size(); ++i) {
         if (!projecao_cedida_E3(politica, i)) continue;
         if (!politica.divisoes[i].presente)
-            throw std::invalid_argument(std::string("divisão densa E3 ausente para ") + e3::PROJECOES_DENSAS_E3[i].nome);
+            throw std::invalid_argument(std::string("E3 dense split missing for ") + e3::PROJECOES_DENSAS_E3[i].nome);
         const auto& proj = e3::PROJECOES_DENSAS_E3[i];
         const int canaisGPU = politica.divisoes[i].canaisGPU;
         const int canaisNPU = proj.N - canaisGPU;
         e3::validar_geometria_densa_E3(int(maximoTokens), proj.K, canaisGPU, canaisNPU, proj.N, proj.K);
     }
     if (politica.politicaLote != "sempre" && politica.politicaLote != "agrupar_prefill_d0")
-        throw std::invalid_argument("prefill_NPU_politica_lote aceita somente sempre|agrupar_prefill_d0");
+        throw std::invalid_argument("prefill_NPU_politica_lote accepts only sempre|agrupar_prefill_d0");
     if (politica.sondaGPUPrimeiroComando) {
         constexpr int N_FAIXA_GPU_DIAG =
             int(dimensoes_modelo::GDN_LINHAS_ENTRADA) - int(dimensoes_modelo::GDN_DIM_V);
@@ -311,7 +311,7 @@ inline void validar_politica_normal_entrada_E3(const PoliticaPrefillE3& politica
         if (!usa_NPU_E3(politica, OperadorPrefillE3::DENSA_ENTRADA, 0u) ||
             !divGdn.presente || divGdn.canaisGPU != N_FAIXA_GPU_DIAG) {
             throw std::invalid_argument(
-                "sonda_NPU_GPU=primeiro_comando exige camada 0 entrada_GDN cedida na divisão padrão contratada");
+                "sonda_NPU_GPU=primeiro_comando requires layer 0 entrada_GDN lent in the contracted default split");
         }
     }
 }
@@ -329,7 +329,7 @@ inline void validar_politica_normal_entrada_E3(const PoliticaPrefillE3& politica
 inline void validar_forma_prefill_E3(const PoliticaPrefillE3& politica, uint32_t linhas, uint32_t maximoTokens) {
     validar_politica_normal_entrada_E3(politica, maximoTokens);
     if (linhas != uint32_t(e3::LINHAS_BLOCO_E3))
-        throw std::invalid_argument("entrada GDN E3 exige bloco cheio M2048; M256 é apenas artefato de prova");
+        throw std::invalid_argument("E3 GDN input requires a full M2048 block; M256 is only a proof artifact");
 }
 
 /**
@@ -366,7 +366,7 @@ inline std::array<DivisaoDensaE3, 3> carregar_divisoes_plano_densas_E3(const std
     std::error_code ec;
     if (!std::filesystem::is_regular_file(arq, ec)) return divisoes;
     std::ifstream in(arq);
-    if (!in) throw std::runtime_error("plano_densas.json existente mas ilegível: " + arq.string());
+    if (!in) throw std::runtime_error("plano_densas.json exists but is unreadable: " + arq.string());
     std::ostringstream ss;
     ss << in.rdbuf();
     const std::string texto = ss.str();
@@ -406,22 +406,22 @@ inline std::array<DivisaoDensaE3, 3> carregar_divisoes_plano_densas_E3(const std
 
         int k_lido = 0, n_lido = 0, c_gpu = 0, c_npu = 0;
         if (extrair_int_chave(p_abre, p_fecha, "K", k_lido) && k_lido != proj.K)
-            throw std::invalid_argument(std::string("plano_densas.json: K divergente em ") + proj.nome);
+            throw std::invalid_argument(std::string("plano_densas.json: K mismatch in ") + proj.nome);
         if (extrair_int_chave(p_abre, p_fecha, "N", n_lido) && n_lido != proj.N)
-            throw std::invalid_argument(std::string("plano_densas.json: N divergente em ") + proj.nome);
+            throw std::invalid_argument(std::string("plano_densas.json: N mismatch in ") + proj.nome);
         const bool tem_gpu = extrair_int_chave(p_abre, p_fecha, "canais_GPU", c_gpu);
         const bool tem_npu = extrair_int_chave(p_abre, p_fecha, "canais_NPU", c_npu);
         if (tem_gpu && tem_npu) {
             if (c_gpu <= 0 || c_npu <= 0 || c_gpu + c_npu != proj.N)
-                throw std::invalid_argument(std::string("plano_densas.json: canais_GPU+canais_NPU inválido em ") + proj.nome);
+                throw std::invalid_argument(std::string("plano_densas.json: invalid canais_GPU+canais_NPU in ") + proj.nome);
             divisoes[i] = {true, c_gpu};
         } else if (tem_gpu) {
             if (c_gpu <= 0 || c_gpu >= proj.N)
-                throw std::invalid_argument(std::string("plano_densas.json: canais_GPU fora da faixa em ") + proj.nome);
+                throw std::invalid_argument(std::string("plano_densas.json: canais_GPU out of range in ") + proj.nome);
             divisoes[i] = {true, c_gpu};
         } else if (tem_npu) {
             if (c_npu <= 0 || c_npu >= proj.N)
-                throw std::invalid_argument(std::string("plano_densas.json: canais_NPU fora da faixa em ") + proj.nome);
+                throw std::invalid_argument(std::string("plano_densas.json: canais_NPU out of range in ") + proj.nome);
             divisoes[i] = {true, proj.N - c_npu};
         }
     }
@@ -456,7 +456,7 @@ inline std::vector<FormaDensaPedidaE3> formas_densas_pedidas_E3(const PoliticaPr
             const auto& projecao = e3::PROJECOES_DENSAS_E3[i];
             const auto& divisao = politica.divisoes[i];
             if (!divisao.presente || divisao.canaisGPU <= 0 || divisao.canaisGPU >= projecao.N)
-                throw std::invalid_argument(std::string("divisão densa ausente ou inválida: ") + projecao.nome);
+                throw std::invalid_argument(std::string("dense split missing or invalid: ") + projecao.nome);
             e3::Forma forma = e3::selecionar_forma_densa_E3(int(M), projecao.K, projecao.N - divisao.canaisGPU);
             std::string nome = e3::nome_metadados_densa_E3(forma);
             std::error_code erro;
@@ -519,9 +519,9 @@ inline e3::ConfiguracaoSessaoE3 configurar_sessao_E3(const PoliticaPrefillE3& po
             coberta = coberta || (forma.reducao == exigida.reducao && forma.linhas >= exigida.linhas &&
                                   forma.colunas >= exigida.colunas);
         if (!coberta)
-            throw std::invalid_argument(std::string("densa E3 cedida sem forma para M máximo ") +
-                                        std::to_string(maximoTokens) + " em " + projecao.nome +
-                                        " (exige " + e3::nome_metadados_densa_E3(exigida) + ")");
+            throw std::invalid_argument(std::string("E3 dense handed off without shape for max M ") +
+                                        std::to_string(maximoTokens) + " in " + projecao.nome +
+                                        " (requires " + e3::nome_metadados_densa_E3(exigida) + ")");
     }
     configuracao.orcamento_bytes_BO = e3::bytes_BO_sessao_E3(configuracao);
     return configuracao;
@@ -547,17 +547,17 @@ inline e3::ConfiguracaoSessaoE3 validar_politica_E3(const PoliticaPrefillE3& pol
     // KVPREFIXO: bases só no lote, uma por requisição, múltiplas de 2048, a primeira em 0 e dentro do contexto.
     if (!politica.basesRequisicoes.empty()) {
         if (politica.basesRequisicoes.size() != politica.tokensRequisicoes.size() || politica.basesRequisicoes.front())
-            throw std::invalid_argument("bases E3 do prefixo reaproveitado exigem lote, uma por requisição, a primeira em 0");
+            throw std::invalid_argument("E3 bases of the reused prefix require a batch, one per request, the first at 0");
         for (size_t i = 0; i < politica.basesRequisicoes.size(); ++i)
             if (politica.basesRequisicoes[i] % 2048 ||
                 uint64_t(politica.basesRequisicoes[i]) + politica.tokensRequisicoes[i] > 32768)
-                throw std::invalid_argument("base E3 do prefixo reaproveitado fora de múltiplo de 2048 ou do contexto");
+                throw std::invalid_argument("E3 base of the reused prefix not a multiple of 2048 or outside the context");
     }
     bool algum = false;
     for (bool cedido : politica.cedidos) algum = algum || cedido;
-    if (!algum) throw std::invalid_argument("plug E3 sem operador cedido: usar ponteiro nulo (caminho GPU)");
+    if (!algum) throw std::invalid_argument("E3 plug without handed-over operator: use null pointer (GPU path)");
     if (!maximoTokens || maximoTokens > moe_grande::TOKENS_MAXIMOS || politica.diretorioE3.empty())
-        throw std::invalid_argument("política E3 sem diretório ou M máximo válido");
+        throw std::invalid_argument("E3 policy without valid directory or maximum M");
     auto configuracao = configurar_sessao_E3(politica, maximoTokens);
     std::string ausentes;
     const auto exigir = [&](const std::string& nome) {
@@ -569,7 +569,7 @@ inline e3::ConfiguracaoSessaoE3 validar_politica_E3(const PoliticaPrefillE3& pol
         exigir(e3::nome_metadados_MoE(e3::forma_MoE_E3(linhas, dimensoes_modelo::MOE_INTERMEDIARIO)));
     }
     for (const auto& forma : configuracao.formas_densas) exigir(e3::nome_metadados_densa_E3(forma));
-    if (!ausentes.empty()) throw std::runtime_error("artefatos E3 ausentes:" + ausentes);
+    if (!ausentes.empty()) throw std::runtime_error("missing E3 artifacts:" + ausentes);
     for (const int linhas : configuracao.linhas_MoE)
         for (const int reducao : {dimensoes_modelo::OCULTO, dimensoes_modelo::MOE_INTERMEDIARIO}) {
             const auto forma = e3::forma_MoE_E3(linhas, reducao);
@@ -729,12 +729,12 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
      */
     uint32_t blocos_requisicao_atual() const {
         if (politica_.sessaoAberta) {
-            if (!prefixoSessao_) throw std::invalid_argument("entrada E3 sem requisição aberta na sessão");
+            if (!prefixoSessao_) throw std::invalid_argument("E3 input without an open request in the session");
             return *prefixoSessao_;
         }
         const bool lote = !politica_.tokensRequisicoes.empty();
         if (lote && requisicaoAtual_ >= politica_.tokensRequisicoes.size())
-            throw std::invalid_argument("entrada E3 após última requisição do lote");
+            throw std::invalid_argument("E3 input after the last request of the batch");
         return comandos_entrada_E3(lote ? politica_.tokensRequisicoes[requisicaoAtual_] : politica_.tokensEntrada);
     }
 
@@ -748,9 +748,9 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
      */
     void exigir_admissao(OperadorPrefillE3 operador, uint32_t camada) const {
         if (!sessao_ || !montada_ || invalida_ || retida_)
-            throw std::logic_error("plug E3 sem sessão montada válida: sessão prefill inválida");
+            throw std::logic_error("E3 plug without a valid assembled session: invalid prefill session");
         if (camada >= dimensoes_modelo::CAMADAS || !usa_NPU(operador, camada))
-            throw std::logic_error("operador prefill não cedido ao E3 pela receita");
+            throw std::logic_error("prefill operator not handed to E3 by the recipe");
     }
 
     /**
@@ -806,8 +806,8 @@ class CoordenadorPrefillE3 final : public PlugPrefillE3 {
         const e3::ResultadoOperacaoE3 resultado = sessao_->obter_resultado();
         if (estado == e3::EstadoOperacaoE3::QUIESCENTE_COM_FALHA) fechar_sessao();
         else reter();
-        lancar_com_causa_E3(contexto + " estado " + nome_estado_E3(estado) + (fatal ? " (fatal)" : "") +
-                            (retida_ ? ": sessão E3 retida, arena e pesos não podem ser liberados" : ": sessão E3 fechada"),
+        lancar_com_causa_E3(contexto + " state " + nome_estado_E3(estado) + (fatal ? " (fatal)" : "") +
+                            (retida_ ? ": E3 session retained, arena and weights cannot be released" : ": E3 session closed"),
                             resultado.falha);
     }
 
@@ -845,19 +845,19 @@ public:
     CoordenadorPrefillE3(PoliticaPrefillE3 politica, std::vector<e3::DonoAlocacaoE3> alocacoes, uint32_t maximoTokens,
                          void* extras, size_t bytesExtras)
         : politica_(std::move(politica)), alocacoes_(std::move(alocacoes)), maximoTokens_(maximoTokens) {
-        if (alocacoes_.empty()) throw std::invalid_argument("plug E3 sem alocações com dono");
+        if (alocacoes_.empty()) throw std::invalid_argument("E3 plug without owned allocations");
         configuracao_ = validar_politica_E3(politica_, maximoTokens_);
         opsPorBloco_ = operacoes_densas_por_bloco_E3(politica_);
         capacidadeReunido_ = e3::capacidade_reunido_MoE_E3(configuracao_.linhas_MoE, maximoTokens_);
         const size_t deslocamentoErro = e3::deslocamento_erro_extras_E3(configuracao_.linhas_MoE, maximoTokens_);
         if (!extras || reinterpret_cast<uintptr_t>(extras) % 256 ||
             bytesExtras < e3::bytes_extras_MoE_E3(configuracao_.linhas_MoE, maximoTokens_))
-            throw std::invalid_argument("reserva E3 do host ausente, desalinhada ou menor que bytes_reserva_E3");
+            throw std::invalid_argument("host E3 reservation missing, misaligned or smaller than bytes_reserva_E3");
         (void)e3::arrendar_regiao_E3(alocacoes_, extras, bytesExtras);  // exige dono declarado; lease descartado
         reunido_ = capacidadeReunido_ ? static_cast<uint16_t*>(extras) : nullptr;
         erroE3_ = reinterpret_cast<unsigned*>(static_cast<unsigned char*>(extras) + deslocamentoErro);
         if (politica_.sessaoAberta && !politica_.tokensRequisicoes.empty())
-            throw std::invalid_argument("sessão aberta E3 não admite lote de requisições declarado");
+            throw std::invalid_argument("open E3 session does not support a declared request batch");
         std::shared_ptr<const e3::AdmissaoNormalEntradaE3> permissao;
         if (politica_.sessaoAberta) {
             admissaoSessao_.reset(new e3::AdmissaoNormalEntradaE3(alocacoes_, e3::SessaoAbertaEntradaE3{}));
@@ -882,9 +882,9 @@ public:
      *   e BOs (bytes_BO_reserva_E3) passam a existir aqui, não por camada.
      */
     void montar() {
-        if (!sessao_ || montada_ || invalida_) throw std::logic_error("montagem E3 repetida ou sem sessão");
+        if (!sessao_ || montada_ || invalida_) throw std::logic_error("E3 assembly repeated or without session");
         const auto estado = sessao_->montar();
-        if (estado != e3::EstadoOperacaoE3::QUIESCENTE) falhar(estado, "montagem E3");
+        if (estado != e3::EstadoOperacaoE3::QUIESCENTE) falhar(estado, "E3 assembly");
         sessao_->iniciar_trabalhador();
         montada_ = true;
     }
@@ -915,9 +915,9 @@ public:
             if (termino.desfecho == e3::DesfechoFechamentoE3::DESTRUIDA && !sessao_) retida_ = false;
             return termino;
         }
-        if (!retida_ || !sessao_) throw std::logic_error("plug E3 sem sessão retida");
+        if (!retida_ || !sessao_) throw std::logic_error("E3 plug without retained session");
         if (!sessao_->encerrar_trabalhador())
-            throw std::logic_error("retenção local E3 com operação não aguardada: HOST segue impedido");
+            throw std::logic_error("local E3 retention with operation not awaited: HOST remains blocked");
         auto estado = sessao_->obter_estado();
         if (estado == e3::EstadoOperacaoE3::INDETERMINADO && !sessao_->obter_falha_fatal())
             estado = sessao_->drenar();
@@ -968,23 +968,23 @@ public:
             blocosConcluidos_ - inicioRequisicao_ >= blocosRequisicao ||
             uint64_t(comandosConcluidos_) + opsPorBloco_ > comandos_admitidos() ||
             posicao != base_requisicao_atual() + int64_t(blocosConcluidos_ - inicioRequisicao_) * 2048)
-            throw std::invalid_argument("entrada E3 fora da próxima posição do plano finito M2048");
+            throw std::invalid_argument("E3 input outside the next position of the finite M2048 plan");
     }
 
     void validar_sequencia_M8B(uint32_t subblocosCheios, int64_t posicao) const override {
-        if (!subblocosCheios) throw std::invalid_argument("chamada M8B com NPU sem sub-bloco de 2048 linhas");
+        if (!subblocosCheios) throw std::invalid_argument("M8B call with NPU without a 2048-row sub-block");
         validar_forma(2048, posicao);
         const uint32_t blocosRequisicao = blocos_requisicao_atual();
         const uint64_t ateBlocos = uint64_t(blocosConcluidos_) + subblocosCheios;
         const uint64_t ateCmds = uint64_t(comandosConcluidos_) + uint64_t(subblocosCheios) * opsPorBloco_;
         if (ateBlocos - inicioRequisicao_ > blocosRequisicao || ateCmds > comandos_admitidos())
-            throw std::invalid_argument("sub-blocos M8B além do plano finito M2048 da requisição");
+            throw std::invalid_argument("M8B sub-blocks beyond the finite M2048 plan of the request");
     }
 
     void validar_identidade_bloco(uint64_t requisicao, uint32_t linhas, int64_t posicao) const {
         validar_forma(linhas, posicao);
         if (requisicao != requisicaoAtual_)
-            throw std::invalid_argument("entrada E3 fora da identidade da requisição prevista");
+            throw std::invalid_argument("E3 input outside the expected request identity");
     }
 
     void iniciar_bloco(uint64_t requisicao, uint32_t linhas, int64_t posicao) override {
@@ -1004,7 +1004,7 @@ public:
     void iniciar_chamada_M8B(uint64_t requisicao, uint32_t subblocosCheios, int64_t posicao) override {
         validar_sequencia_M8B(subblocosCheios, posicao);
         if (requisicao != requisicaoAtual_)
-            throw std::invalid_argument("chamada M8B E3 fora da identidade da requisição prevista");
+            throw std::invalid_argument("E3 M8B call outside the expected request identity");
         planoAtivo_.clear();
         planoAtivo_.reserve(size_t(subblocosCheios) * size_t(opsPorBloco_));
         for (uint32_t c = 0; c < uint32_t(dimensoes_modelo::CAMADAS); ++c) {
@@ -1025,7 +1025,7 @@ public:
         if (politica_.tokensRequisicoes.empty() || requisicao != requisicaoAtual_ ||
             requisicaoAtual_ >= politica_.tokensRequisicoes.size() || invalida_ || retida_ || !sessao_ ||
             plano_em_andamento())
-            throw std::logic_error("fim E3 fora da requisição do lote");
+            throw std::logic_error("E3 end outside the batch request");
         const uint32_t blocosReq = comandos_entrada_E3(politica_.tokensRequisicoes[requisicaoAtual_]);
         const uint32_t esperadosBlocos = inicioRequisicao_ + blocosReq;
         const uint32_t esperadosCmds = inicioComandosRequisicao_ + blocosReq * opsPorBloco_;
@@ -1038,7 +1038,7 @@ public:
             resultado.estado_ERT != ERT_CMD_STATE_COMPLETED || resultado.identidade_comando != esperadosCmds ||
             resultado.comandos_consumidos != esperadosCmds || resultado.falha || resultado.falha_diagnostico ||
             !trabalhadorOk)
-            throw std::logic_error("fim E3 sem plano consumido e quiescência comprovada");
+            throw std::logic_error("E3 end without consumed plan and proven quiescence");
         std::fprintf(stderr, "RESULTADO NPU REQUISICAO requisicao=%llu comandos_consumidos=%u sincronizacoes_B=%llu estado=QUIESCENTE contexto_vivo=sim BOs_reusados=sim fechamento=adiado_ao_fim_lote\n",
             (unsigned long long)requisicao, esperadosCmds, (unsigned long long)resultado.sincronizacoes_B);
         std::fflush(stderr);
@@ -1053,10 +1053,10 @@ public:
         if (!politica_.sessaoAberta || prefixoSessao_ || requisicao != requisicaoAtual_ || invalida_ || retida_ ||
             !sessao_ || !montada_ || plano_em_andamento() || blocosConcluidos_ != inicioRequisicao_ ||
             comandosConcluidos_ != comandos_admitidos())
-            throw std::logic_error("abertura de requisição E3 fora da sessão aberta ou com plano pendente");
-        if (!tokensPrompt) throw std::invalid_argument("requisição da sessão E3 sem prompt");
+            throw std::logic_error("E3 request opening outside the open session or with a pending plan");
+        if (!tokensPrompt) throw std::invalid_argument("E3 session request without prompt");
         if (base % 2048 || base >= tokensPrompt)
-            throw std::invalid_argument("base da requisição da sessão E3 fora de múltiplo de 2048 abaixo do prompt");
+            throw std::invalid_argument("E3 session request base not a multiple of 2048 below the prompt");
         const uint32_t prefixo = tokensPrompt / 2048 - base / 2048;
         if (prefixo) admissaoSessao_->ampliar_sessao(comandos_entrada_E3(prefixo * 2048) * opsPorBloco_);
         prefixoSessao_ = prefixo;
@@ -1067,7 +1067,7 @@ public:
         if (!politica_.sessaoAberta || !prefixoSessao_ || requisicao != requisicaoAtual_ || invalida_ || retida_ ||
             !sessao_ || plano_em_andamento() || blocosConcluidos_ != inicioRequisicao_ ||
             sessao_->obter_resultado().identidade_comando != comandosConcluidos_)
-            throw std::logic_error("cancelamento E3 de requisição da sessão com bloco iniciado ou comando submetido");
+            throw std::logic_error("E3 cancellation of a session request with a started block or submitted command");
         if (*prefixoSessao_) admissaoSessao_->recolher_sessao((*prefixoSessao_) * opsPorBloco_);
         prefixoSessao_.reset();
         baseSessao_ = 0;
@@ -1076,13 +1076,13 @@ public:
     void concluir_requisicao_sessao(uint64_t requisicao) {
         if (!politica_.sessaoAberta || !prefixoSessao_ || requisicao != requisicaoAtual_ || invalida_ || retida_ ||
             !sessao_ || plano_em_andamento())
-            throw std::logic_error("fim E3 fora da requisição aberta da sessão");
+            throw std::logic_error("E3 end outside the session's open request");
         const uint32_t esperadosBlocos = inicioRequisicao_ + *prefixoSessao_;
         const uint32_t cmdsReq = (*prefixoSessao_) * opsPorBloco_;
         const uint32_t esperadosCmds = inicioComandosRequisicao_ + cmdsReq;
         if (blocosConcluidos_ != esperadosBlocos || comandosConcluidos_ != esperadosCmds ||
             esperadosCmds != comandos_admitidos())
-            throw std::logic_error("fim E3 com prefixo da requisição da sessão não consumido");
+            throw std::logic_error("E3 end with the session request prefix not consumed");
         if (*prefixoSessao_) {
             const auto resultado = sessao_->obter_resultado();
             const bool trabalhadorOk = (politica_.modoTrabalhador == e3::ModoTrabalhadorE3::PERSISTENTE)
@@ -1091,7 +1091,7 @@ public:
             if (resultado.estado != e3::EstadoOperacaoE3::QUIESCENTE || resultado.estado_ERT != ERT_CMD_STATE_COMPLETED ||
                 resultado.identidade_comando != esperadosCmds || resultado.comandos_consumidos != esperadosCmds ||
                 resultado.falha || resultado.falha_diagnostico || !trabalhadorOk)
-                throw std::logic_error("fim E3 da sessão sem plano consumido e quiescência comprovada");
+                throw std::logic_error("session E3 end without consumed plan and proven quiescence");
         }
         std::fprintf(stderr, "RESULTADO NPU REQUISICAO requisicao=%llu comandos_requisicao=%u comandos_consumidos=%u base=%u sincronizacoes_B=%llu estado=QUIESCENTE contexto_vivo=sim BOs_reusados=sim fechamento=adiado_ao_fim_sessao\n",
             (unsigned long long)requisicao, cmdsReq, esperadosCmds, baseSessao_,
@@ -1107,18 +1107,18 @@ public:
     void conferir_sessao_consumida() const {
         if (!politica_.sessaoAberta || prefixoSessao_ || plano_em_andamento() || invalida_ || retida_ ||
             comandosConcluidos_ != comandos_admitidos())
-            throw std::logic_error("sessão aberta E3 encerrada com requisição ou comando pendente");
+            throw std::logic_error("open E3 session closed with pending request or command");
     }
 
     void conferir_prefixo_consumido() const {
         if (!sessao_ || invalida_ || retida_ || plano_em_andamento() ||
             comandosConcluidos_ != comandos_admitidos())
-            throw std::logic_error("prefixo textual E3 incompleto ou inválido");
+            throw std::logic_error("E3 text prefix incomplete or invalid");
         const auto resultado = sessao_->obter_resultado();
         if (resultado.estado != e3::EstadoOperacaoE3::QUIESCENTE || resultado.falha || resultado.falha_diagnostico ||
             resultado.estado_ERT != ERT_CMD_STATE_COMPLETED || resultado.identidade_comando != comandosConcluidos_ ||
             resultado.comandos_consumidos != comandosConcluidos_)
-            throw std::logic_error("prefixo textual E3 sem consumidor comprovado");
+            throw std::logic_error("E3 text prefix without a proven consumer");
     }
 
     void coletar_sonda_GPU_normal() {
@@ -1128,7 +1128,7 @@ public:
         if (politica_.modoTrabalhador == e3::ModoTrabalhadorE3::PERSISTENTE && !sessao_->encerrar_trabalhador()) {
             invalida_ = true;
             reter();
-            throw std::runtime_error("encerramento do trabalhador persistente E3 antes da sonda falhou");
+            throw std::runtime_error("E3 persistent worker shutdown before the probe failed");
         }
         sessao_->coletar_sonda_GPU_normal();
     }
@@ -1136,7 +1136,7 @@ public:
     void conferir_lote_consumido() const {
         if (politica_.tokensRequisicoes.empty() || requisicaoAtual_ != politica_.tokensRequisicoes.size() ||
             comandosConcluidos_ != comandos_plano_E3(politica_) || plano_em_andamento() || invalida_ || retida_)
-            throw std::logic_error("lote E3 não consumiu integralmente todas as requisições");
+            throw std::logic_error("E3 batch did not fully consume all requests");
     }
 
     /**
@@ -1244,7 +1244,7 @@ public:
         const moe_grande::Saidas& saidas, hipStream_t fluxo, uint32_t blocos) override {
         exigir_admissao(OperadorPrefillE3::MOE, camada);
         if (!entrada.tokens || entrada.tokens > maximoTokens_)
-            throw std::invalid_argument("MoE E3: M fora do máximo reservado no plug");
+            throw std::invalid_argument("MoE E3: M above the maximum reserved in the plug");
         e3::TrabalhoMoE areas{entrada.x, agrupamento.tokens, agrupamento.coeficientes, reunido_,
             reinterpret_cast<_Float16*>(saidas.intermediario), saidas.parcelas, erroE3_, agrupamento.erro,
             size_t(entrada.tokens), capacidadeReunido_};
@@ -1257,7 +1257,7 @@ public:
         auto leases = e3::montar_leases_MoE_E3(alocacoes_, agrupamento.deslocamentos, pesos, areas);
         moe_grande::enfileirar_agrupamento(entrada, agrupamento, fluxo);
         concluir(sessao_->submeter_CSR(fluxo, agrupamento.deslocamentos, pesos, areas, std::move(leases)),
-                 fluxo, "MoE E3 camada " + std::to_string(camada));
+                 fluxo, "MoE E3 layer " + std::to_string(camada));
         moe_grande::enfileirar_combinacao_parcelas(entrada, agrupamento, saidas, fluxo, blocos);
     }
 
@@ -1293,30 +1293,30 @@ public:
         const prefill_denso::ParametrosDensos& dados, hipStream_t fluxo,
         std::function<void()>* aposSubmissao = nullptr) override {
         if (densaAssincronaEmVoo_)
-            throw std::logic_error("densa E3 assíncrona iniciada com operação anterior ainda em voo");
+            throw std::logic_error("async E3 dense started with previous operation still in flight");
         if (operador != OperadorPrefillE3::DENSA_ENTRADA && operador != OperadorPrefillE3::DENSA_SAIDA)
-            throw std::logic_error("executar_densa com operador não denso");
+            throw std::logic_error("executar_densa with non-dense operator");
         exigir_admissao(operador, camada);
         size_t indice = e3::PROJECOES_DENSAS_E3.size();
         for (size_t i = 0; i < e3::PROJECOES_DENSAS_E3.size(); ++i)
             if (e3::PROJECOES_DENSAS_E3[i].N == dados.n && e3::PROJECOES_DENSAS_E3[i].K == dados.k) indice = i;
         if (indice == e3::PROJECOES_DENSAS_E3.size() ||
             (indice == size_t(ProjecaoDensaPrefillE3::SAIDA)) != (operador == OperadorPrefillE3::DENSA_SAIDA))
-            throw std::invalid_argument("projeção densa incompatível com o operador E3");
-        if (dados.m <= 0) throw std::invalid_argument("densa E3: M não positivo");
+            throw std::invalid_argument("dense projection incompatible with the E3 operator");
+        if (dados.m <= 0) throw std::invalid_argument("E3 dense: M not positive");
         validar_forma_prefill_E3(politica_, uint32_t(dados.m), maximoTokens_);
         if (operador == OperadorPrefillE3::DENSA_ENTRADA &&
             ((camada + 1) % dimensoes_modelo::INTERVALO_ATENCAO == 0) !=
                 (indice == size_t(ProjecaoDensaPrefillE3::ENTRADA_QSA)))
-            throw std::invalid_argument("projeção densa E3 incompatível com a camada declarada");
+            throw std::invalid_argument("E3 dense projection incompatible with the declared layer");
 
         if (!plano_em_andamento() || comandosConcluidos_ >= comandos_admitidos())
-            throw std::logic_error("densa E3 sem bloco ou chamada M8B vinculada ao plano finito");
+            throw std::logic_error("E3 dense without block or M8B call bound to the finite plan");
         const auto& passoAtual = planoAtivo_[cursorPlanoAtivo_];
         if (passoAtual.camada != camada || passoAtual.operador != operador)
-            throw std::logic_error("densa E3 fora da ordem esperada do plano (esperado camada=" +
+            throw std::logic_error("E3 dense out of the plan's expected order (expected layer=" +
                                    std::to_string(passoAtual.camada) + " op=" +
-                                   std::to_string(uint32_t(passoAtual.operador)) + ", recebido camada=" +
+                                   std::to_string(uint32_t(passoAtual.operador)) + ", received layer=" +
                                    std::to_string(camada) + " op=" + std::to_string(uint32_t(operador)) + ")");
         const int canaisGPU = politica_.divisoes[indice].canaisGPU;
         (void)prefill_denso::planejar_faixa_densa(dados.m, dados.n, dados.k, 0, canaisGPU);
@@ -1327,7 +1327,7 @@ public:
         if (politica_.modoTrabalhador == e3::ModoTrabalhadorE3::POR_BLOCO && comandosConcluidos_) {
             medir_HOST_prefill("E3_iniciar_trabalhador", [&] { sessao_->iniciar_trabalhador(); });
         } else if (politica_.modoTrabalhador == e3::ModoTrabalhadorE3::PERSISTENTE && !sessao_->trabalhador_ocioso()) {
-            throw std::logic_error("trabalhador persistente E3 não está ocioso antes da submissão");
+            throw std::logic_error("persistent E3 worker is not idle before submission");
         }
         estadoAssincrono_ = medir_HOST_prefill("E3_submissao_operacao", [&] {
             return e3::submeter_soma_densa_E3(*sessao_, fluxo, dados, canaisGPU, erroE3_, std::move(leases),
@@ -1353,25 +1353,25 @@ public:
 
     void concluir_densa_assincrona(hipStream_t fluxo) override {
         if (!densaAssincronaEmVoo_)
-            throw std::logic_error("concluir_densa_assincrona sem operação densa E3 em voo");
+            throw std::logic_error("concluir_densa_assincrona without an E3 dense operation in flight");
         densaAssincronaEmVoo_ = false;
         ContextoHOSTPrefill contextoMedicao(telemetriaHOSTPrefillAtual, uint64_t(comandosConcluidos_) + 1);
         const auto inicioEspera = politica_.diagnostico
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         medir_HOST_prefill("E3_aguardar_operacao_publicacao", [&] {
-            concluir(estadoAssincrono_, fluxo, "densa E3 camada " + std::to_string(camadaAssincrona_));
+            concluir(estadoAssincrono_, fluxo, "E3 dense layer " + std::to_string(camadaAssincrona_));
         });
         const bool persistente = (politica_.modoTrabalhador == e3::ModoTrabalhadorE3::PERSISTENTE);
         if (!persistente) {
             if (!medir_HOST_prefill("E3_join_trabalhador", [&] { return sessao_->encerrar_trabalhador(); })) {
                 invalida_ = true;
                 reter();
-                throw std::runtime_error("join do bloco E3 falhou; owner conservado, sem reuso");
+                throw std::runtime_error("E3 block join failed; owner kept, no reuse");
             }
         } else if (!sessao_->trabalhador_ocioso()) {
             invalida_ = true;
             reter();
-            throw std::runtime_error("trabalhador persistente E3 não retornou a ocioso; owner conservado, sem reuso");
+            throw std::runtime_error("persistent E3 worker did not return to idle; owner kept, no reuse");
         }
         if (politica_.diagnostico) {
             const double ms = std::chrono::duration<double, std::milli>(
@@ -1388,7 +1388,7 @@ public:
             resultado.comandos_consumidos != resultado.identidade_comando ||
             resultado.estado_ERT != ERT_CMD_STATE_COMPLETED) {
             invalida_ = true;
-            throw std::logic_error("bloco E3 sem ordinal e consumidor comprovados");
+            throw std::logic_error("E3 block without proven ordinal and consumer");
         }
         const char* nomeOp = nome_operador_log_E3(operadorAssincrono_, camadaAssincrona_);
         std::fprintf(stderr, "RESULTADO NPU BLOCO camada=%u operador=%s M=%d p=%u commandID=%llu estado_ERT=COMPLETED FROM_DEVICE=concluido consumidor_HIP=concluido trabalhador=%s sincronizacoes_B=%llu comandos_previstos=%llu intervencao_multibloco=%u\n",
@@ -1399,7 +1399,7 @@ public:
             (unsigned long long)resultado.comandos_previstos,
             (!politica_.tokensRequisicoes.empty() || politica_.tokensEntrada > uint32_t(e3::LINHAS_BLOCO_E3) || politica_.sessaoAberta) ? 1u : 0u);
         if (!politica_.tokensRequisicoes.empty() || politica_.sessaoAberta)
-            std::fprintf(stderr, "NPU %s requisicao=%u p=%u M=%d camada=%u operador=%s commandID=%llu\n",
+            std::fprintf(stderr, "NPU %s request=%u p=%u M=%d layer=%u operator=%s commandID=%llu\n",
                 politica_.sessaoAberta ? "sessao" : "lote", requisicaoAtual_, posicaoAssincrona_,
                 e3::LINHAS_BLOCO_E3, camadaAssincrona_, nomeOp, (unsigned long long)resultado.identidade_comando);
         std::fflush(stderr);

@@ -382,13 +382,13 @@ class TestTradutorOpenAI(unittest.TestCase):
                                ("/v1/completions", {"prompt": "oi"})):
             for fluxo in (False, True):
                 with self.subTest(caminho=caminho, ferramentas="tools" in corpo, fluxo=fluxo):
-                    motor = MotorStub(recusa_previa=PedidoInvalido("contexto_excedido", "não cabe"))
+                    motor = MotorStub(recusa_previa=PedidoInvalido("contexto_excedido", "does not fit"))
                     resposta = _chamar(self.rotas, "POST", caminho, dict(corpo, stream=fluxo), motor)
                     self.assertEqual(resposta["status"], 400)
                     self.assertNotIn("sse", resposta)
                     self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
                     self.assertEqual(resposta["json"]["error"]["code"], "context_length_exceeded")
-                    self.assertIn("não cabe", resposta["json"]["error"]["message"])
+                    self.assertIn("does not fit", resposta["json"]["error"]["message"])
                     self.assertEqual(motor.geracoes, 0)
 
     def test_raciocinio_vira_reasoning_content(self):
@@ -583,7 +583,7 @@ class TestTradutorOpenAI(unittest.TestCase):
         self.assertEqual(ids, ["Qwen3.8-Flash-Next"])
         self.assertEqual(corpo["data"][0]["object"], "model")
         self.assertEqual(corpo["data"][0]["owned_by"], "qwen")
-        self.assertTrue(corpo["data"][0]["ativo"])
+        self.assertTrue(corpo["data"][0]["active"])
         resposta = _chamar(self.rotas, "GET", "/health")
         self.assertEqual((resposta["status"], resposta["json"]["status"]), (200, "ok"))
 
@@ -670,8 +670,8 @@ class TestTradutorOpenAI(unittest.TestCase):
                                  {"messages": [{"role": "user", "content": "Oi"}], "stream": True,
                                   "stream_options": {"include_usage": True}}, MotorComMetricas()))
         self.assertEqual(blocos[-1], "[DONE]")
-        self.assertEqual(blocos[-2]["x_napkin"]["metricas"],
-                         {"decode_tok_s": 31.6, "preparo_ms": 40, "ttft_com_preparo_ms": 250})
+        self.assertEqual(blocos[-2]["x_napkin"]["metrics"],
+                         {"decode_tok_s": 31.6, "setup_ms": 40, "ttft_with_setup_ms": 250})
         self.assertNotIn("x_mk395", blocos[-2])
 
 
@@ -1032,7 +1032,7 @@ class _ManipuladorTeste(BaseHTTPRequestHandler):
         """
 
 
-@unittest.skipUnless(importlib.util.find_spec("openai"), "pacote `openai` ausente: teste com o SDK oficial pulado")
+@unittest.skipUnless(importlib.util.find_spec("openai"), "package `openai` missing: official SDK test skipped")
 class TestSDKOficial(unittest.TestCase):
     """Compatibilidade com o SDK oficial da OpenAI.
 

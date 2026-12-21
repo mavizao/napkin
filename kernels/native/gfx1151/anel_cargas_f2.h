@@ -46,7 +46,7 @@ namespace megakernel::f2 {
 // escalonador de antecipar as cargas dos passos seguintes (pressão de VGPR) ou de afundar o consumo.
 template<uint32_t P,uint32_t D,class Buf,class Carregar,class Consumir>
 F2_AI void anel(Carregar carregar,Consumir consumir) {
-    static_assert(D>=1 && P>=1,"anel F2 exige D>=1 e P>=1");
+    static_assert(D>=1 && P>=1,"F2 ring requires D>=1 and P>=1");
     Buf x[D];
     #pragma unroll
     for(uint32_t t=0;t+1<D && t<P;++t)carregar(x[t],t);
@@ -73,7 +73,7 @@ F2_HD constexpr uint32_t up_k(uint32_t t,uint32_t grupo) {
 }
 // MoE projeções (r78_lsu4_duas_cadeias, K2560 = 5 blocos 512, sem cauda): passo t = (bloco t/8, step t%8).
 inline constexpr uint32_t MOE_K=dimensoes_modelo::OCULTO,MOE_PASSOS=(MOE_K/512u)*8u;
-static_assert(MOE_K%512u==0,"projeções do MoE com o anel: K em blocos de 512, sem cauda");
+static_assert(MOE_K%512u==0,"MoE projections with the ring: K in blocks of 512, no tail");
 F2_HD constexpr uint32_t moe_offset(uint32_t t) { return gsu_offset<8>(t); }
 // GDN MACDECAY T4 (executar_gdn_atualizar_rapido): 64 passos, os 32 da predição (kk = t) e os 32 da saída MAC
 // (kk = t-32); cada passo lê as linhas r, r+32, r+64, r+96 da coluna (r = bitrev5(kk)).

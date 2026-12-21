@@ -30,6 +30,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <hip/hip_runtime.h>
 #include "../native/gfx1151/dimensoes_modelo.h"
@@ -61,6 +62,12 @@ class GerenciadorPoolPaginasQSA final : public PoolPaginasQSAServe {
 public:
     /** @llmdoc Assinatura do callback que despeja folhas LRU da árvore Radix para liberar páginas físicas. */
     using FuncaoDespejarRadix = std::function<bool(size_t paginasNecessarias)>;
+    /** @llmdoc Simula sem efeitos colaterais quantas páginas adicionais a árvore Radix libera dados decrementos externos. */
+    using FuncaoContarDespejaveisRadix =
+        std::function<size_t(const std::unordered_map<int32_t, uint32_t>& refDescExternos)>;
+    /** @llmdoc Invalida `prefixoLocalPaginas_` de vagas ociosas sob pressão do pool. */
+    using FuncaoDespejarPrefixoLocal =
+        std::function<size_t(uint32_t vagaSolicitante, bool preservarPropria, size_t paginasNecessarias)>;
 
     /**
      * Calcula os bytes totais de UMA página física (16 tokens) somando todas as camadas QSA do alvo e a do draft.
@@ -99,10 +106,12 @@ public:
           refcount_(totalPaginas, 0u),
           tabelasVagas_(numVagas),
           paginasAlocadas_(numVagas, 0u),
+          paginasReservadas_(numVagas, 0u),
+          prefixoLocalFixado_(numVagas, false),
           prefixoLocalPaginas_(numVagas),
           tabelasDevVagas_(numVagas) {
         if (!numVagas_ || !contexto_ || (contexto_ % 16u) != 0u || totalPaginas_ < 256u)
-            throw std::invalid_argument("GerenciadorPoolPaginasQSA: parâmetros inválidos (mínimo 256 páginas físicas)");
+            throw std::invalid_argument("GerenciadorPoolPaginasQSA: invalid parameters (minimum 256 physical pages)");
         livres_.reserve(totalPaginas_);
         for (uint32_t i = totalPaginas_; i > 0u; --i) livres_.push_back(int32_t(i - 1u));
         for (uint32_t k = 0u; k < numVagas_; ++k) {
@@ -136,7 +145,7 @@ public:
      */
     void registrar_banco_kv(const BancoPoolQSA& banco) {
         if (!banco.endereco || !banco.bytesPorPagina)
-            throw std::invalid_argument("pool_paginas_qsa: banco KV inválido para CoW");
+            throw std::invalid_argument("pool_paginas_qsa: invalid KV bank for CoW");
         bancosKV_.push_back(banco);
     }
 
@@ -160,6 +169,106 @@ public:
      * @throws Não lança.
      */
     void registrar_despejo_radix(FuncaoDespejarRadix fn) noexcept { despejarRadix_ = std::move(fn); }
+
+    /**
+     * Registra o callback de simulação de despejáveis da árvore Radix (usado no `entrar`).
+     * @param fn função somente-leitura que estima páginas recuperáveis da árvore Radix
+     * @return void
+     */
+    void registrar_contar_despejaveis_radix(FuncaoContarDespejaveisRadix fn) noexcept {
+        contarDespejaveisRadix_ = std::move(fn);
+    }
+
+    /**
+     * Registra o callback para invalidar `prefixoLocalPaginas_` de vagas ociosas quando o pool estiver sob pressão.
+     * @param fn função que invalida prefixos locais ociosos e devolve páginas liberadas
+     * @return void
+     */
+    void registrar_despejo_prefixo_local(FuncaoDespejarPrefixoLocal fn) noexcept {
+        despejarPrefixoLocal_ = std::move(fn);
+    }
+
+    /**
+     * Indica se o prefixo local da vaga está fixado por uma admissão (`entrar ... reaproveitar=G`) ainda
+     * aguardando a primeira linha do prompt, impedindo despejo por outra vaga.
+     * @param vaga índice da vaga
+     * @return bool verdadeiro se o prefixo local da vaga está protegido
+     */
+    bool prefixo_local_fixado(uint32_t vaga) const noexcept {
+        return vaga < numVagas_ && prefixoLocalFixado_[vaga];
+    }
+
+    /**
+     * Cancela a reserva de admissão e a fixação de prefixo local de uma vaga (chamado em recusa antes da 1ª linha
+     * ou fechamento da vaga).
+     * @param vaga índice da vaga
+     * @return void
+     */
+    void cancelar_reserva_admissao(uint32_t vaga) noexcept {
+        if (vaga >= numVagas_) return;
+        paginasReservadas_[vaga] = 0u;
+        prefixoLocalFixado_[vaga] = false;
+    }
+
+    /**
+     * Verifica e reserva atomicamente (no `entrar`) a capacidade física (livres + prefixos locais ociosos não
+     * fixados + nós Radix não fixados) para admitir a vaga, descontando reservas já concedidas a outras vagas
+     * aguardando a primeira linha. Lança `RecusaProtocolo` padronizado `pool_kv_cheio` se não couber.
+     *
+     * @param vaga índice da vaga solicitante
+     * @param paginasTotal páginas lógicas pedidas (`0` = `paginasPorVaga_`)
+     * @param paginasReaproveitadas páginas de prefixo compartilhado (`base / 16`; `0` = entrada fria)
+     * @param preservarLocalVaga verdadeiro quando a própria vaga vai retomar seu `prefixoLocalPaginas_`
+     * @return void
+     * @throws RecusaProtocolo com prefixo `"pool_kv_cheio livres=... despejaveis=... necessarias=... total=..."`
+     * @llmdoc Não despeja nenhum prefixo ou nó em caso de recusa e não altera o estado se falhar; em caso de
+     *   sucesso, contabiliza `paginasReservadas_[vaga]` (eliminando TOCTOU entre dois `entrar` consecutivos) e
+     *   fixa `prefixoLocalFixado_[vaga]` quando `preservarLocalVaga` é verdadeiro (impedindo outra vaga de
+     *   despejar o prefixo local desta vaga antes do seu primeiro `bloco`).
+     */
+    void garantir_capacidade_admissao(uint32_t vaga,
+                                      uint32_t paginasTotal,
+                                      uint32_t paginasReaproveitadas,
+                                      bool preservarLocalVaga) {
+        if (vaga >= numVagas_) throw std::runtime_error("pool_paginas_qsa: slot outside the batch");
+        const uint32_t alvoPaginas =
+            (paginasTotal == 0u || paginasTotal > paginasPorVaga_) ? paginasPorVaga_ : paginasTotal;
+        const size_t compartilhadasEstaveis = (paginasReaproveitadas > 0u) ? size_t(paginasReaproveitadas - 1u) : 0u;
+        const size_t novasNecessarias =
+            (size_t(alvoPaginas) > compartilhadasEstaveis) ? (size_t(alvoPaginas) - compartilhadasEstaveis) : 0u;
+        size_t reservadasOutros = 0u;
+        for (uint32_t k = 0u; k < numVagas_; ++k) {
+            if (k != vaga) reservadasOutros += size_t(paginasReservadas_[k]);
+        }
+        const size_t necessariasTotais = reservadasOutros + novasNecessarias;
+        if (livres_.size() < necessariasTotais) {
+            std::unordered_map<int32_t, uint32_t> refDescLocal;
+            size_t liberaveisLocal = 0u;
+            if (despejarPrefixoLocal_) {
+                for (uint32_t k = 0u; k < numVagas_; ++k) {
+                    if (paginasAlocadas_[k] != 0u) continue;
+                    if (k == vaga && preservarLocalVaga) continue;
+                    if (k != vaga && prefixoLocalFixado_[k]) continue;
+                    for (const int32_t p : prefixoLocalPaginas_[k]) {
+                        const uint32_t rc = refcount_pagina(p);
+                        if (rc == 0u) continue;
+                        const uint32_t d = ++refDescLocal[p];
+                        if (d == rc) ++liberaveisLocal;
+                    }
+                }
+            }
+            const size_t liberaveisRadix = contarDespejaveisRadix_ ? contarDespejaveisRadix_(refDescLocal) : 0u;
+            const size_t despejaveis = liberaveisLocal + liberaveisRadix;
+            if (livres_.size() + despejaveis < necessariasTotais) {
+                throw RecusaProtocolo("pool_kv_cheio livres=" + std::to_string(livres_.size()) +
+                                      " despejaveis=" + std::to_string(despejaveis) +
+                                      " necessarias=" + std::to_string(necessariasTotais) +
+                                      " total=" + std::to_string(totalPaginas_));
+            }
+        }
+        paginasReservadas_[vaga] = uint32_t(novasNecessarias);
+        prefixoLocalFixado_[vaga] = preservarLocalVaga;
+    }
 
     /**
      * Quantidade total de páginas físicas do pool compartilhado.
@@ -243,7 +352,7 @@ public:
     void reter_paginas(const std::vector<int32_t>& paginas) {
         for (const int32_t p : paginas) {
             if (p < 0 || uint32_t(p) >= totalPaginas_ || refcount_[size_t(p)] == 0u)
-                throw std::runtime_error("pool_paginas_qsa: retenção de página inválida ou livre: " + std::to_string(p));
+                throw std::runtime_error("pool_paginas_qsa: retain of an invalid or free page: " + std::to_string(p));
         }
         for (const int32_t p : paginas) ++refcount_[size_t(p)];
     }
@@ -258,7 +367,7 @@ public:
     size_t soltar_paginas(const std::vector<int32_t>& paginas) {
         for (const int32_t p : paginas) {
             if (p < 0 || uint32_t(p) >= totalPaginas_ || refcount_[size_t(p)] == 0u)
-                throw std::runtime_error("pool_paginas_qsa: soltura de página inválida ou já livre: " + std::to_string(p));
+                throw std::runtime_error("pool_paginas_qsa: release of an invalid or already free page: " + std::to_string(p));
         }
         size_t devolvidas = 0u;
         for (const int32_t p : paginas) {
@@ -283,7 +392,7 @@ public:
     std::vector<int32_t> extrair_intervalo_vaga(uint32_t vaga, uint32_t inicioPaginas, uint32_t fimPaginas) const {
         const uint32_t ativas = paginasAlocadas_.at(vaga);
         if (inicioPaginas > fimPaginas || fimPaginas > ativas)
-            throw std::runtime_error("pool_paginas_qsa: intervalo de extração fora das páginas ativas da vaga");
+            throw std::runtime_error("pool_paginas_qsa: extraction range outside the slot's active pages");
         const auto& tab = tabelasVagas_.at(vaga);
         return std::vector<int32_t>(tab.begin() + std::ptrdiff_t(inicioPaginas),
                                     tab.begin() + std::ptrdiff_t(fimPaginas));
@@ -335,6 +444,7 @@ public:
      *   páginas privadas da cauda/decode caem para `refcount == 0` e retornam imediatamente ao pool livre.
      */
     void liberar_vaga(uint32_t vaga) override {
+        cancelar_reserva_admissao(vaga);
         const uint32_t ativas = paginasAlocadas_.at(vaga);
         if (!ativas) return;
         const auto& tab = tabelasVagas_.at(vaga);
@@ -359,23 +469,31 @@ public:
      *   é jamais gravada nem pelo alvo nem pelo draft.
      */
     void preparar_vaga(uint32_t vaga, uint32_t paginasTotal, const std::vector<int32_t>& prefixoCompartilhado) {
-        if (vaga >= numVagas_) throw std::runtime_error("pool_paginas_qsa: vaga fora do lote");
+        if (vaga >= numVagas_) throw std::runtime_error("pool_paginas_qsa: slot outside the batch");
+        cancelar_reserva_admissao(vaga);
         if (paginasAlocadas_[vaga] != 0u) liberar_vaga(vaga);
         const uint32_t alvoPaginas = (paginasTotal == 0u || paginasTotal > paginasPorVaga_) ? paginasPorVaga_ : paginasTotal;
         if (prefixoCompartilhado.size() > alvoPaginas)
-            throw std::runtime_error("pool_paginas_qsa: prefixo compartilhado maior que o alcance da vaga");
+            throw std::runtime_error("pool_paginas_qsa: shared prefix larger than the slot range");
         const bool precisaCowFronteira = !prefixoCompartilhado.empty();
         if (precisaCowFronteira && bancosKV_.empty())
-            throw std::runtime_error("pool_paginas_qsa: bancos KV não registrados para CoW da página de fronteira");
+            throw std::runtime_error("pool_paginas_qsa: KV banks not registered for the boundary page CoW");
         const size_t compartilhadasEstaveis = precisaCowFronteira ? (prefixoCompartilhado.size() - 1u) : 0u;
         const size_t novasNecessarias = size_t(alvoPaginas) - compartilhadasEstaveis;
         if (livres_.size() < novasNecessarias && despejarRadix_) {
             (void)despejarRadix_(novasNecessarias - livres_.size());
         }
+        if (livres_.size() < novasNecessarias && despejarPrefixoLocal_) {
+            (void)despejarPrefixoLocal_(vaga, precisaCowFronteira, novasNecessarias - livres_.size());
+        }
+        if (livres_.size() < novasNecessarias && despejarRadix_) {
+            // Segunda passada: após soltar prefixos locais ociosos, páginas compartilhadas com Radix caem para rc==1.
+            (void)despejarRadix_(novasNecessarias - livres_.size());
+        }
         if (livres_.size() < novasNecessarias) {
-            throw RecusaProtocolo("pool KV compartilhado sem paginas livres (precisa=" +
-                                  std::to_string(novasNecessarias) + " livres=" + std::to_string(livres_.size()) +
-                                  " total=" + std::to_string(totalPaginas_) + ")");
+            throw RecusaProtocolo("pool_kv_cheio livres=" + std::to_string(livres_.size()) +
+                                  " despejaveis=0 necessarias=" + std::to_string(novasNecessarias) +
+                                  " total=" + std::to_string(totalPaginas_));
         }
         if (compartilhadasEstaveis > 0u) {
             std::vector<int32_t> estaveis(prefixoCompartilhado.begin(),
@@ -395,7 +513,7 @@ public:
                                                   prefixoCompartilhado.begin() + std::ptrdiff_t(compartilhadasEstaveis));
                     (void)soltar_paginas(estaveis);
                 }
-                throw std::runtime_error("pool_paginas_qsa: página de fronteira inválida para CoW");
+                throw std::runtime_error("pool_paginas_qsa: invalid boundary page for CoW");
             }
             paginaCowDestino = livres_.back();
             livres_.pop_back();
@@ -438,13 +556,13 @@ public:
             const hipError_t e = hipMemcpyAsync(reinterpret_cast<void*>(end), tab.data(), bytes,
                                                 hipMemcpyHostToDevice, nullptr);
             if (e != hipSuccess)
-                throw std::runtime_error(std::string("pool_paginas_qsa: hipMemcpyAsync tabela falhou: ") +
+                throw std::runtime_error(std::string("pool_paginas_qsa: table hipMemcpyAsync failed: ") +
                                          hipGetErrorString(e));
         }
         if (!tabelasDevVagas_.at(vaga).empty()) {
             const hipError_t s = hipStreamSynchronize(nullptr);
             if (s != hipSuccess)
-                throw std::runtime_error(std::string("pool_paginas_qsa: hipStreamSynchronize tabela falhou: ") +
+                throw std::runtime_error(std::string("pool_paginas_qsa: table hipStreamSynchronize failed: ") +
                                          hipGetErrorString(s));
         }
     }
@@ -468,7 +586,7 @@ private:
             const hipError_t e1 = hipMemcpyAsync(dstDados, srcDados, size_t(b.bytesPorPagina),
                                                  hipMemcpyDeviceToDevice, nullptr);
             if (e1 != hipSuccess)
-                throw std::runtime_error(std::string("pool_paginas_qsa: hipMemcpyAsync CoW dados falhou: ") +
+                throw std::runtime_error(std::string("pool_paginas_qsa: CoW data hipMemcpyAsync failed: ") +
                                          hipGetErrorString(e1));
             if (b.bytesEscalaPorPagina > 0u) {
                 const auto* srcEsc = reinterpret_cast<const uint8_t*>(b.endereco) + b.offsetEscala +
@@ -478,13 +596,13 @@ private:
                 const hipError_t e2 = hipMemcpyAsync(dstEsc, srcEsc, size_t(b.bytesEscalaPorPagina),
                                                      hipMemcpyDeviceToDevice, nullptr);
                 if (e2 != hipSuccess)
-                    throw std::runtime_error(std::string("pool_paginas_qsa: hipMemcpyAsync CoW escalas falhou: ") +
+                    throw std::runtime_error(std::string("pool_paginas_qsa: CoW scales hipMemcpyAsync failed: ") +
                                              hipGetErrorString(e2));
             }
         }
         const hipError_t s = hipStreamSynchronize(nullptr);
         if (s != hipSuccess)
-            throw std::runtime_error(std::string("pool_paginas_qsa: hipStreamSynchronize CoW falhou: ") +
+            throw std::runtime_error(std::string("pool_paginas_qsa: CoW hipStreamSynchronize failed: ") +
                                      hipGetErrorString(s));
     }
 
@@ -496,10 +614,14 @@ private:
     std::vector<int32_t> livres_;
     std::vector<std::vector<int32_t>> tabelasVagas_;
     std::vector<uint32_t> paginasAlocadas_;
+    std::vector<uint32_t> paginasReservadas_;
+    std::vector<bool> prefixoLocalFixado_;
     std::vector<std::vector<int32_t>> prefixoLocalPaginas_;
     std::vector<std::vector<uint64_t>> tabelasDevVagas_;
     std::vector<BancoPoolQSA> bancosKV_;
     FuncaoDespejarRadix despejarRadix_;
+    FuncaoContarDespejaveisRadix contarDespejaveisRadix_;
+    FuncaoDespejarPrefixoLocal despejarPrefixoLocal_;
 };
 
 }  // namespace megakernel::host_win

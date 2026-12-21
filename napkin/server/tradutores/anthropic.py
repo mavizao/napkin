@@ -118,7 +118,7 @@ TEMPERATURA_PADRAO = 0.7
 PREFIXO_ID_FERRAMENTA = "toolu_"
 """Prefixo do `id` dos blocos `tool_use` emitidos (o motor gera a parte hexadecimal)."""
 
-PREFIXO_ERRO_FERRAMENTA = "[erro da ferramenta]\n"
+PREFIXO_ERRO_FERRAMENTA = "[tool error]\n"
 """Prefixo do conteúdo de um `tool_result` com `is_error`, já que o template não tem campo de erro."""
 
 ESCOLHAS = {"auto": None, "any": {"tipo": "obrigatoria"}}
@@ -148,7 +148,7 @@ class ErroAnthropic(Exception):
         """
         super().__init__(mensagem)
         if tipo not in STATUS_ERRO:
-            raise ValueError(f"tipo de erro Anthropic desconhecido: {tipo}")
+            raise ValueError(f"unknown Anthropic error type: {tipo}")
         self.tipo = tipo
         self.mensagem = mensagem
 
@@ -269,7 +269,8 @@ def _imagem_do_bloco(bloco: dict, onde: str, orcamento: OrcamentoImagens) -> Ima
     if not isinstance(fonte.get("data"), str) or not isinstance(fonte.get("media_type"), str):
         raise ErroAnthropic("invalid_request_error", f"{onde}.source: base64 source needs media_type and data")
     try:
-        return imagem_de_base64(fonte["data"], fonte["media_type"], orcamento.reservar, orcamento.so_contagem)
+        return imagem_de_base64(fonte["data"], fonte["media_type"], orcamento.reservar, orcamento.so_contagem,
+                                formato=orcamento.formato_visao)
     except ErroImagem as erro:
         raise ErroAnthropic("invalid_request_error", f"{onde}.source: {erro}") from erro
     except PedidoInvalido as recusa:

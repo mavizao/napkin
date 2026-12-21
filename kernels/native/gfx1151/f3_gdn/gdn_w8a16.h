@@ -153,7 +153,7 @@ __device__ __forceinline__ v4i32 carregar_peso(const v4i32* p) {
 template <int M, int R, int K, int G, class Escrever, bool NT = true>
 __device__ __forceinline__ void gemv_w8a16_onda_escrita(const int8_t* __restrict__ W, const float* __restrict__ escala,
                                                         const uint16_t* x_lds, int linha0, int N, Escrever escrever) {
-    static_assert(K % 512 == 0 && (K / 512) % G == 0, "K deve ser múltiplo de 512 e de G pedaços");
+    static_assert(K % 512 == 0 && (K / 512) % G == 0, "K must be a multiple of 512 and of G chunks");
     const int lane = threadIdx.x & (ONDA - 1);
     float acc[M][R];
 #pragma unroll
@@ -325,7 +325,7 @@ template <int M, int K, int KC, int NT, int NTIL, class Escrever>
 __device__ __forceinline__ void gemm_w8a16_wmma_escrita(const int8_t* __restrict__ W, const float* __restrict__ escala,
                                                         const uint16_t* __restrict__ x, int n0, int N, int k_ini,
                                                         int k_n, LDSGemmWMMA<M, KC>& lds, Escrever escrever) {
-    static_assert(M % 16 == 0 && M <= 64 && K % KC == 0 && KC % 16 == 0, "forma do GEMM WMMA");
+    static_assert(M % 16 == 0 && M <= 64 && K % KC == 0 && KC % 16 == 0, "WMMA GEMM shape");
     constexpr int MT = M / 16, PASSOS = KC / 16;
     const int lane = threadIdx.x & (ONDA - 1);
     const int l16 = lane & 15;
@@ -427,7 +427,7 @@ __device__ __forceinline__ void gemm_w8a16_wmma_direta_escrita(const int8_t* __r
                                                                const float* __restrict__ escala,
                                                                const uint16_t* __restrict__ x, int n0, int N,
                                                                Escrever escrever) {
-    static_assert(M % 16 == 0 && M <= 64 && K % KC == 0 && KC % 16 == 0, "forma do GEMM WMMA direto");
+    static_assert(M % 16 == 0 && M <= 64 && K % KC == 0 && KC % 16 == 0, "direct WMMA GEMM shape");
     constexpr int MT = M / 16, PASSOS = KC / 16, VOLTAS = K / KC;
     if (n0 >= N) return;
     const int lane = threadIdx.x & (ONDA - 1);

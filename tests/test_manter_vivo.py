@@ -142,7 +142,7 @@ class TestesIntercalar(unittest.TestCase):
                 time.sleep(ESPERA_PRIMEIRO_TEXTO_S)
                 yield "data: 2\n\n"
             finally:
-                raise RuntimeError("falha ao fechar")
+                raise RuntimeError("failure while closing")
 
         saida = io.StringIO()
         gerador = intercalar_manter_vivo(fluxo(), INTERVALO_TESTE_S)
@@ -151,9 +151,9 @@ class TestesIntercalar(unittest.TestCase):
         with contextlib.redirect_stderr(saida):
             gerador.close()
         texto = saida.getvalue()
-        self.assertIn("manter_vivo: exceção ao parar o fluxo da rota depois da desconexão do cliente", texto)
+        self.assertIn("manter_vivo: exception while stopping the route stream after the client disconnected", texto)
         self.assertIn("Traceback", texto)
-        self.assertIn("RuntimeError: falha ao fechar", texto)
+        self.assertIn("RuntimeError: failure while closing", texto)
 
     def test_excecao_do_fluxo_e_relancada(self) -> None:
         """A exceção do fluxo da rota chega ao núcleo como saiu, depois dos blocos anteriores.
@@ -169,11 +169,11 @@ class TestesIntercalar(unittest.TestCase):
             @llmdoc Auxiliar do teste.
             """
             yield "data: 1\n\n"
-            raise RuntimeError("quebrou")
+            raise RuntimeError("broke")
 
         gerador = intercalar_manter_vivo(fluxo(), INTERVALO_TESTE_S)
         self.assertEqual(next(gerador), "data: 1\n\n")
-        with self.assertRaisesRegex(RuntimeError, "quebrou"):
+        with self.assertRaisesRegex(RuntimeError, "broke"):
             next(gerador)
 
     def test_fechado_antes_de_comecar_nao_cria_thread(self) -> None:

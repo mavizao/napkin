@@ -178,7 +178,7 @@ public:
    * @throws std::logic_error se já estiver ativa ou retida */
   void iniciar() {
     if (fio_.joinable() || retido_) {
-      throw std::logic_error("trabalhador persistente E3 já ativo ou retido");
+      throw std::logic_error("persistent E3 worker already active or retained");
     }
     nucleo_ = std::make_shared<Nucleo>();
     fio_ = std::thread(&TrabalhadorPersistenteE3::laco, nucleo_);
@@ -191,11 +191,11 @@ public:
    * @throws std::logic_error se o trabalhador não estiver iniciado, estiver retido ou ocupado */
   uint64_t submeter(std::function<void()> trabalho) {
     if (!fio_.joinable() || !nucleo_ || retido_) {
-      throw std::logic_error("trabalhador persistente E3 inativo ou retido");
+      throw std::logic_error("persistent E3 worker inactive or retained");
     }
     std::lock_guard<std::mutex> trava(nucleo_->mutex);
     if (nucleo_->estado != EstadoTrabalhadorE3::OCIOSO) {
-      throw std::logic_error("trabalhador persistente E3 ocupado ou em estado não ocioso");
+      throw std::logic_error("persistent E3 worker busy or in non-idle state");
     }
     nucleo_->slot.trabalho = std::move(trabalho);
     nucleo_->slot.excecao = nullptr;
@@ -211,12 +211,12 @@ public:
    * @throws std::logic_error se não houver bloco em curso
    * @throws qualquer exceção lançada pela tarefa do bloco, propagada via std::rethrow_exception */
   void aguardar() {
-    if (!nucleo_) throw std::logic_error("trabalhador persistente E3 não iniciado");
+    if (!nucleo_) throw std::logic_error("persistent E3 worker not started");
     std::exception_ptr erro;
     {
       std::unique_lock<std::mutex> trava(nucleo_->mutex);
       if (nucleo_->estado == EstadoTrabalhadorE3::OCIOSO) {
-        throw std::logic_error("nenhuma tarefa submetida ao trabalhador persistente E3");
+        throw std::logic_error("no task submitted to the E3 persistent worker");
       }
       nucleo_->sinal_chamador.wait(trava, [&] {
         return nucleo_->estado == EstadoTrabalhadorE3::CONCLUIDO ||

@@ -126,7 +126,7 @@ inline prefill_grande::ConfiguracaoPrefill configurar_bloco_prefill_grande(
  */
 inline uint64_t bytes_arena_prefill_grande(uint32_t maximo, uint32_t contexto, uint32_t blocosCabeca) {
     prefill_grande::conferir_quantidade_prefill(maximo);
-    if (maximo > contexto) throw std::runtime_error("prefill maior que o contexto reservado");
+    if (maximo > contexto) throw std::runtime_error("prefill larger than the reserved context");
     if(maximo>64) {
         // @llmdoc Maior capacidade exata de TODAS as caudas, não hipótese de monotonicidade do empacotador.
         struct ContaAnterior { uint32_t maximo,contexto,grade;uint64_t bytes;bool pronta; };
@@ -172,7 +172,7 @@ inline uint64_t bytes_arena_prefill_grande(uint32_t maximo, uint32_t contexto, u
 inline uint64_t bytes_arena_prefill_com_M8B(uint32_t maximoGrande, uint32_t maximoM8B, uint32_t contexto,
                                             uint32_t blocosCabeca) {
     if (maximoGrande > 2048 || maximoM8B > contexto)
-        throw std::runtime_error("arena M8B exige bloco legado até 2048 e prefixo dentro do contexto");
+        throw std::runtime_error("M8B arena requires a legacy block up to 2048 and a prefix within the context");
     return std::max(bytes_arena_prefill_grande(maximoGrande, contexto, blocosCabeca),
                     prefill_grande::bytes_arena_prefill_M8B(maximoM8B, contexto, blocosCabeca));
 }
@@ -230,6 +230,8 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
     uint32_t capacidadeTokensFixados_ = 0;    ///< tokens que cabem em tokensFixados_
     uint32_t paginasPoolQSA_ = 0;             ///< total de páginas físicas do pool compartilhado QSA (0 = por vaga)
     bool kvCacheFp8_ = false;                 ///< verdadeiro quando `kv_cache=fp8` (OCP FP8 E4M3FN) está ativo no pool KV
+    const float* yarnFreqDev_ = nullptr;      ///< 32 floats RoPE YaRN na GPU (nullptr = nativo δ = 0)
+    float yarnMscale_ = 1.0f;                 ///< fator atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
     std::function<void()> zeragemAgendada_;   ///< zeragem da abertura adiada para depois da entrada da camada 0
     const prefill_grande::EntradaMultimodalPrefill* multimodal_ = nullptr;  ///< requisição aberta; nulo = texto puro
     std::string diretorioResiduo_;            ///< despejo_residuo_prefill=<dir>: vazio desliga o despejo do resíduo final
@@ -257,9 +259,9 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
         const uint64_t bytes = uint64_t(linhas_) * dimensoes_modelo::HC_LARGURA * sizeof(float);
         gravar_banco(destino / ("residuo-p" + std::to_string(posicao) + "-n" + std::to_string(linhas_) + ".f32"),
                      reinterpret_cast<uint64_t>(resultado_.residuoHC), bytes);
-        if (std::fprintf(stderr, "despejo_residuo_prefill requisicao=%llu posicao=%d linhas=%u bytes=%llu\n",
+        if (std::fprintf(stderr, "despejo_residuo_prefill request=%llu position=%d rows=%u bytes=%llu\n",
                          (unsigned long long)requisicao, posicao, linhas_, (unsigned long long)bytes) < 0)
-            throw std::runtime_error("linha despejo_residuo_prefill não publicável");
+            throw std::runtime_error("despejo_residuo_prefill line cannot be published");
     }
 
     /**
@@ -293,7 +295,7 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
             moe_grande::exigir_HIP(hipStreamSynchronize(nullptr));
             const uint64_t depois = instante_HOST_ns();
             const unsigned long long tique = carimbosHOST_[indice];
-            if (!tique) throw std::runtime_error("carimbo GPU da calibração não gravado depois da cerca");
+            if (!tique) throw std::runtime_error("calibration GPU stamp not written after the fence");
             const uint64_t meia = (depois - antes) / 2;
             if (meia < meiaJanelaNs) {
                 meiaJanelaNs = meia;
@@ -325,7 +327,7 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
         const unsigned long long tiqueParede = carimbosHOST_[CARIMBO_GPU_PAREDE];
         const unsigned long long tiqueLinha = linhaCarimbadaGPU_ ? carimbosHOST_[CARIMBO_GPU_LINHA] : 0ull;
         if (!tiqueParede || (linhaCarimbadaGPU_ && !tiqueLinha))
-            throw std::runtime_error("carimbo GPU da abertura não gravado depois da cerca do bloco");
+            throw std::runtime_error("opening GPU stamp not written after the block fence");
         double deslocamento = 0.0;
         uint64_t meiaJanela = 0;
         calibrar_carimbos(deslocamento, meiaJanela);
@@ -340,12 +342,12 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
             std::snprintf(linha, sizeof linha, "%.0f", emHOST(tiqueLinha));
             std::snprintf(despertar, sizeof despertar, "%.6f", (emHOST(tiqueLinha) - double(chegadaLinhaNs_)) / 1e6);
         }
-        if (std::fprintf(stderr, "carimbos_abertura requisicao=%llu posicao=%d chegada_linha_HOST_ns=%llu carimbo_parede_HOST_ns=%llu inicio_parede_HOST_ns=%llu fim_parede_HOST_ns=%llu GPU_linha_HOST_ns=%s GPU_parede_HOST_ns=%.0f GPU_inicio_HOST_ns=%.0f GPU_fim_HOST_ns=%.0f GPU_parede_ate_inicio_ms=%.6f GPU_parede_ate_fim_ms=%.6f intervalo_GPU_ms=%.6f frente_ms=%.6f cauda_ms=%.6f despertar_ms=%s calibracao_meia_janela_ns=%llu calibracao_deslocamento_ns=%.0f envio_antecipado=%u escopo=relogio_parede_GPU_calibrado_no_fim_do_bloco\n",
+        if (std::fprintf(stderr, "stamps_opening request=%llu position=%d arrival_row_HOST_ns=%llu stamp_parede_HOST_ns=%llu start_parede_HOST_ns=%llu end_parede_HOST_ns=%llu GPU_row_HOST_ns=%s GPU_parede_HOST_ns=%.0f GPU_start_HOST_ns=%.0f GPU_end_HOST_ns=%.0f GPU_wall_to_start_ms=%.6f GPU_wall_to_end_ms=%.6f interval_GPU_ms=%.6f front_ms=%.6f tail_ms=%.6f wakeup_ms=%s calibration_half_window_ns=%llu calibration_offset_ns=%.0f send_early=%u scope=clock_wall_GPU_calibrated_no_end_of_block\n",
                 (unsigned long long)requisicao, posicao, (unsigned long long)chegadaLinhaNs_,
                 (unsigned long long)carimboParedeNs, (unsigned long long)inicioParedeNs, (unsigned long long)fimParedeNs,
                 linha, GPUParede, GPUInicio, GPUFim, double(paredeAteInicio), double(paredeAteFim), double(intervaloGPU),
                 frente, cauda, despertar, (unsigned long long)meiaJanela, deslocamento, linhaCarimbadaGPU_ ? 1u : 0u) < 0)
-            throw std::runtime_error("carimbos da abertura não publicáveis");
+            throw std::runtime_error("opening stamps cannot be published");
         linhaCarimbadaGPU_ = false;
     }
 
@@ -360,7 +362,7 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
      */
     static void gravar_banco(const std::filesystem::path& arquivo, uint64_t endereco, uint64_t bytes) {
         if (!endereco || !bytes || std::filesystem::exists(arquivo))
-            throw std::runtime_error("despejo prefill ausente ou destino já existente: " + arquivo.string());
+            throw std::runtime_error("prefill dump missing or destination already exists: " + arquivo.string());
         std::vector<char> dados(size_t(bytes), char(0));
         moe_grande::exigir_HIP(prefill_grande::medir_HOST_prefill("despejo_D2H_sincrono", [&] {
             return hipMemcpy(dados.data(), reinterpret_cast<const void*>(endereco), size_t(bytes), hipMemcpyDeviceToHost);
@@ -369,7 +371,7 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
         prefill_grande::medir_HOST_prefill("despejo_escrita_arquivo", [&] {
             saida.write(dados.data(), std::streamsize(dados.size()));
         }, bytes, "HOST_arquivo");
-        if (!saida) throw std::runtime_error("falha ao gravar despejo prefill: " + arquivo.string());
+        if (!saida) throw std::runtime_error("failed to write prefill dump: " + arquivo.string());
     }
 
     /**
@@ -390,7 +392,7 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
         std::filesystem::create_directories(destino);
         const auto prefixo = "p" + std::to_string(posicao) + ".";
         const auto metadados = destino / (prefixo + "prefill_grande.tsv");
-        if (std::filesystem::exists(metadados)) throw std::runtime_error("metadados prefill já existem");
+        if (std::filesystem::exists(metadados)) throw std::runtime_error("prefill metadata already exists");
         std::ofstream manifesto(metadados);
         manifesto << "nome\ttipo\telementos\tbytes\n";
         if (despejarLogits_) {
@@ -403,12 +405,12 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
             manifesto << estado->nome << '\t' << estado->tipo << '\t' << estado->elementos << '\t' << estado->bytes << '\n';
         }
         for (const auto& camada : controles.camadas) {
-            if (camada.estado.size() != 1) throw std::runtime_error("controle diagnóstico fora de B1");
+            if (camada.estado.size() != 1) throw std::runtime_error("diagnostic control outside B1");
             const auto& e = camada.estado.front();
             manifesto << "controle:" << ligacoes_.at(camada.buffer).nome << "\tHOST_I32\t"
                       << e[0] << ',' << e[1] << ',' << e[2] << "\t12\n";
         }
-        if (!manifesto) throw std::runtime_error("falha ao gravar metadados prefill");
+        if (!manifesto) throw std::runtime_error("failed to write prefill metadata");
     }
 
     /**
@@ -486,20 +488,20 @@ public:
           blocosMoE_(blocosMoE), blocosCabeca_(blocosCabeca), logits_(logits), inicio_(inicio), fim_(fim),
           perfil_(std::move(perfil)), diagnosticoRota_(diagnosticoRota), reservaHC_(reservaHC), donoHCAtencao_(donoHCAtencao),
           donoPublicacaoHCAtencao_(donoPublicacaoHCAtencao),
-          auxiliar_(tabela.constantes(), EOS, {processadorCPU, 64, std::chrono::seconds(1), std::chrono::nanoseconds(0)}, modoCPU),
+          auxiliar_(tabela.constantes(), EOS, {processadorCPU, 64, std::chrono::nanoseconds(0), std::chrono::nanoseconds(0), false}, modoCPU),
           observarHOST_(observarHOST) {
         if (!arena || arena % 256 || bytesArena < bytes_arena_prefill_grande(maximo, contexto, blocosCabeca) ||
             !blocosMoE || !inicio || !fim)
-            throw std::runtime_error("reserva real do prefill grande incompleta");
+            throw std::runtime_error("incomplete real reservation of the large prefill");
         if (bool(reservaHC_.publicacaoHCAtencao)!=bool(donoPublicacaoHCAtencao_) ||
             (donoPublicacaoHCAtencao_ && donoPublicacaoHCAtencao_->donoAtencao!=donoHCAtencao_))
-            throw std::runtime_error("executor535 sem destino5024bytes subordinado ao mesmo pai516");
+            throw std::runtime_error("executor535 without destino5024bytes subordinate to the same pai516");
         if (bool(reservaHC_.controleHCAtencao)!=bool(donoHCAtencao_))
-            throw std::runtime_error("executor516 sem ownerHOST externo correspondente");
+            throw std::runtime_error("executor516 without a matching external ownerHOST");
         if (!reservaHC_.controle) moe_grande::conferir_vista_HC(reservaHC_,diagnosticoRota_,0);
         else if (!perfil_ || maximo_ != moe_grande::TOKENS_MAXIMOS_HC_MOE ||
             diagnosticoRota_ != &reservaHC_.controle->rotas)
-            throw std::runtime_error("reserva HC exige controle próprio, perfil forte e capacidade2048");
+            throw std::runtime_error("HC reservation requires its own control, a strong profile and capacidade2048");
     }
 
     /** Retém os pais antes de destruir membros do executor comHIPpendente.
@@ -518,7 +520,7 @@ public:
      * @llmdoc O dono HOST conserva coordenador/contexto; nulo declara o caminho GPU.
      */
     void registrar_plug_E3(prefill_grande::npu::PlugPrefillE3* plug) {
-        if(plugE3_) throw std::runtime_error("plug E3 do prefill já registrado");
+        if(plugE3_) throw std::runtime_error("prefill E3 plug already registered");
         plugE3_=plug;
     }
 
@@ -537,12 +539,12 @@ public:
     void configurar_carimbos(hipEvent_t evento, unsigned long long* carimbosHOST,
                              unsigned long long* carimbosDispositivo, double nsPorTiqueGPU) {
         if (carimbosHOST_ || !evento || !carimbosHOST || !carimbosDispositivo || !(nsPorTiqueGPU > 0.0))
-            throw std::runtime_error("carimbos da abertura sem recursos reservados ou já ligados");
+            throw std::runtime_error("opening stamps without reserved resources or already bound");
         eventoCarimbo_ = evento; carimbosHOST_ = carimbosHOST; carimbosDispositivo_ = carimbosDispositivo;
         nsPorTiqueGPU_ = nsPorTiqueGPU;
-        if (std::fprintf(stderr, "serve carimbos_abertura ligados=sim kernels_por_bloco=1+%u (primeiro bloco +1) envio_sem_espera_primeiro_bloco=2\n",
+        if (std::fprintf(stderr, "serve stamps_opening on=yes kernels_per_block=1+%u (first bloco +1) send_without_wait_first_block=2\n",
                          RODADAS_CALIBRACAO_CARIMBO) < 0)
-            throw std::runtime_error("linha dos carimbos da abertura não publicável");
+            throw std::runtime_error("opening stamps line cannot be published");
     }
 
     /**
@@ -576,7 +578,7 @@ public:
      */
     void configurar_tokens_fixados(int64_t* area, uint32_t capacidade) {
         if (tokensFixados_ || !area || capacidade < this->capacidade())
-            throw std::runtime_error("área fixada de tokens ausente, menor que a reserva ou já ligada");
+            throw std::runtime_error("pinned token area missing, smaller than the reservation or already bound");
         tokensFixados_ = area; capacidadeTokensFixados_ = capacidade;
     }
 
@@ -589,7 +591,7 @@ public:
      */
     void agendar_zeragem_abertura(std::function<void()> zeragem) override {
         if (!zeragem || zeragemAgendada_)
-            throw std::runtime_error("zeragem da abertura vazia ou já agendada no prefill grande");
+            throw std::runtime_error("opening zeroing empty or already scheduled in the large prefill");
         zeragemAgendada_ = std::move(zeragem);
     }
 
@@ -645,9 +647,9 @@ public:
     void copiar_residuo_sem_espera(uint64_t destino, uint64_t bytes) override {
         if (!destino || !linhas_ || !ciclo_.residuoPendente ||
             bytes != uint64_t(linhas_) * dimensoes_modelo::HC_LARGURA * sizeof(float))
-            throw std::runtime_error("cópia do resíduo prefill sem resíduo cedido ou com tamanho divergente");
+            throw std::runtime_error("prefill residual copy without a handed-over residual or with a mismatched size");
         if (destino < arena_ + bytesArena_ && arena_ < destino + bytes)
-            throw std::runtime_error("banco do resíduo copiado sobrepõe a arena do prefill");
+            throw std::runtime_error("copied residual bank overlaps the prefill arena");
         moe_grande::exigir_HIP(hipMemcpyAsync(reinterpret_cast<void*>(destino), resultado_.residuoHC, size_t(bytes),
                                               hipMemcpyDeviceToDevice, nullptr));
     }
@@ -663,11 +665,25 @@ public:
      */
     void configurar_pool_paginas_qsa(uint32_t totalPaginas, bool kvFp8 = false) {
         if (kvFp8 && totalPaginas == 0u)
-            throw std::invalid_argument("configurar_pool_paginas_qsa: kv_cache=fp8 exige totalPaginas > 0");
+            throw std::invalid_argument("configurar_pool_paginas_qsa: kv_cache=fp8 requires totalPaginas > 0");
         if (ligacaoReaproveitada_ || ciclo_.invalidada || ciclo_.controlesPendentes || ciclo_.residuoPendente)
-            throw std::runtime_error("configurar_pool_paginas_qsa deve ser chamado antes de preparar_ligacao_reaproveitada");
+            throw std::runtime_error("configurar_pool_paginas_qsa must be called before preparar_ligacao_reaproveitada");
         paginasPoolQSA_ = totalPaginas;
         kvCacheFp8_ = kvFp8;
+    }
+
+    /**
+     * Configura frequências e fator de atenção YaRN opt-in nas camadas QSA do prefill grande.
+     * @param freqDev ponteiro GPU para 32 floats YaRN (`nullptr` mantém frequências nativas)
+     * @param mscale fator `mscale` em cos/sin rotacionados (`1.0f` mantém caminho nativo `δ = 0`)
+     * @return void
+     */
+    void configurar_yarn(const float* freqDev, float mscale) noexcept {
+        yarnFreqDev_ = freqDev;
+        yarnMscale_ = mscale;
+        if (ligacaoReaproveitada_ && cacheLigacao_.valida) {
+            aplicar_yarn_prefill(cacheLigacao_.ligacao.modelo, yarnFreqDev_, yarnMscale_);
+        }
     }
 
     /**
@@ -687,15 +703,15 @@ public:
      */
     void preparar_ligacao_reaproveitada(ControlesGDN& controles, const std::vector<int32_t>& paginas) {
         if (ligacaoReaproveitada_ || ciclo_.invalidada || ciclo_.controlesPendentes || ciclo_.residuoPendente)
-            throw std::runtime_error("ligação reaproveitada já ligada ou sessão do prefill ocupada");
+            throw std::runtime_error("reused binding already bound or prefill session busy");
         const std::vector<ProgramaPrefillCompartilhado> programas{{ligacoes_, enderecos_, controles}};
         const auto inicio = std::chrono::steady_clock::now();
         LigacaoPrefillGrande ligacao;
         if (ligar_com_cache_prefill_grande(ligacao, cacheLigacao_, plano_, programas, contexto_, paginas,
                                            arena_, bytesArena_, deltaE8M0_, paginasPoolQSA_, kvCacheFp8_))
-            throw std::runtime_error("ligação reaproveitada preparada sobre um cache já preenchido");
+            throw std::runtime_error("reused binding prepared over an already filled cache");
         ligacaoReaproveitada_ = true;
-        std::fprintf(stderr, "prefill_grande ligacao=reaproveitada preparada=sim estados=%zu paginas=%zu parede_ms=%.6f\n",
+        std::fprintf(stderr, "prefill_grande binding=reused prepared=yes states=%zu pages=%zu wall_ms=%.6f\n",
             ligacao.estados.size(), paginas.size(),
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inicio).count());
     }
@@ -713,11 +729,11 @@ public:
     void configurar_M8B(uint32_t maximoM8B) {
         if (maximoM8B_ || maximo_ != 2048 || maximoM8B <= maximo_ || maximoM8B > contexto_ || tokensFixados_ ||
             bytesArena_ < bytes_arena_prefill_com_M8B(maximo_, maximoM8B, contexto_, blocosCabeca_))
-            throw std::runtime_error("rota M8B repetida, sem bloco legado 2048, fora do contexto ou com arena menor");
+            throw std::runtime_error("M8B route repeated, without a legacy 2048 block, outside the context or with a smaller arena");
         if (perfil_ || diagnosticoRota_ || reservaHC_.controle || donoHCAtencao_ || donoPublicacaoHCAtencao_)
-            throw std::runtime_error("rota M8B não aceita perfil, diagnóstico de rota nem controles HC");
+            throw std::runtime_error("M8B route does not accept profiling, route diagnostics or HC controls");
         maximoM8B_ = maximoM8B;
-        std::fprintf(stderr, "prefill_grande M8B ligado maximo=%u bloco_legado=%u arena_bytes=%llu\n",
+        std::fprintf(stderr, "prefill_grande M8B on max=%u block_legacy=%u arena_bytes=%llu\n",
                      maximoM8B_, maximo_, (unsigned long long)bytesArena_);
     }
 
@@ -734,11 +750,11 @@ public:
      */
     void validar_linha_M8B(uint32_t linhas, int64_t posicao) const {
         if (linhas > maximoM8B_ || posicao < 0 || posicao >= contexto_ || int64_t(linhas) > int64_t(contexto_) - posicao)
-            throw std::runtime_error("prefill M8B: linha acima do prefixo reservado ou do contexto");
+            throw std::runtime_error("prefill M8B: line above the reserved prefix or the context");
         const auto particao = prefill_grande::particionar_prefill_M8B(linhas);
         if (particao.tokens + particao.resto != linhas || particao.tokens < 2048 || particao.resto > maximo_ ||
             particao.subblocos != (particao.tokens + 2047) / 2048)
-            throw std::runtime_error("prefill M8B: partição do prefixo fora do contrato");
+            throw std::runtime_error("prefill M8B: prefix partition outside the contract");
         if (particao.tokens == 2048) validar_forma(2048, posicao);
         else if (plugE3_) plugE3_->validar_sequencia_M8B(particao.tokens / 2048, posicao);
     }
@@ -783,7 +799,7 @@ public:
         }
         if (!linhas || linhas > maximo_ || posicao < 0 || posicao >= contexto_ ||
             int64_t(linhas) > int64_t(contexto_) - posicao)
-            throw std::runtime_error("prefill grande: forma fora da reserva ou do contexto");
+            throw std::runtime_error("large prefill: shape outside the reservation or the context");
         if (usa_NPU(linhas)) plugE3_->validar_forma(linhas, posicao);
     }
 
@@ -808,7 +824,7 @@ public:
      *   memória sobrescrita como snapshot de uma camada anterior.
      */
     void configurar_despejo(const std::string& diretorio, const std::string& lista, int32_t de, int32_t ate) {
-        if (std::filesystem::exists(diretorio)) throw std::runtime_error("destino diagnóstico prefill já existe");
+        if (std::filesystem::exists(diretorio)) throw std::runtime_error("prefill diagnostic destination already exists");
         diretorio_ = diretorio; de_ = de; ate_ = ate;
         size_t inicio = 0;
         while (inicio <= lista.size()) {
@@ -827,11 +843,11 @@ public:
                 else if (l.categoria == "estado") {
                     if (std::find(estadosDespejo_.begin(), estadosDespejo_.end(), &l) == estadosDespejo_.end()) estadosDespejo_.push_back(&l);
                     achou = true;
-                } else throw std::runtime_error("prefill grande não retém esse temporário para despejo: " + l.nome);
+                } else throw std::runtime_error("large prefill does not retain this temporary for dumping: " + l.nome);
             }
-            if (!achou) throw std::runtime_error("nenhum banco diagnóstico prefill casa com " + item);
+            if (!achou) throw std::runtime_error("no prefill diagnostic bank matches " + item);
         }
-        if (despejarLogits_ && !logits_) throw std::runtime_error("banco de logits não reservado antes do Engram");
+        if (despejarLogits_ && !logits_) throw std::runtime_error("logits bank not reserved before Engram");
         std::filesystem::create_directories(diretorio_);
     }
 
@@ -845,7 +861,7 @@ public:
      */
     void configurar_despejo_residuo(const std::string& diretorio) {
         if (diretorio.empty() || !diretorioResiduo_.empty() || std::filesystem::exists(diretorio))
-            throw std::runtime_error("despejo_residuo_prefill vazio, repetido ou com destino já existente");
+            throw std::runtime_error("despejo_residuo_prefill empty, repeated or with an existing destination");
         std::filesystem::create_directories(diretorio);
         diretorioResiduo_ = diretorio;
     }
@@ -860,7 +876,7 @@ public:
         if(!despejarLogits_ || !logits_ || diretorio_.empty() || !estadosDespejo_.empty() ||
            ciclo_.invalidada || ciclo_.residuoPendente || ciclo_.controlesPendentes ||
            (tokensPrompt!=4096 && tokensPrompt!=8192 && tokensPrompt!=16384 && tokensPrompt!=32768))
-            throw std::runtime_error("seleção logits lote sem reserva/forma válida ou ciclo disponível");
+            throw std::runtime_error("batch logits selection without a valid reservation/shape or an available cycle");
         de_=ate_=int32_t(tokensPrompt)-1;
         logitsLoteSeletivos_=true;
     }
@@ -891,9 +907,9 @@ public:
      */
     void antecipar_engram_bloco_seguinte(const std::vector<int64_t>& tokens, int32_t posicao) {
         if (!seguinte_ || engramAntecipado_ || ciclo_.invalidada)
-            throw std::runtime_error("antecipação Engram sem bloco anterior concluído ou já pendente");
+            throw std::runtime_error("Engram prefetch without a completed previous block or already pending");
         if (tokens.empty() || tokens.size() > capacidade() || posicao != seguinte_->posicao)
-            throw std::runtime_error("antecipação Engram fora da reserva ou da ordem do prefill grande");
+            throw std::runtime_error("Engram prefetch outside the reservation or the large prefill order");
         validar_forma(uint32_t(tokens.size()), posicao);
         const size_t linhasPedido = tokens.size() > maximo_ ? size_t(2048) : tokens.size();
         const soma_cpu::PedidoAntecipacaoNgram pedido{seguinte_->requisicao, posicao, uint32_t(linhasPedido),
@@ -956,17 +972,17 @@ public:
         const std::unique_ptr<PreparoEngramPrefillGrande> antecipado = std::move(engramAntecipado_);
         seguinte_.reset();
         if (tokens.empty() || tokens.size() > capacidade() || posicao != proxima)
-            throw std::runtime_error("bloco fora da reserva ou da ordem do prefill grande");
+            throw std::runtime_error("block outside the reservation or the large prefill order");
         validar_forma(uint32_t(tokens.size()), posicao);
         (void)prefill_grande::chamada_usa_multimodal(multimodal_, posicao, tokens.size());
         // Rota M8B: chamada acima do bloco legado, exatamente a parte M8B da partição (o resto vem noutra chamada).
         const bool M8B = tokens.size() > maximo_;
         if (M8B && linhas_primeira_chamada(uint32_t(tokens.size())) != tokens.size())
-            throw std::runtime_error("chamada M8B com resto: o laço precisa dividir a linha antes de executar");
+            throw std::runtime_error("M8B call with a remainder: the loop must split the line before executing");
         const bool comNPU = usa_NPU(uint32_t(tokens.size()));
         if (comNPU || (M8B && plugE3_)) {
             if (ciclo_.invalidada || ciclo_.residuoPendente)
-                throw std::runtime_error("bloco E3 com ciclo inválido ou resíduo anterior ainda cedido");
+                throw std::runtime_error("E3 block with an invalid cycle or a previous residual still handed over");
             // No M8B o executor nativo vincula cada sub-bloco de 2048 ao plug antes da camada 0 dele.
             if (comNPU) plugE3_->iniciar_bloco(requisicao, uint32_t(tokens.size()), posicao);
         }
@@ -988,7 +1004,7 @@ public:
         configuracao.kvCacheFp8 = kvCacheFp8_;
         if (reservaHC_.controle) {
             if (chamadasHC_ == UINT64_MAX || ciclo_.invalidada || ciclo_.residuoPendente || ciclo_.controlesPendentes)
-                throw std::runtime_error("identidade HC esgotada ou ciclo anterior ainda indisponível");
+                throw std::runtime_error("HC identity exhausted or previous cycle still unavailable");
             configuracao.diagnosticoHC = reservaHC_;
             configuracao.diagnosticoHC.identidade = {++chamadasHC_, requisicao, posicao,
                 contexto[0], contexto[1], pedido.quantidade, moe_grande::CAMADA_HC_MOE};
@@ -1007,18 +1023,18 @@ public:
                     uint32_t tipo, uint64_t largura) -> const Ligacao& {
                     const Ligacao* encontrada = nullptr;
                     for (const auto& ligacao : ligacoes_) if (ligacao.nome == nome) {
-                        if (encontrada) throw std::runtime_error(std::string("vínculo produtores QSA repetido: ") + nome);
+                        if (encontrada) throw std::runtime_error(std::string("repeated QSA producers binding: ") + nome);
                         encontrada = &ligacao;
                     }
-                    if (!encontrada) throw std::runtime_error(std::string("vínculo produtores QSA ausente: ") + nome);
+                    if (!encontrada) throw std::runtime_error(std::string("missing QSA producers binding: ") + nome);
                     const auto& ligacao = *encontrada;
                     if (ligacao.categoria != categoria || ligacao.tipo != tipo || !ligacao.elementos ||
                         ligacao.elementos > UINT64_MAX / largura || ligacao.bytes != ligacao.elementos * largura ||
                         !ligacao.bytes || ligacao.bytes > SIZE_MAX || ligacao.buffer >= enderecos_.size())
-                        throw std::runtime_error(std::string("capacidade física produtores QSA incompatível: ") + nome);
+                        throw std::runtime_error(std::string("incompatible QSA producers physical capacity: ") + nome);
                     const uint64_t endereco = enderecos_[ligacao.buffer];
                     if (!endereco || endereco % 256 || ligacao.bytes > UINT64_MAX - endereco)
-                        throw std::runtime_error(std::string("endereço físico produtores QSA inválido: ") + nome);
+                        throw std::runtime_error(std::string("invalid QSA producers physical address: ") + nome);
                     return ligacao;
                 };
                 const auto& cacheK = resolverCapacidadeQSA("L03.self_attn.w8a16.k_cache", "estado", 2, sizeof(uint16_t));
@@ -1035,7 +1051,7 @@ public:
                     const auto& cima=resolverCapacidadeQSA("L03.hc_attn.hc_up.escala","peso",1,sizeof(float));
                     if (norma.elementos!=dimensoes_modelo::HC_LARGURA || baixo.elementos!=dimensoes_modelo::HC_LINHAS_BAIXO ||
                         cima.elementos!=dimensoes_modelo::HC_LARGURA)
-                        throw std::runtime_error("fontes físicasHCatenção516 com forma divergente");
+                        throw std::runtime_error("physical HC-attention 516 sources with a mismatched shape");
                     configuracao.diagnosticoHC.capacidadesPesosHCAtencao={
                         reinterpret_cast<const float*>(enderecos_[norma.buffer]),
                         reinterpret_cast<const float*>(enderecos_[baixo.buffer]),
@@ -1044,7 +1060,7 @@ public:
             }
             moe_grande::conferir_vista_HC(configuracao.diagnosticoHC, diagnosticoRota_, pedido.quantidade);
             for (const auto& ligacao : ligacoes_) {
-                if (ligacao.bytes > SIZE_MAX) throw std::runtime_error("vínculo excede capacidade representável no bracket HC");
+                if (ligacao.bytes > SIZE_MAX) throw std::runtime_error("binding exceeds the capacity representable in the HC bracket");
                 moe_grande::conferir_disjuncao_HC(configuracao.diagnosticoHC,
                     reinterpret_cast<const void*>(enderecos_.at(ligacao.buffer)), size_t(ligacao.bytes));
             }
@@ -1060,7 +1076,7 @@ public:
                 reinterpret_cast<const void*>(arena_),size_t(bytesArena_));
             if (configuracao.diagnosticoHC.identidade.tokens!=2048 || configuracao.janela!=64 ||
                 configuracao.partesAtencao!=9 || configuracao.tilesPorParte!=16)
-                throw std::runtime_error("pré-admissão516 fora da forma contratada");
+                throw std::runtime_error("pre-admission 516 outside the contracted shape");
             prefill_grande::conferir_fontes_HC_atencao(configuracao,plano,arena_);
             moe_grande::conferir_capacidades_produtores_QSA(configuracao.diagnosticoHC,
                 {plano.bancos[uint32_t(prefill_grande::BancoPrefill::ENTRADA_DENSA)].bytes,
@@ -1161,10 +1177,11 @@ public:
         resultado_ = prefill_grande::medir_HOST_prefill("ligacao_e_execucao_nativa", [&] {
             return executar_prefill_ligado(plano_, programas, paginas, pedido, configuracao, auxiliar_,
                 tabela_, quente_, arena_, bytesArena_, ciclo_, ligacao,
-                ligacaoReaproveitada_ ? &cacheLigacao_ : nullptr, M8B, deltaE8M0_);
+                ligacaoReaproveitada_ ? &cacheLigacao_ : nullptr, M8B, deltaE8M0_,
+                yarnFreqDev_, yarnMscale_);
         });
         if (zeragemBloco)
-            throw std::logic_error("zeragem da abertura adiada não foi consumida pelo executor nativo");
+            throw std::logic_error("deferred opening zeroing was not consumed by the native executor");
         uint64_t posterior = uint64_t(proxima);
         prefill_grande::medir_HOST_prefill("publicacao_controles", [&] {
             publicar_controles_prefill(ligacao, programas, pedido, resultado_, ciclo_, contexto, posterior);
@@ -1177,18 +1194,18 @@ public:
         const double parede = std::chrono::duration<double, std::milli>(fimHOST - inicioHOST).count();
         const int32_t argmaxRetorno = resultado_.cabecaPulada ? -1 : int32_t(resultado_.cabeca.id);
         const int32_t chaveArgmaxLog = resultado_.cabecaPulada ? 0 : resultado_.cabeca.chave;
-        std::fprintf(stderr, "prefill_grande rota=estatica_externa requisicao=%llu posicao=%d tokens=%u argmax=%d parede_ms=%.6f intervalo_GPU_ms=%.6f ids=%zu CPU_hash_ns=%llu CPU_total_ns=%llu engram_linhas=%s chave_argmax=%d cabeca_pulada=%s multimodal=%s\n",
+        std::fprintf(stderr, "prefill_grande route=static_external request=%llu position=%d tokens=%u argmax=%d wall_ms=%.6f interval_GPU_ms=%.6f ids=%zu CPU_hash_ns=%llu CPU_total_ns=%llu engram_rows=%s key_argmax=%d head_skipped=%s multimodal=%s\n",
             (unsigned long long)requisicao, posicao, linhas_, argmaxRetorno, parede, double(intervaloGPU),
             resultado_.engram.passo.ids.size(), (unsigned long long)resultado_.engram.telemetria.calculo_parede_ns,
             (unsigned long long)resultado_.engram.telemetria.total_parede_ns,
-            antecipado ? "antecipadas" : inicioLocal ? "antes_ligacao" : "no_bloco", chaveArgmaxLog,
-            resultado_.cabecaPulada ? "sim" : "nao",
-            prefill_grande::chamada_usa_multimodal(multimodal_, posicao, linhas_) ? "sim" : "nao");
-        if (M8B) std::fprintf(stderr, "prefill_grande M8B posicao=%d tokens=%u subblocos=%u\n",
+            antecipado ? "early" : inicioLocal ? "before_binding" : "in_block", chaveArgmaxLog,
+            resultado_.cabecaPulada ? "yes" : "no",
+            prefill_grande::chamada_usa_multimodal(multimodal_, posicao, linhas_) ? "yes" : "no");
+        if (M8B) std::fprintf(stderr, "prefill_grande M8B position=%d tokens=%u subblocks=%u\n",
                               posicao, linhas_, (linhas_ + 2047) / 2048);
-        std::fprintf(stderr, "prefill_grande engram_publicacao=fluxo misturador_final=ultimo_ladrilho fusoes=todos_blocos posicao=%d\n", posicao);
+        std::fprintf(stderr, "prefill_grande engram_publication=stream mixer_final=last_tile fusions=all_blocks position=%d\n", posicao);
         const auto& CPU = resultado_.engram.telemetria;
-        std::fprintf(stderr,"prefill_CPU modo=%s preparo_dono_ns=%llu fila_ns=%llu envio_ns=%llu inicio_calculo_ns=%llu fim_calculo_ns=%llu entrada_consumo_ns=%llu espera_consumo_ns=%llu pronto_ao_consumir=%u escopo=CPU_sem_prova_overlap_GPU\n",
+        std::fprintf(stderr,"prefill_CPU modo=%s setup_owner_ns=%llu queue_ns=%llu send_ns=%llu start_compute_ns=%llu end_compute_ns=%llu input_consumption_ns=%llu wait_consumption_ns=%llu ready_on_consume=%u scope=CPU_without_proof_overlap_GPU\n",
             CPU.modo==soma_cpu::ModoCalculoNgram::SERIAL_CHAMADOR ? "serial" : "antecipado",
             (unsigned long long)CPU.preparo_dono_ns,(unsigned long long)CPU.fila_ns,
             (unsigned long long)CPU.envio_instante_ns,(unsigned long long)CPU.inicio_calculo_instante_ns,
@@ -1215,7 +1232,7 @@ public:
 
     /** @copydoc ExecutorPrefillGrandeServe::ler_ultimo_hidden @llmdoc Somente transporte da última linha verdadeira. */
     void ler_ultimo_hidden(float* destino, uint64_t elementos) override {
-        if (!linhas_) throw std::runtime_error("último hidden prefill indisponível");
+        if (!linhas_) throw std::runtime_error("last prefill hidden unavailable");
         ler_linha_hidden(linhas_ - 1, destino, elementos);
     }
 
@@ -1230,7 +1247,7 @@ public:
      */
     void ler_linha_hidden(uint32_t linha, float* destino, uint64_t elementos) override {
         if (!destino || elementos != dimensoes_modelo::HC_LARGURA || linha >= linhas_ || !ciclo_.residuoPendente)
-            throw std::runtime_error("linha do hidden prefill indisponível");
+            throw std::runtime_error("prefill hidden line unavailable");
         moe_grande::exigir_HIP(hipMemcpy(destino, resultado_.residuoHC + uint64_t(linha) * dimensoes_modelo::HC_LARGURA,
                                       size_t(elementos * 4), hipMemcpyDeviceToHost));
     }
@@ -1256,7 +1273,7 @@ public:
      *   síncrona e liberar_residuo anteriores devem já ter encerrado os consumidores. */
     void conferir_fim_lote() const {
         if(ciclo_.invalidada || ciclo_.residuoPendente || ciclo_.controlesPendentes || linhas_ || engramAntecipado_)
-            throw std::runtime_error("fim lote com ciclo inválido, resíduo ainda cedido ou Engram antecipado pendente");
+            throw std::runtime_error("batch end with an invalid cycle, a residual still handed over or a pending Engram prefetch");
     }
 
     /** @copydoc ExecutorPrefillGrandeServe::liberar_residuo @llmdoc Reuso somente depois do consumidor concluído. */

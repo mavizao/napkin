@@ -99,7 +99,7 @@ struct Plano {
         const auto it=indice.find(nome);
         if(it!=indice.end()) {
             const auto& b=bancos[it->second];
-            if(b.bytes!=bytes || b.dtype!=dtype || b.classe!=classe) throw std::runtime_error("banco reaberto com outro formato: "+nome);
+            if(b.bytes!=bytes || b.dtype!=dtype || b.classe!=classe) throw std::runtime_error("bank reopened with another format: "+nome);
             return it->second;
         }
         bancos.push_back({classe,nome,dtype,forma,bytes,camada,0});
@@ -115,7 +115,7 @@ struct Plano {
      */
     uint32_t exigir(const std::string& nome) const {
         const auto it=indice.find(nome);
-        if(it==indice.end()) throw std::runtime_error("banco ausente do plano: "+nome);
+        if(it==indice.end()) throw std::runtime_error("bank missing from the plan: "+nome);
         return it->second;
     }
 };
@@ -141,13 +141,13 @@ constexpr size_t SHARDS_CHECKPOINT=(dimensoes_modelo::MODELO_ID==2) ? 33u : 131u
  */
 inline std::vector<TensorCru> ler_cabecalho(const std::filesystem::path& caminho) {
     std::ifstream f(caminho,std::ios::binary);
-    if(!f) throw std::runtime_error("shard ausente: "+caminho.string());
+    if(!f) throw std::runtime_error("missing shard: "+caminho.string());
     uint64_t n=0;
     f.read(reinterpret_cast<char*>(&n),8);
-    if(!f || !n || n>(64ull<<20)) throw std::runtime_error("cabeçalho safetensors inválido: "+caminho.string());
+    if(!f || !n || n>(64ull<<20)) throw std::runtime_error("invalid safetensors header: "+caminho.string());
     std::string t(size_t(n),'\0');
     f.read(t.data(),std::streamsize(n));
-    if(!f) throw std::runtime_error("cabeçalho safetensors truncado: "+caminho.string());
+    if(!f) throw std::runtime_error("truncated safetensors header: "+caminho.string());
     const auto raiz=json::analisar(t);
     std::vector<TensorCru> r;
     for(size_t j=0;j<raiz.chaves.size();++j) {
@@ -157,7 +157,7 @@ inline std::vector<TensorCru> ler_cabecalho(const std::filesystem::path& caminho
         x.nome=k;x.dtype=v["dtype"].str();x.shard=caminho.filename().string();
         for(const auto& d:v["shape"].lista) x.forma.push_back(uint64_t(d.inteiro()));
         const auto& o=v["data_offsets"].lista;
-        if(o.size()!=2) throw std::runtime_error("data_offsets inválido: "+k);
+        if(o.size()!=2) throw std::runtime_error("invalid data_offsets: "+k);
         x.inicio=8+n+uint64_t(o[0].inteiro());x.bytes=uint64_t(o[1].inteiro()-o[0].inteiro());
         r.push_back(x);
     }
@@ -173,7 +173,7 @@ inline std::vector<TensorCru> ler_cabecalho(const std::filesystem::path& caminho
  */
 inline json::Valor ler_config(const std::filesystem::path& caminho) {
     std::ifstream f(caminho,std::ios::binary);
-    if(!f) throw std::runtime_error("config.json ausente: "+caminho.string());
+    if(!f) throw std::runtime_error("missing config.json: "+caminho.string());
     const std::string t((std::istreambuf_iterator<char>(f)),{});
     auto raiz=json::analisar(t);
     return raiz.tem("text_config") ? raiz["text_config"] : raiz;
@@ -202,7 +202,7 @@ inline std::string forma_texto(const std::vector<uint64_t>& f) {
  */
 inline void exigir_forma(const TensorCru& x,const char* dtype,const std::vector<uint64_t>& forma) {
     if(x.dtype!=dtype || x.forma!=forma)
-        throw std::runtime_error("tensor com forma inesperada: "+x.nome+" "+x.dtype+forma_texto(x.forma)+", esperado "+dtype+forma_texto(forma));
+        throw std::runtime_error("tensor with unexpected shape: "+x.nome+" "+x.dtype+forma_texto(x.forma)+", expected "+dtype+forma_texto(forma));
 }
 
 /**
@@ -243,9 +243,9 @@ inline Destino destino_int8(Plano& p,const std::string& base,uint64_t linhas,uin
  */
 inline Destino destino_mxfp4_densa(Plano& p,const std::string& base,uint64_t linhas,uint64_t k,uint64_t linha0,int camada) {
     if(!k || k%32!=0)
-        throw std::runtime_error("destino MXFP4 denso exige k múltiplo positivo de 32: "+base+" k="+std::to_string(k));
+        throw std::runtime_error("dense MXFP4 destination requires k to be a positive multiple of 32: "+base+" k="+std::to_string(k));
     if(!linhas || linhas%16!=0 || linha0%16!=0)
-        throw std::runtime_error("destino MXFP4 denso exige linhas e linha0 múltiplos de 16: "+base+
+        throw std::runtime_error("dense MXFP4 destination requires linhas and linha0 to be multiples of 16: "+base+
                                  " linhas="+std::to_string(linhas)+" linha0="+std::to_string(linha0));
     Destino d;
     d.t=Transformacao::MXFP4_DENSA_BF16;
@@ -266,7 +266,7 @@ inline Destino destino_mxfp4_densa(Plano& p,const std::string& base,uint64_t lin
  * @throws std::runtime_error: tensor não BF16
  */
 inline Destino destino_f32(Plano& p,const std::string& nome,const TensorCru& x,int camada) {
-    if(x.dtype!="BF16") throw std::runtime_error("vetor F32 do contrato não é BF16 no checkpoint: "+x.nome);
+    if(x.dtype!="BF16") throw std::runtime_error("contract F32 vector is not BF16 in the checkpoint: "+x.nome);
     Destino d;
     d.t=Transformacao::BF16_F32;
     d.banco=p.banco("peso",nome,"F32",x.bytes*2,forma_texto(x.forma),camada);
@@ -290,7 +290,7 @@ inline std::vector<float> frequencias_rope(uint32_t rotary,double theta) {
         0x3cf11176,0x3c91ad39,0x3c301052,0x3bd4ca14,0x3b80967d,0x3b1b690c,0x3abbd3ec,0x3a6301e2,0x3a092e02,0x39a5cb5f,
         0x394860c1,0x38f22ce3,0x3892587f,0x3830df51,0x37d5c442,0x37812dac,0x371c1fc4,0x36bcb0c0,0x36640cc6,0x3609cf4b,
         0x35a68e4c,0x35494c56,0x34f3499c,0x3493048e,0x3431af44};
-    if(rotary!=64 || theta!=1e7) throw std::runtime_error("RoPE fora da tabela do checkpoint: rotary="+std::to_string(rotary));
+    if(rotary!=64 || theta!=1e7) throw std::runtime_error("RoPE outside the checkpoint table: rotary="+std::to_string(rotary));
     std::vector<float> r(32);
     std::memcpy(r.data(),BITS,sizeof BITS);
     return r;
@@ -312,7 +312,7 @@ inline int interpretar_gdn_mxfp4(const std::string& v) {
     if(v=="4" || v=="out_miolo") return 4;
     if(v=="5" || v=="qsa_sem_ab") return 5;
     if(v=="6" || v=="qsa_sem_ab_moe_int8") return 6;
-    throw std::runtime_error("gdn_mxfp4 aceita 0/nao, 1/sim, 2/sem_ab, 3/out, 4/out_miolo, 5/qsa_sem_ab ou 6/qsa_sem_ab_moe_int8: "+v);
+    throw std::runtime_error("gdn_mxfp4 accepts 0/nao, 1/sim, 2/sem_ab, 3/out, 4/out_miolo, 5/qsa_sem_ab or 6/qsa_sem_ab_moe_int8: "+v);
 }
 
 /**
@@ -434,7 +434,7 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         const uint64_t baixo=grupo=="hyper_connection_mixer" ? HC_BAIXO : HC_BAIXO+HC_RAMOS, R=HC_RAMOS*HC_H;
         if(peca=="input_mix_weight_down") { exigir_forma(x,"BF16",{HC_BAIXO,R}); d=destino_int8(p,base+".hc_down",baixo,R,0,cam); }
         else if(peca=="block_inject_weight") {
-            if(baixo==HC_BAIXO) throw std::runtime_error("inject num HC sem inject: "+x.nome);
+            if(baixo==HC_BAIXO) throw std::runtime_error("inject num HC without inject: "+x.nome);
             exigir_forma(x,"BF16",{HC_RAMOS,R}); d=destino_int8(p,base+".hc_down",baixo,R,HC_BAIXO,cam);
         } else if(peca=="input_mix_weight_up") {
             exigir_forma(x,"BF16",{R,HC_BAIXO}); d=destino_int8(p,base+".hc_up",R,HC_BAIXO,0,cam); d.permutar_hc=true;
@@ -460,10 +460,10 @@ inline bool mtp_moe_mxfp4_ativo(int gdn_mxfp4_modo) {
     if(!env || env[0]=='\0' || std::strcmp(env,"0")==0 || std::strcmp(env,"nao")==0) return false;
     if(std::strcmp(env,"1")==0 || std::strcmp(env,"sim")==0) {
         if(gdn_mxfp4_modo==6)
-            throw std::runtime_error("gdn_mxfp4=6 (qsa_sem_ab_moe_int8) mantém mtp.moe.* em INT8 e recusa MK395_MTP_MOE_MXFP4=1|sim");
+            throw std::runtime_error("gdn_mxfp4=6 (qsa_sem_ab_moe_int8) keeps mtp.moe.* in INT8 and rejects MK395_MTP_MOE_MXFP4=1|sim");
         return true;
     }
-    throw std::runtime_error(std::string("MK395_MTP_MOE_MXFP4 inválido (aceita 0|1|nao|sim): ")+env);
+    throw std::runtime_error(std::string("invalid MK395_MTP_MOE_MXFP4 (accepts 0|1|nao|sim): ")+env);
 }
 
 /**
@@ -486,12 +486,12 @@ inline bool mtp_moe_mxfp4_ativo(int gdn_mxfp4_modo) {
 inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const json::Valor& config,uint32_t contexto,
                           uint32_t lote,uint32_t m,int gdn_mxfp4_modo=0) {
     if(gdn_mxfp4_modo<0 || gdn_mxfp4_modo>6)
-        throw std::runtime_error("gdn_mxfp4_modo fora de 0..6: "+std::to_string(gdn_mxfp4_modo));
+        throw std::runtime_error("gdn_mxfp4_modo outside 0..6: "+std::to_string(gdn_mxfp4_modo));
     std::vector<std::filesystem::path> shards;
     for(const auto& e:std::filesystem::directory_iterator(pasta_cabecalhos))
         if(e.path().extension()==".safetensors") shards.push_back(e.path());
     std::sort(shards.begin(),shards.end());
-    if(shards.size()!=SHARDS_CHECKPOINT) throw std::runtime_error("esperava "+std::to_string(SHARDS_CHECKPOINT)+" shards em "+pasta_cabecalhos.string()+", achei "+std::to_string(shards.size()));
+    if(shards.size()!=SHARDS_CHECKPOINT) throw std::runtime_error("expected "+std::to_string(SHARDS_CHECKPOINT)+" shards in "+pasta_cabecalhos.string()+", found "+std::to_string(shards.size()));
     std::vector<TensorCru> todos;
     for(const auto& s:shards) { auto v=ler_cabecalho(s); todos.insert(todos.end(),v.begin(),v.end()); }
     std::sort(todos.begin(),todos.end(),[](const TensorCru& a,const TensorCru& b){ return a.nome<b.nome; });
@@ -510,19 +510,19 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         if(std::regex_match(x.nome,g,re_camada)) { cam=std::stoi(g[1]);resto=g[2];char b[8];std::snprintf(b,sizeof b,"L%02d",cam);pre=b; }
         else if(std::regex_match(x.nome,g,re_mtp)) { cam=int(CAMADA_MTP);resto=g[2];pre="mtp"; }
         else if(x.nome.rfind("model.language_model.",0)==0) resto=x.nome.substr(21);
-        else if(x.nome!="lm_head.weight") throw std::runtime_error("tensor fora do plano: "+x.nome);
+        else if(x.nome!="lm_head.weight") throw std::runtime_error("tensor outside the plan: "+x.nome);
         Destino d;
         std::smatch e;
         if(destino_contrato(p,pre,resto,x,cam,d,gdn_mxfp4_modo)) {
         } else if(std::regex_match(resto,e,re_expert)) {
             const uint32_t ex=e[2].matched ? uint32_t(std::stoul(e[2])) : EXPERT_COMPARTILHADO;
             const std::string mat=e[3];const bool escala=e[4]=="weight_scale";
-            if(ex>EXPERT_COMPARTILHADO) throw std::runtime_error("expert fora de 0.."+std::to_string(EXPERT_COMPARTILHADO-1)+": "+x.nome);
+            if(ex>EXPERT_COMPARTILHADO) throw std::runtime_error("expert outside 0.."+std::to_string(EXPERT_COMPARTILHADO-1)+": "+x.nome);
             if(x.dtype=="U8") {  // target: MXFP4 cru do Quark -> ladrilho da F3
                 constexpr uint64_t MOE_I=uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO);
                 const uint64_t linhas=mat=="down" ? HC_H : MOE_I,k=mat=="down" ? MOE_I : HC_H;
                 const std::vector<uint64_t> esperada={linhas,escala ? k/32 : k/2};
-                if(x.forma!=esperada || cam==int(CAMADA_MTP)) throw std::runtime_error("expert MXFP4 com forma inesperada: "+x.nome);
+                if(x.forma!=esperada || cam==int(CAMADA_MTP)) throw std::runtime_error("MXFP4 expert with unexpected shape: "+x.nome);
                 const uint64_t bloco=linhas*(escala ? k/32 : k/2);
                 d.t=escala ? Transformacao::MXFP4_ESCALA : Transformacao::MXFP4_PESO;
                 d.banco=p.banco("peso",pre+".moe."+mat[0]+(escala ? "s" : "w"),escala ? "E8M0" : "U8_MXFP4",EXPERTS_BLOCOS*bloco,
@@ -545,7 +545,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
                     d.banco_escala=p.banco("peso",pre+".moe."+mat+".escala","F32_ESCALA",EXPERTS_BLOCOS*n*4,"["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(n)+"]",cam);
                     d.desl=uint64_t(ex)*n*k;d.desl_escala=uint64_t(ex)*n*4;
                 }
-            } else throw std::runtime_error("expert com dtype inesperado: "+x.nome+" "+x.dtype);
+            } else throw std::runtime_error("expert with unexpected dtype: "+x.nome+" "+x.dtype);
         } else if(resto=="mlp.gate.weight") {
             exigir_forma(x,"BF16",{uint64_t(dimensoes_modelo::EXPERTS),HC_H});
             d.banco=p.banco("peso",pre+".moe.router","BF16",x.bytes,forma_texto({uint64_t(dimensoes_modelo::EXPERTS),HC_H}),cam);
@@ -561,7 +561,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
             }
         } else if(x.dtype=="BF16" || x.dtype=="I64") {
             d.banco=p.banco("peso",pre+"."+sem_weight(resto),x.dtype,x.bytes,forma_texto(x.forma),cam);
-        } else throw std::runtime_error("tensor fora das classes do plano: "+x.nome+" "+x.dtype);
+        } else throw std::runtime_error("tensor outside the plan classes: "+x.nome+" "+x.dtype);
         p.tensores.push_back({x,d});
     }
     // Cobertura dos bancos fundidos: a soma dos bytes gravados por destino tem de fechar o banco (antes do 256 B).
@@ -598,7 +598,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
             }
         }
         if((esperado_coberto+255)/256*256!=p.bancos[b].bytes)
-            throw std::runtime_error("banco fundido incompleto: "+p.bancos[b].nome+" "+std::to_string(esperado_coberto)+" de "+std::to_string(p.bancos[b].bytes)+" B");
+            throw std::runtime_error("incomplete fused bank: "+p.bancos[b].nome+" "+std::to_string(esperado_coberto)+" of "+std::to_string(p.bancos[b].bytes)+" B");
     }
     // Frequências do RoPE (QSA_PREPARAR a5, F32 [rotary/2]).
     {
@@ -614,7 +614,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         dk=uint64_t(config["linear_key_head_dim"].inteiro()),dv=uint64_t(config["linear_value_head_dim"].inteiro()),
         canais=2*uint64_t(config["linear_num_key_heads"].inteiro())*dk+hv*dv,h=uint64_t(config["hidden_size"].inteiro()),
         hc=uint64_t(config["hc_count"].inteiro());
-    if(!T || T%cr || T%16) throw std::runtime_error("contexto tem de ser múltiplo de 16 e da compressão do indexador");
+    if(!T || T%cr || T%16) throw std::runtime_error("context must be a multiple of 16 and of the indexer compression");
     auto f=[](std::initializer_list<uint64_t> l){ return forma_texto(std::vector<uint64_t>(l)); };
     std::vector<int> cheias;
     for(size_t i=0;i<tipos.size();++i) if(tipos[i].str()=="full_attention") cheias.push_back(int(i));
@@ -678,7 +678,7 @@ inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,int8
     const uint64_t passo=(n+nt-1)/nt;
     for(uint32_t t=0;t<nt;++t) { const uint64_t a=t*passo,z=std::min(n,a+passo); if(a<z) ts.emplace_back(faixa,a,z); }
     for(auto& t:ts) t.join();
-    if(nao_finito) throw std::runtime_error("peso BF16 não finito não é quantizável em INT8");
+    if(nao_finito) throw std::runtime_error("non-finite BF16 weight cannot be quantized to INT8");
 }
 
 /**
@@ -699,7 +699,7 @@ inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,int8
 inline void quantizar_bf16_mxfp4_bloco32(const uint16_t* bf16,uint64_t linhas,uint64_t k,
                                          std::vector<uint8_t>& saida_peso,std::vector<uint8_t>& saida_escala) {
     if(!k || k%32!=0)
-        throw std::runtime_error("quantizar_bf16_mxfp4_bloco32 exige k múltiplo positivo de 32: k="+std::to_string(k));
+        throw std::runtime_error("quantizar_bf16_mxfp4_bloco32 requires k to be a positive multiple of 32: k="+std::to_string(k));
     const uint64_t blocos_k=k/32;
     const uint64_t bytes_linha=k/2;
     saida_peso.resize(size_t(linhas*bytes_linha));
@@ -770,7 +770,7 @@ inline void quantizar_bf16_mxfp4_bloco32(const uint16_t* bf16,uint64_t linhas,ui
         }
         for(auto& t:ts) t.join();
     }
-    if(nao_finito) throw std::runtime_error("peso BF16 não finito não é quantizável em MXFP4");
+    if(nao_finito) throw std::runtime_error("non-finite BF16 weight cannot be quantized to MXFP4");
 }
 
 /**
@@ -834,7 +834,7 @@ inline void ladrilhar_bloco(const uint8_t* natural,uint64_t linhas,uint64_t k,ui
 inline void ladrilhar_densa_mxfp4_n16(const uint8_t* peso_nat,const uint8_t* escala_nat,uint64_t linhas,uint64_t k,
                                       std::vector<uint8_t>& peso_lad,std::vector<uint8_t>& escala_lad) {
     if(linhas==0 || (linhas%16)!=0 || k==0 || (k%32)!=0)
-        throw std::runtime_error("ladrilhar_densa_mxfp4_n16 exige linhas múltiplo de 16 e k múltiplo de 32");
+        throw std::runtime_error("ladrilhar_densa_mxfp4_n16 requires linhas to be a multiple of 16 and k a multiple of 32");
     const uint64_t grupos=k/32;
     const uint64_t tiles=linhas/16;
     peso_lad.resize(size_t(linhas*(k/2)));
@@ -889,7 +889,7 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
             area.saida.resize(size_t(n*k));area.escala.resize(size_t(n));
             quantizar_int8_canal(reinterpret_cast<const uint16_t*>(cru),n,k,reinterpret_cast<int8_t*>(area.saida.data()),area.escala.data());
             if(d.permutar_hc) {
-                if(n!=HC_RAMOS*HC_H) throw std::runtime_error("permutação do HC fora de [HC_LARGURA, k]: "+x.nome);
+                if(n!=HC_RAMOS*HC_H) throw std::runtime_error("HC permutation outside [HC_LARGURA, k]: "+x.nome);
                 area.permutada.resize(size_t(n*k));area.escala_permutada.resize(size_t(n));
                 for(uint64_t r=0;r<HC_RAMOS;++r) for(uint64_t dd=0;dd<HC_H;++dd) {
                     std::memcpy(area.permutada.data()+(dd*HC_RAMOS+r)*k,area.saida.data()+(r*HC_H+dd)*k,size_t(k));
@@ -905,7 +905,7 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
             const bool es=d.t==Transformacao::MXFP4_ESCALA;
             const uint64_t linhas=x.forma[0],k=es ? x.forma[1]*32 : x.forma[1]*2;
             if(es) for(uint64_t i=0;i<x.bytes;++i) if(cru[i]==0xFF || cru[i]>E8M0_MAXIMO_KERNEL)
-                throw std::runtime_error("escala E8M0 "+std::to_string(cru[i])+" (NaN ou acima de 240) em "+x.nome);
+                throw std::runtime_error("E8M0 scale "+std::to_string(cru[i])+" (NaN or above 240) in "+x.nome);
             area.saida.resize(size_t(x.bytes));
             ladrilhar_bloco(cru,linhas,k,d.lanes,es,area.saida.data());
             subir(d.banco,d.desl,area.saida.data(),x.bytes);
@@ -916,11 +916,11 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
             const uint64_t n_pad=(n+15u)/16u*16u;
             const uint64_t desl_bloco_p=16u*(k/2u),desl_bloco_e=16u*(k/32u);
             if((d.desl%desl_bloco_p)!=0 || (d.desl_escala%desl_bloco_e)!=0)
-                throw std::runtime_error("deslocamento MXFP4 denso fora de fronteira de 16 linhas: "+x.nome);
+                throw std::runtime_error("dense MXFP4 offset not on a 16-row boundary: "+x.nome);
             const uint16_t* fonte_bf16=reinterpret_cast<const uint16_t*>(cru);
             std::vector<uint16_t> buf_tmp;
             if(d.permutar_hc) {
-                if(n!=HC_RAMOS*HC_H) throw std::runtime_error("permutação do HC MXFP4 fora de [HC_LARGURA, k]: "+x.nome);
+                if(n!=HC_RAMOS*HC_H) throw std::runtime_error("MXFP4 HC permutation outside [HC_LARGURA, k]: "+x.nome);
                 buf_tmp.resize(size_t(n*k));
                 for(uint64_t r=0;r<HC_RAMOS;++r) for(uint64_t dd=0;dd<HC_H;++dd)
                     std::memcpy(buf_tmp.data()+(dd*HC_RAMOS+r)*k,fonte_bf16+(r*HC_H+dd)*k,size_t(k*2));
@@ -948,7 +948,7 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
             return;
         }
     }
-    throw std::runtime_error("transformação desconhecida: "+x.nome);
+    throw std::runtime_error("unknown transformation: "+x.nome);
 }
 
 /**

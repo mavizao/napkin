@@ -59,7 +59,7 @@ inline void validar_especialista_MoE_E3(const EspecialistaE3 &e, const f3moe::Ba
     const TrabalhoMoE &trabalho) {
   auto &grafo = e.porta.grafo;
   if (&grafo != &e.expansao.grafo || &grafo != &e.reducao.grafo)
-    throw std::logic_error("programas MoE E3 de sessões diferentes");
+    throw std::logic_error("E3 MoE programs from different sessions");
   e.porta.validar(); e.expansao.validar(); e.reducao.validar();
   const auto &forma = e.porta.forma;
   if (e.indice > dimensoes_modelo::MOE_INDICE_COMPARTILHADO || !e.quantidade || trabalho.M == 0 ||
@@ -83,7 +83,7 @@ inline void validar_especialista_MoE_E3(const EspecialistaE3 &e, const f3moe::Ba
       static_cast<void *>(e.porta.B_GPU) == static_cast<void *>(e.expansao.C_GPU) ||
       static_cast<void *>(e.expansao.A_GPU) == static_cast<void *>(e.porta.C_GPU) ||
       static_cast<void *>(e.expansao.B_GPU) == static_cast<void *>(e.porta.C_GPU))
-    throw std::invalid_argument("contrato MoE E3 inválido ou C porta/expansão sobreposto");
+    throw std::invalid_argument("invalid E3 MoE contract or overlapping gate/expansion C");
   grafo.exigir_lease(trabalho.X, trabalho.M * dimensoes_modelo::OCULTO * sizeof(uint16_t));
   grafo.exigir_lease(trabalho.tokens, trabalho.M * dimensoes_modelo::MOE_PARCELAS * sizeof(uint32_t));
   grafo.exigir_lease(trabalho.coeficientes, trabalho.M * dimensoes_modelo::MOE_PARCELAS * sizeof(float));
@@ -181,7 +181,7 @@ inline void enfileirar_saida_especialista_E3(const EspecialistaE3 &e, const Trab
  * @throws std::runtime_error erro de preparo
  * @llmdoc Lançada só depois da espera: nenhum usuário fica sem prova. */
 inline void exigir_lote_sem_erro_E3(unsigned erro, const char *lote) {
-  if (erro) throw std::runtime_error(std::string("preparo MoE E3 recusado no lote ") + lote + ", erro=" + std::to_string(erro));
+  if (erro) throw std::runtime_error(std::string("E3 MoE preparation rejected in batch ") + lote + ", error=" + std::to_string(erro));
 }
 
 /** Executa todos os especialistas planejados em lotes encadeados.
@@ -200,7 +200,7 @@ inline void executar_lotes_MoE_E3(const std::vector<EspecialistaE3> &especialist
   if (especialistas.empty()) return;
   auto &grafo = especialistas.front().porta.grafo;
   enfileirar_entrada_especialista_E3(especialistas[0], bancos, trabalho);
-  exigir_lote_sem_erro_E3(grafo.esperar_lote(trabalho.erros), "entrada inicial");
+  exigir_lote_sem_erro_E3(grafo.esperar_lote(trabalho.erros), "initial input");
   auto porta0 = especialistas[0].porta, expansao0 = especialistas[0].expansao;
   porta0.submeter(); expansao0.submeter();
   porta0.aguardar_saida(); expansao0.aguardar_saida();

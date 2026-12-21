@@ -58,12 +58,16 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Iterator
 
-from .raciocinio import separar_raciocinio, sufixo_parcial
+from .raciocinio import FIM_RACIOCINIO, FIM_RACIOCINIO_MISTRAL, separar_raciocinio, sufixo_parcial
 
 ABERTURA_CHAMADA = "<tool_call>"
 FECHAMENTO_CHAMADA = "</tool_call>"
 ABERTURA_PARAMETRO = "<parameter="
 FECHAMENTO_PARAMETRO = "</parameter>"
+ABERTURA_CHAMADA_MISTRAL = "[TOOL_CALLS]"
+MARCA_ARGS_MISTRAL = "[ARGS]"
+MARCA_ID_CHAMADA_MISTRAL = "[CALL_ID]"
+FORMATOS_CHAMADA = ("qwen", "mistral")
 TIPOS_ESCOLHA = ("auto", "obrigatoria", "especifica")
 TIPOS_JSON = ("integer", "number", "boolean", "object", "array", "null")
 TAMANHO_MAX_NOME = 64
@@ -169,38 +173,48 @@ def validar_ferramentas(ferramentas: Any) -> dict:
     return esquemas
 
 
-def _prefixo_forcado(escolha: Any, esquemas: dict) -> str:
-    """Texto que força o começo da resposta conforme a escolha de ferramenta.
+def _prefixo_forcado(escolha: Any, esquemas: dict, formato: str = "qwen") -> str:
+    """Texto que força o começo da resposta conforme a escolha de ferramenta e o formato do modelo.
 
     @param escolha `{"tipo": "auto"|"obrigatoria"|"especifica", "nome"?}`.
     @param esquemas nomes das ferramentas válidas.
-    @return str vazio (auto), `<tool_call>\\n` (obrigatória) ou `<tool_call>\\n<function=NOME>\\n` (específica).
-    @throws ValueError escolha fora da forma ou ferramenta específica que não está na lista.
-    @llmdoc É o mesmo começo que o template escreve ao re-renderizar uma chamada do histórico.
+    @param formato `"qwen"` (padrão) ou `"mistral"` (`[TOOL_CALLS]` / `[TOOL_CALLS]NOME[ARGS]`).
+    @return str prefixo estrutural (vazio na escolha automática).
+    @throws ValueError escolha fora da forma, formato desconhecido ou ferramenta específica ausente da lista.
+    @llmdoc É o mesmo começo que o template do modelo escreve ao re-renderizar uma chamada do histórico.
     """
+    if formato not in FORMATOS_CHAMADA:
+        raise ValueError(f"unsupported call format: {formato!r}")
     if not isinstance(escolha, dict) or escolha.get("tipo") not in TIPOS_ESCOLHA:
         raise ValueError(f"the tool choice must be {{\"tipo\": {' | '.join(TIPOS_ESCOLHA)}}}")
     if escolha["tipo"] == "auto":
         return ""
     if escolha["tipo"] == "obrigatoria":
-        return ABERTURA_CHAMADA + "\n"
+        return ABERTURA_CHAMADA_MISTRAL if formato == "mistral" else (ABERTURA_CHAMADA + "\n")
     nome = escolha.get("nome")
     if nome not in esquemas:
         raise ValueError(f"tool choice: the tool {nome!r} is not in the tool list")
+    if formato == "mistral":
+        if "[" in nome or "]" in nome:
+            raise ValueError(f"tool choice: tool name {nome!r} cannot contain '[' or ']' in mistral format")
+        return f"{ABERTURA_CHAMADA_MISTRAL}{nome}{MARCA_ARGS_MISTRAL}"
     return f"{ABERTURA_CHAMADA}\n<function={nome}>\n"
 
 
-def preparar_ferramentas(pedido: dict) -> PreparoFerramentas:
+def preparar_ferramentas(pedido: dict, formato: str = "qwen") -> PreparoFerramentas:
     """Valida `ferramentas` e `escolha_ferramenta` de um pedido.
 
     @param pedido dict do contrato do motor.
+    @param formato `"qwen"` (padrão) ou `"mistral"`.
     @return PreparoFerramentas pronto para o template e para o interpretador.
-    @throws ValueError ferramentas inválidas, escolha inválida, escolha que exige chamada sem ferramentas ou
-            `chamada_unica` que não é booleano.
+    @throws ValueError ferramentas inválidas, escolha inválida, escolha que exige chamada sem ferramentas, formato
+            desconhecido ou `chamada_unica` que não é booleano.
     @llmdoc `escolha_ferramenta` ausente ou None é a escolha automática e `chamada_unica` ausente é falso (contrato em
             motor/base.py). Usado pelos motores (na geração e na contagem de tokens) e, para recusar cedo com 400,
             pelos tradutores.
     """
+    if formato not in FORMATOS_CHAMADA:
+        raise ValueError(f"unsupported call format: {formato!r}")
     ferramentas = pedido.get("ferramentas")
     escolha = pedido.get("escolha_ferramenta")
     if escolha is None:
@@ -213,7 +227,7 @@ def preparar_ferramentas(pedido: dict) -> PreparoFerramentas:
             raise ValueError("a tool choice other than auto requires the tool list")
         return PreparoFerramentas(None, {}, "", chamada_unica)
     esquemas = validar_ferramentas(ferramentas)
-    return PreparoFerramentas(ferramentas, esquemas, _prefixo_forcado(escolha, esquemas), chamada_unica)
+    return PreparoFerramentas(ferramentas, esquemas, _prefixo_forcado(escolha, esquemas, formato=formato), chamada_unica)
 
 
 def validar_historico(mensagens: list[dict]) -> None:
@@ -281,7 +295,7 @@ def _tipo_do_valor(valor: Any) -> str:
         return "object"
     if isinstance(valor, list):
         return "array"
-    raise ValueError(f"valor de enum/const fora de JSON: {type(valor).__name__}")
+    raise ValueError(f"enum/const value outside JSON: {type(valor).__name__}")
 
 
 def _valores_permitidos(esquema: Any) -> list | None:
@@ -329,7 +343,7 @@ def _tipos_do_esquema(esquema: Any) -> list[str]:
         if subesquemas is None:
             continue
         if not isinstance(subesquemas, list):
-            raise ErroInterpretacao(f"`{chave}` do schema não é lista")
+            raise ErroInterpretacao(f"schema `{chave}` is not a list")
         for subesquema in subesquemas:
             tipos.extend(item for item in _tipos_do_esquema(subesquema) if item not in tipos)
     return tipos
@@ -399,9 +413,9 @@ def converter_valor(texto: str, esquema: Any) -> Any:
     nao_texto = [tipo for tipo in tipos if tipo != "string"]
     desconhecidos = [tipo for tipo in nao_texto if tipo not in TIPOS_JSON]
     if desconhecidos:
-        raise ErroInterpretacao(f"tipo de schema desconhecido: {', '.join(desconhecidos)}")
+        raise ErroInterpretacao(f"unknown schema type: {', '.join(desconhecidos)}")
     candidatos = []
-    motivo = f"valor não é {' ou '.join(nao_texto)}"
+    motivo = f"value is not {' or '.join(nao_texto)}"
     if nao_texto:
         try:
             valor = json.loads(texto)
@@ -410,7 +424,7 @@ def converter_valor(texto: str, esquema: Any) -> Any:
             pass
         else:
             if not _finito(valor):
-                motivo = "valor com número não finito (NaN ou Infinity)"
+                motivo = "value with a non-finite number (NaN or Infinity)"
             elif any(_tem_tipo(valor, tipo) for tipo in nao_texto):
                 candidatos.append(valor)
     if not nao_texto or "string" in tipos:
@@ -421,7 +435,7 @@ def converter_valor(texto: str, esquema: Any) -> Any:
     for candidato in candidatos:
         if permitidos is None or any(_igual_json(candidato, item) for item in permitidos):
             return candidato
-    raise ErroInterpretacao("valor fora do enum/const do schema")
+    raise ErroInterpretacao("value outside the schema enum/const")
 
 
 def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
@@ -440,10 +454,10 @@ def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
     interno = trecho[len(ABERTURA_CHAMADA):len(trecho) - len(FECHAMENTO_CHAMADA)].strip()
     casado = _RE_FUNCAO.fullmatch(interno)
     if casado is None:
-        raise ErroInterpretacao("bloco <function=...>...</function> ausente ou com texto em volta")
+        raise ErroInterpretacao("<function=...>...</function> block missing or surrounded by text")
     nome = casado.group(1).strip()
     if nome not in esquemas:
-        raise ErroInterpretacao(f"função desconhecida: {_nome_curto(nome)}")
+        raise ErroInterpretacao(f"unknown function: {_nome_curto(nome)}")
     esquema = esquemas[nome] or {}
     propriedades = esquema.get("properties")
     adicionais = esquema.get("additionalProperties", False)
@@ -456,17 +470,17 @@ def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
         if posicao == len(corpo):
             return nome, argumentos
         if not corpo.startswith(ABERTURA_PARAMETRO, posicao):
-            raise ErroInterpretacao(f"texto fora de <parameter=...> na função {_nome_curto(nome)}")
+            raise ErroInterpretacao(f"text outside <parameter=...> in function {_nome_curto(nome)}")
         fim_nome = corpo.find(">", posicao)
         if fim_nome < 0:
-            raise ErroInterpretacao(f"<parameter= sem '>' na função {_nome_curto(nome)}")
+            raise ErroInterpretacao(f"<parameter= without '>' in function {_nome_curto(nome)}")
         parametro = corpo[posicao + len(ABERTURA_PARAMETRO):fim_nome].strip()
         if not parametro or "\n" in parametro:
-            raise ErroInterpretacao(f"parâmetro sem nome válido na função {_nome_curto(nome)}")
+            raise ErroInterpretacao(f"parameter without a valid name in function {_nome_curto(nome)}")
         fim_valor = corpo.find(FECHAMENTO_PARAMETRO, fim_nome + 1)
-        onde = f"parâmetro {_nome_curto(parametro)} da função {_nome_curto(nome)}"
+        onde = f"parameter {_nome_curto(parametro)} of function {_nome_curto(nome)}"
         if fim_valor < 0:
-            raise ErroInterpretacao(f"{onde} sem </parameter>")
+            raise ErroInterpretacao(f"{onde} without </parameter>")
         if parametro in argumentos:
             raise ErroInterpretacao(f"{onde} repetido")
         if isinstance(propriedades, dict) and parametro in propriedades:
@@ -476,7 +490,7 @@ def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
         elif isinstance(adicionais, dict):
             esquema_parametro = adicionais
         else:
-            raise ErroInterpretacao(f"{onde} fora do schema")
+            raise ErroInterpretacao(f"{onde} outside the schema")
         valor = corpo[fim_nome + 1:fim_valor]
         if valor.startswith("\n"):
             valor = valor[1:]
@@ -489,18 +503,136 @@ def interpretar_chamada(trecho: str, esquemas: dict) -> tuple[str, dict]:
         posicao = fim_valor + len(FECHAMENTO_PARAMETRO)
 
 
+def _validar_argumentos_json_esquema(nome: str, argumentos: dict, esquema: Any) -> dict:
+    """Valida um objeto JSON de argumentos já decodificado contra finitude e contra o schema `parameters`.
+
+    @param nome nome da função chamada (para diagnóstico sem citar valores).
+    @param argumentos dicionário decodificado de JSON.
+    @param esquema schema `parameters` da ferramenta (dict ou None).
+    @return dict o próprio dicionário `argumentos` quando válido.
+    @throws ErroInterpretacao se houver número não finito (`NaN`/`Infinity`), parâmetro fora de `properties` sem
+            `additionalProperties`, tipo incompatível ou valor fora de `enum`/`const`.
+    @llmdoc Garante paridade estrita de validação entre o formato Mistral JSON (`[TOOL_CALLS]`) e o formato Qwen XML.
+    """
+    if not _finito(argumentos):
+        raise ErroInterpretacao(f"arguments with a non-finite number in function {_nome_curto(nome)}")
+    esquema_dict = esquema or {}
+    propriedades = esquema_dict.get("properties")
+    adicionais = esquema_dict.get("additionalProperties", False)
+    for parametro, valor in argumentos.items():
+        onde = f"parameter {_nome_curto(str(parametro))} of function {_nome_curto(nome)}"
+        if isinstance(propriedades, dict) and parametro in propriedades:
+            esquema_param = propriedades[parametro]
+        elif not isinstance(propriedades, dict) or adicionais is True:
+            esquema_param = None
+        elif isinstance(adicionais, dict):
+            esquema_param = adicionais
+        else:
+            raise ErroInterpretacao(f"{onde} outside the schema")
+        tipos = _tipos_do_esquema(esquema_param)
+        desconhecidos = [t for t in tipos if t != "string" and t not in TIPOS_JSON]
+        if desconhecidos:
+            raise ErroInterpretacao(f"{onde}: unknown schema type: {', '.join(desconhecidos)}")
+        if tipos:
+            casa = any(
+                (isinstance(valor, str) if t == "string" else _tem_tipo(valor, t))
+                for t in tipos
+            )
+            if not casa:
+                raise ErroInterpretacao(f"{onde}: value is not {' or '.join(tipos)}")
+        permitidos = _valores_permitidos(esquema_param)
+        if permitidos is not None and not any(_igual_json(valor, item) for item in permitidos):
+            raise ErroInterpretacao(f"{onde}: value outside the schema enum/const")
+    return argumentos
+
+
+def interpretar_chamadas_mistral(trecho: str, esquemas: dict) -> list[tuple[str, dict, str | None]]:
+    """Interpreta o trecho após `[TOOL_CALLS]` no formato Mistral Tekken v15 (ou lista JSON legada).
+
+    @param trecho texto começando em `[TOOL_CALLS]`.
+    @param esquemas nome → schema `parameters` das ferramentas do pedido.
+    @return list[tuple[str, dict, str | None]] lista de `(nome, argumentos, id_opcional)` validados contra `esquemas`.
+    @throws ErroInterpretacao sintaxe inválida, função desconhecida ou argumentos JSON não-objeto / não finitos / fora do schema.
+    @llmdoc Aceita tanto o formato nativo Tekken v15 (`[TOOL_CALLS]nome([CALL_ID]id)?[ARGS]{...}` com múltiplas
+            ocorrências) quanto o formato legado `[TOOL_CALLS][{"name": ..., "arguments": {...}}]`.
+    """
+    corpo = trecho[len(ABERTURA_CHAMADA_MISTRAL):].strip()
+    if not corpo:
+        raise ErroInterpretacao("bloco [TOOL_CALLS] vazio")
+
+    resultados: list[tuple[str, dict, str | None]] = []
+
+    if corpo.startswith("["):
+        try:
+            lista = json.loads(corpo)
+        except json.JSONDecodeError as erro:
+            raise ErroInterpretacao(f"invalid JSON in [TOOL_CALLS]: {erro.msg}") from erro
+        if not isinstance(lista, list) or not lista:
+            raise ErroInterpretacao("empty or invalid JSON list in [TOOL_CALLS]")
+        for item in lista:
+            if not isinstance(item, dict):
+                raise ErroInterpretacao("non-object item in the [TOOL_CALLS] list")
+            nome = str(item.get("name", "")).strip()
+            if nome not in esquemas:
+                raise ErroInterpretacao(f"unknown function: {_nome_curto(nome)}")
+            bruto_args = item.get("arguments", {})
+            if isinstance(bruto_args, str):
+                try:
+                    bruto_args = json.loads(bruto_args)
+                except json.JSONDecodeError as erro:
+                    raise ErroInterpretacao(f"invalid JSON arguments in function {_nome_curto(nome)}: {erro.msg}") from erro
+            if not isinstance(bruto_args, dict):
+                raise ErroInterpretacao(f"non-object arguments in function {_nome_curto(nome)}")
+            validados = _validar_argumentos_json_esquema(nome, bruto_args, esquemas[nome])
+            id_ch = str(item["id"]).strip() if item.get("id") else None
+            resultados.append((nome, validados, id_ch))
+        return resultados
+
+    # Formato nativo Tekken v15: pode conter vários [TOOL_CALLS] consecutivos concatenados no trecho final.
+    blocos = trecho.split(ABERTURA_CHAMADA_MISTRAL)[1:]
+    decod = json.JSONDecoder()
+    for bloco in blocos:
+        b = bloco.strip()
+        if not b:
+            raise ErroInterpretacao("bloco [TOOL_CALLS] vazio")
+        pos_args = b.find(MARCA_ARGS_MISTRAL)
+        if pos_args < 0:
+            raise ErroInterpretacao("[TOOL_CALLS] block without an [ARGS] marker")
+        cab = b[:pos_args].strip()
+        id_ch: str | None = None
+        pos_id = cab.find(MARCA_ID_CHAMADA_MISTRAL)
+        if pos_id >= 0:
+            nome = cab[:pos_id].strip()
+            id_ch = cab[pos_id + len(MARCA_ID_CHAMADA_MISTRAL):].strip() or None
+        else:
+            nome = cab
+        if nome not in esquemas:
+            raise ErroInterpretacao(f"unknown function: {_nome_curto(nome)}")
+        resto_json = b[pos_args + len(MARCA_ARGS_MISTRAL):].lstrip()
+        try:
+            obj, fim = decod.raw_decode(resto_json)
+        except json.JSONDecodeError as erro:
+            raise ErroInterpretacao(f"invalid JSON after [ARGS] in function {_nome_curto(nome)}: {erro.msg}") from erro
+        if not isinstance(obj, dict):
+            raise ErroInterpretacao(f"non-object arguments after [ARGS] in function {_nome_curto(nome)}")
+        if resto_json[fim:].strip():
+            raise ErroInterpretacao(f"leftover text after the [ARGS] JSON in function {_nome_curto(nome)}")
+        validados = _validar_argumentos_json_esquema(nome, obj, esquemas[nome])
+        resultados.append((nome, validados, id_ch))
+    return resultados
+
+
 class InterpretadorChamadas:
     """Interpretação incremental da resposta gerada (já sem o raciocínio) em texto e chamadas de ferramenta.
 
-    @llmdoc Dois modos: `texto` (repassa até `<tool_call>`, retendo um
-            começo parcial da tag e os espaços do fim) e `chamada` (retém até `</tool_call>`). Os espaços entre o
-            texto e uma chamada e entre chamadas são descartados, como o template faz ao re-renderizar
-            (`content|trim`), e também os do fim da resposta depois de uma chamada. Exceção: o texto que vem depois
-            de uma ou mais chamadas, quando já saiu texto antes delas, começa com os espaços que o modelo gerou
-            logo antes dele, para que quem junta os deltas (o `content` da OpenAI) não cole os dois trechos.
+    @llmdoc Suporta `formato="qwen"` (`<tool_call>...</tool_call>`) e `formato="mistral"` (`[TOOL_CALLS]nome[ARGS]{...}`
+            ou `[TOOL_CALLS][{...}]`). No modo Qwen, dois modos: `texto` (repassa até `<tool_call>`) e `chamada`
+            (retém até `</tool_call>`). No modo Mistral, `[TOOL_CALLS]` abre o sufixo estruturado até o fim do turno
+            (ou múltiplos `[TOOL_CALLS]` em sequência), devolvendo como texto em caso de sintaxe inválida.
     """
 
-    def __init__(self, esquemas: dict, prefixo: str = "", chamada_unica: bool = False) -> None:
+    def __init__(self, esquemas: dict, prefixo: str = "", chamada_unica: bool = False,
+                 formato: str = "qwen") -> None:
         """Prepara o interpretador.
 
         @param esquemas nome → schema `parameters` das ferramentas do pedido (não vazio).
@@ -508,15 +640,19 @@ class InterpretadorChamadas:
                começo do texto gerado, sem ser entregue enquanto vira chamada.
         @param chamada_unica verdadeiro quando o pedido aceita no máximo uma chamada: as chamadas válidas depois da
                primeira são descartadas, com o motivo em `diagnosticos`.
+        @param formato `"qwen"` (padrão) ou `"mistral"`.
         @return None
-        @throws ValueError sem ferramentas.
+        @throws ValueError sem ferramentas ou formato desconhecido.
         @llmdoc `chamadas` conta as chamadas emitidas e `diagnosticos` guarda o motivo de cada queda para texto ou
                 descarte.
         """
         if not esquemas:
-            raise ValueError("interpretador de chamadas exige ao menos uma ferramenta")
+            raise ValueError("call interpreter requires at least one tool")
+        if formato not in FORMATOS_CHAMADA:
+            raise ValueError(f"unsupported call format: {formato!r}")
         self.esquemas = esquemas
         self.chamada_unica = chamada_unica
+        self.formato = formato
         self.chamadas = 0
         self.diagnosticos: list[str] = []
         self._buffer = prefixo
@@ -573,6 +709,57 @@ class InterpretadorChamadas:
         self.diagnosticos.append(motivo)
         self._entregar(eventos, self._espacos_antes + trecho)
 
+    def _processar_mistral(self, final: bool) -> list[dict]:
+        """Avança a máquina de modos para chamadas no formato Mistral Tekken v15 (`[TOOL_CALLS]`).
+
+        @param final verdadeiro no fim da geração.
+        @return list[dict] eventos liberados.
+        @llmdoc Repassa texto livre até `[TOOL_CALLS]`; depois retém até o fechamento do turno (`final=True`) para
+                decodificar todas as chamadas `[TOOL_CALLS]...` sem quebrar JSON em streaming parcial.
+        """
+        eventos: list[dict] = []
+        if self._modo == "texto":
+            posicao = self._buffer.find(ABERTURA_CHAMADA_MISTRAL)
+            if posicao >= 0:
+                antes = self._buffer[:posicao].rstrip()
+                self._espacos_antes = self._buffer[len(antes):posicao]
+                self._entregar(eventos, antes)
+                self._buffer = self._buffer[posicao:]
+                self._modo = "chamada"
+            elif final:
+                self._entregar(eventos, self._buffer.rstrip() if self.chamadas else self._buffer)
+                self._buffer = ""
+                return eventos
+            else:
+                seguro = self._buffer[:len(self._buffer) - sufixo_parcial(self._buffer, ABERTURA_CHAMADA_MISTRAL)].rstrip()
+                self._entregar(eventos, seguro)
+                self._buffer = self._buffer[len(seguro):]
+                return eventos
+
+        if self._modo == "chamada" and final and self._buffer:
+            trecho = self._buffer
+            self._buffer = ""
+            self._modo = "texto"
+            try:
+                lista = interpretar_chamadas_mistral(trecho, self.esquemas)
+            except ErroInterpretacao as erro:
+                self._cair_para_texto(eventos, trecho, str(erro))
+                return eventos
+            for nome, argumentos, id_ch in lista:
+                self._apos_chamada = True
+                if self.chamada_unica and self.chamadas:
+                    self.diagnosticos.append(f"call of function {_nome_curto(nome)} discarded: the request accepts at "
+                                             "most one call")
+                    continue
+                eventos.append({
+                    "tipo": "chamada",
+                    "id": id_ch or uuid.uuid4().hex[:24],
+                    "nome": nome,
+                    "argumentos": argumentos,
+                })
+                self.chamadas += 1
+        return eventos
+
     def _processar(self, final: bool) -> list[dict]:
         """Avança a máquina de modos sobre o texto retido.
 
@@ -581,6 +768,8 @@ class InterpretadorChamadas:
         @llmdoc Cada volta do laço consome uma tag completa ou libera o que é seguro e para. Chamada válida descartada
                 por `chamada_unica` some do texto como uma chamada emitida (inclusive para os espaços em volta).
         """
+        if self.formato == "mistral":
+            return self._processar_mistral(final)
         eventos: list[dict] = []
         while self._buffer:
             if self._modo == "texto":
@@ -603,7 +792,7 @@ class InterpretadorChamadas:
             posicao = self._buffer.find(FECHAMENTO_CHAMADA)
             if posicao < 0:
                 if final:
-                    self._cair_para_texto(eventos, self._buffer, "chamada sem </tool_call> ao fim da geração")
+                    self._cair_para_texto(eventos, self._buffer, "call without </tool_call> at the end of generation")
                     self._buffer = ""
                 break
             corte = posicao + len(FECHAMENTO_CHAMADA)
@@ -616,8 +805,8 @@ class InterpretadorChamadas:
                 continue
             self._apos_chamada = True
             if self.chamada_unica and self.chamadas:
-                self.diagnosticos.append(f"chamada da função {_nome_curto(nome)} descartada: o pedido aceita no "
-                                         "máximo uma chamada")
+                self.diagnosticos.append(f"call of function {_nome_curto(nome)} discarded: the request accepts at "
+                                         "most one call")
                 continue
             eventos.append({"tipo": "chamada", "id": uuid.uuid4().hex[:24], "nome": nome, "argumentos": argumentos})
             self.chamadas += 1
@@ -625,29 +814,33 @@ class InterpretadorChamadas:
 
 
 def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas,
-                        raciocinio_aberto: bool) -> Iterator[dict]:
+                        raciocinio_aberto: bool, formato: str = "qwen") -> Iterator[dict]:
     """Envolve os eventos de um motor: separa o raciocínio e interpreta as chamadas de ferramenta na resposta.
 
     @param eventos gerador de eventos do contrato (texto cru do modelo nos eventos `texto`, sem `chamada`).
     @param preparo ferramentas do pedido já validadas.
-    @param raciocinio_aberto verdadeiro quando o prompt termina com `<think>` aberto.
+    @param raciocinio_aberto verdadeiro quando o prompt termina com bloco de raciocínio aberto (`<think>` ou `[THINK]`).
+    @param formato `"qwen"` (padrão) ou `"mistral"` (usa `[/THINK]` e `[TOOL_CALLS]`).
     @return Iterator[dict] os eventos de `raciocinio.separar_raciocinio`, com os `texto` da resposta trocados pelos
             eventos do interpretador (`texto` e `chamada`) e o `fim` com motivo `chamada` (quando houve chamada e a
             geração não parou por `max_tokens`) e `diagnostico_ferramentas` (lista de motivos de queda para texto e
             de descarte por `chamada_unica`, só quando houve algum).
-    @throws ValueError prefixo forçado junto com raciocínio aberto (a chamada forçada desliga o raciocínio no
-            template), levantado no primeiro `next()`.
+    @throws ValueError prefixo forçado junto com raciocínio aberto ou formato desconhecido.
     @llmdoc Sem ferramentas, só separa o raciocínio. Fechar este gerador fecha o do motor (o motor real depende
             disso para concluir o protocolo com o residente).
     """
+    if formato not in FORMATOS_CHAMADA:
+        eventos.close()
+        raise ValueError(f"unsupported call format: {formato!r}")
     if preparo.prefixo and raciocinio_aberto:
         eventos.close()
-        raise ValueError("chamada forçada exige o raciocínio fechado no prompt")
-    eventos = separar_raciocinio(eventos, raciocinio_aberto)
+        raise ValueError("forced call requires reasoning closed in the prompt")
+    marca_fim = FIM_RACIOCINIO_MISTRAL if formato == "mistral" else FIM_RACIOCINIO
+    eventos = separar_raciocinio(eventos, raciocinio_aberto, fim_raciocinio=marca_fim)
     if not preparo.esquemas:
         yield from eventos
         return
-    interpretador = InterpretadorChamadas(preparo.esquemas, preparo.prefixo, preparo.chamada_unica)
+    interpretador = InterpretadorChamadas(preparo.esquemas, preparo.prefixo, preparo.chamada_unica, formato=formato)
     try:
         for evento in eventos:
             tipo = evento.get("tipo")

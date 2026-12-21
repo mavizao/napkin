@@ -94,7 +94,7 @@ inline uint32_t sequencia_da_ligacao(const std::string& nome,std::string& nome_b
     if(ponto==std::string::npos || ponto==4) return 0;
     for(size_t i=4;i<ponto;++i) if(nome[i]<'0' || nome[i]>'9') return 0;
     const uint32_t k=uint32_t(std::stoul(nome.substr(4,ponto-4)));
-    if(!k) throw std::runtime_error("prefixo de lote com sequência 0: "+nome);
+    if(!k) throw std::runtime_error("batch prefix with sequence 0: "+nome);
     nome_b1=nome.substr(ponto+1);
     return k;
 }
@@ -113,6 +113,39 @@ inline std::string nome_na_sequencia(uint32_t k,const std::string& nome_b1) {
 }
 
 /**
+ * Sintetiza o descritor de uma forma justaposta `J<n>` (`n = 2, 3, 4`) diretamente a partir da forma B1.
+ *
+ * @param b1 ligações B1 já ligadas ao `Plano`
+ * @param n número de sequências do conjunto (`2`, `3` ou `4`)
+ * @return std::vector<Ligacao> ligações com ids `0..size-1` e prefixo `lote<k>.` nas ligações privadas
+ * @throws std::invalid_argument se `n < 2` ou `b1` vazio
+ * @llmdoc Elimina arquivos `*-j<n>.mkg1`/`.tsv` e `plano-j*.tsv`, preservando bijeção exata com `vista_por_b1`.
+ */
+inline std::vector<Ligacao> sintetizar_juxtaposta_de_b1(const std::vector<Ligacao>& b1, uint32_t n) {
+    if (n < 2u || b1.empty()) {
+        throw std::invalid_argument("sintetizar_juxtaposta_de_b1: invalid n or empty B1");
+    }
+    std::vector<Ligacao> out;
+    out.reserve(b1.size() * n);
+    auto anexar = [&](Ligacao l) {
+        l.buffer = uint32_t(out.size());
+        out.push_back(std::move(l));
+    };
+    for (const auto& l : b1) {
+        if (ligacao_comum_ao_lote(l)) anexar(l);
+    }
+    for (uint32_t k = 0u; k < n; ++k) {
+        for (const auto& l : b1) {
+            if (ligacao_comum_ao_lote(l)) continue;
+            Ligacao copia = l;
+            copia.nome = nome_na_sequencia(k, l.nome);
+            anexar(std::move(copia));
+        }
+    }
+    return out;
+}
+
+/**
  * Número de sequências do programa (1 = B1).
  *
  * @param ls ligações do programa
@@ -124,16 +157,16 @@ inline uint32_t sequencias_do_lote(const std::vector<Ligacao>& ls) {
     for(const auto& l:ls) {
         std::string b1;
         const uint32_t k=sequencia_da_ligacao(l.nome,b1);
-        if(k && l.categoria=="peso") throw std::runtime_error("peso com prefixo de lote: "+l.nome);
+        if(k && l.categoria=="peso") throw std::runtime_error("weight with a batch prefix: "+l.nome);
         if(k) {
             Ligacao b=l;
             b.nome=b1;
-            if(ligacao_comum_ao_lote(b)) throw std::runtime_error("entrada comum com cópia por sequência: "+l.nome);
+            if(ligacao_comum_ao_lote(b)) throw std::runtime_error("shared input with a per-sequence copy: "+l.nome);
         }
         if(k) ks.insert(k);
     }
     uint32_t esperado=1;
-    for(uint32_t k:ks) if(k!=esperado++) throw std::runtime_error("sequências do lote não contíguas no manifesto");
+    for(uint32_t k:ks) if(k!=esperado++) throw std::runtime_error("batch sequences not contiguous in the manifest");
     return esperado;
 }
 
@@ -150,12 +183,12 @@ inline uint32_t sequencias_do_lote(const std::vector<Ligacao>& ls) {
  */
 inline std::vector<Ligacao> vista_da_sequencia(const std::vector<Ligacao>& ls,uint32_t k) {
     const uint32_t n=sequencias_do_lote(ls);
-    if(k>=n) throw std::runtime_error("sequência "+std::to_string(k)+" fora do lote de "+std::to_string(n));
+    if(k>=n) throw std::runtime_error("sequence "+std::to_string(k)+" outside the batch of "+std::to_string(n));
     std::map<std::string,const Ligacao*> copias;
     if(k) for(const auto& l:ls) {
         std::string b1;
         if(sequencia_da_ligacao(l.nome,b1)==k && !copias.emplace(b1,&l).second)
-            throw std::runtime_error("cópia repetida na sequência "+std::to_string(k)+": "+l.nome);
+            throw std::runtime_error("repeated copy in sequence "+std::to_string(k)+": "+l.nome);
     }
     std::vector<Ligacao> r;
     for(const auto& l:ls) {
@@ -163,14 +196,14 @@ inline std::vector<Ligacao> vista_da_sequencia(const std::vector<Ligacao>& ls,ui
         if(sequencia_da_ligacao(l.nome,b1)) continue;
         if(!k || ligacao_comum_ao_lote(l)) { r.push_back(l); continue; }
         const auto c=copias.find(l.nome);
-        if(c==copias.end()) throw std::runtime_error("buffer sem cópia na sequência "+std::to_string(k)+": "+l.nome);
+        if(c==copias.end()) throw std::runtime_error("buffer without a copy in sequence "+std::to_string(k)+": "+l.nome);
         Ligacao v=*c->second;
         v.nome=l.nome;
         r.push_back(v);
         copias.erase(c);
     }
     if(!copias.empty())
-        throw std::runtime_error("cópia sem buffer B1 na sequência "+std::to_string(k)+": "+copias.begin()->first);
+        throw std::runtime_error("copy without a B1 buffer in sequence "+std::to_string(k)+": "+copias.begin()->first);
     return r;
 }
 
@@ -188,15 +221,15 @@ inline uint32_t conferir_lote_isomorfo(const std::vector<Ligacao>& ls) {
     std::set<uint32_t> privados;
     for(uint32_t k=0;k<n;++k) {
         const auto vk=k ? vista_da_sequencia(ls,k) : v0;
-        if(vk.size()!=v0.size()) throw std::runtime_error("vista da sequência "+std::to_string(k)+" com outro tamanho");
+        if(vk.size()!=v0.size()) throw std::runtime_error("view of sequence "+std::to_string(k)+" with another size");
         for(size_t i=0;i<v0.size();++i) {
             const auto &a=v0[i],&b=vk[i];
             if(a.nome!=b.nome || a.categoria!=b.categoria || a.tipo!=b.tipo || a.elementos!=b.elementos)
-                throw std::runtime_error("vista da sequência "+std::to_string(k)+" diverge em "+a.nome);
+                throw std::runtime_error("view of sequence "+std::to_string(k)+" differs at "+a.nome);
             if(ligacao_comum_ao_lote(a)) {
-                if(a.buffer!=b.buffer) throw std::runtime_error("buffer comum com cópia na sequência: "+a.nome);
+                if(a.buffer!=b.buffer) throw std::runtime_error("shared buffer with a copy in the sequence: "+a.nome);
             } else if(!privados.insert(b.buffer).second) {
-                throw std::runtime_error("buffer privado comum a duas sequências: "+b.nome);
+                throw std::runtime_error("private buffer shared by two sequences: "+b.nome);
             }
         }
     }
@@ -229,18 +262,18 @@ inline void conferir_fatias_pilha_disjuntas(const std::vector<FatiaPilhaLote>& f
         const auto& a=fatias[i];
         if(a.tamanho_bytes==0) continue;
         if(a.buffer_pilha>=tamanhos_buffers.size())
-            throw std::runtime_error("fatia de pilha aponta para buffer inexistente");
+            throw std::runtime_error("stack slice points to a nonexistent buffer");
         if((a.deslocamento_bytes & 15u)!=0)
-            throw std::runtime_error("fatia de pilha desalinhada (exige múltiplo de 16 B)");
+            throw std::runtime_error("misaligned stack slice (requires a multiple of 16 B)");
         const uint64_t fim_a=a.deslocamento_bytes+a.tamanho_bytes;
         if(fim_a<a.deslocamento_bytes || fim_a>tamanhos_buffers[a.buffer_pilha])
-            throw std::runtime_error("fatia de pilha excede o tamanho do buffer");
+            throw std::runtime_error("stack slice exceeds the buffer size");
         for(size_t j=i+1;j<fatias.size();++j) {
             const auto& b=fatias[j];
             if(b.tamanho_bytes==0 || b.buffer_pilha!=a.buffer_pilha) continue;
             const uint64_t fim_b=b.deslocamento_bytes+b.tamanho_bytes;
             if(a.deslocamento_bytes<fim_b && b.deslocamento_bytes<fim_a)
-                throw std::runtime_error("sobreposição detectada entre fatias de pilha no mesmo buffer");
+                throw std::runtime_error("overlap detected between stack slices in the same buffer");
         }
     }
 }
@@ -307,11 +340,11 @@ inline bool desacoplar_redraft_heterogeneo(const std::vector<std::string>& forma
  *   bijeção é exigida: toda ligação privada da sequência k tem um e um só B1 correspondente.
  */
 inline VistaB1 vista_por_b1(const std::vector<Ligacao>& ls_lote,uint32_t k,const std::vector<Ligacao>& ls_b1) {
-    if(sequencias_do_lote(ls_b1)!=1) throw std::runtime_error("manifesto B1 da vista já é de lote");
+    if(sequencias_do_lote(ls_b1)!=1) throw std::runtime_error("the view's B1 manifest is already a batch manifest");
     std::map<std::string,const Ligacao*> por_nome;
     size_t privados_k=0;
     for(const auto& l:ls_lote) {
-        if(!por_nome.emplace(l.nome,&l).second) throw std::runtime_error("nome repetido no programa de lote: "+l.nome);
+        if(!por_nome.emplace(l.nome,&l).second) throw std::runtime_error("repeated name in the batch program: "+l.nome);
         std::string b1;
         if(sequencia_da_ligacao(l.nome,b1)==k && !ligacao_comum_ao_lote(l)) ++privados_k;
     }
@@ -320,19 +353,19 @@ inline VistaB1 vista_por_b1(const std::vector<Ligacao>& ls_lote,uint32_t k,const
     size_t privados_cobertos=0;
     for(size_t i=0;i<ls_b1.size();++i) {
         const auto& b=ls_b1[i];
-        if(b.buffer!=i) throw std::runtime_error("manifesto B1 fora da ordem dos ids: "+b.nome);
+        if(b.buffer!=i) throw std::runtime_error("B1 manifest out of id order: "+b.nome);
         const bool comum=ligacao_comum_ao_lote(b);
         const auto it=por_nome.find(comum ? b.nome : nome_na_sequencia(k,b.nome));
         if(it==por_nome.end())
-            throw std::runtime_error("ligação B1 sem par na sequência "+std::to_string(k)+" do lote: "+b.nome);
+            throw std::runtime_error("B1 binding without a pair in sequence "+std::to_string(k)+" of the batch: "+b.nome);
         const auto& l=*it->second;
         if(l.categoria!=b.categoria || l.tipo!=b.tipo || l.elementos!=b.elementos)
-            throw std::runtime_error("ligação da sequência "+std::to_string(k)+" diverge do B1 em "+b.nome);
+            throw std::runtime_error("binding of sequence "+std::to_string(k)+" differs from B1 at "+b.nome);
         if(!comum) ++privados_cobertos;
         v.b1_para_lote.push_back(l.buffer);
     }
     if(privados_cobertos!=privados_k)
-        throw std::runtime_error("sequência "+std::to_string(k)+" do lote tem ligações que o B1 não cobre ("+
+        throw std::runtime_error("sequence "+std::to_string(k)+" of the batch has bindings that B1 does not cover ("+
                                  std::to_string(privados_k)+" privadas, "+std::to_string(privados_cobertos)+" cobertas)");
     return v;
 }
@@ -349,14 +382,14 @@ inline VistaB1 vista_por_b1(const std::vector<Ligacao>& ls_lote,uint32_t k,const
 inline std::vector<VistaB1> conferir_lote_por_b1(const std::vector<Ligacao>& ls_lote,
                                                  const std::vector<const std::vector<Ligacao>*>& b1) {
     const uint32_t n=sequencias_do_lote(ls_lote);
-    if(n!=b1.size()) throw std::runtime_error("lote com "+std::to_string(n)+" sequências e "+std::to_string(b1.size())+" B1");
+    if(n!=b1.size()) throw std::runtime_error("batch with "+std::to_string(n)+" sequences and "+std::to_string(b1.size())+" B1");
     std::vector<VistaB1> r;
     std::set<uint32_t> privados;
     for(uint32_t k=0;k<n;++k) {
         r.push_back(vista_por_b1(ls_lote,k,*b1[k]));
         for(size_t i=0;i<b1[k]->size();++i)
             if(!ligacao_comum_ao_lote((*b1[k])[i]) && !privados.insert(r.back().b1_para_lote[i]).second)
-                throw std::runtime_error("buffer privado comum a duas sequências: "+(*b1[k])[i].nome);
+                throw std::runtime_error("private buffer shared by two sequences: "+(*b1[k])[i].nome);
     }
     return r;
 }
@@ -376,7 +409,7 @@ inline std::vector<VistaB1> conferir_lote_por_b1(const std::vector<Ligacao>& ls_
 inline std::vector<VistaB1> vistas_do_subconjunto(const std::vector<Ligacao>& ls_lote,const std::vector<Ligacao>& b1,
                                                   const std::vector<uint32_t>& vagas) {
     for(size_t k=1;k<vagas.size();++k)
-        if(vagas[k]<=vagas[k-1]) throw std::runtime_error("vagas do programa conjunto fora de ordem crescente");
+        if(vagas[k]<=vagas[k-1]) throw std::runtime_error("joint program slots not in ascending order");
     auto vistas=conferir_lote_por_b1(ls_lote,std::vector<const std::vector<Ligacao>*>(vagas.size(),&b1));
     for(size_t k=0;k<vagas.size();++k) vistas[k].sequencia=vagas[k];
     return vistas;
@@ -393,7 +426,7 @@ inline std::vector<VistaB1> vistas_do_subconjunto(const std::vector<Ligacao>& ls
  *   coordenador exige.
  */
 inline std::vector<std::vector<uint32_t>> subconjuntos_de_vagas(uint32_t N,uint32_t n) {
-    if(n<2 || n>=N) throw std::runtime_error("subconjunto de vagas fora de 2..N−1");
+    if(n<2 || n>=N) throw std::runtime_error("slot subset outside 2..N−1");
     std::vector<std::vector<uint32_t>> r;
     std::vector<uint32_t> atual;
     const std::function<void(uint32_t)> descer=[&](uint32_t inicio) {
@@ -441,7 +474,7 @@ inline BancoLote banco_da_ligacao_lote(uint32_t sequencia,const std::string& for
     const bool publicar=comeca("publicar");
     const bool unidos=comeca("draft-passo-m1x3");
     const bool draft=!unidos && (comeca("draft-passo-m1") || comeca("draft-m1") || comeca("redraft-m"));
-    if(!alvo && !publicar && !unidos && !draft) throw std::runtime_error("forma do serve desconhecida no plano do lote: "+forma);
+    if(!alvo && !publicar && !unidos && !draft) throw std::runtime_error("unknown serve shape in the batch plan: "+forma);
     if(categoria=="estado") return {s+((alvo || publicar) ? "alvo:" : "draft:")+nome_b1,0};
     if(comeca("prefill-m")) return {"prefill:"+forma+":"+nome_b1,0};
     if(publicar) return {s+"verify-m4:"+nome_b1,0};
@@ -449,7 +482,7 @@ inline BancoLote banco_da_ligacao_lote(uint32_t sequencia,const std::string& for
         const size_t r=forma.rfind("-r");
         if(r!=std::string::npos && r+3==forma.size() && forma[r+2]>='0' && forma[r+2]<='9') {
             const uint64_t k=uint64_t(forma[r+2]-'0');
-            if(k<1 || k>3) throw std::runtime_error("re-draft fundido fora de r1..r3: "+forma);
+            if(k<1 || k>3) throw std::runtime_error("fused re-draft outside r1..r3: "+forma);
             const std::string hidden=s+"verify-m4:global.hyper_connection_mixer.hyper_input";
             if(nome_b1=="global.redraft.hyper_input") return {hidden,0};
             if(nome_b1=="global.hyper_connection_mixer.hyper_input") return {hidden,k*REDRAFT_LARGURA_HIDDEN*sizeof(float)};
@@ -486,7 +519,7 @@ public:
      * @throws std::runtime_error publicador de outra sequência
      */
     void configurar_publicacao(ExecutorSequenciaLote& publicador,uint32_t bonus) {
-        if(publicador.seq_!=seq_) throw std::runtime_error("publicador de outra sequência");
+        if(publicador.seq_!=seq_) throw std::runtime_error("publisher of another sequence");
         publicador_=&publicador;bonus_=bonus;
     }
     /** @return uint32_t sequência @llmdoc Só leitura. */
@@ -631,13 +664,13 @@ public:
      */
     CoordenadorLote(uint32_t sequencias,LoteDecodeMTP& real,RecursosLoteHost recursos)
         :n_(sequencias),real_(real),rec_(std::move(recursos)),engram_pendente_(sequencias,false) {
-        if(sequencias<1 || sequencias>8) throw std::runtime_error("lote justaposto com sequências fora de 1..8");
-        if(!rec_.alocar_fixada || !rec_.copiar_dispositivo) throw std::runtime_error("lote justaposto sem recursos do HOST");
+        if(sequencias<1 || sequencias>8) throw std::runtime_error("juxtaposed batch with sequences outside 1..8");
+        if(!rec_.alocar_fixada || !rec_.copiar_dispositivo) throw std::runtime_error("juxtaposed batch without HOST resources");
         passagem_=static_cast<uint8_t*>(rec_.alocar_fixada(PASSAGEM_BYTES));
-        if(!passagem_) throw std::runtime_error("memória fixada da passagem do lote recusada");
+        if(!passagem_) throw std::runtime_error("pinned memory for the batch pass rejected");
         for(uint32_t s=0;s<n_;++s) {
             void* p=rec_.alocar_fixada(sizeof(AreaFixadaDecodeMTP));
-            if(!p) throw std::runtime_error("memória fixada da sequência recusada");
+            if(!p) throw std::runtime_error("pinned memory for the sequence rejected");
             areas_.push_back(new(p) AreaFixadaDecodeMTP());
             lotes_.push_back(std::make_unique<LoteSequenciaDecode>(*this,s,*areas_.back()));
         }
@@ -666,16 +699,16 @@ public:
      * @throws std::runtime_error: sequência fora do lote ou forma repetida na sequência
      */
     ExecutorSequenciaLote& forma(uint32_t seq,const std::string& forma,ExecutorServe& alias) {
-        if(seq>=n_) throw std::runtime_error("sequência fora do lote");
+        if(seq>=n_) throw std::runtime_error("sequence outside the batch");
         if(!formas_.emplace(std::make_pair(seq,forma),nullptr).second)
-            throw std::runtime_error("forma repetida na sequência "+std::to_string(seq)+": "+forma);
+            throw std::runtime_error("repeated shape in sequence "+std::to_string(seq)+": "+forma);
         procuradores_.push_back(std::make_unique<ExecutorSequenciaLote>(*this,seq,forma,alias));
         formas_[{seq,forma}]=procuradores_.back().get();
         return *procuradores_.back();
     }
     /** @param seq sequência @return LoteSequenciaDecode& lote procurador da sequência @throws std::runtime_error fora do lote */
     LoteSequenciaDecode& lote(uint32_t seq) {
-        if(seq>=n_) throw std::runtime_error("sequência fora do lote");
+        if(seq>=n_) throw std::runtime_error("sequence outside the batch");
         return *lotes_[seq];
     }
     /**
@@ -687,7 +720,7 @@ public:
      * @llmdoc O coordenador a injeta quando precisa fechar o lote real e a sequência tem lote aberto e não fechado.
      */
     void registrar_conclusao(uint32_t seq,std::function<void()> f) {
-        if(seq>=n_ || !f) throw std::runtime_error("conclusão de sequência inválida");
+        if(seq>=n_ || !f) throw std::runtime_error("invalid sequence completion");
         concluidores_[seq]=std::move(f);
     }
     /**
@@ -699,14 +732,14 @@ public:
      */
     void registrar_conjunto(ProgramaConjuntoLote p) {
         if(!p.executor || p.partes.size()<2 || p.partes.size()!=p.vistas.size())
-            throw std::runtime_error("programa conjunto do lote incompleto");
+            throw std::runtime_error("incomplete joint batch program");
         for(size_t i=0;i<p.partes.size();++i) {
             if((i && p.partes[i].first<=p.partes[i-1].first) || p.partes[i].first>=n_ || p.vistas[i].sequencia!=p.partes[i].first)
-                throw std::runtime_error("partes do programa conjunto fora de ordem");
+                throw std::runtime_error("joint program parts out of order");
             if(!formas_.count(p.partes[i]) || !formas_.at(p.partes[i]))
-                throw std::runtime_error("parte do programa conjunto sem procurador: "+p.partes[i].second);
+                throw std::runtime_error("joint program part without a proxy: "+p.partes[i].second);
         }
-        if(!conjuntos_.emplace(p.partes,std::move(p)).second) throw std::runtime_error("programa conjunto repetido");
+        if(!conjuntos_.emplace(p.partes,std::move(p)).second) throw std::runtime_error("repeated joint program");
     }
     /**
      * LOTE-PESOS-P3 (lote_drafts_juntos=sim): liga a espera dos drafts — num encontro sem programa conjunto em que os
@@ -727,11 +760,11 @@ public:
      */
     void configurar_espera_drafts(std::set<std::string> aguardam,std::set<std::string> adiantam,
                                   bool antes_de_agrupar=false) {
-        if(aguardam.empty() || adiantam.empty()) throw std::runtime_error("espera dos drafts do lote sem formas");
-        for(const auto& f:aguardam) if(adiantam.count(f)) throw std::runtime_error("forma em espera e adiantada: "+f);
+        if(aguardam.empty() || adiantam.empty()) throw std::runtime_error("batch draft wait without shapes");
+        for(const auto& f:aguardam) if(adiantam.count(f)) throw std::runtime_error("shape both waiting and advanced: "+f);
         for(uint32_t s=0;s<n_;++s) for(const auto* c:{&aguardam,&adiantam}) for(const auto& f:*c)
             if(!formas_.count({s,f}) || !formas_.at({s,f}))
-                throw std::runtime_error("forma da espera dos drafts sem procurador: "+f);
+                throw std::runtime_error("draft wait shape without a proxy: "+f);
         formas_aguardam_=std::move(aguardam);
         formas_adiantam_=std::move(adiantam);
         espera_antes_de_agrupar_=antes_de_agrupar;
@@ -747,7 +780,7 @@ public:
      *   nenhuma vaga. Desligado, o resolver() é o da ff9781e7.
      */
     void configurar_agrupamento_por_forma(bool ligado) {
-        if(contexto_.c) throw std::logic_error("agrupamento do lote configurado dentro de uma rodada");
+        if(contexto_.c) throw std::logic_error("batch grouping configured inside a round");
         agrupar_por_forma_=ligado;
     }
     /** @return const Contagem& contagem @llmdoc Só leitura. */
@@ -765,11 +798,11 @@ public:
      *   sequência, antes de qualquer mudança de estado).
      */
     std::vector<std::string> rodar(const std::vector<Tarefa>& tarefas) {
-        if(contexto_.c) throw std::logic_error("rodada do lote dentro de uma tarefa");
+        if(contexto_.c) throw std::logic_error("batch round inside a task");
         std::set<uint32_t> vistas;
         std::vector<std::shared_ptr<Resultado>> rs;
         for(const auto& t:tarefas)
-            if(t.seq>=n_ || !vistas.insert(t.seq).second || !t.f) throw std::runtime_error("rodada com sequência repetida ou fora do lote");
+            if(t.seq>=n_ || !vistas.insert(t.seq).second || !t.f) throw std::runtime_error("round with a repeated sequence or one outside the batch");
         for(const auto& t:tarefas) rs.push_back(postar(t.seq,t.f));
         ++contagem_.rodadas;
         std::exception_ptr erro;
@@ -806,7 +839,7 @@ public:
     void exigir_lote_fechado() {
         if(!real_aberto_) return;
         ceder_ou_resolver(Ponto::EXIGE_FECHADO);
-        if(real_aberto_) throw std::logic_error("lote real ainda aberto depois da cessão");
+        if(real_aberto_) throw std::logic_error("real batch still open after the handover");
     }
 
 private:
@@ -902,7 +935,7 @@ private:
             g.unlock();
             std::string r;
             std::exception_ptr e;
-            if(abortada) e=std::make_exception_ptr(std::runtime_error("lote justaposto: tarefa abortada pela falha de outra sequência"));
+            if(abortada) e=std::make_exception_ptr(std::runtime_error("juxtaposed batch: task aborted by another sequence's failure"));
             else try { r=tarefa(); } catch(...) { e=std::current_exception(); }
             g.lock();
             res->resposta=std::move(r);res->erro=e;
@@ -919,7 +952,7 @@ private:
      */
     std::shared_ptr<Resultado> postar(uint32_t seq,std::function<std::string()> tarefa) {
         Fio& f=*fios_[seq];
-        if(f.ponto!=Ponto::OCIOSO && f.ponto!=Ponto::TERMINOU) throw std::logic_error("thread da sequência ocupada");
+        if(f.ponto!=Ponto::OCIOSO && f.ponto!=Ponto::TERMINOU) throw std::logic_error("sequence thread busy");
         auto r=std::make_shared<Resultado>();
         f.tarefa=std::move(tarefa);f.resultado=r;f.ponto=Ponto::PRONTO;
         return r;
@@ -944,11 +977,11 @@ private:
     void ceder(Ponto p) {
         Fio* f=contexto_.f;
         std::unique_lock<std::mutex> g(m_);
-        if(f->abortar || f->sair) throw std::runtime_error("lote justaposto: rodada abortada pela falha de outra sequência");
+        if(f->abortar || f->sair) throw std::runtime_error("juxtaposed batch: round aborted by another sequence's failure");
         f->ponto=p;f->vez=false;
         cv_.notify_all();
         cv_.wait(g,[&] { return f->vez; });
-        if(f->abortar || f->sair) throw std::runtime_error("lote justaposto: rodada abortada pela falha de outra sequência");
+        if(f->abortar || f->sair) throw std::runtime_error("juxtaposed batch: round aborted by another sequence's failure");
     }
     /**
      * Cede dentro de uma tarefa deste coordenador; fora dela (thread do host, sem rodada) resolve na hora.
@@ -960,7 +993,7 @@ private:
         if(contexto_.c==this && contexto_.f) { ceder(p);return; }
         if(!real_aberto_) return;
         for(auto& l:lotes_) if(l->no_real_ && !l->fechado_ && (p!=Ponto::CONCLUSAO || l.get()!=lote_corrente_direto_))
-            throw std::logic_error("lote real com trabalho aberto de outra sequência fora de rodada");
+            throw std::logic_error("real batch with open work from another sequence outside a round");
         concluir_real();
     }
     LoteSequenciaDecode* lote_corrente_direto_=nullptr;  ///< lote que conclui fora de rodada (só durante a chamada)
@@ -1051,9 +1084,9 @@ private:
                 Fio& f=*fios_[s];
                 if(f.ponto==Ponto::CONCLUSAO) continue;
                 if(f.ponto!=Ponto::OCIOSO && f.ponto!=Ponto::TERMINOU)
-                    throw std::logic_error("sequência com lote aberto parada fora da conclusão");
+                    throw std::logic_error("sequence with an open batch stopped outside completion");
                 const auto it=concluidores_.find(s);
-                if(it==concluidores_.end()) throw std::logic_error("sequência com lote aberto sem conclusão registrada");
+                if(it==concluidores_.end()) throw std::logic_error("sequence with an open batch without a recorded completion");
                 auto concluir=it->second;
                 injetadas_.push_back(postar(s,[concluir] { concluir();return std::string(); }));
                 ++contagem_.injecoes;injetou=true;
@@ -1183,7 +1216,7 @@ private:
                     const uint64_t bytes=escritas[i].bytes;
                     if(!escritas[i].dados || !bytes || bytes>PASSAGEM_BYTES ||
                        (bytes+15)/16*16>PASSAGEM_BYTES-fim)
-                        throw std::runtime_error("passagem fixada do lote esgotada ou escrita inválida");
+                        throw std::runtime_error("pinned batch pass exhausted or invalid write");
                     fim+=size_t((bytes+15)/16*16);
                 }
                 for(size_t i=nImed;i<escritas.size();++i) {
@@ -1239,12 +1272,12 @@ private:
         while(j<n && (l.ordinais_[j]<ord_falha || l.dedicados_[j])) ++j;
         if(j==n) return {};
         for(uint32_t i=j+1;i<n;++i) if(l.dedicados_[i])
-            throw std::runtime_error("lote real: TIMEOUT erro="+std::to_string(f.erro)+" no lançamento persistente de "
+            throw std::runtime_error("real batch: TIMEOUT error="+std::to_string(f.erro)+" in the persistent launch of "
                                      "ordinal "+std::to_string(ord_falha)+" (replay "+std::to_string(f.lancamento)+
-                                     ") não é relançável na vaga "+std::to_string(l.seq_)+": o executor dedicado da "
-                                     "forma "+*l.dedicados_[i]+" lançou no ordinal "+std::to_string(l.ordinais_[i])+
-                                     " depois do persistente pulado de ordinal "+std::to_string(l.ordinais_[j])+
-                                     " da mesma vaga, sem consultar o latch, e refazer repetiria o efeito dele");
+                                     ") cannot be relaunched in slot "+std::to_string(l.seq_)+": the dedicated executor of "
+                                     "shape "+*l.dedicados_[i]+" launched at ordinal "+std::to_string(l.ordinais_[i])+
+                                     " after the skipped persistent one at ordinal "+std::to_string(l.ordinais_[j])+
+                                     " of the same slot, without checking the latch, and redoing it would repeat its effect");
         return {true,j,f.erro,n};
     }
     /**
@@ -1265,13 +1298,13 @@ private:
         uint32_t ord_falha=0;
         if(f.relancavel) {
             if(f.lancamentos!=disp_para_ordinal_.size() || f.lancamento>=disp_para_ordinal_.size())
-                throw std::runtime_error("lote real: lançamentos do dispositivo não casam com os do coordenador");
+                throw std::runtime_error("real batch: device launches do not match the coordinator's");
             ord_falha=disp_para_ordinal_[f.lancamento];
         }
         for(auto& l:lotes_) {
             if(!l->no_real_) continue;
             const FalhaLoteMTP r=f.relancavel ? traduzir_relancamento(*l,f,ord_falha) : FalhaLoteMTP{};
-            if(l->cache_ && l->cache_->relancavel) throw std::logic_error("relançamento de lote de sequência dividido em dois lotes reais");
+            if(l->cache_ && l->cache_->relancavel) throw std::logic_error("sequence batch relaunch split across two real batches");
             l->cache_=r;l->no_real_=false;l->ordinais_.clear();l->dedicados_.clear();
         }
         lancamentos_reais_=0;disp_para_ordinal_.clear();passagem_usada_=0;
@@ -1292,7 +1325,7 @@ private:
         else {
             const auto& l=*lotes_[e.seq_];
             if(!real_aberto_ || real_fechado_ || !l.aberto_ || !l.no_real_ || l.fechado_)
-                throw std::logic_error("lançamento enfileirado fora do lote aberto da sequência "+std::to_string(e.seq_));
+                throw std::logic_error("queued launch outside the open batch of sequence "+std::to_string(e.seq_));
         }
         Pedido p;
         p.tipo=tipo;p.origem=&e;
@@ -1322,7 +1355,7 @@ private:
         preparar();
         if(rec_.despejos_engram && rec_.despejos_engram()!=antes)
             for(uint32_t s=0;s<n_;++s) if(s!=seq && engram_pendente_[s])
-                throw std::runtime_error("despejo no nível quente com a tabela Engram da sequência "+std::to_string(s)+" pendente");
+                throw std::runtime_error("hot-tier dump with the Engram table of sequence "+std::to_string(s)+" pendente");
         engram_pendente_[seq]=true;
     }
 };
@@ -1355,7 +1388,7 @@ inline void ExecutorSequenciaLote::enfileirar_execucao_com_entradas(const Escrit
  *   num lançamento só quando as duas sequências publicam juntas.
  */
 inline void ExecutorSequenciaLote::publicar_ple(int32_t comprometidos) {
-    if(!publicador_ || comprometidos<1 || comprometidos>4) throw std::runtime_error("publicação PLE MTP inválida no lote");
+    if(!publicador_ || comprometidos<1 || comprometidos>4) throw std::runtime_error("invalid PLE MTP publication in the batch");
     const int32_t bonus=comprometidos-1;
     publicador_->escrever(bonus_,&bonus,4);publicador_->executar();publicador_->depois_do_passo(0);
 }
@@ -1364,9 +1397,9 @@ inline void ExecutorSequenciaLote::publicar_ple(int32_t comprometidos) {
  * @llmdoc Igual ao ExecutorHIP::enfileirar_publicacao_ple, com o publicador procurador.
  */
 inline void ExecutorSequenciaLote::enfileirar_publicacao_ple(const int32_t* bonus) {
-    if(!publicador_) throw std::runtime_error("publicação PLE MTP enfileirada sem publicador no lote");
+    if(!publicador_) throw std::runtime_error("queued PLE MTP publication without a publisher in the batch");
     if(bonus) {
-        if(*bonus<0 || *bonus>3) throw std::runtime_error("publicação PLE MTP enfileirada com bônus fora de 0..3");
+        if(*bonus<0 || *bonus>3) throw std::runtime_error("queued PLE MTP publication with a bonus outside 0..3");
         publicador_->enfileirar_escrita(bonus_,bonus,4);
     }
     publicador_->enfileirar_execucao();publicador_->depois_do_passo(0);
@@ -1399,8 +1432,8 @@ inline bool ExecutorSequenciaLote::enfileirar_leitura_resumo_verify(void* destin
  *   abre um. A sequência passa a ter trabalho no lote real.
  */
 inline void LoteSequenciaDecode::iniciar() {
-    if(aberto_) throw std::runtime_error("lote do decode da sequência já aberto");
-    if(cache_) throw std::logic_error("lote da sequência com resultado não entregue");
+    if(aberto_) throw std::runtime_error("sequence decode batch already open");
+    if(cache_) throw std::logic_error("sequence batch with an undelivered result");
     if(c_.real_fechado_) c_.ceder_ou_resolver(CoordenadorLote::Ponto::EXIGE_FECHADO);
     if(!c_.real_aberto_) { c_.real_.iniciar();c_.real_aberto_=true; }
     aberto_=true;fechado_=false;no_real_=true;ordinais_.clear();dedicados_.clear();
@@ -1410,15 +1443,15 @@ inline void LoteSequenciaDecode::iniciar() {
  * @llmdoc Com trabalho no lote real aberto, cede até a conclusão dele; depois entrega o resultado guardado.
  */
 inline FalhaLoteMTP LoteSequenciaDecode::concluir() {
-    if(!aberto_) throw std::runtime_error("conclusão de lote do decode fechado na sequência");
+    if(!aberto_) throw std::runtime_error("completion of a closed decode batch in the sequence");
     if(no_real_) {
-        if(!c_.real_aberto_) throw std::logic_error("sequência com trabalho num lote real fechado");
+        if(!c_.real_aberto_) throw std::logic_error("sequence with work in a closed real batch");
         c_.lote_corrente_direto_=this;
         try { c_.ceder_ou_resolver(CoordenadorLote::Ponto::CONCLUSAO); }
         catch(...) { c_.lote_corrente_direto_=nullptr;throw; }
         c_.lote_corrente_direto_=nullptr;
     }
-    if(!cache_) throw std::logic_error("lote da sequência sem resultado depois da conclusão");
+    if(!cache_) throw std::logic_error("sequence batch without a result after completion");
     const FalhaLoteMTP r=*cache_;
     cache_.reset();aberto_=fechado_=false;
     return r;
@@ -1428,7 +1461,7 @@ inline FalhaLoteMTP LoteSequenciaDecode::concluir() {
  * @llmdoc O lote real é fechado (enviado) quando todas as sequências com trabalho nele já fecharam o seu.
  */
 inline void LoteSequenciaDecode::fechar() {
-    if(!aberto_ || fechado_ || !no_real_) throw std::runtime_error("fechamento de lote do decode fora do aberto na sequência");
+    if(!aberto_ || fechado_ || !no_real_) throw std::runtime_error("decode batch close outside the open one in the sequence");
     fechado_=true;
     if(!c_.real_aberto_ || c_.real_fechado_) return;
     for(auto& l:c_.lotes_) if(l->no_real_ && !l->fechado_) return;
@@ -1460,6 +1493,11 @@ struct PlanoTextoLote {
     uint32_t capacidade_bloco=0;                                ///< tokens da linha `bloco` do executor grande; 0 = sem executor grande
     std::function<uint32_t(uint32_t)> prefixo_grande;           ///< prefixo do prefill grande (M8B); vazio = sem M8B
     std::function<void(uint32_t,uint32_t,uint32_t)> admitir;    ///< vaga, total, máximo; RecusaProtocolo = recusa limpa
+    /// Fase 2 (pool KV compartilhado): valida e reserva capacidade física no `entrar` antes de aceitar `entrou <s>`
+    /// (vaga, total, máximo, base, radixExterno); RecusaProtocolo `"pool_kv_cheio ..."` vira `recusado_seq`.
+    std::function<void(uint32_t,uint32_t,uint32_t,uint32_t,bool)> verificar_pool_kv;
+    /// Fase 2 (pool KV compartilhado): cancela reserva de admissão e fixação local da vaga em recusa pré-GPU ou `fim`.
+    std::function<void(uint32_t)> cancelar_reserva_pool_kv;
     std::function<void(uint32_t)> conferir_fim;                 ///< vaga: fim do lote do prefill grande dela (conferir_fim_lote)
     bool prefixo_por_vaga=false;                                ///< KVPREFIXO por vaga: `entrar ... reaproveitar=<G> fnv=<hex>` e guarda em G
     uint32_t estacionamento_sozinha=0;                          ///< bancos do draft estacionado registrados nos laços (vaga sozinha); 0 = desligado
@@ -1496,7 +1534,7 @@ struct PlanoTextoLote {
  *   dígitos. A conferência contra o prefixo guardado da vaga é do atender_entrar.
  */
 inline std::string ler_reaproveitamento_lote(const std::string& campos,uint64_t& base,uint64_t& fnv) {
-    static const std::string sintaxe="entrar exige <total> <maximo> [reaproveitar=<G> fnv=<hex>]";
+    static const std::string sintaxe="entrar requires <total> <maximo> [reaproveitar=<G> fnv=<hex>]";
     const size_t espaco=campos.find(' ');
     if(espaco==std::string::npos || campos.rfind("reaproveitar=",0)!=0 || campos.compare(espaco+1,4,"fnv=")!=0)
         return sintaxe;
@@ -1506,7 +1544,7 @@ inline std::string ler_reaproveitamento_lote(const std::string& campos,uint64_t&
         return sintaxe;
     base=std::stoull(decimal);
     fnv=std::stoull(hexa,nullptr,16);
-    if(!base || base%2048) return "reaproveitar exige multiplo de 2048 maior que zero";
+    if(!base || base%2048) return "reaproveitar requires a multiple of 2048 greater than zero";
     return {};
 }
 
@@ -1532,7 +1570,7 @@ inline std::string conferir_retomada_multimodal(bool primeiraLinha,const Requisi
     if(!primeiraLinha || !base) return {};
     const AssinaturaMultimodal* guardada=&guardadaVaga;
     if(radixExterno) {
-        if(!radixAssinatura) return "prefixo Radix sem assinatura multimodal";
+        if(!radixAssinatura) return "Radix prefix without a multimodal signature";
         guardada=radixAssinatura(int32_t(base),fnv);
     }
     return conferir_assinatura_retomada(requisicao,base,guardada);
@@ -1601,10 +1639,10 @@ public:
      */
     ServeLoteJustapostoT(CoordenadorLote& coordenador,std::vector<Laco*> lacos,PlanoTextoLote plano)
         :c_(coordenador),lacos_(std::move(lacos)),plano_(std::move(plano)),vagas_(lacos_.size()) {
-        if(lacos_.size()!=c_.sequencias()) throw std::runtime_error("lote com número de laços diferente das sequências");
-        if(!plano_.contexto) throw std::runtime_error("plano textual do lote sem contexto por vaga");
+        if(lacos_.size()!=c_.sequencias()) throw std::runtime_error("batch with a loop count different from the sequences");
+        if(!plano_.contexto) throw std::runtime_error("batch text plan without a per-slot context");
         for(uint32_t s=0;s<lacos_.size();++s) {
-            if(!lacos_[s]) throw std::runtime_error("laço nulo no lote");
+            if(!lacos_[s]) throw std::runtime_error("null loop in the batch");
             auto* l=lacos_[s];
             c_.registrar_conclusao(s,[l] { l->concluir_lote_decode(); });
         }
@@ -1629,10 +1667,10 @@ public:
         if(comando=="mtp_lote") return atender_mtp_lote(resto);
         if(comando!="entrar" && comando!="bloco" && comando!="passo" && comando!="fim" &&
            !(comando=="imagem" && plano_.imagem_linhas_max))
-            throw RecusaProtocolo("linha fora do protocolo do lote");
+            throw RecusaProtocolo("line outside the batch protocol");
         std::istringstream e(resto);
         long long s=-1;
-        if(!(e>>s) || s<0 || s>=(long long)lacos_.size()) throw RecusaProtocolo(comando+" sem vaga do lote");
+        if(!(e>>s) || s<0 || s>=(long long)lacos_.size()) throw RecusaProtocolo(comando+" without a batch slot");
         std::string argumentos;
         std::getline(e>>std::ws,argumentos);
         const uint32_t vaga=uint32_t(s);
@@ -1659,7 +1697,7 @@ public:
             try { r=atender(linha,depois); }
             catch(const RecusaProtocolo& recusa) { responder_recusa(saida,recusa.what());++recusas;continue; }
             recusas+=recusasVaga_-antes;
-            if(std::fprintf(saida,"%s\n",r.c_str())<0 || std::fflush(saida)) throw std::runtime_error("protocolo do lote fechado");
+            if(std::fprintf(saida,"%s\n",r.c_str())<0 || std::fflush(saida)) throw std::runtime_error("batch protocol closed");
             if(depois) depois();
         }
         return recusas;
@@ -1790,6 +1828,14 @@ private:
         plano_.radix_soltar(int32_t(v.base),v.fnv);
     }
     /**
+     * Cancela eventual reserva de admissão/fixação local no pool KV compartilhado para a vaga.
+     * @param vaga índice da vaga
+     * @return void
+     */
+    void soltar_reserva_pool(uint32_t vaga) {
+        if(plano_.cancelar_reserva_pool_kv) plano_.cancelar_reserva_pool_kv(vaga);
+    }
+    /**
      * `entrar <s> <total> <maximo> [reaproveitar=<G> fnv=<hex>]`: abre a vaga, sem tocar o dispositivo.
      * @param vaga vaga
      * @param argumentos `<total> <maximo>`, com o prefixo por vaga seguidos de `reaproveitar=<G> fnv=<hex>`
@@ -1812,35 +1858,43 @@ private:
         const size_t marca=argumentos.find(" reaproveitar=");
         if(marca!=std::string::npos) {
             if(!plano_.prefixo_por_vaga)
-                return recusar_vaga(vaga,"reaproveitamento do prefixo indisponivel nesta troca (sem lote_prefixo_reaproveitado=vaga)");
+                return recusar_vaga(vaga,"prefix reuse unavailable in this exchange (no lote_prefixo_reaproveitado=vaga)");
             numeros=argumentos.substr(0,marca);
             const std::string erro=ler_reaproveitamento_lote(argumentos.substr(marca+1),base,fnv);
             if(!erro.empty()) return recusar_vaga(vaga,erro);
         }
         if(std::sscanf(numeros.c_str(),"%lld %lld %c",&total,&maximo,&resto)!=2)
-            return recusar_vaga(vaga,"entrar exige <total> <maximo>");
-        if(vagas_[vaga].aberta || lacos_[vaga]->requisicao_aberta()) return recusar_vaga(vaga,"vaga ocupada");
+            return recusar_vaga(vaga,"entrar requires <total> <maximo>");
+        if(vagas_[vaga].aberta || lacos_[vaga]->requisicao_aberta()) return recusar_vaga(vaga,"slot occupied");
         if(total<1 || maximo<1 || total+maximo>(long long)plano_.contexto)
-            return recusar_vaga(vaga,"prompt e saída fora do contexto da vaga ("+std::to_string(plano_.contexto)+" tokens)");
+            return recusar_vaga(vaga,"prompt and output outside the slot context ("+std::to_string(plano_.contexto)+" tokens)");
         bool radixExterno=false;
         if(base) {
             const auto* laco=lacos_[vaga];
-            if(base>=uint64_t(total)) return recusar_vaga(vaga,"reaproveitar fora de 1 a total-1");
+            if(base>=uint64_t(total)) return recusar_vaga(vaga,"reaproveitar outside 1 to total-1");
             const bool bateLocal = (base==uint64_t(laco->posicao_prefixo_guardado()) && fnv==laco->fnv_prefixo_guardado());
             if(!bateLocal) {
                 if(plano_.radix_fixar && plano_.radix_fixar(int32_t(base),fnv)) {
                     radixExterno=true;
                 } else if(base!=uint64_t(laco->posicao_prefixo_guardado())) {
-                    return recusar_vaga(vaga,"reaproveitar="+std::to_string(base)+" fora do prefixo guardado ("+
+                    return recusar_vaga(vaga,"reaproveitar="+std::to_string(base)+" outside the saved prefix ("+
                                         std::to_string(laco->posicao_prefixo_guardado())+")");
                 } else {
-                    return recusar_vaga(vaga,"fnv dos ids do prefixo diferente do prefixo guardado");
+                    return recusar_vaga(vaga,"prefix ids fnv differs from the saved prefix");
                 }
+            }
+        }
+        if(plano_.verificar_pool_kv) {
+            try { plano_.verificar_pool_kv(vaga,uint32_t(total),uint32_t(maximo),uint32_t(base),radixExterno); }
+            catch(const RecusaProtocolo& recusa) {
+                if(radixExterno) plano_.radix_soltar(int32_t(base),fnv);
+                return recusar_vaga(vaga,recusa.what());
             }
         }
         if(plano_.admitir) {
             try { plano_.admitir(vaga,uint32_t(total),uint32_t(maximo)); }
             catch(const RecusaProtocolo& recusa) {
+                soltar_reserva_pool(vaga);
                 if(radixExterno) plano_.radix_soltar(int32_t(base),fnv);
                 return recusar_vaga(vaga,recusa.what());
             }
@@ -1878,9 +1932,9 @@ private:
      */
     std::string atender_imagem(uint32_t vaga,const std::string& argumentos) {
         Vaga& v=vagas_[vaga];
-        if(!v.aberta) return recusar_vaga(vaga,"imagem sem entrar na vaga");
+        if(!v.aberta) return recusar_vaga(vaga,"image without entering the slot");
         if(v.consumidos!=v.base || lacos_[vaga]->requisicao_aberta())
-            throw RecusaProtocolo("imagem depois da primeira linha do prompt");
+            throw RecusaProtocolo("image after the first prompt line");
         /**
          * Recusa a linha e devolve a vaga a livre (só antes da primeira linha do prompt, com o laço fechado).
          * @param motivo motivo da recusa
@@ -1888,6 +1942,7 @@ private:
          * @llmdoc Só estado HOST; solta a fixação Radix antes de esquecer a vaga.
          */
         const auto recusar=[&](const std::string& motivo) {
+            soltar_reserva_pool(vaga);
             soltar_radix(v);
             v=Vaga{};
             return recusar_vaga(vaga,motivo);
@@ -1898,17 +1953,17 @@ private:
         if(!(e>>inicio>>t>>h>>w>>hash>>fonte) || inicio<0 || inicio>INT32_MAX || t<0 || t>INT32_MAX || h<0 ||
            h>INT32_MAX || w<0 || w>INT32_MAX || hash.empty() || hash.size()>16 ||
            hash.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)
-            return recusar("imagem exige <inicio> <t> <h> <w> <hash hex> <fonte> ...");
+            return recusar("imagem requires <inicio> <t> <h> <w> <hash hex> <fonte> ...");
         if(fonte=="pixels") return atender_imagem_pixels(vaga,uint32_t(inicio),uint32_t(t),uint32_t(h),uint32_t(w),
                                                          std::stoull(hash,nullptr,16),e,recusar);
         if(fonte=="prefixo") {
             // Imagem inteira antes da base G: sem dado; a assinatura confere com a do prefixo guardado na primeira linha.
             std::string sobra;
-            if(e>>sobra) return recusar("imagem prefixo sem campos depois da fonte");
+            if(e>>sobra) return recusar("imagem prefixo without fields after the source");
             if(!v.fonte.ids.empty() || !v.fonte.pixels.empty())
-                return recusar("imagem prefixo depois de imagem com vetores na mesma requisicao");
+                return recusar("imagem prefixo after an image with vectors in the same request");
             if(uint64_t(inicio)+uint64_t(t)*uint64_t(h)*uint64_t(w)>uint64_t(v.base))
-                return recusar("imagem prefixo fora da base reaproveitada ("+std::to_string(v.base)+")");
+                return recusar("imagem prefixo outside the reused base ("+std::to_string(v.base)+")");
             ImagemRequisicao imagem;
             imagem.inicio=uint32_t(inicio);imagem.t=uint32_t(t);imagem.h=uint32_t(h);imagem.w=uint32_t(w);
             imagem.hash=std::stoull(hash,nullptr,16);
@@ -1916,19 +1971,19 @@ private:
             try { v.multimodal.acrescentar_imagem(imagem); }
             catch(const std::exception& erro) { return recusar(erro.what()); }
             if(v.multimodal.linhas_vetores()>plano_.imagem_linhas_max)
-                return recusar("tokens de imagem acima de imagem_linhas_max ("+std::to_string(plano_.imagem_linhas_max)+")");
+                return recusar("image tokens above imagem_linhas_max ("+std::to_string(plano_.imagem_linhas_max)+")");
             v.fonte.linhas_prefixo=v.multimodal.linhas_vetores();
             return "imagem "+std::to_string(vaga)+" "+std::to_string(v.multimodal.linhas_vetores());
         }
-        if(fonte!="ids") return recusar("fonte de vetores de imagem desconhecida: "+fonte);
+        if(fonte!="ids") return recusar("unknown image vector source: "+fonte);
         std::vector<int64_t> ids;
         for(long long id;e>>id;) {
-            if(id<0 || id>=dimensoes_modelo::VOCABULARIO) return recusar("ID de vetor de imagem fora do vocabulario");
+            if(id<0 || id>=dimensoes_modelo::VOCABULARIO) return recusar("image vector ID outside the vocabulary");
             ids.push_back(id);
         }
-        if(!e.eof()) return recusar("imagem com ID ilegivel na fonte ids");
-        if(!v.fonte.pixels.empty()) return recusar("fontes ids e pixels misturadas na mesma requisicao");
-        if(v.fonte.linhas_prefixo) return recusar("fontes ids e prefixo misturadas na mesma requisicao");
+        if(!e.eof()) return recusar("image with an unreadable ID in the ids source");
+        if(!v.fonte.pixels.empty()) return recusar("ids and pixels sources mixed in the same request");
+        if(v.fonte.linhas_prefixo) return recusar("ids and prefixo sources mixed in the same request");
         ImagemRequisicao imagem;
         imagem.inicio=uint32_t(inicio);imagem.t=uint32_t(t);imagem.h=uint32_t(h);imagem.w=uint32_t(w);
         imagem.hash=hash_fonte_ids(std::stoull(hash,nullptr,16),ids);  // os IDs da fonte entram na assinatura
@@ -1936,10 +1991,10 @@ private:
         try { v.multimodal.acrescentar_imagem(imagem); }
         catch(const std::exception& erro) { return recusar(erro.what()); }
         if(ids.size()!=imagem.tokens())
-            return recusar("imagem com "+std::to_string(ids.size())+" IDs para "+std::to_string(imagem.tokens())+
+            return recusar("image with "+std::to_string(ids.size())+" IDs for "+std::to_string(imagem.tokens())+
                            " tokens");
         if(v.multimodal.linhas_vetores()>plano_.imagem_linhas_max)
-            return recusar("tokens de imagem acima de imagem_linhas_max ("+std::to_string(plano_.imagem_linhas_max)+")");
+            return recusar("image tokens above imagem_linhas_max ("+std::to_string(plano_.imagem_linhas_max)+")");
         v.fonte.ids.insert(v.fonte.ids.end(),ids.begin(),ids.end());
         return "imagem "+std::to_string(vaga)+" "+std::to_string(v.multimodal.linhas_vetores());
     }
@@ -1973,13 +2028,13 @@ private:
         Vaga& v=vagas_[vaga];
         const uint64_t patchesImagem=uint64_t(t)*h*w*uint64_t(torre_visao::PATCHES_POR_TOKEN);
         if(patchesImagem>uint64_t(torre_visao::PATCHES_MAXIMOS_IMAGEM))
-            return recusar("imagem com "+std::to_string(patchesImagem)+" patches acima do teto da torre ("+
+            return recusar("image with "+std::to_string(patchesImagem)+" patches above the tower cap ("+
                            std::to_string(torre_visao::PATCHES_MAXIMOS_IMAGEM)+")");
         std::string secao,sobra;
         long long deslocamento=-1,bytes=-1;
         if(!(e>>secao>>deslocamento>>bytes) || deslocamento<0 || bytes<=0 || (e>>sobra))
-            return recusar("imagem pixels exige <secao> <deslocamento> <bytes>");
-        if(!v.fonte.ids.empty()) return recusar("fontes ids e pixels misturadas na mesma requisicao");
+            return recusar("imagem pixels requires <secao> <deslocamento> <bytes>");
+        if(!v.fonte.ids.empty()) return recusar("ids and pixels sources mixed in the same request");
         ImagemRequisicao imagem;
         imagem.inicio=inicio;imagem.t=t;imagem.h=h;imagem.w=w;imagem.hash=hash;
         if(!v.multimodal.total()) v.multimodal=RequisicaoMultimodal(v.total);
@@ -1988,26 +2043,26 @@ private:
         const uint64_t esperados=
             uint64_t(imagem.tokens())*uint64_t(torre_visao::PATCHES_POR_TOKEN)*uint64_t(torre_visao::ENTRADA_PATCH)*2;
         if(uint64_t(bytes)!=esperados)
-            return recusar("imagem com "+std::to_string(bytes)+" bytes de pixels para "+std::to_string(esperados));
+            return recusar("image with "+std::to_string(bytes)+" bytes of pixels for "+std::to_string(esperados));
         if(v.multimodal.linhas_vetores()>plano_.imagem_linhas_max)
-            return recusar("tokens de imagem acima de imagem_linhas_max ("+std::to_string(plano_.imagem_linhas_max)+")");
+            return recusar("image tokens above imagem_linhas_max ("+std::to_string(plano_.imagem_linhas_max)+")");
         std::vector<std::array<uint32_t,3>> grades=v.fonte.grades;
         grades.push_back({1u,h*uint32_t(torre_visao::JUNCAO),w*uint32_t(torre_visao::JUNCAO)});
         if(plano_.torre_visao) {
             const std::string motivo=plano_.torre_visao(grades);
             if(!motivo.empty()) return recusar(motivo);
         }
-        if(!plano_.ler_pixels) return recusar("fonte pixels indisponivel nesta troca");
+        if(!plano_.ler_pixels) return recusar("pixels source unavailable in this exchange");
         std::vector<uint16_t> pixels;
         try { pixels=plano_.ler_pixels(secao,uint64_t(deslocamento),uint64_t(bytes)); }
         catch(const std::exception& erro) { return recusar(erro.what()); }
-        if(pixels.size()*2!=uint64_t(bytes)) return recusar("seção de pixels devolveu outro tamanho");
+        if(pixels.size()*2!=uint64_t(bytes)) return recusar("pixel section returned another size");
         const uint32_t crc=crc32_bytes(reinterpret_cast<const uint8_t*>(pixels.data()),size_t(bytes));
-        std::fprintf(stderr,"imagem_pixels vaga=%u inicio=%u h=%u w=%u secao=%s deslocamento=%lld bytes=%lld crc32=%08x\n",
+        std::fprintf(stderr,"image_pixels slot=%u start=%u h=%u w=%u section=%s offset=%lld bytes=%lld crc32=%08x\n",
                      vaga,inicio,h,w,secao.c_str(),deslocamento,bytes,crc);
         std::fflush(stderr);
-        if(uint32_t(hash)!=crc) return recusar("hash da imagem nao confere com o CRC-32 dos pixels lidos");
-        if(!plano_.torre_visao) return recusar("torre de visao ausente nesta troca (pixels lidos, imagem nao servida)");
+        if(uint32_t(hash)!=crc) return recusar("image hash does not match the CRC-32 of the pixels read");
+        if(!plano_.torre_visao) return recusar("vision tower missing in this exchange (pixels read, image not served)");
         v.fonte.pixels.insert(v.fonte.pixels.end(),pixels.begin(),pixels.end());
         v.fonte.grades=std::move(grades);
         return "imagem "+std::to_string(vaga)+" "+std::to_string(v.multimodal.linhas_vetores());
@@ -2064,14 +2119,14 @@ private:
         if(comando=="passo") {
             const auto p=ler_pedido("passo "+argumentos);
             if(v.consumidos>=v.total) return 0;
-            if(v.consumidos<prefixo) throw std::runtime_error("prefixo textual exige bloco");
-            if(p.posicao!=int32_t(v.consumidos)) throw std::runtime_error("cauda textual fora da ordem");
+            if(v.consumidos<prefixo) throw std::runtime_error("text prefix requires bloco");
+            if(p.posicao!=int32_t(v.consumidos)) throw std::runtime_error("text tail out of order");
             return 1;
         }
-        if(v.consumidos>=v.total) throw std::runtime_error("geração textual exige passo ou mtp_lote, sem novo prompt");
+        if(v.consumidos>=v.total) throw std::runtime_error("text generation requires passo or mtp_lote, without a new prompt");
         const bool prefixoLinha=v.consumidos<prefixo;
         if(!prefixoLinha && (!plano_.capacidade_bloco || v.consumidos!=prefixo))
-            throw std::runtime_error("cauda em bloco exige executor externo e prefixo completo");
+            throw std::runtime_error("block tail requires an external executor and a complete prefix");
         const uint32_t esperados=prefixoLinha ? linhaPrefixo : v.total-prefixo;
         // Parser linear zero-alocação com std::from_chars (rejeita exatamente os mesmos casos inválidos).
         const char* p=argumentos.data();
@@ -2092,7 +2147,7 @@ private:
         };
         int64_t posicao=-1;
         if(!ler_i64(posicao) || posicao!=int64_t(v.consumidos))
-            throw std::runtime_error("posição do bloco textual fora do plano");
+            throw std::runtime_error("text block position outside the plan");
         tokens.reserve(esperados);
         uint32_t lidos=0;
         for(;;) {
@@ -2100,7 +2155,7 @@ private:
             if(p>=fim) break;
             int64_t token=-1;
             if(!ler_i64(token) || token<0 || token>INT32_MAX || ++lidos>esperados)
-                throw std::runtime_error("bloco textual inválido");
+                throw std::runtime_error("invalid text block");
             tokens.push_back(int32_t(token));
         }
         const uint32_t sobraLinha=fimLinha-std::min(v.consumidos+lidos,fimLinha);
@@ -2109,7 +2164,7 @@ private:
             (!plano_.prefixo_por_vaga || v.consumidos>=guarda || v.consumidos+lidos<=guarda) &&
             (sobraLinha==0u || sobraLinha>=16u);
         if(lidos!=esperados && !subblocoAdaptativo)
-            throw std::runtime_error("bloco textual não contém os "+std::to_string(esperados)+" tokens do plano");
+            throw std::runtime_error("text bloco does not contain the "+std::to_string(esperados)+" tokens of the plan");
         return lidos;
     }
     /**
@@ -2155,13 +2210,14 @@ private:
     std::string atender_prompt(uint32_t vaga,const std::string& comando,const std::string& argumentos,
                                std::function<void()>& depois) {
         Vaga& v=vagas_[vaga];
-        if(!v.aberta) return recusar_vaga(vaga,comando+" sem entrar na vaga");
+        if(!v.aberta) return recusar_vaga(vaga,comando+" without entering the slot");
         const bool recusavel=v.consumidos==v.base && !lacos_[vaga]->requisicao_aberta();
         uint32_t avancar=0;
         std::vector<int32_t> tokens;
         try { avancar=validar_linha_prompt(v,comando,argumentos,tokens); }
         catch(const std::exception& erro) {
             if(!recusavel) throw;
+            soltar_reserva_pool(vaga);
             soltar_radix(v);
             v=Vaga{};
             return recusar_vaga(vaga,erro.what());
@@ -2169,6 +2225,7 @@ private:
         {
             const std::string motivo=conferir_multimodal_primeira_linha(vaga,recusavel);
             if(!motivo.empty()) {
+                soltar_reserva_pool(vaga);
                 soltar_radix(v);
                 v=Vaga{};
                 return recusar_vaga(vaga,motivo);
@@ -2182,9 +2239,10 @@ private:
         if(abrirNPU) {
             const std::optional<uint32_t> dono=plano_.dono_NPU();
             if(dono && *dono!=vaga) {
+                soltar_reserva_pool(vaga);
                 soltar_radix(v);
                 v=Vaga{};
-                return recusar_vaga(vaga,"prefixo NPU da vaga "+std::to_string(*dono)+" em andamento");
+                return recusar_vaga(vaga,"NPU prefix of slot "+std::to_string(*dono)+" in progress");
             }
             plano_.abrir_NPU(vaga,v.total,v.base);
         }
@@ -2227,7 +2285,7 @@ private:
                     }
                     try { return chamarLaco(laco); }
                     catch(const RecusaProtocolo& recusa) {
-                        throw std::runtime_error(std::string("recusa do laço depois da retomada do prefixo guardado: ")+
+                        throw std::runtime_error(std::string("loop refusal after resuming the saved prefix: ")+
                                                  recusa.what());
                     }
                 }
@@ -2239,11 +2297,12 @@ private:
             // O laço só recusa com a requisição fechada, antes de qualquer mudança de estado (validar_recusavel).
             if constexpr(std::is_same_v<Laco,LacoServeMTP>) laco->limpar_multimodal();
             if(abrirNPU) plano_.cancelar_NPU(vaga);
+            soltar_reserva_pool(vaga);
             soltar_radix(v);
             v=Vaga{};
             return recusar_vaga(vaga,recusa.what());
         }
-        if(r.rfind("argmax ",0)!=0) throw std::runtime_error("resposta de prompt fora do protocolo no lote: "+r);
+        if(r.rfind("argmax ",0)!=0) throw std::runtime_error("prompt response outside the batch protocol: "+r);
         v.consumidos+=avancar;
         const bool concluirNPU=plano_.dono_NPU && plano_.dono_NPU()==std::optional<uint32_t>(vaga) && v.consumidos>=guarda;
         bool guardar=false;
@@ -2265,7 +2324,7 @@ private:
             guardar=!tokens.empty() && deveGuardarFronteira(v.consumidos,v.base,guarda);
             if(guardar) {
                 posGuarda=v.consumidos;
-                if(v.ids.size()<posGuarda) throw std::runtime_error("ids da vaga menores que a guarda do prefixo");
+                if(v.ids.size()<posGuarda) throw std::runtime_error("slot ids shorter than the prefix guard");
                 idsGuarda.assign(v.ids.begin(),v.ids.begin()+posGuarda);
             }
         }
@@ -2325,11 +2384,11 @@ private:
      */
     std::string atender_fim(uint32_t vaga,const std::string& argumentos) {
         Vaga& v=vagas_[vaga];
-        if(!argumentos.empty()) return recusar_vaga(vaga,"fim exige só a vaga");
-        if(!v.aberta) return recusar_vaga(vaga,"fim de vaga livre");
-        if(v.consumidos!=v.total) return recusar_vaga(vaga,"fim antes de consumir o prompt");
+        if(!argumentos.empty()) return recusar_vaga(vaga,"fim requires only the slot");
+        if(!v.aberta) return recusar_vaga(vaga,"fim on a free slot");
+        if(v.consumidos!=v.total) return recusar_vaga(vaga,"fim before consuming the prompt");
         if(plano_.dono_NPU && plano_.dono_NPU()==std::optional<uint32_t>(vaga))
-            throw std::logic_error("fim da vaga "+std::to_string(vaga)+" com a requisição NPU dela aberta");
+            throw std::logic_error("fim of slot "+std::to_string(vaga)+" with its NPU request open");
         auto* laco=lacos_[vaga];
         const auto conferir=plano_.conferir_fim;
         const std::string r=c_.rodar({{vaga,[this,laco,vaga,conferir] {
@@ -2338,7 +2397,8 @@ private:
             if(conferir) conferir(vaga);
             return laco->atender("fim");
         }}})[0];
-        if(r!="fim") throw std::runtime_error("resposta de fim fora do protocolo no lote: "+r);
+        if(r!="fim") throw std::runtime_error("fim response outside the batch protocol: "+r);
+        soltar_reserva_pool(vaga);
         v=Vaga{};
         return "fim "+std::to_string(vaga);
     }
@@ -2359,16 +2419,16 @@ private:
         while(e>>s) {
             if(!(e>>t>>p>>l) || s<0 || s>=(long long)lacos_.size() || !vistas.insert(s).second || t<0 || t>INT32_MAX ||
                p<1 || p>INT32_MAX || l<1 || l>4)
-                throw RecusaProtocolo("mtp_lote fora do protocolo");
+                throw RecusaProtocolo("mtp_lote outside the protocol");
             const Vaga& v=vagas_[size_t(s)];
             if(!v.aberta || v.consumidos!=v.total || !lacos_[size_t(s)]->requisicao_aberta())
-                throw RecusaProtocolo("mtp_lote com a vaga "+std::to_string(s)+" sem prompt consumido");
+                throw RecusaProtocolo("mtp_lote with slot "+std::to_string(s)+" without a consumed prompt");
             auto* laco=lacos_[size_t(s)];
             const std::string pedido="mtp "+std::to_string(t)+" "+std::to_string(p)+" "+std::to_string(l);
             tarefas.push_back({uint32_t(s),[laco,pedido] { return laco->atender(pedido); }});
             ordem.push_back(uint32_t(s));
         }
-        if(!e.eof() || tarefas.empty()) throw RecusaProtocolo("mtp_lote fora do protocolo");
+        if(!e.eof() || tarefas.empty()) throw RecusaProtocolo("mtp_lote outside the protocol");
         if constexpr(std::is_same_v<Laco,LacoServeMTP>) {
             const bool solo=(tarefas.size()==1u);
             for(const auto vIdx:ordem) lacos_[vIdx]->definir_passo_solo(solo);
@@ -2376,7 +2436,7 @@ private:
         const auto respostas=c_.rodar(tarefas);
         std::string r="aceitos_lote";
         for(size_t i=0;i<respostas.size();++i) {
-            if(respostas[i].rfind("aceitos ",0)!=0) throw std::runtime_error("resposta MTP fora do protocolo no lote");
+            if(respostas[i].rfind("aceitos ",0)!=0) throw std::runtime_error("MTP response outside the batch protocol");
             r+=" "+std::to_string(ordem[i])+respostas[i].substr(7);
         }
         return r;

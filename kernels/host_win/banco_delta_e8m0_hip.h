@@ -113,7 +113,7 @@ public:
                 continue;
             }
             if (!b.endereco || b.bytes != BYTES_BRUTOS_MOE_ESPERADOS || b.bytes > UINT32_MAX) {
-                throw std::runtime_error("BancoDeltaE8M0: banco MoE de escala fora da geometria esperada no Plano: " +
+                throw std::runtime_error("BancoDeltaE8M0: MoE scale bank outside the expected geometry in the Plan: " +
                                          b.nome);
             }
             ItemBanco it{};
@@ -122,11 +122,11 @@ public:
             it.bytes_brutos = uint32_t(b.bytes);
             it.num_sb = mxfp4_delta_e8m0::contar_superblocos_delta_e8m0(it.bytes_brutos);
             if (it.num_sb != NUM_SB_MOE_ESPERADO) {
-                throw std::runtime_error("BancoDeltaE8M0: num_sb divergente de NUM_SB_MOE_ESPERADO em " + b.nome);
+                throw std::runtime_error("BancoDeltaE8M0: num_sb differs from NUM_SB_MOE_ESPERADO at " + b.nome);
             }
             if (b.bytes_delta_e8m0 > 0u) {
                 if (b.bytes_delta_e8m0 > UINT32_MAX) {
-                    throw std::runtime_error("BancoDeltaE8M0: bytes_delta_e8m0 excedeu 4 GiB em " + b.nome);
+                    throw std::runtime_error("BancoDeltaE8M0: bytes_delta_e8m0 exceeded 4 GiB at " + b.nome);
                 }
                 it.bytes_ja_comp = uint32_t(b.bytes_delta_e8m0);
                 ++qtd_ja_comp;
@@ -134,11 +134,11 @@ public:
             itens.push_back(std::move(it));
         }
         if (itens.size() != size_t(dimensoes_modelo::CAMADAS) * 3u) {
-            throw std::runtime_error("BancoDeltaE8M0: quantidade inesperada de bancos MoE E8M0 no Plano: " +
+            throw std::runtime_error("BancoDeltaE8M0: unexpected number of MoE E8M0 banks in the Plan: " +
                                      std::to_string(itens.size()));
         }
         if (qtd_ja_comp != 0u && qtd_ja_comp != itens.size()) {
-            throw std::runtime_error("BancoDeltaE8M0: estado misto inválido entre bancos MoE brutos e comprimidos");
+            throw std::runtime_error("BancoDeltaE8M0: invalid mixed state between raw and compressed MoE banks");
         }
 
         if (qtd_ja_comp == itens.size()) {
@@ -147,14 +147,14 @@ public:
                 mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
                 exigir_hip_banco_delta_e8m0(
                     hipMemcpy(&hdr, it.bruto_ptr, sizeof(hdr), hipMemcpyDeviceToHost),
-                    "D2H cabecalho nativo");
+                    "D2H native header");
                 const size_t esperado_comp =
                     mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(hdr.num_superblocos, hdr.bytes_fluxo_exc);
                 if (hdr.magica != mxfp4_delta_e8m0::MAGICA_DELTA_E8M0 ||
                     hdr.bytes_brutos != it.bytes_brutos ||
                     hdr.num_superblocos != NUM_SB_MOE_ESPERADO ||
                     esperado_comp != size_t(it.bytes_ja_comp)) {
-                    throw std::runtime_error("BancoDeltaE8M0: cabeçalho Delta-E8M0 nativo inválido em " + it.nome);
+                    throw std::runtime_error("BancoDeltaE8M0: invalid native Delta-E8M0 header at " + it.nome);
                 }
                 it.bytes_comp = it.bytes_ja_comp;
                 bytes_brutos_plano_ += it.bytes_brutos;
@@ -172,9 +172,9 @@ public:
                 double(bytes_brutos_plano_ - alocado_residente) / (1024.0 * 1024.0 * 1024.0);
             const double bits_esc = (8.0 * double(bytes_comp_plano_)) / double(bytes_brutos_plano_);
             std::printf(
-                "serve mxfp4_delta_e8m0=sim modo_vram=nativo_liberado escopo=moe_alvo bancos=%zu bruto_bytes=%llu "
-                "comp_bytes=%llu pool_sessao_bytes=0 vram_economizada_gib=%.3f bits_por_escala=%.3f "
-                "rascunho_l2_kb=0 tempo_ms=%.1f\n",
+                "serve mxfp4_delta_e8m0=sim mode_vram=native_released scope=moe_target bancos=%zu raw_bytes=%llu "
+                "comp_bytes=%llu pool_session_bytes=0 vram_saved_gib=%.3f bits_per_scale=%.3f "
+                "scratch_l2_kb=0 time_ms=%.1f\n",
                 bancos_comprimidos_,
                 (unsigned long long)bytes_brutos_plano_,
                 (unsigned long long)bytes_comp_plano_,
@@ -218,7 +218,7 @@ public:
                 "alloc off_temp");
             exigir_hip_banco_delta_e8m0(hipMalloc(reinterpret_cast<void**>(&err_dev), sizeof(uint32_t)),
                                         "alloc err_dev");
-            exigir_hip_banco_delta_e8m0(hipMemsetAsync(err_dev, 0, sizeof(uint32_t), nullptr), "zerar err_dev");
+            exigir_hip_banco_delta_e8m0(hipMemsetAsync(err_dev, 0, sizeof(uint32_t), nullptr), "zero err_dev");
 
             std::vector<uint32_t> bexc_host(NUM_SB_MOE_ESPERADO);
             size_t cursor_pool = 0u;
@@ -231,7 +231,7 @@ public:
                 hipLaunchKernelGGL(mxfp4_delta_e8m0::analisar_superblocos_delta_e8m0_kernel,
                                    dim3(blocos), dim3(256u), 0, nullptr,
                                    it.bruto_ptr, it.bytes_brutos, it.num_sb, it.hi_dev, bexc_temp_dev);
-                exigir_hip_banco_delta_e8m0(hipGetLastError(), "analisar item");
+                exigir_hip_banco_delta_e8m0(hipGetLastError(), "parse item");
                 exigir_hip_banco_delta_e8m0(
                     hipMemcpy(bexc_host.data(), bexc_temp_dev, size_t(it.num_sb) * sizeof(uint32_t),
                               hipMemcpyDeviceToHost),
@@ -244,12 +244,12 @@ public:
                     acum += bexc_host[s];
                 }
                 if (acum > UINT32_MAX) {
-                    throw std::runtime_error("BancoDeltaE8M0: fluxo de exceções excedeu 4 GiB em " + it.nome);
+                    throw std::runtime_error("BancoDeltaE8M0: exception stream exceeded 4 GiB at " + it.nome);
                 }
                 it.bytes_fluxo_exc = uint32_t(acum);
                 const size_t bytes_c = mxfp4_delta_e8m0::calcular_bytes_banco_delta_e8m0(it.num_sb, it.bytes_fluxo_exc);
                 if (bytes_c > UINT32_MAX) {
-                    throw std::runtime_error("BancoDeltaE8M0: banco comprimido excedeu 4 GiB em " + it.nome);
+                    throw std::runtime_error("BancoDeltaE8M0: compressed bank exceeded 4 GiB at " + it.nome);
                 }
                 it.bytes_comp = uint32_t(bytes_c);
                 it.offset_pool = cursor_pool;
@@ -263,7 +263,7 @@ public:
             exigir_hip_banco_delta_e8m0(hipMalloc(reinterpret_cast<void**>(&pool_dev_), bytes_pool_alinhados_),
                                         "alloc pool_dev");
             exigir_hip_banco_delta_e8m0(hipMemsetAsync(pool_dev_, 0, bytes_pool_alinhados_, nullptr),
-                                        "zerar pool_dev");
+                                        "zero pool_dev");
 
             for (auto& it : itens) {
                 uint8_t* dst = pool_dev_ + it.offset_pool;
@@ -276,18 +276,18 @@ public:
                                    dim3(blocos), dim3(256u), 0, nullptr,
                                    it.bruto_ptr, it.bytes_brutos, it.num_sb, it.bytes_fluxo_exc,
                                    it.hi_dev, off_temp_dev, dst);
-                exigir_hip_banco_delta_e8m0(hipGetLastError(), "empacotar item");
+                exigir_hip_banco_delta_e8m0(hipGetLastError(), "pack item");
 
                 hipLaunchKernelGGL(mxfp4_delta_e8m0::verificar_roundtrip_delta_e8m0_kernel,
                                    dim3(it.num_sb), dim3(256u), 0, nullptr,
                                    it.bruto_ptr, dst, it.bytes_brutos, err_dev);
-                exigir_hip_banco_delta_e8m0(hipGetLastError(), "verificar roundtrip visao item");
+                exigir_hip_banco_delta_e8m0(hipGetLastError(), "verify vision roundtrip item");
 
                 hipLaunchKernelGGL(
                     (mxfp4_delta_e8m0::verificar_roundtrip_fixo_delta_e8m0_kernel<NUM_SB_MOE_ESPERADO>),
                     dim3(it.num_sb), dim3(256u), 0, nullptr,
                     it.bruto_ptr, dst, it.bytes_brutos, err_dev);
-                exigir_hip_banco_delta_e8m0(hipGetLastError(), "verificar roundtrip fixo item");
+                exigir_hip_banco_delta_e8m0(hipGetLastError(), "verify fixed roundtrip item");
 
                 (void)hipFree(it.hi_dev);
                 it.hi_dev = nullptr;
@@ -301,7 +301,7 @@ public:
             exigir_hip_banco_delta_e8m0(hipMemcpy(&erros_total, err_dev, sizeof(uint32_t), hipMemcpyDeviceToHost),
                                         "D2H err_dev total");
             if (erros_total != 0u) {
-                throw std::runtime_error("BancoDeltaE8M0: falha de paridade roundtrip GPU (" +
+                throw std::runtime_error("BancoDeltaE8M0: GPU roundtrip parity failure (" +
                                          std::to_string(erros_total) + " escalas divergentes)");
             }
 
@@ -317,9 +317,9 @@ public:
                 -double(bytes_pool_alinhados_) / (1024.0 * 1024.0 * 1024.0);
             const double bits_esc = (8.0 * double(bytes_comp_plano_)) / double(bytes_brutos_plano_);
             std::printf(
-                "serve mxfp4_delta_e8m0=sim modo_vram=overlay_residente_bruto escopo=moe_alvo bancos=%zu "
-                "bruto_bytes=%llu comp_bytes=%llu pool_sessao_bytes=%llu reducao_formato_gib=%.3f "
-                "vram_liquida_sessao_gib=%.3f bits_por_escala=%.3f rascunho_l2_kb=0 erros_roundtrip=0 tempo_ms=%.1f\n",
+                "serve mxfp4_delta_e8m0=sim mode_vram=overlay_resident_raw scope=moe_target bancos=%zu "
+                "raw_bytes=%llu comp_bytes=%llu pool_session_bytes=%llu reduction_format_gib=%.3f "
+                "vram_net_session_gib=%.3f bits_per_scale=%.3f scratch_l2_kb=0 errors_roundtrip=0 time_ms=%.1f\n",
                 bancos_comprimidos_,
                 (unsigned long long)bytes_brutos_plano_,
                 (unsigned long long)bytes_comp_plano_,
@@ -399,7 +399,7 @@ private:
     FatiaDeltaE8M0Prefill exigir_por_endereco_(const uint8_t* ptr_bruto, const char* contexto) const {
         const auto it = por_endereco_bruto_.find(ptr_bruto);
         if (it == por_endereco_bruto_.end()) {
-            throw std::runtime_error(std::string("BancoDeltaE8M0: endereço bruto não mapeado em ") + contexto);
+            throw std::runtime_error(std::string("BancoDeltaE8M0: raw address not mapped at ") + contexto);
         }
         return it->second;
     }
@@ -430,7 +430,7 @@ private:
             overlay_prefill_.moe_us[i] = buscar_por_nome_opcional_(banco_do_binding(pre + ".moe.us"));
             overlay_prefill_.moe_ds[i] = buscar_por_nome_opcional_(banco_do_binding(pre + ".moe.ds"));
             if (!overlay_prefill_.moe_gs[i].ptr || !overlay_prefill_.moe_us[i].ptr || !overlay_prefill_.moe_ds[i].ptr) {
-                throw std::runtime_error("BancoDeltaE8M0: banco MoE comprimido ausente para prefill na camada " + pre);
+                throw std::runtime_error("BancoDeltaE8M0: compressed MoE bank missing for prefill at layer " + pre);
             }
         }
     }

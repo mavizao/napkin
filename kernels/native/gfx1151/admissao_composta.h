@@ -69,7 +69,7 @@ inline void tarefa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tar
         else if(!corpo && (op==uint32_t(Opcode::HC_ATIVAR) || op==uint32_t(Opcode::HC_MISTURAR) ||
                 op==uint32_t(Opcode::HC_INJETAR))) {
             bool bf=false;for(uint32_t i=0;i<t.acessos_quantidade;++i)bf|=(a[i].modo&2) && v[a[i].buffer].dtype==2;
-            exigir(bf,"HC residual composto exige publicacao BF16");
+            exigir(bf,"Composite HC residual requires BF16 publication");
             hc_composto::residual(g,v,t,a);
         }
         // PORTE-395 ESPELHOS2: PLE do a16 sem CORPO (a lista da A4.3 e do Engram): o PLE_HASH caller com o contrato do
@@ -78,7 +78,7 @@ inline void tarefa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tar
             ple_composto::literal(g,v,t,a);
         else if(std::vector<uint32_t> estados;!corpo && ple_a16::sem_corpo(g,v,t,a,estados))
             for(uint32_t b:estados)eh_estado[b]=1;
-        else exigir(false,"Tarefa composta sem contrato explicito (faixa HC 0..2, opcode/CORPO)");
+        else exigir(false,"Composite task without explicit contract (HC range 0..2, opcode/CORPO)");
         return;
     }
     case megakernel::FaixaCorpo::GDN_PLE: {  // U3 3..12, U3b-PLE 13..19
@@ -101,7 +101,7 @@ inline void tarefa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tar
         else if(corpo==18 && ple_a16::norma_forma(g,v,t,a)) ple_a16::norma(g,v,t,a);  // ESPELHOS2: norma a16 F32
         else if(corpo==18 && op==uint32_t(Opcode::NORMA)) conferir_norma_hc_composta_tarefa(g,v,t,a,18);
         else if(corpo==19) ple_composto::conv(g,v,t,a,p);
-        else exigir(false,"Tarefa composta sem contrato explicito (faixa GDN/PLE 3..19, opcode/CORPO)");
+        else exigir(false,"Composite task without explicit contract (GDN/PLE range 3..19, opcode/CORPO)");
         for(const auto& e:p.estados)eh_estado[e.second]=1;
         return;
     }
@@ -118,7 +118,7 @@ inline void tarefa(const GrafoHost& g,const std::vector<VinculoGPU>& v,const Tar
         saida_composta::tarefa(g,v,t,a,corpo);
         return;
     }
-    default: exigir(false,"Tarefa composta sem contrato explicito (CORPO fora das faixas 0..69)");
+    default: exigir(false,"Composite task without explicit contract (CORPO outside ranges 0..69)");
     }
 }
 }  // namespace admissao_composta
@@ -158,7 +158,7 @@ bool lista_composta(const GrafoHost& g) {
  *   que compara só os acessos sobrepostos ainda ativos; membros do mesmo grupo não conflitam entre si.
  */
 void admitir_composto(const GrafoHost& g,const std::vector<VinculoGPU>& v) {
-    exigir(v.size()==g.nbuffers,"Bindings da lista composta divergentes");
+    exigir(v.size()==g.nbuffers,"Composite list bindings mismatch");
     struct Acesso {uint32_t buffer;uint64_t inicio,fim;uint32_t tarefa;uint32_t modo;};
     std::vector<Acesso> ativ,est;
     std::vector<char> eh_estado(v.size(),0);
@@ -167,12 +167,12 @@ void admitir_composto(const GrafoHost& g,const std::vector<VinculoGPU>& v) {
         exigir(t.id<g.tarefas.size() && t.acessos_inicio<=g.acessos.size() &&
             t.acessos_quantidade<=g.acessos.size()-t.acessos_inicio &&
             t.deps_inicio<=g.deps.size() && t.deps_quantidade<=g.deps.size()-t.deps_inicio,
-            "Acessos/dependencias da lista composta fora da lista");
+            "Composite list accesses/dependencies outside the list");
         for(uint32_t d=0;d<t.deps_quantidade;++d)
-            exigir(g.deps[t.deps_inicio+d]<t.id,"Lista composta exige ids topologicos (dependencia para tras)");
+            exigir(g.deps[t.deps_inicio+d]<t.id,"Composite list requires topological ids (backward dependency)");
         const auto* a=g.acessos.data()+t.acessos_inicio;
-        for(uint32_t i=0;i<t.acessos_quantidade;++i)exigir(a[i].buffer<v.size(),"Binding da lista composta fora da lista");
-        if(t.opcode==uint32_t(Opcode::FIM)) {exigir(!t.acessos_quantidade,"FIM composto sem acessos");continue;}
+        for(uint32_t i=0;i<t.acessos_quantidade;++i)exigir(a[i].buffer<v.size(),"Composite list binding outside the list");
+        if(t.opcode==uint32_t(Opcode::FIM)) {exigir(!t.acessos_quantidade,"Composite END without accesses");continue;}
         admissao_composta::tarefa(g,v,t,a,eh_estado,membros);
     }
     const auto grupo=contratos_w8a16::conferir_grupos(g,membros);
@@ -192,7 +192,7 @@ void admitir_composto(const GrafoHost& g,const std::vector<VinculoGPU>& v) {
             const Acesso x{a[i].buffer,ini,ini+quantidade_acesso_hc(a[i]),t.id,a[i].modo};
             if(eh_estado[a[i].buffer])est.push_back(x);
             else {
-                exigir(a[i].modo==1 || a[i].modo==2,"Ativacao composta recusa leitura-escrita no mesmo acesso");
+                exigir(a[i].modo==1 || a[i].modo==2,"Composite activation rejects read-write in the same access");
                 ativ.push_back(x);
             }
         }
@@ -217,7 +217,7 @@ void admitir_composto(const GrafoHost& g,const std::vector<VinculoGPU>& v) {
             for(size_t x:ativos) {
                 if(w[x].buffer!=w[y].buffer || w[x].fim<=w[y].inicio)continue;
                 vivos.push_back(x);
-                exigir(cooperativos(w[x],w[y]),"Composto exige writer unico por faixa de ativacao; reuso ainda nao admitido");
+                exigir(cooperativos(w[x],w[y]),"Composite requires a single writer per activation range; reuse not yet supported");
             }
             vivos.push_back(y);ativos.swap(vivos);
         }
@@ -231,11 +231,11 @@ void admitir_composto(const GrafoHost& g,const std::vector<VinculoGPU>& v) {
         uint64_t cursor=r.inicio;
         for(;it!=w.end() && it->buffer==r.buffer && it->inicio<r.fim;++it) {
             if(it->fim<=r.inicio)continue;
-            exigir(it->inicio<=cursor,"Composto le faixa de ativacao sem writer (lacuna)");
-            exigir(it->tarefa!=r.tarefa && direta(r.tarefa,it->tarefa),"Composto RAW sem dependencia direta do writer");
+            exigir(it->inicio<=cursor,"Composite reads activation range without writer (gap)");
+            exigir(it->tarefa!=r.tarefa && direta(r.tarefa,it->tarefa),"Composite RAW without direct dependency on the writer");
             cursor=std::max(cursor,it->fim);
         }
-        exigir(cursor>=r.fim,"Composto le ativacao sem produtor predecessor");
+        exigir(cursor>=r.fim,"Composite reads activation without predecessor producer");
     }
     // Estados: versões ordenadas; todo conflito exige dependência direta (membros do mesmo grupo não conflitam).
     // Varredura por endereço: compara só os acessos sobrepostos ainda ativos.
@@ -250,7 +250,7 @@ void admitir_composto(const GrafoHost& g,const std::vector<VinculoGPU>& v) {
             vivos.push_back(x);
             if(A.tarefa==B.tarefa || !((A.modo|B.modo)&2) || cooperativos(A,B))continue;
             const uint32_t depois=std::max(A.tarefa,B.tarefa),antes=std::min(A.tarefa,B.tarefa);
-            exigir(direta(depois,antes),"Composto estado: RAW/WAR/WAW sem dependencia direta entre versoes");
+            exigir(direta(depois,antes),"Composite state: RAW/WAR/WAW without direct dependency between versions");
         }
         vivos.push_back(y);ativos.swap(vivos);
     }

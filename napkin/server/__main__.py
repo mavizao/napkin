@@ -44,23 +44,23 @@ def ler_argumentos(argumentos: list[str] | None = None) -> argparse.Namespace:
             o real usa a chave `vagas` da configuração (ausente, 1) e o simulado atende uma requisição por vez.
     """
     analisador = argparse.ArgumentParser(prog="python -m napkin.server",
-                                         description="Servidor HTTP local do motor mk395.")
-    analisador.add_argument("--porta", type=int, default=8080, help="porta TCP (padrão 8080)")
-    analisador.add_argument("--endereco", default="127.0.0.1", help="endereço de escuta (padrão 127.0.0.1)")
+                                         description="Local HTTP server for the mk395 engine.")
+    analisador.add_argument("--porta", type=int, default=8080, help="TCP port (default 8080)")
+    analisador.add_argument("--endereco", default="127.0.0.1", help="listen address (default 127.0.0.1)")
     analisador.add_argument("--motor", choices=("simulado", "real"), default="simulado",
-                            help="motor de inferência (padrão simulado)")
-    analisador.add_argument("--motor-configuracao", help="JSON de configuração do residente no modo real")
+                            help="inference engine (default simulado)")
+    analisador.add_argument("--motor-configuracao", help="resident configuration JSON in real mode")
     analisador.add_argument("--vagas", type=int, choices=(1, 2, 4),
-                            help="vagas do start (1, 2 ou 4); no real sobrepõe a chave `vagas` da configuração e "
-                                 "escolhe o perfil de perfis_vagas; no simulado, 2 ou 4 sobe o simulado em lote")
+                            help="startup slots (1, 2 or 4); in real mode overrides the `vagas` key of the configuration and "
+                                 "picks the perfis_vagas profile; in simulated mode, 2 or 4 starts the batched simulator")
     analisador.add_argument("--banco", default=BANCO_PADRAO,
-                            help="arquivo SQLite das métricas (padrão dados/metricas.sqlite)")
-    analisador.add_argument("--silencioso", action="store_true", help="desliga o log de acesso")
+                            help="metrics SQLite file (default dados/metricas.sqlite)")
+    analisador.add_argument("--silencioso", action="store_true", help="turns off the access log")
     opcoes = analisador.parse_args(argumentos)
     if opcoes.motor == "real" and not opcoes.motor_configuracao:
-        analisador.error("--motor real exige --motor-configuracao")
+        analisador.error("--motor real requires --motor-configuracao")
     if opcoes.motor != "real" and opcoes.motor_configuracao is not None:
-        analisador.error("--motor-configuracao só pode ser usado com --motor real")
+        analisador.error("--motor-configuracao can only be used with --motor real")
     return opcoes
 
 
@@ -127,7 +127,7 @@ def principal(argumentos: list[str] | None = None) -> int:
     try:
         if opcoes.motor == "real":
             abrir_sessao_motor(motor)
-        print(f"napkin.server em http://{opcoes.endereco}:{servidor.server_address[1]}/ (motor {opcoes.motor})",
+        print(f"napkin.server at http://{opcoes.endereco}:{servidor.server_address[1]}/ (engine {opcoes.motor})",
               flush=True)
         servidor.serve_forever()
     except KeyboardInterrupt:

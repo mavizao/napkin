@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(128) empacotar_planos_cabeca_int8(const uint8_
                                                                     f3s::ParLinha* __restrict__ par) {
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int GRUPOS = K / 32;
-    static_assert(K % 32 == 0, "OCULTO deve ser múltiplo de 32 para planos de nibbles");
+    static_assert(K % 32 == 0, "OCULTO must be a multiple of 32 for nibble planes");
 
     const int wave = int(threadIdx.x >> 5);
     const int lane = int(threadIdx.x & 31u);
@@ -209,12 +209,12 @@ __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_
                                                                     float* __restrict__ sup,
                                                                     int32_t* __restrict__ inf,
                                                                     uint32_t* __restrict__ x_planos_f16_out = nullptr) {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "cabeca_triagem_wmma_lote_m16: V em 1..4");
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "cabeca_triagem_wmma_lote_m16: V in 1..4");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int NBLOCOS64 = K / 64;
-    static_assert(M % 2 == 0 && K % 64 == 0, "geometria incompatível para triagem WMMA");
+    static_assert(M % 2 == 0 && K % 64 == 0, "incompatible geometry for WMMA triage");
 
     __shared__ float s_soma[M];
     __shared__ float s_norma[M];
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
                                                                    unsigned int* __restrict__ ticket,
                                                                    f3s::ResultadoCabeca* __restrict__ saida,
                                                                    unsigned int* __restrict__ vivos) {
-    static_assert(V >= 2 && V <= VAGAS_MAXIMAS, "cabeca_refino_wmma_lote_m16: V em 2..4");
+    static_assert(V >= 2 && V <= VAGAS_MAXIMAS, "cabeca_refino_wmma_lote_m16: V in 2..4");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int K = dimensoes_modelo::OCULTO;
@@ -652,14 +652,14 @@ __global__ void __launch_bounds__(256) cabeca_refino_planos_sem_lds_lote_m16(con
                                                                              unsigned int* __restrict__ ticket,
                                                                              f3s::ResultadoCabeca* __restrict__ saida,
                                                                              unsigned int* __restrict__ vivos) {
-    static_assert(V >= 1 && V <= 2, "cabeca_refino_planos_sem_lds_lote_m16: V em 1..2");
+    static_assert(V >= 1 && V <= 2, "cabeca_refino_planos_sem_lds_lote_m16: V in 1..2");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int V_BORB = f3s::CAB_RU * M;
     constexpr int FPL = K / 32;
     constexpr int NC = f3s::CAB_RU * FPL;
     constexpr int NL = NC / f3s::ONDA;
-    static_assert(K % 32 == 0 && NC % f3s::ONDA == 0, "unidade 2-planos precisa cobrir cargas inteiras da wave32");
+    static_assert(K % 32 == 0 && NC % f3s::ONDA == 0, "2-plane unit must cover whole wave32 loads");
 
     const int tid = int(threadIdx.x);
     const int lane = tid & 31;

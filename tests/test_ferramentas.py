@@ -173,7 +173,7 @@ class TesteConversaoEInterpretacao(unittest.TestCase):
                                ('{"a": {"b": NaN}}', {"type": "object"}), ("[1, Infinity]", {"type": "array"})):
             with self.subTest(texto=texto), self.assertRaises(ErroInterpretacao) as contexto:
                 converter_valor(texto, esquema)
-            self.assertIn("não finito", str(contexto.exception))
+            self.assertIn("non-finite", str(contexto.exception))
         self.assertEqual(converter_valor("NaN", {"type": ["number", "string"]}), "NaN")
         chamada = CHAMADA.replace("<parameter=linhas>\n3\n", "<parameter=opcional>\nInfinity\n")
         interpretador = InterpretadorChamadas(ESQUEMAS)
@@ -243,10 +243,10 @@ class TesteConversaoEInterpretacao(unittest.TestCase):
             mensagem = str(contexto.exception)
             self.assertNotIn("SEGREDO", mensagem)
             self.assertNotIn("'x'", mensagem)
-            self.assertIn("da função 'ler'", mensagem)
+            self.assertIn("of function 'ler'", mensagem)
         with self.assertRaises(ErroInterpretacao) as contexto:
             interpretar_chamada(CHAMADA.replace("\n3\n", f"\n{segredo}\n"), ESQUEMAS)
-        self.assertEqual(str(contexto.exception), "parâmetro 'linhas' da função 'ler': valor não é integer")
+        self.assertEqual(str(contexto.exception), "parameter 'linhas' of function 'ler': value is not integer")
         longo = "f" * 500
         with self.assertRaises(ErroInterpretacao) as contexto:
             interpretar_chamada(CHAMADA.replace("=ler", "=" + longo), ESQUEMAS)
@@ -299,8 +299,8 @@ class TesteInterpretadorIncremental(unittest.TestCase):
         self.assertEqual(eventos[0]["delta"], "A " + invalida)
         self.assertEqual(eventos[2]["delta"], " " + CHAMADA[:30])
         self.assertEqual(len(interpretador.diagnosticos), 2)
-        self.assertIn("função desconhecida", interpretador.diagnosticos[0])
-        self.assertIn("sem </tool_call>", interpretador.diagnosticos[1])
+        self.assertIn("unknown function", interpretador.diagnosticos[0])
+        self.assertIn("without </tool_call>", interpretador.diagnosticos[1])
 
     def test_raciocinio_aberto(self):
         """Dentro do raciocínio a tag não vira chamada e sai como `raciocinio`; depois de `</think>` vira chamada.
@@ -381,9 +381,9 @@ class TesteInterpretadorIncremental(unittest.TestCase):
         self.assertEqual(eventos[1]["argumentos"]["caminho"], "/a b")
         self.assertEqual(interpretador.chamadas, 1)
         self.assertEqual(len(interpretador.diagnosticos), 3)
-        self.assertIn("função desconhecida", interpretador.diagnosticos[0])
-        self.assertEqual(interpretador.diagnosticos[1:], ["chamada da função 'ler' descartada: o pedido aceita no "
-                                                          "máximo uma chamada"] * 2)
+        self.assertIn("unknown function", interpretador.diagnosticos[0])
+        self.assertEqual(interpretador.diagnosticos[1:], ["call of function 'ler' discarded: the request accepts at "
+                                                          "most one call"] * 2)
         sem_limite = alimentar_aos_pedacos(InterpretadorChamadas(ESQUEMAS), CHAMADA + segunda)
         self.assertEqual([e["tipo"] for e in sem_limite], ["chamada", "chamada"])
 
@@ -517,9 +517,9 @@ class TesteTemplateReal(unittest.TestCase):
         @llmdoc O `tokenizers` não é necessário: só o texto do template é conferido.
         """
         if importlib.util.find_spec("jinja2") is None:
-            self.skipTest("jinja2 ausente neste Python; renderização do template real pulada")
+            self.skipTest("jinja2 missing in this Python; real template rendering skipped")
         if not (PASTA_PESOS / "tokenizer_config.json").is_file():
-            self.skipTest(f"{PASTA_PESOS}/tokenizer_config.json ausente; renderização do template real pulada")
+            self.skipTest(f"{PASTA_PESOS}/tokenizer_config.json missing; real template rendering skipped")
         from napkin.server import serve_395
 
         self.serve = serve_395

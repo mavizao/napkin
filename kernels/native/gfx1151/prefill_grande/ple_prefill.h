@@ -625,11 +625,11 @@ inline void enfileirar_PLE(const EntradaPLE& entrada, const PesosPLE& pesos, con
         !pesos.valor || !pesos.escalaValor || !pesos.normaChave || !pesos.normaConsulta ||
         !pesos.normaConvolucao || !pesos.convolucao || !temporarios.embedding || !temporarios.chave ||
         !temporarios.consulta || !temporarios.valor || !temporarios.modulado)
-        throw std::runtime_error("ligação PLE grande ausente, curta ou com escala inválida");
+        throw std::runtime_error("large PLE binding missing, short or with invalid scale");
     const uint32_t blocosEmbedding = (m * dimensoes_modelo::PLE_DIM + 255) / 256;
     const uint32_t blocosHC = (m * dimensoes_modelo::HC_LARGURA + 255) / 256;
     hipLaunchKernelGGL(reunir_PLE, dim3(blocosEmbedding), dim3(256), 0, fluxo, entrada, temporarios.embedding);
-    conferir_lancamento_PLE("gather PLE");
+    conferir_lancamento_PLE("PLE gather");
     prefill_denso::ParametrosDensos chave{pesos.chave, pesos.escalaChave, temporarios.embedding,
         int(m), dimensoes_modelo::HC_LARGURA, dimensoes_modelo::PLE_DIM, temporarios.chave, nullptr, nullptr, nullptr, nullptr};
     prefill_denso::ParametrosDensos valor{pesos.valor, pesos.escalaValor, temporarios.embedding,
@@ -640,33 +640,33 @@ inline void enfileirar_PLE(const EntradaPLE& entrada, const PesosPLE& pesos, con
     if (combinacao) {
         const uint64_t residuo = multiplicar_bytes(m, dimensoes_modelo::HC_LARGURA * 4);
         if (combinacao->combinado != entrada.residuo)
-            throw std::runtime_error("combinação na PLE: o resíduo combinado tem de ser o resíduo de entrada da PLE");
+            throw std::runtime_error("combination in the PLE: the combined residual must be the PLE input residual");
         const IntervaloFusaoHC intervalos[] = {
             {combinacao->residuo, residuo},
             {combinacao->saidaBloco, multiplicar_bytes(m, dimensoes_modelo::OCULTO * 4)},
             {combinacao->injecao, multiplicar_bytes(m, dimensoes_modelo::HC_RAMOS * 4)},
             {combinacao->combinado, residuo},
             {temporarios.embedding, capacidadeTemporarios}};
-        exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "combinação na PLE");
+        exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "combination in the PLE");
         hipLaunchKernelGGL(normar_porta_combinando_PLE, dim3(m * dimensoes_modelo::HC_RAMOS), dim3(128), 0, fluxo,
                           combinacao->residuo, combinacao->saidaBloco, combinacao->injecao, combinacao->combinado,
                           temporarios.valor, pesos.normaChave, pesos.normaConsulta, pesos.normaConvolucao, temporarios.chave,
                           temporarios.modulado);
-        conferir_lancamento_PLE("combinação, normas e gate PLE");
+        conferir_lancamento_PLE("combination, norms and PLE gate");
     } else
     {
         hipLaunchKernelGGL(normar_porta_PLE, dim3(m * dimensoes_modelo::HC_RAMOS), dim3(128), 0, fluxo, entrada.residuo,
                           temporarios.valor, pesos.normaChave, pesos.normaConsulta, pesos.normaConvolucao, temporarios.chave,
                           temporarios.modulado);
-        conferir_lancamento_PLE("normas e gate PLE");
+        conferir_lancamento_PLE("PLE norms and gate");
     }
     hipLaunchKernelGGL(convoluir_fechar_PLE, dim3(dimensoes_modelo::HC_LARGURA / 256, m), dim3(256), 0, fluxo,
                       temporarios.chave, pesos.convolucao, entrada.historico, entrada.residuo, temporarios.modulado, temporarios.valor,
                       entrada.saida);
-    conferir_lancamento_PLE("conv e resíduo PLE");
+    conferir_lancamento_PLE("PLE conv and residual");
     hipLaunchKernelGGL(publicar_historico_PLE, dim3((dimensoes_modelo::HC_LARGURA + 255) / 256), dim3(256), 0, fluxo,
                       temporarios.chave, entrada.historico, m);
-    conferir_lancamento_PLE("publicar histórico PLE");
+    conferir_lancamento_PLE("publish PLE history");
 }
 
 }  // namespace megakernel::prefill_grande

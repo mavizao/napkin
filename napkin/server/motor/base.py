@@ -39,8 +39,9 @@ ferramentas e a saída máxima de `SAIDA_MAXIMA` tokens):
   da última mensagem do assistente com chamadas. Validação em `ferramentas.validar_historico`.
 
 `max_tokens` é opcional: ausente, a saída vai até `MAX_TOKENS_PADRAO`, limitada ao que o prompt deixa livre no
-contexto (`orcamento_saida`). Presente, `max_tokens` vai até `SAIDA_MAXIMA` e o prompt mais `max_tokens` tem de
-caber no contexto do motor, senão o pedido é recusado com `PedidoInvalido`.
+contexto (`orcamento_saida`). Presente, sofre clamp monotônico ao teto `SAIDA_MAXIMA` (`32.000` tokens, evitando
+recusa 400 de clientes que pedem `64.000+`) e o prompt mais o limite efetivo têm de caber no contexto do motor,
+senão o pedido é recusado com `PedidoInvalido` (`contexto_excedido`).
 
 Eventos de `gerar`, nesta ordem:
 
@@ -115,11 +116,13 @@ NOMES_MODO_GDN_MXFP4 = {0: "nao", 1: "sim", 2: "sem_ab", 3: "out", 4: "out_miolo
 MODO_FAST_PADRAO_POR_MODELO = {
     "qwen3.8-flash-next": 1,
     "qwen4-35b-a3b": 3,
+    "mistral-5-nano": 6,
 }
 """Código `gdn_mxfp4` padrão inicial do modo `-fast` oficial de cada modelo."""
 MODOS_FAST_OFICIAIS_POR_MODELO = {
     "qwen3.8-flash-next": (1, 6),
     "qwen4-35b-a3b": (3,),
+    "mistral-5-nano": (6,),
 }
 """Códigos `gdn_mxfp4` validados para o ID público `<id_base>-fast` de cada família."""
 SUFIXO_MODO_FAST = "-fast"
@@ -141,13 +144,13 @@ def interpretar_modo_gdn_mxfp4(valor: object) -> int:
     if isinstance(valor, int):
         if valor in NOMES_MODO_GDN_MXFP4:
             return valor
-        raise ValueError("modo gdn_mxfp4 fora de %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), valor))
+        raise ValueError("gdn_mxfp4 mode outside %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), valor))
     chave = str(valor).strip().lower()
     if not chave:
         return 0
     if chave in MODOS_GDN_MXFP4:
         return MODOS_GDN_MXFP4[chave]
-    raise ValueError("modo gdn_mxfp4 inválido: %r" % (valor,))
+    raise ValueError("invalid gdn_mxfp4 mode: %r" % (valor,))
 
 
 def id_no_modo_gdn(id_base: str, modo: int) -> str:
@@ -156,12 +159,12 @@ def id_no_modo_gdn(id_base: str, modo: int) -> str:
     @param id_base ID base do modelo no modo padrão INT8 (ex.: `Qwen3.8-Flash-Next` ou `Qwen4-35B-A3B`).
     @param modo Código numérico de `NOMES_MODO_GDN_MXFP4` (0..6).
     @return str `id_base` no modo 0; `<id_base>-fast` nos modos `-fast` oficiais do modelo (`1` ou `6` para
-            Flash-Next, `3` para Qwen4-35B-A3B); `<id_base>-fast-<nome>` para outros modos parciais.
+            Flash-Next, `3` para Qwen4-35B-A3B, `6` para Mistral-5-Nano); `<id_base>-fast-<nome>` para outros modos parciais.
     @throws ValueError Se `modo` estiver fora de `NOMES_MODO_GDN_MXFP4`.
     @llmdoc Evita expor `mk395` e distingue o modo normal INT8 do modo opt-in `-fast` no catálogo e na API.
     """
     if isinstance(modo, bool) or modo not in NOMES_MODO_GDN_MXFP4:
-        raise ValueError("modo gdn_mxfp4 fora de %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), modo))
+        raise ValueError("gdn_mxfp4 mode outside %s: %r" % (sorted(NOMES_MODO_GDN_MXFP4), modo))
     if modo == 0:
         return id_base
     chave = id_base.strip().lower()
@@ -176,9 +179,10 @@ MAX_TOKENS_PADRAO = 16384
 """Limite de saída quando o pedido vem sem `max_tokens` (`16.384` tokens por padrão, ainda limitado ao que resta do
 contexto). `max_tokens` explícito é limitado por `SAIDA_MAXIMA` (`32.000`) e pelo contexto."""
 SAIDA_MAXIMA = 32000
-"""Maior `max_tokens` aceito num pedido, qualquer que seja o contexto do motor."""
+"""Teto efetivo de saída por requisição (32.000 tokens); valores maiores de `max_tokens` sofrem clamp monotônico para este teto em `orcamento_saida`."""
 RECUSA_CONTEXTO_EXCEDIDO = "contexto_excedido"
 RECUSA_SAIDA_EXCEDIDA = "saida_excedida"
+"""Código legado de recusa preservado na tabela de tradução HTTP 400 dos tradutores (compatibilidade do contrato)."""
 RECUSA_MOTOR = "recusa_motor"
 """O motor respondeu `recusado <motivo>` à primeira linha da troca, antes de mudar de estado, e saiu com código 0."""
 RECUSA_VISAO_AUSENTE = "visao_ausente"
@@ -241,6 +245,17 @@ class OrcamentoImagens:
         self.tokens = 0
         self.imagens = 0
 
+    @property
+    def formato_visao(self) -> str:
+        """Formato de pré-processamento de imagem do motor ativo (`"qwen"` ou `"pixtral"`).
+
+        @return str `"pixtral"` no Mistral 5 Nano; `"qwen"` nos demais motores.
+        @llmdoc Consultado pelos tradutores HTTP antes de decodificar/redimensionar cada imagem, garantindo uma única
+                reamostragem a partir do original e contagem de orçamento coerente com o modelo servido.
+        """
+        fn = getattr(self._motor, "formato_visao", None)
+        return str(fn()) if callable(fn) else "qwen"
+
     def reservar(self, tokens: int) -> None:
         """Soma os tokens de mais uma imagem e confere o total.
 
@@ -292,7 +307,7 @@ class PedidoInvalido(ValueError):
                 (`ControladorTrocaModelo.dica_contexto`).
         """
         if recusa not in RECUSAS:
-            raise ValueError("motivo de recusa desconhecido: %r" % recusa)
+            raise ValueError("unknown refusal reason: %r" % recusa)
         super().__init__(mensagem)
         self.recusa = recusa
         self.tokens_necessarios = tokens_necessarios
@@ -313,24 +328,19 @@ class PedidoInvalido(ValueError):
 
 
 def orcamento_saida(tokens_prompt: int, max_tokens: int | None, contexto_max: int) -> int:
-    """Limite de tokens de saída de um pedido, conferido contra a saída máxima e o contexto.
+    """Limite de tokens de saída de um pedido, com clamp monotônico em `SAIDA_MAXIMA` e conferência do contexto.
 
     @param tokens_prompt tokens do prompt já tokenizado.
     @param max_tokens `max_tokens` do pedido, ou None quando ausente.
     @param contexto_max tamanho do contexto do motor (o contexto carregado, no motor real).
-    @return int limite de saída: o próprio `max_tokens`, ou, sem ele, o menor entre `MAX_TOKENS_PADRAO` e o que
-            o prompt deixa livre no contexto.
-    @throws PedidoInvalido (`saida_excedida`) `max_tokens` acima de `SAIDA_MAXIMA`; (`contexto_excedido`) prompt
-            mais `max_tokens` acima do contexto, ou, sem `max_tokens`, prompt que ocupa o contexto inteiro; a
-            mensagem traz os números.
-    @llmdoc Conferência única de contexto e saída dos motores, feita antes do `inicio` e de qualquer troca. Os casos
-            exatos (`max_tokens` igual a `SAIDA_MAXIMA`, soma igual ao contexto) são aceitos. A recusa por contexto
-            leva `tokens_necessarios`, que o núcleo usa para apontar o perfil de vagas que caberia.
+    @return int limite efetivo de saída: quando `max_tokens` é informado, `min(max_tokens, SAIDA_MAXIMA)` desde que
+            `tokens_prompt + efetivo <= contexto_max`; quando omitido, `min(MAX_TOKENS_PADRAO, contexto_max - tokens_prompt)`.
+    @throws PedidoInvalido (`contexto_excedido`) quando `tokens_prompt + efetivo > contexto_max` (ou `tokens_prompt >= contexto_max`
+            quando `max_tokens` é omitido).
+    @llmdoc Regra estritamente monotônica: `max_tokens > SAIDA_MAXIMA` (ex.: 64.000 pedidos por clientes externos) é
+            limitado a `SAIDA_MAXIMA` (32.000) em vez de ser recusado com 400, mantendo a conferência de contexto
+            consistente para todo `max_tokens` e preservando `RECUSA_SAIDA_EXCEDIDA` no contrato dos tradutores.
     """
-    if max_tokens is not None and max_tokens > SAIDA_MAXIMA:
-        raise PedidoInvalido(
-            RECUSA_SAIDA_EXCEDIDA,
-            "max_tokens %d is above the maximum output of %d tokens; lower max_tokens" % (max_tokens, SAIDA_MAXIMA))
     if max_tokens is None:
         livre = contexto_max - tokens_prompt
         if livre < 1:
@@ -339,13 +349,14 @@ def orcamento_saida(tokens_prompt: int, max_tokens: int | None, contexto_max: in
                 "prompt of %d tokens fills the whole context of %d tokens and leaves no room to generate; shorten "
                 "the prompt" % (tokens_prompt, contexto_max), tokens_necessarios=tokens_prompt + 1)
         return min(MAX_TOKENS_PADRAO, livre)
-    soma = tokens_prompt + max_tokens
+    efetivo = min(max_tokens, SAIDA_MAXIMA)
+    soma = tokens_prompt + efetivo
     if soma > contexto_max:
         raise PedidoInvalido(
             RECUSA_CONTEXTO_EXCEDIDO,
             "prompt of %d tokens + max_tokens %d = %d tokens, above the context of %d tokens; shorten the prompt "
-            "or lower max_tokens" % (tokens_prompt, max_tokens, soma, contexto_max), tokens_necessarios=soma)
-    return max_tokens
+            "or lower max_tokens" % (tokens_prompt, efetivo, soma, contexto_max), tokens_necessarios=soma)
+    return efetivo
 
 
 class Motor(ABC):
@@ -379,6 +390,14 @@ class Motor(ABC):
         """
         raise recusa_sem_visao(self.descricao_motor)
 
+    def formato_visao(self) -> str:
+        """Formato de pré-processamento de imagem suportado por este motor (`"qwen"` ou `"pixtral"`).
+
+        @return str `"qwen"` no contrato base.
+        @llmdoc O `MotorReal` sobrescreve para `"pixtral"` quando serve `mistral-5-nano`.
+        """
+        return "qwen"
+
     @abstractmethod
     def gerar(self, pedido: dict) -> Iterator[dict]:
         """Processa um pedido e devolve os eventos da geração em ordem.
@@ -401,8 +420,8 @@ class Motor(ABC):
 
         @param pedido dict do contrato, o mesmo que irá a `gerar`.
         @return None quando o pedido cabe no motor.
-        @throws PedidoInvalido `max_tokens` acima de `SAIDA_MAXIMA` ou prompt mais `max_tokens` acima do contexto
-                (`orcamento_saida`); ValueError pedido malformado, ferramentas ou histórico inválidos, ou erro do
+        @throws PedidoInvalido prompt mais `min(max_tokens, SAIDA_MAXIMA)` acima do contexto (`contexto_excedido` via
+                `orcamento_saida`); ValueError pedido malformado, ferramentas ou histórico inválidos, ou erro do
                 template.
         @llmdoc Os tradutores a chamam antes de abrir a resposta (inclusive SSE), para a recusa sair como 400. É a
                 mesma preparação que `gerar` faz antes do `inicio`, que continua conferindo por conta própria.

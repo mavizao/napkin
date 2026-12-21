@@ -126,7 +126,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         resultados = {}
         fios = [tl.consumir_em_thread(motor.gerar(p), resultados, chave) for chave, p in pedidos.items()]
         tl.esperar(lambda: len(motor.estado().get("sequencias") or []) == 4,
-                   mensagem="as quatro vagas não ficaram ocupadas ao mesmo tempo")
+                   mensagem="the four slots were not occupied at the same time")
         for fio in fios:
             fio.join(tl.PRAZO_S)
         self.assertEqual({k: v[-1]["tipo"] for k, v in resultados.items()},
@@ -150,7 +150,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         self.assertEqual(chamadas_de(resultados["c"]), [("buscar", {"termo": "vagas"})])
         self.assertEqual(fim_c["motivo"], "chamada")
         self.assertEqual(fim_c["diagnostico_ferramentas"],
-                         ["chamada da função 'buscar' descartada: o pedido aceita no máximo uma chamada"])
+                         ["call of function 'buscar' discarded: the request accepts at most one call"])
 
         fim_d = resultados["d"][-1]
         self.assertEqual(chamadas_de(resultados["d"]), [])
@@ -290,10 +290,10 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
                 threading.Thread(target=chamar_openai, daemon=True)]
         for fio in fios:
             fio.start()
-        tl.esperar(duas_vagas_ocupadas, mensagem="as duas requisições não ocuparam vagas ao mesmo tempo")
+        tl.esperar(duas_vagas_ocupadas, mensagem="the two requests did not occupy slots at the same time")
         for fio in fios:
             fio.join(tl.PRAZO_S)
-            self.assertFalse(fio.is_alive(), "requisição não terminou no prazo")
+            self.assertFalse(fio.is_alive(), "request did not finish in time")
         self.assertEqual(erros, {}, erros)
         self.assertEqual(maximo_simultaneas[0], 2)
 
@@ -319,7 +319,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
                          [(200, "chamada"), (200, "chamada")])
         diagnosticos = [linha.get("diagnostico_ferramentas") for linha in registro.linhas]
         self.assertEqual(sorted(diagnosticos, key=lambda d: d is None),
-                         [["chamada da função 'buscar' descartada: o pedido aceita no máximo uma chamada"], None])
+                         [["call of function 'buscar' discarded: the request accepts at most one call"], None])
         self.assertTrue(all(linha["vaga"] in range(4) for linha in registro.linhas), registro.linhas)
         self.assertEqual(len(self.residente.trocas), 1)
 

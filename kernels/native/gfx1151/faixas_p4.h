@@ -12,4 +12,4 @@
 #pragma once
 #include "alvo_gpu.h"  // MK_ALVO_GRID_BASE
 #define MK_P4_FAIXAS_POR_CTA 8
-static_assert(MK_ALVO_GRID_BASE*MK_P4_FAIXAS_POR_CTA==320, "P4 do gfx1151: 320 faixas (40 x 832 + 280 x 768 colunas)");
+static_assert(MK_ALVO_GRID_BASE*MK_P4_FAIXAS_POR_CTA==320, "gfx1151 P4: 320 ranges (40 x 832 + 280 x 768 columns)");

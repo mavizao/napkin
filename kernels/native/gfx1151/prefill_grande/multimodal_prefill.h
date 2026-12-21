@@ -74,13 +74,13 @@ inline bool chamada_usa_multimodal(const EntradaMultimodalPrefill* multimodal, i
     if (!m.origemPorSlot || !m.ropePorSlot || !m.vetores || !m.slots || !m.linhasVetores ||
         (reinterpret_cast<uintptr_t>(m.origemPorSlot) & 3u) || (reinterpret_cast<uintptr_t>(m.ropePorSlot) & 3u) ||
         (reinterpret_cast<uintptr_t>(m.vetores) & 15u))
-        throw std::runtime_error("descritor multimodal do prefill incompleto ou desalinhado");
+        throw std::runtime_error("prefill multimodal descriptor incomplete or misaligned");
     if (!linhas || primeiroSlot < 0)
-        throw std::runtime_error("chamada multimodal do prefill vazia ou com slot negativo");
+        throw std::runtime_error("empty multimodal prefill call or with negative slot");
     if (uint64_t(primeiroSlot) >= m.slots) return false;
     if (uint64_t(primeiroSlot) + linhas > m.slots)
-        throw std::runtime_error("chamada do prefill cruza o fim do prompt multimodal (slots " +
-                                 std::to_string(primeiroSlot) + "+" + std::to_string(linhas) + " de " +
+        throw std::runtime_error("prefill call crosses the end of the multimodal prompt (slots " +
+                                 std::to_string(primeiroSlot) + "+" + std::to_string(linhas) + " of " +
                                  std::to_string(m.slots) + ")");
     return true;
 }

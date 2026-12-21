@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 #include "modo_serve.h"
-#include "programa_mkg1.h"
+#include "estado_vaga_qwen_hip.h"
 #include "../native/gfx1151/sessao_runtime.h"
 #include "../native/gfx1151/leitura_lote.h"
 #include "../native/gfx1151/lote_real_m16/memoria_m16.h"
@@ -225,10 +225,10 @@ inline void exigir_hip_verify_m16(hipError_t err, const char* contexto) {
  */
 inline void escrever_pela_sessao_m16(void* sessao, const Ligacao& l, uint64_t endereco, const void* dados,
                                      uint64_t bytes, const char* prefixo) {
-    if (!dados || bytes > l.bytes) throw std::runtime_error(std::string(prefixo) + "escrita síncrona inválida: " + l.nome);
+    if (!dados || bytes > l.bytes) throw std::runtime_error(std::string(prefixo) + "invalid synchronous write: " + l.nome);
     if (mk_escrever(sessao, endereco, dados, bytes))
-        throw std::runtime_error(std::string(prefixo) + "mk_escrever recusou " + l.nome + ": " +
-                                 (mk_erro(sessao) ? mk_erro(sessao) : "sem mensagem"));
+        throw std::runtime_error(std::string(prefixo) + "mk_escrever rejected " + l.nome + ": " +
+                                 (mk_erro(sessao) ? mk_erro(sessao) : "no message"));
 }
 
 /**
@@ -240,7 +240,7 @@ inline void escrever_pela_sessao_m16(void* sessao, const Ligacao& l, uint64_t en
  * @throws std::runtime_error handle nulo
  */
 inline void* exigir_sessao_m16(void* sessao, const char* prefixo) {
-    if (!sessao) throw std::runtime_error(std::string(prefixo) + "sessão nula: o escrever passa pelo mk_escrever");
+    if (!sessao) throw std::runtime_error(std::string(prefixo) + "null session: writes go through mk_escrever");
     return sessao;
 }
 
@@ -271,17 +271,17 @@ inline std::string prefixo_camada_verify_m16(int camada) {
 inline PesosModeloVerifyM16 resolver_pesos_verify_m16(const std::vector<Ligacao>& ls,
                                                       const std::vector<uint64_t>& end,
                                                       const Plano* plano_mxfp4 = nullptr) {
-    if (ls.size() != end.size()) throw std::runtime_error("verify M16: manifesto e endereços B1 divergentes");
+    if (ls.size() != end.size()) throw std::runtime_error("verify M16: B1 manifest and addresses differ");
     std::map<std::string, uint32_t> idx;
     for (size_t i = 0; i < ls.size(); ++i) idx.emplace(ls[i].nome, uint32_t(i));
 
     auto ptr = [&](const std::string& nome, uint32_t tipo_esp, uint64_t elem_esp = 0) -> uint64_t {
         const auto it = idx.find(nome);
-        if (it == idx.end()) throw std::runtime_error("verify M16: peso ausente no manifesto B1: " + nome);
+        if (it == idx.end()) throw std::runtime_error("verify M16: weight missing in the B1 manifest: " + nome);
         const auto& l = ls[it->second];
         const uint64_t e = end[it->second];
         if (!e || l.tipo != tipo_esp || (elem_esp && l.elementos != elem_esp))
-            throw std::runtime_error("verify M16: peso fora do contrato: " + nome);
+            throw std::runtime_error("verify M16: weight outside the contract: " + nome);
         return e;
     };
 
@@ -291,7 +291,7 @@ inline PesosModeloVerifyM16 resolver_pesos_verify_m16(const std::vector<Ligacao>
         const auto& b = plano_mxfp4->bancos[ib];
         const uint64_t bytes_esp = (bytes_logicos + 255u) / 256u * 256u;
         if (!b.endereco || b.dtype != dtype_esp || b.bytes != bytes_esp) {
-            throw std::runtime_error("verify M16: banco fora do contrato: " + nome +
+            throw std::runtime_error("verify M16: bank outside the contract: " + nome +
                                      " (dtype=" + b.dtype + ", bytes=" + std::to_string(b.bytes) + ")");
         }
         return b.endereco;
@@ -473,17 +473,17 @@ inline PesosModeloVerifyM16 resolver_pesos_verify_m16(const std::vector<Ligacao>
 inline lote_real_m16::PonteirosVagaVerifyM16 resolver_vaga_verify_m16(const std::vector<Ligacao>& ls,
                                                                       const std::vector<uint64_t>& end,
                                                                       uint32_t paginas_pool_fp8 = 0u) {
-    if (ls.size() != end.size()) throw std::runtime_error("verify M16: manifesto e endereços de vaga divergentes");
+    if (ls.size() != end.size()) throw std::runtime_error("verify M16: slot manifest and addresses differ");
     std::map<std::string, uint32_t> idx;
     for (size_t i = 0; i < ls.size(); ++i) idx.emplace(ls[i].nome, uint32_t(i));
 
     auto ptr = [&](const std::string& nome, uint32_t tipo_esp) -> uint64_t {
         const auto it = idx.find(nome);
-        if (it == idx.end()) throw std::runtime_error("verify M16: buffer de vaga ausente: " + nome);
+        if (it == idx.end()) throw std::runtime_error("verify M16: missing slot buffer: " + nome);
         const auto& l = ls[it->second];
         const uint64_t e = end[it->second];
         if (!e || l.tipo != tipo_esp)
-            throw std::runtime_error("verify M16: buffer de vaga fora do contrato: " + nome);
+            throw std::runtime_error("verify M16: slot buffer outside the contract: " + nome);
         return e;
     };
 
@@ -539,7 +539,7 @@ inline lote_real_m16::PonteirosVagaVerifyM16 resolver_vaga_verify_m16(const std:
  */
 template <int V>
 class ExecutorVerifyLoteHIP final : public ExecutorServe {
-    static_assert(V >= 1 && V <= lote_real_m16::VAGAS_MAXIMAS, "V fora de 1..4");
+    static_assert(V >= 1 && V <= lote_real_m16::VAGAS_MAXIMAS, "V outside 1..4");
 
 public:
     /**
@@ -574,7 +574,7 @@ public:
           usar_wmma_(usar_wmma && (V >= 2)),
           alias_b1_(alias_b1) {
         if (ls_.size() != end_.size())
-            throw std::runtime_error("verify M16: manifesto e endereços do conjunto divergentes");
+            throw std::runtime_error("verify M16: set manifest and addresses differ");
         {
             const bool fp8_ref = (banco_.vagas[0].qsa_k_escala[0] != nullptr);
             for (int k = 0; k < V; ++k) {
@@ -583,7 +583,7 @@ public:
                     const bool ev = (banco_.vagas[k].qsa_v_escala[iq] != nullptr);
                     if (ek != fp8_ref || ev != fp8_ref) {
                         throw std::invalid_argument(
-                            "verify M16: modo kv_cache FP8/BF16 inconsistente entre vagas ou camadas QSA");
+                            "verify M16: inconsistent FP8/BF16 kv_cache mode across slots or QSA layers");
                     }
                 }
             }
@@ -626,7 +626,7 @@ public:
                         resumo_dev_ = nullptr;
                     }
                     throw std::invalid_argument(
-                        std::string("MK395_CABECA_TRIAGEM_Z fora do piso seguro (>= 3,0): ") + env_z);
+                        std::string("MK395_CABECA_TRIAGEM_Z below the safe floor (>= 3.0): ") + env_z);
                 }
                 tri_z_ = z_lido;
             }
@@ -645,15 +645,15 @@ public:
                                       "triagem alloc ticket");
                 exigir_hip_verify_m16(
                     hipMalloc(reinterpret_cast<void**>(&tri_saida_dev_), size_t(M) * sizeof(f3s::ResultadoCabeca)),
-                    "triagem alloc saida");
+                    "triage alloc output");
                 exigir_hip_verify_m16(hipMalloc(reinterpret_cast<void**>(&tri_vivos_dev_), sizeof(unsigned int)),
                                       "triagem alloc vivos");
                 std::array<int32_t, M> inf_ini;
                 inf_ini.fill(INT32_MIN);
                 exigir_hip_verify_m16(hipMemcpy(tri_inf_dev_, inf_ini.data(), sizeof(inf_ini), hipMemcpyHostToDevice),
                                       "triagem init inf");
-                exigir_hip_verify_m16(hipMemset(tri_ticket_dev_, 0, sizeof(unsigned int)), "triagem init ticket");
-                exigir_hip_verify_m16(hipMemset(tri_vivos_dev_, 0, sizeof(unsigned int)), "triagem init vivos");
+                exigir_hip_verify_m16(hipMemset(tri_ticket_dev_, 0, sizeof(unsigned int)), "triage init ticket");
+                exigir_hip_verify_m16(hipMemset(tri_vivos_dev_, 0, sizeof(unsigned int)), "triage init live");
             } catch (...) {
                 liberar_triagem_();
                 if (moe_ticket_dev_) { (void)hipFree(moe_ticket_dev_); moe_ticket_dev_ = nullptr; }
@@ -697,23 +697,23 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         hipStream_t cap = nullptr;
         bool em_captura = false;
-        exigir_hip_verify_m16(hipStreamCreateWithFlags(&cap, hipStreamNonBlocking), "criar stream de captura");
+        exigir_hip_verify_m16(hipStreamCreateWithFlags(&cap, hipStreamNonBlocking), "create capture stream");
         try {
-            if (!ev_ini_) exigir_hip_verify_m16(hipEventCreate(&ev_ini_), "criar evento inicio");
-            if (!ev_fim_) exigir_hip_verify_m16(hipEventCreate(&ev_fim_), "criar evento fim");
-            exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal), "iniciar captura");
+            if (!ev_ini_) exigir_hip_verify_m16(hipEventCreate(&ev_ini_), "create start event");
+            if (!ev_fim_) exigir_hip_verify_m16(hipEventCreate(&ev_fim_), "create end event");
+            exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal), "begin capture");
             em_captura = true;
             enfileirar_cadeia(cap, false);
             em_captura = false;
-            exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_), "encerrar captura");
-            exigir_hip_verify_m16(hipGraphInstantiate(&grafo_exec_, grafo_, nullptr, nullptr, 0), "instanciar grafo");
+            exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_), "end capture");
+            exigir_hip_verify_m16(hipGraphInstantiate(&grafo_exec_, grafo_, nullptr, nullptr, 0), "instantiate graph");
             if constexpr (V == 1) {
                 exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal),
                                       "iniciar captura pub");
                 em_captura = true;
                 enfileirar_cadeia(cap, true);
                 em_captura = false;
-                exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_pub_), "encerrar captura pub");
+                exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_pub_), "end capture pub");
                 exigir_hip_verify_m16(hipGraphInstantiate(&grafo_exec_pub_, grafo_pub_, nullptr, nullptr, 0),
                                       "instanciar grafo pub");
             }
@@ -749,7 +749,7 @@ public:
             (void)hipStreamDestroy(cap);
             throw;
         }
-        exigir_hip_verify_m16(hipStreamDestroy(cap), "destruir stream de captura");
+        exigir_hip_verify_m16(hipStreamDestroy(cap), "destroy capture stream");
         captura_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
@@ -813,10 +813,10 @@ public:
     /** @copydoc ExecutorServe::ler */
     void ler(uint32_t buffer, void* destino, uint64_t bytes) override {
         const auto& l = ls_.at(buffer);
-        if (!destino || bytes > l.bytes) throw std::runtime_error("verify M16: leitura síncrona inválida: " + l.nome);
+        if (!destino || bytes > l.bytes) throw std::runtime_error("verify M16: invalid synchronous read: " + l.nome);
         exigir_hip_verify_m16(
             hipMemcpy(destino, reinterpret_cast<const void*>(end_.at(buffer)), size_t(bytes), hipMemcpyDeviceToHost),
-            "ler D2H");
+            "read D2H");
     }
 
     /** @copydoc ExecutorServe::enfileirar_leitura */
@@ -858,7 +858,7 @@ public:
         }
         const auto& l = ls_.at(buffer);
         exigir_hip_verify_m16(hipMemsetAsync(reinterpret_cast<void*>(end_.at(buffer)), 0, size_t(l.bytes), nullptr),
-                              "zerar");
+                              "zero");
     }
 
     /** @copydoc ExecutorServe::zerar_inicio */
@@ -867,7 +867,7 @@ public:
             alias_b1_->zerar_inicio(buffer, bytes);
             return;
         }
-        throw std::runtime_error("verify M16: zerar_inicio exige executor alias B1");
+        throw std::runtime_error("verify M16: zerar_inicio requires the B1 alias executor");
     }
 
     /** @copydoc ExecutorServe::preparar_engram */
@@ -876,7 +876,7 @@ public:
             alias_b1_->preparar_engram(token, contexto);
             return;
         }
-        throw std::runtime_error("verify M16: preparo Engram deve ocorrer sempre pelo executor alias B1 da vaga");
+        throw std::runtime_error("verify M16: Engram preparation must always go through the slot's B1 alias executor");
     }
 
     /** @copydoc ExecutorServe::preparar_engram_bloco */
@@ -885,7 +885,7 @@ public:
             alias_b1_->preparar_engram_bloco(tokens, contexto);
             return;
         }
-        throw std::runtime_error("verify M16: preparo Engram bloco deve ocorrer sempre pelo executor alias B1 da vaga");
+        throw std::runtime_error("verify M16: Engram block preparation must always go through the slot's B1 alias executor");
     }
 
     /** @copydoc ExecutorServe::preparar_engram_bloco_no_fluxo */
@@ -895,7 +895,7 @@ public:
             alias_b1_->preparar_engram_bloco_no_fluxo(tokens, contexto);
             return;
         }
-        throw std::runtime_error("verify M16: preparo Engram fluxo deve ocorrer sempre pelo executor alias B1 da vaga");
+        throw std::runtime_error("verify M16: Engram stream preparation must always go through the slot's B1 alias executor");
     }
 
     /** @copydoc ExecutorServe::antecipar_engram_bloco */
@@ -944,12 +944,12 @@ public:
         if (!grafo_exec_) capturar();
         garantir_triagem_limpa_();
         try {
-            exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "event inicio");
-            exigir_hip_verify_m16(hipGraphLaunch(grafo_exec_, nullptr), "hipGraphLaunch sincrono");
-            exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "event fim");
-            exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "sincronizar stream");
+            exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "event start");
+            exigir_hip_verify_m16(hipGraphLaunch(grafo_exec_, nullptr), "synchronous hipGraphLaunch");
+            exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "event end");
+            exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "synchronize stream");
             float ms = 0.0f;
-            exigir_hip_verify_m16(hipEventElapsedTime(&ms, ev_ini_, ev_fim_), "tempo hipEvent");
+            exigir_hip_verify_m16(hipEventElapsedTime(&ms, ev_ini_, ev_fim_), "hipEvent time");
             ultimo_ms_ = double(ms);
             ++lancamentos;
         } catch (...) {
@@ -966,7 +966,7 @@ public:
         publicar_proximo_ = false;
         try {
             exigir_hip_verify_m16(hipGraphLaunch(pub ? grafo_exec_pub_ : grafo_exec_, nullptr),
-                                  "hipGraphLaunch enfileirado");
+                                  "queued hipGraphLaunch");
             ++lancamentos;
         } catch (...) {
             tri_sujo_ = true;
@@ -985,7 +985,7 @@ public:
     void enfileirar_execucao_com_entradas_n(const EscritaImediataMTP* escritas, size_t n_escritas,
                                             const CopiaDispositivoMTP* copias, size_t n_copias) override {
         if (n_escritas > megakernel::lote::MAX_ESCRITAS_LOTE || n_copias > megakernel::lote::MAX_COPIAS_LOTE)
-            throw std::runtime_error("verify M16: entradas do lote excedem capacidade de EntradasLoteGPU");
+            throw std::runtime_error("verify M16: batch inputs exceed the EntradasLoteGPU capacity");
         if (!grafo_exec_) capturar();
 
         megakernel::lote::EntradasLoteGPU pacote{};
@@ -1026,20 +1026,20 @@ public:
                 return;
             }
             if (perfil_ativo_ && lancamentos == 5u) {
-                exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "perfil grafo ini");
+                exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "profile graph start");
                 exigir_hip_verify_m16(hipGraphLaunch(pub ? grafo_exec_pub_ : grafo_exec_, nullptr),
-                                      "hipGraphLaunch com entradas");
-                exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "perfil grafo fim");
-                exigir_hip_verify_m16(hipEventSynchronize(ev_fim_), "perfil grafo sync");
+                                      "hipGraphLaunch with inputs");
+                exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "profile graph end");
+                exigir_hip_verify_m16(hipEventSynchronize(ev_fim_), "profile graph sync");
                 float ms_grafo = 0.0f;
-                exigir_hip_verify_m16(hipEventElapsedTime(&ms_grafo, ev_ini_, ev_fim_), "perfil grafo tempo");
+                exigir_hip_verify_m16(hipEventElapsedTime(&ms_grafo, ev_ini_, ev_fim_), "profile graph time");
                 std::fprintf(stderr, "PERFIL_VERIFY_M16 J%d grafo_total_ms=%.3f\n", V, double(ms_grafo));
                 std::fflush(stderr);
                 ++lancamentos;
                 return;
             }
             exigir_hip_verify_m16(hipGraphLaunch(pub ? grafo_exec_pub_ : grafo_exec_, nullptr),
-                                  "hipGraphLaunch com entradas");
+                                  "hipGraphLaunch with inputs");
             if (!despejo_logits_dir_.empty() && lancamentos < 8u) {
                 despejar_logits_diagnostico(lancamentos);
             }
@@ -1075,29 +1075,29 @@ private:
         tramos.reserve(900);
         auto marcar = [&](FamiliaPerfil fam, auto&& fn) {
             hipEvent_t e0 = nullptr, e1 = nullptr;
-            exigir_hip_verify_m16(hipEventCreate(&e0), "perfil ev0");
-            exigir_hip_verify_m16(hipEventCreate(&e1), "perfil ev1");
-            exigir_hip_verify_m16(hipEventRecord(e0, nullptr), "perfil rec0");
+            exigir_hip_verify_m16(hipEventCreate(&e0), "profile ev0");
+            exigir_hip_verify_m16(hipEventCreate(&e1), "profile ev1");
+            exigir_hip_verify_m16(hipEventRecord(e0, nullptr), "profile rec0");
             fn();
-            exigir_hip_verify_m16(hipEventRecord(e1, nullptr), "perfil rec1");
+            exigir_hip_verify_m16(hipEventRecord(e1, nullptr), "profile rec1");
             tramos.push_back({fam, e0, e1});
         };
-        exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "perfil tot ini");
+        exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "profile total start");
         enfileirar_cadeia_impl(nullptr, marcar, incluir_publicacao);
-        exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "perfil tot fim");
-        exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "perfil sync");
+        exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "profile total end");
+        exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "profile sync");
         double soma[PF_TOTAL_FAMILIAS] = {};
         int cont[PF_TOTAL_FAMILIAS] = {};
         for (const auto& t : tramos) {
             float ms = 0.0f;
-            exigir_hip_verify_m16(hipEventElapsedTime(&ms, t.ini, t.fim), "perfil elapsed");
+            exigir_hip_verify_m16(hipEventElapsedTime(&ms, t.ini, t.fim), "profile elapsed");
             soma[t.fam] += double(ms);
             cont[t.fam] += 1;
             (void)hipEventDestroy(t.ini);
             (void)hipEventDestroy(t.fim);
         }
         float tot_ms = 0.0f;
-        exigir_hip_verify_m16(hipEventElapsedTime(&tot_ms, ev_ini_, ev_fim_), "perfil tot elapsed");
+        exigir_hip_verify_m16(hipEventElapsedTime(&tot_ms, ev_ini_, ev_fim_), "profile total elapsed");
         static const char* NOMES[PF_TOTAL_FAMILIAS] = {
             "embed", "ple", "hc_norm", "hc_down", "hc_up",
             "gdn_in", "gdn_rec", "gdn_out",
@@ -1111,7 +1111,7 @@ private:
             soma_tot += soma[i];
             std::fprintf(stderr, " %s=%.3f(%d)", NOMES[i], soma[i], cont[i]);
         }
-        std::fprintf(stderr, " soma_tramos_ms=%.3f\n", soma_tot);
+        std::fprintf(stderr, " sum_segments_ms=%.3f\n", soma_tot);
         std::fflush(stderr);
     }
 
@@ -1315,9 +1315,9 @@ private:
                 const int ig = indice_GDN_camada(c);
                 envolver(PF_GDN_IN, [&] {
                     if (cam.ent_mxfp4) {
-                        static_assert((GDN_LINHAS_ENTRADA % 16) == 0, "GDN_LINHAS_ENTRADA deve ser múltiplo de 16 para W4A16");
+                        static_assert((GDN_LINHAS_ENTRADA % 16) == 0, "GDN_LINHAS_ENTRADA must be a multiple of 16 for W4A16");
                         static_assert((dimensoes_modelo::GDN_LINHA_PORTAS % 16) == 0,
-                                      "GDN_LINHA_PORTAS deve ser múltiplo de 16 para W4A16");
+                                      "GDN_LINHA_PORTAS must be a multiple of 16 for W4A16");
                         const int n_gdn_w4 = cam.ent_ab_peso ? int(dimensoes_modelo::GDN_LINHA_PORTAS) : GDN_LINHAS_ENTRADA;
                         const int n_ab = cam.ent_ab_peso ? (2 * int(dimensoes_modelo::GDN_CABECAS_V)) : 0;
                         const uint32_t grid_mxfp4 = blocos_wmma(n_gdn_w4, 4, 2);
@@ -1377,7 +1377,7 @@ private:
 
                 envolver(PF_GDN_OUT, [&] {
                     if (cam.sai_mxfp4) {
-                        static_assert((int(dimensoes_modelo::OCULTO) % 16) == 0, "OCULTO deve ser múltiplo de 16 para W4A16 WMMA");
+                        static_assert((int(dimensoes_modelo::OCULTO) % 16) == 0, "OCULTO must be a multiple of 16 for W4A16 WMMA");
                         hipLaunchKernelGGL((densa_w4a16_wmma_splitk4_lote_m16<V, dimensoes_modelo::GDN_DIM_V>),
                                            dim3(uint32_t((int(dimensoes_modelo::OCULTO) + 15) / 16)), dim3(128), 0, fluxo,
                                            reinterpret_cast<const uint8_t*>(cam.sai_peso), cam.sai_escala_e8m0,
@@ -1407,7 +1407,7 @@ private:
                 const int iq = indice_QSA_camada(c);
                 envolver(PF_QSA_IN, [&] {
                     if (cam.ent_mxfp4) {
-                        static_assert((f3_qsahc::LINHAS_ENTRADA % 16) == 0, "QSA LINHAS_ENTRADA deve ser múltiplo de 16 para W4A16");
+                        static_assert((f3_qsahc::LINHAS_ENTRADA % 16) == 0, "QSA LINHAS_ENTRADA must be a multiple of 16 for W4A16");
                         hipLaunchKernelGGL((densa_w4a16_wmma_lote_m16<V, dimensoes_modelo::OCULTO, 256, 8, 1>),
                                            dim3(blocos_wmma(f3_qsahc::LINHAS_ENTRADA, 8, 1)), dim3(256), 0, fluxo,
                                            reinterpret_cast<const uint8_t*>(cam.ent_peso), cam.ent_escala_e8m0,
@@ -1474,7 +1474,7 @@ private:
 
                 envolver(PF_QSA_OUT, [&] {
                     if (cam.sai_mxfp4) {
-                        static_assert((int(dimensoes_modelo::OCULTO) % 16) == 0, "OCULTO deve ser múltiplo de 16 para W4A16 WMMA");
+                        static_assert((int(dimensoes_modelo::OCULTO) % 16) == 0, "OCULTO must be a multiple of 16 for W4A16 WMMA");
                         hipLaunchKernelGGL((densa_w4a16_wmma_splitk4_lote_m16<V, f3_qsahc::DIM_ATENCAO>),
                                            dim3(uint32_t((int(dimensoes_modelo::OCULTO) + 15) / 16)), dim3(128), 0, fluxo,
                                            reinterpret_cast<const uint8_t*>(cam.sai_peso), cam.sai_escala_e8m0,
@@ -1765,7 +1765,7 @@ private:
         const uint64_t off = (arena_.bytes_usados + 255u) & ~uint64_t(255u);
         const uint64_t need = uint64_t(M) * VOCAB * sizeof(float);
         if (off + need > arena_bytes_)
-            throw std::runtime_error("verify M16: ArenaM8B insuficiente para despejo de logits A16 B4");
+            throw std::runtime_error("verify M16: ArenaM8B insufficient for the A16 B4 logits dump");
         float* logits_dev = reinterpret_cast<float*>(arena_base_ + off);
         if (usar_wmma_) {
             hipLaunchKernelGGL((cabeca_faixa_wmma_lote_m16<V, true>), dim3(uint32_t(CABECA_FAIXAS_P4)), dim3(256), 0, nullptr,
@@ -1818,7 +1818,7 @@ private:
             exigir_hip_verify_m16(hipMemcpy(tri_inf_dev_, inf_ini.data(), sizeof(inf_ini), hipMemcpyHostToDevice),
                                   "triagem reset inf");
             if (tri_ticket_dev_)
-                exigir_hip_verify_m16(hipMemset(tri_ticket_dev_, 0, sizeof(unsigned int)), "triagem reset ticket");
+                exigir_hip_verify_m16(hipMemset(tri_ticket_dev_, 0, sizeof(unsigned int)), "triage reset ticket");
         }
         if (moe_ticket_dev_)
             exigir_hip_verify_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "moe reset ticket");

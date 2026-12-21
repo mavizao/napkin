@@ -70,8 +70,8 @@ public:
  * @throws std::bad_alloc memória insuficiente para o diagnóstico
  * @llmdoc Não repete a operação nem altera privilégios. */
 inline std::runtime_error erro_energia_E3(const char* operacao, DWORD codigo) {
-  return std::runtime_error(std::string("energia NPU E3: ") + operacao +
-      " falhou; erro_Win32=" + std::to_string(codigo));
+  return std::runtime_error(std::string("E3 NPU power: ") + operacao +
+      " failed; error_Win32=" + std::to_string(codigo));
 }
 
 /** Lista Win32 que restringe os recursos herdados pelo filho.
@@ -89,14 +89,14 @@ public:
     const BOOL dimensionada = InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
     const DWORD erro = GetLastError();
     if (dimensionada || erro != ERROR_INSUFFICIENT_BUFFER || !bytes)
-      throw erro_energia_E3("dimensionar lista de recursos", erro);
+      throw erro_energia_E3("size resource list", erro);
     lista_ = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(), 0, bytes));
-    if (!lista_) throw std::runtime_error("energia NPU E3: memória insuficiente para lista de recursos");
+    if (!lista_) throw std::runtime_error("E3 NPU power: insufficient memory for resource list");
     if (!InitializeProcThreadAttributeList(lista_, 1, 0, &bytes)) {
       const DWORD codigo = GetLastError();
       HeapFree(GetProcessHeap(), 0, lista_);
       lista_ = nullptr;
-      throw erro_energia_E3("inicializar lista de recursos", codigo);
+      throw erro_energia_E3("initialize resource list", codigo);
     }
     if (!UpdateProcThreadAttribute(lista_, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         recursos.data(), sizeof(recursos), nullptr, nullptr)) {
@@ -104,7 +104,7 @@ public:
       DeleteProcThreadAttributeList(lista_);
       HeapFree(GetProcessHeap(), 0, lista_);
       lista_ = nullptr;
-      throw erro_energia_E3("restringir recursos do filho", codigo);
+      throw erro_energia_E3("restrict child resources", codigo);
     }
   }
   ListaRecursosHerdadosEnergiaE3(const ListaRecursosHerdadosEnergiaE3&) = delete;
@@ -137,7 +137,7 @@ inline std::string executar_controle_energia_E3(const wchar_t* argumentos) {
   const UINT quantidade = GetSystemDirectoryW(diretorio.data(), DWORD(diretorio.size()));
   if (!quantidade) throw erro_energia_E3("GetSystemDirectoryW", GetLastError());
   if (quantidade >= diretorio.size())
-    throw std::runtime_error("energia NPU E3: diretório do sistema excede a capacidade");
+    throw std::runtime_error("E3 NPU power: system directory exceeds capacity");
   const std::wstring diretorioAMD = std::wstring(diretorio.data()) + L"\\AMD";
   const std::wstring executavel = diretorioAMD + L"\\xrt-smi.exe";
   const std::wstring comando = L"\"" + executavel + L"\" " + argumentos;
@@ -153,7 +153,7 @@ inline std::string executar_controle_energia_E3(const wchar_t* argumentos) {
   DonoRecursoEnergiaE3 entrada(CreateFileW(L"NUL", GENERIC_READ,
       FILE_SHARE_READ | FILE_SHARE_WRITE, &seguranca, OPEN_EXISTING, 0, nullptr));
   if (entrada.obter() == INVALID_HANDLE_VALUE)
-    throw erro_energia_E3("abrir entrada NUL", GetLastError());
+    throw erro_energia_E3("open NUL input", GetLastError());
   std::array<HANDLE, 2> herdados{escrita.obter(), entrada.obter()};
   ListaRecursosHerdadosEnergiaE3 atributos(herdados);
   STARTUPINFOEXW inicio{};
@@ -196,14 +196,14 @@ inline std::string executar_controle_energia_E3(const wchar_t* argumentos) {
   DWORD codigoFilho = 0;
   const BOOL consultado = espera == WAIT_OBJECT_0 && GetExitCodeProcess(filho.obter(), &codigoFilho);
   const DWORD erroConsulta = consultado ? ERROR_SUCCESS : GetLastError();
-  if (espera != WAIT_OBJECT_0) throw erro_energia_E3("recolher xrt-smi", erroEspera);
+  if (espera != WAIT_OBJECT_0) throw erro_energia_E3("collect xrt-smi", erroEspera);
   if (!consultado) throw erro_energia_E3("GetExitCodeProcess", erroConsulta);
-  if (erroLeitura != ERROR_SUCCESS) throw erro_energia_E3("ler saída do xrt-smi", erroLeitura);
-  if (excedeu) throw std::runtime_error("energia NPU E3: saída do xrt-smi excede 64 KiB; filho recolhido");
+  if (erroLeitura != ERROR_SUCCESS) throw erro_energia_E3("read xrt-smi output", erroLeitura);
+  if (excedeu) throw std::runtime_error("E3 NPU power: xrt-smi output exceeds 64 KiB; child reaped");
   std::string saida(capturada.data(), utilizados);
   if (codigoFilho != 0)
-    throw std::runtime_error("energia NPU E3: xrt-smi retornou código=" +
-        std::to_string(codigoFilho) + "; saída=" + saida);
+    throw std::runtime_error("E3 NPU power: xrt-smi returned code=" +
+        std::to_string(codigoFilho) + "; output=" + saida);
   return saida;
 }
 
@@ -239,7 +239,7 @@ inline void conferir_Turbo_energia_E3(std::string_view saida) {
     inicio = fim + 1;
   }
   if (campos != 1 || !confirmado)
-    throw std::runtime_error("energia NPU E3: leitura de confirmação exige único Power Mode: Turbo; saída=" +
+    throw std::runtime_error("E3 NPU power: confirmation read requires a single Power Mode: Turbo; output=" +
         std::string(saida));
 }
 
@@ -251,16 +251,16 @@ inline void conferir_Turbo_energia_E3(std::string_view saida) {
  *   função de um; não converte identificador ausente nem usa dispositivo padrão. */
 inline void validar_BDF_energia_E3(std::string_view BDF) {
   if (BDF.size() != 12 || BDF[4] != ':' || BDF[7] != ':' || BDF[10] != '.')
-    throw std::invalid_argument("energia NPU E3: BDF exige formato dddd:bb:dd.f; recebido=" + std::string(BDF));
+    throw std::invalid_argument("E3 NPU power: BDF requires format dddd:bb:dd.f; recebido=" + std::string(BDF));
   for (size_t i = 0; i < BDF.size(); ++i) {
     if (i == 4 || i == 7 || i == 10) continue;
     const char caractere = BDF[i];
     if (!((caractere >= '0' && caractere <= '9') ||
           (caractere >= 'a' && caractere <= 'f') || (caractere >= 'A' && caractere <= 'F')))
-      throw std::invalid_argument("energia NPU E3: BDF contém caractere inválido");
+      throw std::invalid_argument("E3 NPU power: BDF contains invalid character");
   }
   if (BDF[11] > '7' || BDF[8] > '1')
-    throw std::invalid_argument("energia NPU E3: dispositivo ou função PCI fora da faixa do BDF");
+    throw std::invalid_argument("E3 NPU power: PCI device or function out of BDF range");
 }
 
 /** Configura e confirma Turbo antes de adquirir contextos, BOs ou runs E3.
@@ -280,9 +280,9 @@ inline void exigir_energia_maxima_E3(xrt::device& dispositivo) {
   const auto saida = executar_controle_energia_E3(consultar.c_str());
   conferir_Turbo_energia_E3(saida);
   if (std::fwrite(saida.data(), 1, saida.size(), stderr) != saida.size() ||
-      std::fprintf(stderr, "\nRESULTADO NPU E3 energia modo_confirmado=turbo BDF=%s origem=xrt-smi escopo=dispositivo restauracao_automatica=nao clocks_maximos_nao_garantidos=sim anti_idle_nao_garantido=sim\n", BDF.c_str()) < 0 ||
+      std::fprintf(stderr, "\nRESULTADO NPU E3 power modo_confirmado=turbo BDF=%s origem=xrt-smi escopo=dispositivo restauracao_automatica=nao clocks_maximos_nao_garantidos=sim anti_idle_nao_garantido=sim\n", BDF.c_str()) < 0 ||
       std::fflush(stderr))
-    throw std::runtime_error("energia NPU E3: recibo de confirmação Turbo não publicável");
+    throw std::runtime_error("E3 NPU power: Turbo confirmation receipt not publishable");
 }
 
 } // namespace cadeia_NPU_E3

@@ -68,62 +68,11 @@ using SessaoNPULote=SessaoNPULoteT<prefill_grande::npu::CoordenadorPrefillE3>;
 /** @llmdoc Fachada do plug E3 por vaga (sessao_NPU_lote.h) sobre o coordenador E3 real da DLL. */
 using PlugPrefillE3Vaga=PlugPrefillE3VagaT<prefill_grande::npu::CoordenadorPrefillE3>;
 
-/** Forma B1 carregada uma vez para todas as sequências. */
+/** Forma B1 sintetizada em memória uma vez para todas as sequências. */
 struct FormaLoteHIP {
-    std::string stem;                ///< nome do arquivo B1 sem extensão (nome da forma no coordenador)
+    std::string stem;                ///< nome da forma no coordenador
     std::vector<Ligacao> ls;
-    std::vector<char> raw;
 };
-
-/**
- * Lê as formas citadas no plano das formas J<n> do decode (plano-j<n>.tsv).
- * @param diretorio pasta dos programas justapostos
- * @param partes n, o número de vagas do programa conjunto (4 no J4 de produção; 2 e 3 com lote_subconjuntos=j2j3)
- * @return Formas citadas pelo plano, uma por linha depois do cabeçalho
- * @throws std::runtime_error Plano ausente ou ilegível
- * @llmdoc Não procura variantes no disco: a presença de arquivos extras não altera a escolha do coordenador. A primeira
- *   linha é o cabeçalho (J<n>-<T>-v1 nos planos emitidos) e é pulada sem conferência; de cada linha seguinte só o
- *   primeiro campo (o nome da forma) é lido, e as colunas de SHA-256 que os planos emitidos trazem ficam como
- *   registro. Linha vazia é pulada. Quem chama carrega o programa de cada forma pelo caminho `<forma>-j<n>`. Com
- *   partes = 4 é o plano-j4.tsv obrigatório do B4; o J2 e o J3 usam o mesmo formato, com o próprio n no nome.
- */
-inline std::set<std::string> ler_plano_lote(const std::filesystem::path& diretorio,uint32_t partes) {
-    const auto caminho=diretorio/("plano-j"+std::to_string(partes)+".tsv");
-    std::ifstream arquivo(caminho);
-    std::string linha;
-    if(!arquivo || !std::getline(arquivo,linha)) throw std::runtime_error("plano ausente ou ilegível: "+caminho.string());
-    std::set<std::string> formas;
-    while(std::getline(arquivo,linha)) {
-        std::istringstream campos(linha);
-        std::string nome;
-        if(campos>>nome) formas.insert(nome);
-    }
-    if(!arquivo.eof()) throw std::runtime_error("leitura do plano falhou: "+caminho.string());
-    return formas;
-}
-
-/**
- * Confere o teto ativo de tarefas e a representação do catálogo de buffers de um programa J<n>.
- * @param forma Forma B1 do argv, já ligada ao plano de pesos (só entra nas mensagens)
- * @param lote Forma J<n> carregada para o lançamento
- * @param partes n do programa conjunto (só entra nas mensagens)
- * @return Quantidade de tarefas do J<n>
- * @throws std::runtime_error Contagem ou seção fora do contrato do runtime
- * @llmdoc Validação na abertura, antes dos bancos privados e capturas; nunca no caminho de lançamento. As conferências
- *   não dependem de n.
- */
-inline size_t conferir_forma_lote(const FormaLoteHIP& forma,const FormaLoteHIP& lote,uint32_t partes) {
-    const std::string J="J"+std::to_string(partes);
-    // O ABI usa IDs U32. O catálogo real tem 512 endereços U64 por buffer.
-    if(lote.ls.empty() || lote.ls.size()>UINT32_MAX ||
-       lote.ls.size()>std::vector<uint64_t>().max_size()/dimensoes_modelo::EXPERTS)
-        throw std::runtime_error("buffers "+J+" excedem a representação do runtime: "+forma.stem);
-    try {
-        return carregar_grafo_bytes(lote.raw,mk_limite_tarefas()).tarefas.size();
-    } catch(const std::runtime_error& erro) {
-        throw std::runtime_error("programa "+J+" "+forma.stem+" recusado pelo parser nativo: "+erro.what());
-    }
-}
 
 /** Vínculos de uma forma numa sequência (ou de um programa justaposto). */
 struct VinculosLoteHIP {
@@ -179,20 +128,20 @@ inline VinculosLoteHIP ligar_conjunto_lote(const std::vector<Ligacao>& ls,const 
     std::vector<VistaB1>& vistas) {
     VinculosLoteHIP v{std::vector<uint64_t>(ls.size(),0),std::vector<VinculoGPU>(ls.size())};
     for(size_t i=0;i<ls.size();++i)
-        if(ls[i].buffer!=i) throw std::runtime_error("manifesto justaposto fora da ordem dos ids: "+ls[i].nome);
+        if(ls[i].buffer!=i) throw std::runtime_error("juxtaposed manifest out of id order: "+ls[i].nome);
     vistas=vistas_do_subconjunto(ls,b1,vagas);
     for(size_t k=0;k<vagas.size();++k) for(size_t i=0;i<b1.size();++i) {
         const auto& l=ls.at(vistas[k].b1_para_lote[i]);
         if(l.nome=="global.engram.nivel_quente") continue;
         const uint64_t e=seqs.at(vagas[k]).v.at(stem).end.at(i);
         if(v.end[l.buffer] && v.end[l.buffer]!=e && (N==4 || !ligacao_comum_ao_lote(l)))
-            throw std::runtime_error("ligação do justaposto com bancos divergentes: "+l.nome);
+            throw std::runtime_error("juxtaposed binding with mismatched banks: "+l.nome);
         const uint64_t elemFisico=seqs.at(vagas[k]).v.at(stem).vs.at(i).elementos;
         v.end[l.buffer]=e;v.vs[l.buffer]={e,elemFisico,l.tipo,l.imutavel?1u:0u};
     }
     for(const auto& l:ls)
         if(!v.end[l.buffer] && l.nome!="global.engram.nivel_quente")
-            throw std::runtime_error("buffer do justaposto sem banco: "+l.nome);
+            throw std::runtime_error("juxtaposed buffer without a bank: "+l.nome);
     return v;
 }
 
@@ -209,24 +158,6 @@ inline std::string rotulo_vagas(const std::vector<uint32_t>& vagas) {
 }
 
 /**
- * Carrega uma forma B1 (MKG1 e manifesto) ligada ao plano de pesos.
- * @param plano pesos carregados
- * @param programa caminho do MKG1
- * @param manifesto caminho do TSV
- * @return FormaLoteHIP
- * @throws std::runtime_error: os de ler_manifesto, ler_mkg1 e ligar_programa (arquivo ausente ou ilegível)
- * @llmdoc Lê o MKG1 e o manifesto pelo caminho.
- */
-inline FormaLoteHIP carregar_forma_lote(const Plano& plano,const std::string& programa,const std::string& manifesto) {
-    FormaLoteHIP f;
-    const std::vector<BufferManifesto> man=ler_manifesto(manifesto);
-    f.stem=std::filesystem::path(programa).stem().string();
-    f.raw=ler_mkg1(programa,man.size());
-    f.ls=ligar_programa(plano,man);
-    return f;
-}
-
-/**
  * Aloca e zera um banco próprio.
  * @param h host
  * @param bytes tamanho lógico
@@ -238,9 +169,9 @@ inline FormaLoteHIP carregar_forma_lote(const Plano& plano,const std::string& pr
 inline uint64_t alocar_banco_lote(Host& h,uint64_t bytes,const std::string& nome,uint64_t& total) {
     const uint64_t alinhados=prefill_grande::alinhar_bytes(bytes);
     const uint64_t soma=prefill_grande::somar_bytes(total,alinhados);
-    if(!alinhados || alinhados>SIZE_MAX) throw std::runtime_error("tamanho de banco do lote inválido: "+nome);
+    if(!alinhados || alinhados>SIZE_MAX) throw std::runtime_error("invalid batch bank size: "+nome);
     const uint64_t endereco=mk_alocar(h.s,alinhados);
-    if(!endereco) throw std::runtime_error("alocação do lote "+nome+": "+mk_erro(h.s));
+    if(!endereco) throw std::runtime_error("batch allocation "+nome+": "+mk_erro(h.s));
     HIPW(hipMemset(reinterpret_cast<void*>(endereco),0,size_t(alinhados)));
     total=soma;
     return endereco;
@@ -262,7 +193,7 @@ inline ::megakernel::draft_podado::BancoCabecaPodadaCompartilhada preparar_cabec
     Host& h,const Opcoes& o,const Plano& plano,uint64_t N,uint64_t& bytesProprios) {
     const uint64_t partes=N==32768 ? 80 : N==36992 ? 91 : N==49152 ? 120 : N==65536 ? 160 : N==69760 ? 171 : 0;
     if(!partes || o.draft_selecao.empty())
-        throw std::runtime_error("base compartilhada da cabeça podada exige N válido e draft_selecao");
+        throw std::runtime_error("shared pruned head base requires a valid N and draft_selecao");
     const auto particao=::megakernel::draft_podado::particionar_cabeca_podada(uint32_t(N),uint32_t(partes),40u,384u);
     const auto selecao=carregar_selecao_cabeca_draft(o.draft_selecao,particao.linhas_base_comum);
     const auto& peso=plano.bancos.at(plano.exigir("global.lm_head.peso"));
@@ -270,11 +201,11 @@ inline ::megakernel::draft_podado::BancoCabecaPodadaCompartilhada preparar_cabec
     const uint64_t bytesPesos=uint64_t(particao.linhas_base_comum)*dimensoes_modelo::OCULTO;
     const uint64_t bytesEscalas=uint64_t(particao.linhas_base_comum)*sizeof(float);
     const uint64_t bytesMapa=uint64_t(particao.linhas_base_comum)*sizeof(int32_t);
-    const uint64_t dstPesos=alocar_banco_lote(h,bytesPesos,"base compartilhada pesos cabeça podada",bytesProprios);
-    const uint64_t dstEscalas=alocar_banco_lote(h,bytesEscalas,"base compartilhada escalas cabeça podada",bytesProprios);
-    const uint64_t dstMapa=alocar_banco_lote(h,bytesMapa,"base compartilhada mapa cabeça podada",bytesProprios);
+    const uint64_t dstPesos=alocar_banco_lote(h,bytesPesos,"shared base pruned head weights",bytesProprios);
+    const uint64_t dstEscalas=alocar_banco_lote(h,bytesEscalas,"shared base pruned head scales",bytesProprios);
+    const uint64_t dstMapa=alocar_banco_lote(h,bytesMapa,"shared base pruned head map",bytesProprios);
     if((peso.endereco & 15u)!=0 || (dstPesos & 15u)!=0)
-        throw std::runtime_error("alinhamento de 16 B exigido para base compartilhada da cabeça podada (B7.4)");
+        throw std::runtime_error("16 B alignment required for the shared pruned head base (B7.4)");
     HIPW(hipMemcpy(reinterpret_cast<void*>(dstMapa),selecao.ids.data(),bytesMapa,hipMemcpyHostToDevice));
     ::megakernel::draft_podado::BancoCabecaPodadaCompartilhada banco{};
     banco.pesos_base=reinterpret_cast<const uint4*>(dstPesos);
@@ -327,7 +258,7 @@ inline std::function<void(const std::vector<int32_t>&)> preparar_cabeca_podada_l
     const Ligacao* mapaPodado=ligacao3("global.draft.cabeca_podada.mapa");
     const bool podada3=pesoPodado || escalaPodada || mapaPodado;
     if(podada3!=!o.draft_selecao.empty())
-        throw std::runtime_error("draft-passo-m1x3 com cabeça podada exige draft_selecao, e draft_selecao exige o programa podado");
+        throw std::runtime_error("draft-passo-m1x3 with a pruned head requires draft_selecao, and draft_selecao requires the pruned program");
     if(!podada3) return {};
     const uint64_t N=mapaPodado ? mapaPodado->elementos : 0,J=::megakernel::draft_podado::VOCABULARIO_PODADO;
     const uint64_t partes=N==32768 ? 80 : N==36992 ? 91 : N==49152 ? 120 : N==65536 ? 160 : N==69760 ? 171 : 0;
@@ -337,11 +268,11 @@ inline std::function<void(const std::vector<int32_t>&)> preparar_cabeca_podada_l
        pesoPodado->categoria!="entrada" || pesoPodado->tipo!=3 || pesoPodado->elementos!=N*dimensoes_modelo::OCULTO ||
        escalaPodada->categoria!="entrada" || escalaPodada->tipo!=1 || escalaPodada->elementos!=N ||
        mapaPodado->categoria!="entrada" || mapaPodado->tipo!=4)
-        throw std::runtime_error("bancos da cabeça podada do draft-passo-m1x3 fora do contrato (entrada INT8/F32/I32, N da tabela)");
+        throw std::runtime_error("pruned head banks of draft-passo-m1x3 outside the contract (INT8/F32/I32 input, table N)");
     if(o.draft_selecao_texto!=formaTexto)
-        throw std::runtime_error("draft_selecao_texto=sim vale só (e é obrigatório) com a cabeça podada de 36992 ou 69760 linhas");
+        throw std::runtime_error("draft_selecao_texto=sim is valid only (and required) with the pruned head of 36992 or 69760 rows");
     if(vocabLogico<=0 || vocabLogico>int64_t(dimensoes_modelo::VOCABULARIO))
-        throw std::runtime_error("cabeça podada: vocabulário lógico do checkpoint fora do intervalo");
+        throw std::runtime_error("pruned head: checkpoint logical vocabulary out of range");
     const auto selecao=carregar_selecao_cabeca_draft(o.draft_selecao,o.draft_selecao_texto ? N-CAUDA_TEXTO : N);
     const auto& peso=plano.bancos.at(plano.exigir("global.lm_head.peso"));
     const auto& escala=plano.bancos.at(plano.exigir("global.lm_head.escala"));
@@ -349,17 +280,17 @@ inline std::function<void(const std::vector<int32_t>&)> preparar_cabeca_podada_l
        peso.bytes<uint64_t(dimensoes_modelo::VOCABULARIO)*dimensoes_modelo::OCULTO ||
        escala.dtype!="F32_ESCALA" || escala.forma!=forma_texto({dimensoes_modelo::VOCABULARIO}) ||
        escala.bytes<uint64_t(dimensoes_modelo::VOCABULARIO)*4)
-        throw std::runtime_error("bancos completos da cabeça draft fora do contrato INT8 por canal");
+        throw std::runtime_error("full draft head banks outside the per-channel INT8 contract");
     const uint64_t pesoDestino=v.end.at(pesoPodado->buffer),escalaDestino=v.end.at(escalaPodada->buffer),
                    mapaDestino=v.end.at(mapaPodado->buffer);
-    const uint64_t divergencias=alocar_banco_lote(h,256,"contadores da cabeça podada",bytesProprios);
+    const uint64_t divergencias=alocar_banco_lote(h,256,"pruned head counters",bytesProprios);
     const uint64_t pesoCompleto=peso.endereco,escalaCompleta=escala.endereco;
     if(pesoCompleto%16!=0 || pesoDestino%16!=0)
-        throw std::runtime_error("alinhamento de 16 B exigido para cópia uint4 da cabeça podada");
+        throw std::runtime_error("16 B alignment required for the uint4 copy of the pruned head");
     const DestinoCabecaPodada destino{pesoCompleto,escalaCompleta,pesoDestino,escalaDestino,mapaDestino,divergencias};
     if(somente_cauda) {
         if(!o.draft_selecao_texto)
-            throw std::runtime_error("cabeça podada somente_cauda exige draft_selecao_texto");
+            throw std::runtime_error("pruned head somente_cauda requires draft_selecao_texto");
         std::vector<int32_t> mapaCauda(size_t(CAUDA_TEXTO),selecao.ids.back());
         HIPW(hipMemcpy(reinterpret_cast<void*>(mapaDestino),mapaCauda.data(),size_t(CAUDA_TEXTO)*4,hipMemcpyHostToDevice));
         compactar_faixa_cabeca_podada(destino,0,uint32_t(CAUDA_TEXTO),false,true);
@@ -369,8 +300,8 @@ inline std::function<void(const std::vector<int32_t>&)> preparar_cabeca_podada_l
         HIPW(hipMemcpy(reinterpret_cast<void*>(mapaDestino),mapa.data(),N*4,hipMemcpyHostToDevice));
         compactar_faixa_cabeca_podada(destino,0,uint32_t(N),false,true);  // subida: cópia uint4 sem releitura
     }
-    std::printf("draft cabeca=%s tokens=%llu faixas=%llu selecao=%zu cauda_texto=%llu SHA256=%s alvo_cabeca=inteira "
-                "manifesto_registro=%s%s\n",
+    std::printf("draft head=%s tokens=%llu ranges=%llu selection=%zu tail_text=%llu SHA256=%s target_head=full "
+                "manifesto_record=%s%s\n",
         somente_cauda ? "podada3_cauda" : "podada3",(unsigned long long)N,(unsigned long long)partes,selecao.ids.size(),
         (unsigned long long)(N-selecao.ids.size()),selecao.SHA256.c_str(),
         o.draft_selecao_manifesto.empty() ? "-" : o.draft_selecao_manifesto.c_str(),marca_sequencia_stderr());
@@ -424,60 +355,61 @@ inline std::function<void(const std::vector<int32_t>&)> preparar_cabeca_podada_l
  */
 inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json::Valor& cfg,std::FILE* protocolo) {
     const uint32_t N=o.serve_lote;
-    // Formas B1, uma vez.
+    // Formas B1 sintetizadas 100% em memória a partir de dimensoes_modelo.h e Plano (zero arquivos .mkg1/.tsv).
     std::map<std::string,FormaLoteHIP> formas;
-    const auto registrar=[&](const std::string& programa,const std::string& manifesto)->const std::string {
-        auto f=carregar_forma_lote(plano,programa,manifesto);
-        const std::string stem=f.stem;
-        if(!formas.emplace(stem,std::move(f)).second) throw std::runtime_error("forma repetida no lote: "+stem);
-        return stem;
-    };
-    const std::string s1=registrar(o.programa,o.manifesto),s4=registrar(o.programa_mtp,o.manifesto_mtp),
-                      sd=registrar(o.programa_draft,o.manifesto_draft),sp=registrar(o.programa_publicar,o.manifesto_publicar),
-                      sd3=registrar(o.programa_draft3,o.manifesto_draft3);
-    const bool temCabecaPodadaDraft = std::any_of(formas.at(sd3).ls.begin(),formas.at(sd3).ls.end(),[](const Ligacao& l){
-        return l.nome=="global.draft.cabeca_podada.mapa";
-    });
-    // Frente E (N >= 2): desacopla o re-draft fundido para todas as vagas convergirem no tronco
-    // draft-passo-m1x3-podada-j{2,3,4}. Em B1 (N == 1), mantém o re-draft fundido ativo (menos 1 lançamento por passo).
-    const bool desacoplarRedraftDraftM16 = (N >= 2u) && temCabecaPodadaDraft && o.prefill_grande > 0u;
-    const bool usar_redraft_fundido=!o.programa_draft3_redraft.empty() && !desacoplarRedraftDraftM16;
+    std::string s1,s4,sd,sp,sd3;
     std::map<uint32_t,std::string> sr;  // r<k>
     std::set<std::string> sr_omitidas;
-    for(uint32_t k=1;k<=3;++k) {
-        const std::string nomeR="draft-passo-m1x3-r"+std::to_string(k);
+    std::map<uint32_t,std::string> sm;  // redraft-m<M>
+    const int32_t capSint = o.cap ? int32_t(o.cap) : 16;
+    const uint64_t sSint = o.quente_linhas ? o.quente_linhas : 10500000ull;
+    const uint64_t vocabPodado = inferir_vocab_podado_selecao(o.draft_selecao, o.draft_selecao_texto);
+    auto registrarSint = [&](const std::string& stem, std::vector<Ligacao> ls) -> const std::string {
+        FormaLoteHIP f;
+        f.stem = stem;
+        f.ls = std::move(ls);
+        if(!formas.emplace(stem, std::move(f)).second)
+            throw std::runtime_error("repeated synthesized shape in the batch: " + stem);
+        return stem;
+    };
+    s1 = registrarSint("decode-m1", sintetizar_forma_alvo_qwen(plano, 1u, o.contexto, sSint, capSint));
+    s4 = registrarSint("verify-m4", sintetizar_forma_alvo_qwen(plano, 4u, o.contexto, sSint, capSint));
+    sd = registrarSint("draft-passo-m1", sintetizar_forma_draft_m1_qwen(plano, o.contexto));
+    sp = registrarSint("publicar-m4", sintetizar_forma_publicar_qwen(plano));
+    sd3 = registrarSint("draft-passo-m1x3-podada",
+                        sintetizar_forma_draft_unido_qwen(plano, o.contexto, vocabPodado, 0u));
+    const bool temCabecaPodadaDraft = (vocabPodado > 0u);
+    const bool desacoplarRedraftDraftM16 = (N >= 2u) && temCabecaPodadaDraft && o.prefill_grande > 0u;
+    const bool usar_redraft_fundido = !desacoplarRedraftDraftM16;
+    for(uint32_t k = 1u; k <= 3u; ++k) {
+        const std::string nomeR = "draft-passo-m1x3-r" + std::to_string(k);
         if(usar_redraft_fundido) {
-            const auto base=std::filesystem::path(o.programa_draft3_redraft)/nomeR;
-            sr[k]=registrar(base.string()+".mkg1",base.string()+".tsv");
+            sr[k] = registrarSint(nomeR, sintetizar_forma_draft_unido_qwen(plano, o.contexto, vocabPodado, k));
         } else {
             sr_omitidas.insert(nomeR);
         }
     }
-    std::map<uint32_t,std::string> sm;  // redraft-m<M>
-    {
-        std::vector<uint32_t> ms;
-        for(uint32_t m=1;m<=8;++m) ms.push_back(m);
-        ms.insert(ms.end(),o.draft_prefill_formas.begin(),o.draft_prefill_formas.end());
-        for(const auto m:ms) {
-            const auto base=std::filesystem::path(o.redraft_diretorio)/("redraft-m"+std::to_string(m));
-            sm[m]=registrar(base.string()+".mkg1",base.string()+".tsv");
-        }
+    std::vector<uint32_t> ms;
+    for(uint32_t m = 1u; m <= 8u; ++m) ms.push_back(m);
+    ms.insert(ms.end(), o.draft_prefill_formas.begin(), o.draft_prefill_formas.end());
+    for(const auto m : ms) {
+        const std::string nomeM = "redraft-m" + std::to_string(m);
+        sm[m] = registrarSint(nomeM, sintetizar_forma_redraft_qwen(plano, o.contexto, m));
     }
+    std::printf("serve lote native_shapes=%zu contexto=%u cap=%d vocab_podado=%llu\n",
+                formas.size(), o.contexto, capSint, (unsigned long long)vocabPodado);
     const auto& F1=formas.at(s1);const auto& F4=formas.at(s4);const auto& Fd=formas.at(sd);
     const auto& Fp=formas.at(sp);const auto& Fd3=formas.at(sd3);
     std::map<std::string,FormaLoteHIP> programasJ4;
-    // LOTE-PESOS-P6 (lote_subconjuntos=j2j3): J2 e J3 do plano, um MKG1 por (n, forma), compartilhado pelos executores
-    // dos subconjuntos (o ExecutorHIP guarda MKG1, vínculos e ligações por referência).
+    // LOTE-PESOS-P6 (lote_subconjuntos=j2j3): J2 e J3 sintetizados em memória para os executores dos subconjuntos.
     std::map<std::pair<uint32_t,std::string>,FormaLoteHIP> programasSub;
     const bool kvFp8 = (o.kv_cache == "fp8");
-    const bool mtpDensasMxfp4 = (o.gdn_mxfp4 == 5 || o.gdn_mxfp4 == 6);
     const bool temArenaM8BLote = (o.prefill_grande > 0 || o.prefill_M8B_maximo > 0);
     // Fase 3/4: Pool paginado compartilhado de KV QSA entre todas as vagas e árvore Radix (BF16 δ = 0 padrão ou opt-in FP8).
     const bool usarPoolPaginasQSA = (o.lote_kv_paginas != 0) && temArenaM8BLote && temCabecaPodadaDraft;
     if (kvFp8 && !usarPoolPaginasQSA)
-        throw std::runtime_error("kv_cache=fp8 exige pool compartilhado KV QSA ativo (ArenaM8B + cabeça podada)");
+        throw std::runtime_error("kv_cache=fp8 requires an active shared KV QSA pool (ArenaM8B + pruned head)");
     const auto stemMtpPersistenteProibido = [&](const std::string& nome) -> bool {
-        if(!mtpDensasMxfp4 && !kvFp8 && !usarPoolPaginasQSA) return false;
         if(nome == sd) return true;
         for(const auto& [mSm, stemSm] : sm) {
             (void)mSm;
@@ -485,58 +417,39 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         }
         return false;
     };
-    if(N==4) {
-        // Formas citadas pelo plano J<n>: o re-draft fundido omitido pelo argv (sr_omitidas) fica de fora; forma sem o
-        // B1 carregado é erro, porque o J<n> se liga aos bancos pela vista do B1 da mesma forma.
-        const auto formas_do_plano=[&](uint32_t n) {
-            std::vector<std::string> r;
-            for(const auto& nome:ler_plano_lote(o.lote_programas,n)) {
-                if(sr_omitidas.count(nome)) continue;
-                if(stemMtpPersistenteProibido(nome)) continue;
-                if(!formas.count(nome))
-                    throw std::runtime_error("forma "+nome+" do plano J"+std::to_string(n)+" sem programa B1 no argv");
-                r.push_back(nome);
-            }
-            return r;
-        };
-        const auto planoJ4=formas_do_plano(4);
-        size_t maximo=0;
-        for(const auto& [nome,forma]:formas)
-            maximo=std::max(maximo,carregar_grafo_bytes(forma.raw,mk_limite_tarefas()).tarefas.size());
-        for(const auto& nome:planoJ4) {
-            const auto base=std::filesystem::path(o.lote_programas)/(nome+"-j4");
-            auto programa=carregar_forma_lote(plano,base.string()+".mkg1",base.string()+".tsv");
-            const size_t tarefas=conferir_forma_lote(formas.at(nome),programa,4);
-            maximo=std::max(maximo,tarefas);
-            std::printf("serve lote programa_J4=%s tarefas=%zu buffers=%zu\n",nome.c_str(),tarefas,programa.ls.size());
-            programasJ4.emplace(nome,std::move(programa));
+    if(N >= 2u) {
+        std::vector<std::string> stemsConj = {s4, sp, sd3};
+        if(usar_redraft_fundido) {
+            for(const auto& [rK, stemSr] : sr) { (void)rK; stemsConj.push_back(stemSr); }
         }
-        for(const uint32_t n:{2u,3u}) {
-            for(const auto& nome:formas_do_plano(n)) {
-                const auto base=std::filesystem::path(o.lote_programas)/(nome+"-j"+std::to_string(n));
-                auto programa=carregar_forma_lote(plano,base.string()+".mkg1",base.string()+".tsv");
-                const size_t tarefas=conferir_forma_lote(formas.at(nome),programa,n);
-                maximo=std::max(maximo,tarefas);
-                std::printf("serve lote programa_J%u=%s tarefas=%zu buffers=%zu\n",n,nome.c_str(),tarefas,
-                            programa.ls.size());
-                programasSub.emplace(std::make_pair(n,nome),std::move(programa));
+        for(const auto& nome : stemsConj) {
+            FormaLoteHIP progN;
+            progN.stem = nome + "-j" + std::to_string(N);
+            progN.ls = sintetizar_juxtaposta_de_b1(formas.at(nome).ls, N);
+            programasJ4.emplace(nome, std::move(progN));
+        }
+        if(N == 4u) {
+            for(const uint32_t n : {2u, 3u}) {
+                for(const auto& nome : stemsConj) {
+                    FormaLoteHIP progSub;
+                    progSub.stem = nome + "-j" + std::to_string(n);
+                    progSub.ls = sintetizar_juxtaposta_de_b1(formas.at(nome).ls, n);
+                    programasSub.emplace(std::make_pair(n, nome), std::move(progSub));
+                }
             }
         }
-        // O parser usa tarefas < limite, e o configurador aceita no mínimo o teto legado.
-        const auto limite=std::max(megakernel::host::LIMITE_TAREFAS_PADRAO,uint32_t(maximo+1));
-        mk(mk_configurar_limite_tarefas(h.s,limite),h.s,"mk_configurar_limite_tarefas(J4)");
-        std::printf("serve limite_tarefas=%u origem=J4\n",limite);
     }
     const auto b1=achar_buffers_serve(F1.ls,1),b4=achar_buffers_serve(F4.ls,4);
     if(!b1.engram() || !b4.engram() || b1.slots_engram()!=b4.slots_engram())
-        throw std::runtime_error("MTP exige Engram completo e mesmo S nas duas formas target");
+        throw std::runtime_error("MTP requires a complete Engram and the same S in both target shapes");
     const uint64_t S_programa=b1.slots_engram();
-    const bool alvoTodoNaDLL = temArenaM8BLote && (o.gdn_mxfp4 != 0 || o.mxfp4_delta_e8m0 || kvFp8 || usarPoolPaginasQSA);
-    if(o.quente_linhas && (alvoTodoNaDLL ? (o.quente_linhas < S_programa) : (o.quente_linhas != S_programa)))
-        throw std::runtime_error("quente_linhas diferente do programa MTP");
+    if(!temArenaM8BLote)
+        throw std::runtime_error("native execution requires an active ArenaM8B");
+    if(o.quente_linhas && (o.quente_linhas < S_programa))
+        throw std::runtime_error("quente_linhas differs from the MTP program");
     const uint64_t S = o.quente_linhas ? o.quente_linhas : S_programa;
     const int32_t cap=int32_t(cap_resolvido(o,F1.ls));
-    if(cap<8 || cap_do_programa(F4.ls)!=cap) throw std::runtime_error("CAP M1/M4 incompatível");
+    if(cap<8 || cap_do_programa(F4.ls)!=cap) throw std::runtime_error("incompatible CAP M1/M4");
     const auto estadoPar=[](const std::vector<Ligacao>& ls,const Ligacao& l)->const Ligacao* {
         const auto par=std::find_if(ls.begin(),ls.end(),[&](const Ligacao& d){return d.nome==l.nome;});
         if(par==ls.end() || par->categoria!="estado" || par->tipo!=l.tipo || par->elementos!=l.elementos ||
@@ -547,8 +460,8 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     const size_t estadosDraft=size_t(std::count_if(Fd.ls.begin(),Fd.ls.end(),[](const Ligacao& l){return l.categoria=="estado";}));
     // Base comum única da cabeça podada (seqs[0] guarda base + cauda; seqs[1..N-1] alocam apenas a cauda de 4224 linhas).
     const bool deduparBaseCabeca = temCabecaPodadaDraft && o.draft_selecao_texto && N >= 2u && temArenaM8BLote;
-    // Reciclagem de VRAM dos buffers `temporario` de formas MKG1 inativas (substituídas por executores dedicados na DLL
-    // ou proibidas em persistente.hsaco): preserva 100% dos estados, entradas, saídas e ponteiros de ponte entre fases.
+    // Reciclagem de VRAM dos buffers `temporario` de formas MKG1 substituídas por executores dedicados na biblioteca:
+    // preserva 100% dos estados, entradas, saídas e ponteiros de ponte entre fases.
     const auto formaPersistenteInativa = [&](const std::string& nome) -> bool {
         if(nome == s4) return temArenaM8BLote;
         if(nome == sd3 || nome == sp) return temArenaM8BLote && temCabecaPodadaDraft;
@@ -556,8 +469,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             (void)rK;
             if(nome == stemSr) return temArenaM8BLote && temCabecaPodadaDraft;
         }
-        if(nome == s1) return (o.gdn_mxfp4 != 0 || o.mxfp4_delta_e8m0 || kvFp8 || usarPoolPaginasQSA);
-        if(nome == sd) return mtpDensasMxfp4 || kvFp8 || usarPoolPaginasQSA;
+        if(nome == s1 || nome == sd) return true;
         return false;
     };
     const auto ehTemporarioMKG1Reciclavel = [&](const std::string& stemNome, const Ligacao& l) -> bool {
@@ -626,9 +538,14 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         const uint64_t bytesPorPag = megakernel::host_win::GerenciadorPoolPaginasQSA::bytes_por_pagina_modelo(kvFp8);
         const uint64_t bytesPorPagBf16 = megakernel::host_win::GerenciadorPoolPaginasQSA::bytes_por_pagina_modelo(false);
         if (o.lote_kv_paginas > 0) {
-            if (o.lote_kv_paginas < 256)
-                throw std::invalid_argument("pool KV compartilhado: lote_kv_paginas deve ser >= 256 (recebido=" +
+            if (o.lote_kv_paginas < 256 || o.lote_kv_paginas > 262143)
+                throw std::invalid_argument("shared KV pool: lote_kv_paginas must be in [256, 262143] (received=" +
                                             std::to_string(o.lote_kv_paginas) + ")");
+            if (uint64_t(o.lote_kv_paginas) < paginasPorVaga)
+                throw std::invalid_argument("shared KV pool: lote_kv_paginas (" +
+                                            std::to_string(o.lote_kv_paginas) +
+                                            ") must cover at least one full slot context (" +
+                                            std::to_string(paginasPorVaga) + " pages)");
             paginasPoolQSA = uint32_t(o.lote_kv_paginas);
         } else {
             uint64_t livreGpu = 0, totalGpu = 0;
@@ -645,20 +562,29 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 + (o.torre_visao.empty() ? 0ull : (1400ull << 20))      // torre de visão
                 + slotsRadixEst * (150ull << 20)                        // slots recorrentes Radix zero-copy (~144 MiB)
                 + (512ull << 20);                                       // margem física segura
-            // Dois tetos independentes:
-            // (1) DXCore: dimensionar_nivel_quente(2 GiB, S, ...) exige folga DXCore >= S*160 + 2 GiB de reserva.
-            // (2) hipMemGetInfo no ROCm 10.2 Windows WDDM acima de 64 GiB (~2x): alocações reais <= hipLivre / 2.
+            // Dois tetos independentes no Windows; no Linux, consultar_folga_gpu_real já traz VRAM+GTT unificados.
+            // (1) DXCore (Windows) ou unificada VRAM+GTT (Linux): dimensionar_nivel_quente exige folga >= S*160 + 2 GiB.
+            // (2) No ROCm 10.2 Windows WDDM acima de 64 GiB (~2x), hipMemGetInfo limita hipMalloc em hipLivre/2.
+            //     No Linux bare-metal com carveout BIOS pequeno (ex.: 512 MiB VRAM + 110 GiB GTT), hipMemGetInfo pode
+            //     reportar apenas o carveout VRAM, então usar min(folgaDX, folgaHip) estrangularia falsamente o pool.
             const uint64_t fixosDX = fixosAloc + (2ull << 30);
             const uint64_t folgaDX = (infoOk && livreGpu > fixosDX) ? (livreGpu - fixosDX) : 0ull;
-            const uint64_t folgaHip = (hipOk && uint64_t(hipLivre) / 2ull > fixosAloc)
-                ? (uint64_t(hipLivre) / 2ull - fixosAloc) : 0ull;
+#if defined(_WIN32)
+            const uint64_t hipUtil = uint64_t(hipLivre) / 2ull;
+            const uint64_t folgaHip = (hipOk && hipUtil > fixosAloc) ? (hipUtil - fixosAloc) : 0ull;
             const uint64_t folgaKV = (infoOk && hipOk)
                 ? std::min<uint64_t>(folgaDX, folgaHip)
                 : (infoOk ? folgaDX : folgaHip);
+#else
+            const uint64_t folgaHip = (hipOk && uint64_t(hipLivre) > fixosAloc) ? (uint64_t(hipLivre) - fixosAloc) : 0ull;
+            const uint64_t folgaKV = infoOk ? folgaDX : folgaHip;
+#endif
             const uint64_t cabem = folgaKV / bytesPorPag;
-            paginasPoolQSA = uint32_t(std::min<uint64_t>(desejadas, cabem));
-            if (paginasPoolQSA < 256u)
-                throw std::runtime_error("pool KV compartilhado: folga insuficiente para o mínimo de 256 páginas (folgaKV=" +
+            paginasPoolQSA = uint32_t(std::min<uint64_t>(std::min<uint64_t>(desejadas, cabem), 262143ull));
+            if (paginasPoolQSA < paginasPorVaga)
+                throw std::runtime_error("shared KV pool: insufficient headroom for one full slot context (" +
+                                         std::to_string(paginasPorVaga) + " pages needed, headroom=" +
+                                         std::to_string(paginasPoolQSA) + " pages, folgaKV=" +
                                          std::to_string(folgaKV) + ")");
         }
         poolPaginasQSA = std::make_unique<megakernel::host_win::GerenciadorPoolPaginasQSA>(N, o.contexto, paginasPoolQSA);
@@ -686,7 +612,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         for (const auto& l : Fd.ls) alocarBancoPool(l);
         const double gibPool = double(uint64_t(paginasPoolQSA) * bytesPorPag) / 1073741824.0;
         const double gibPrivado = double(desejadas * bytesPorPagBf16) / 1073741824.0;
-        std::printf("serve lote kv_cache=%s pool_kv_qsa paginas=%u/%llu (%.2f GiB vs %.2f GiB privado_bf16, poupado=%.2f GiB)\n",
+        std::printf("serve lote kv_cache=%s pool_kv_qsa pages=%u/%llu (%.2f GiB vs %.2f GiB private_bf16, saved=%.2f GiB)\n",
                     kvFp8 ? "fp8" : "bf16", paginasPoolQSA, (unsigned long long)desejadas, gibPool, gibPrivado,
                     std::max(0.0, gibPrivado - gibPool));
     }
@@ -709,7 +635,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         q.seq=k;
         for(const auto& [stem,f]:formas) q.v[stem]={std::vector<uint64_t>(f.ls.size(),0),std::vector<VinculoGPU>(f.ls.size())};
         const auto ligar=[&](const std::string& stem,const Ligacao& l,uint64_t endereco) {
-            if(!endereco) throw std::runtime_error("binding do lote sem banco: "+l.nome);
+            if(!endereco) throw std::runtime_error("batch binding without a bank: "+l.nome);
             uint64_t elemFisico = l.elementos;
             if (l.categoria == "estado" && ehRawKeyCache(l.nome) &&
                 l.elementos > dimensoes_modelo::QSA_ANEL_RAW_ELEMENTOS) {
@@ -730,14 +656,14 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             if(!l.proprio) e=peso(l);
             else if(N==4 && l.nome=="global.engram.escala") {
                 if(l.categoria!="entrada" || l.tipo!=1 || l.elementos!=1)
-                    throw std::runtime_error("escala comum do Engram fora de F32[1]");
+                    throw std::runtime_error("shared Engram scale outside F32[1]");
                 if(!escalaEngramLote) escalaEngramLote=alocar_banco_lote(h,l.bytes,l.nome,bytes_proprios);
                 e=escalaEngramLote;
             } else if(l.categoria=="estado" && bancosPoolKV.count(l.nome)) {
                 e=bancosPoolKV.at(l.nome);
                 estadosAlvo.emplace(l.nome,e);
             } else if(l.categoria=="estado" && estadosAlvo.count(l.nome)) {
-                if(!estadoPar(F1.ls,l)) throw std::runtime_error("estado alvo M1/M4 incompatível: "+l.nome);
+                if(!estadoPar(F1.ls,l)) throw std::runtime_error("incompatible M1/M4 target state: "+l.nome);
                 e=estadosAlvo.at(l.nome);
             } else if(scratchTempInativo && ehTemporarioMKG1Reciclavel(*stem, l)) {
                 e=scratchTempInativo;
@@ -765,7 +691,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 if(e) {}
                 else if(l.categoria=="estado") {
                     const Ligacao* par=estadoPar(Fd.ls,l);
-                    if(!par) throw std::runtime_error(std::string("estado ")+rotulo+" sem par exato no draft M1: "+l.nome);
+                    if(!par) throw std::runtime_error(std::string("state ")+rotulo+" without an exact pair in draft M1: "+l.nome);
                     e=q.v[sd].end.at(par->buffer);++compartilhados;
                 } else if(!l.proprio) e=peso(l);
                 else if(scratchTempInativo && ehTemporarioMKG1Reciclavel(stem, l)) e=scratchTempInativo;
@@ -775,7 +701,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             return compartilhados;
         };
         for(const auto& [m,stem]:sm)
-            if(comoDraft(stem,"redraft",nullptr)!=4) throw std::runtime_error("redraft não compartilha exatamente quatro caches QSA");
+            if(comoDraft(stem,"redraft",nullptr)!=4) throw std::runtime_error("redraft does not share exactly four QSA caches");
         const auto especialCabeca=[&](const Ligacao& l)->uint64_t {
             if(!deduparBaseCabeca || k==0u) return 0u;
             if(l.nome=="global.draft.cabeca_podada.peso")
@@ -786,11 +712,11 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 return alocar_banco_lote(h,CAUDA_TEXTO_PODADA*sizeof(int32_t),l.nome,bytes_proprios);
             return 0u;
         };
-        if(comoDraft(sd3,"dos drafts unidos",especialCabeca)!=estadosDraft)
-            throw std::runtime_error("drafts unidos não compartilham o conjunto de estados do draft M1");
+        if(comoDraft(sd3,"of the joined drafts",especialCabeca)!=estadosDraft)
+            throw std::runtime_error("joined drafts do not share the draft M1 state set");
         const auto hv=std::find_if(F4.ls.begin(),F4.ls.end(),[](const Ligacao& l){return l.nome=="global.hyper_connection_mixer.hyper_input";});
         if(hv==F4.ls.end() || hv->tipo!=1 || hv->elementos!=4ull*REDRAFT_LARGURA_HIDDEN)
-            throw std::runtime_error("verify sem o hidden F32[4,10240] que o re-draft fundido lê");
+            throw std::runtime_error("verify without the F32[4,10240] hidden that the fused re-draft reads");
         const uint64_t hiddenVerify=q.v[s4].end.at(hv->buffer),bytesLinha=uint64_t(REDRAFT_LARGURA_HIDDEN)*sizeof(float);
         for(const auto& [r,stem]:sr) {
             size_t linhas=0,podados=0;
@@ -798,30 +724,30 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 if(l.nome.rfind("global.draft.cabeca_podada.",0)==0) {
                     const auto par=std::find_if(Fd3.ls.begin(),Fd3.ls.end(),[&](const Ligacao& d){return d.nome==l.nome;});
                     if(par==Fd3.ls.end() || par->categoria!=l.categoria || par->tipo!=l.tipo || par->elementos!=l.elementos)
-                        throw std::runtime_error("cabeça podada do re-draft fundido sem par no draft-passo-m1x3: "+l.nome);
+                        throw std::runtime_error("pruned head of the fused re-draft without a pair in draft-passo-m1x3: "+l.nome);
                     ++podados;return q.v[sd3].end.at(par->buffer);
                 }
                 if(l.nome=="global.redraft.hyper_input" || l.nome=="global.hyper_connection_mixer.hyper_input") {
                     const bool residuo=l.nome=="global.redraft.hyper_input";
                     if(l.categoria!="entrada" || !l.imutavel || l.tipo!=1 ||
                        l.elementos!=(residuo ? uint64_t(r) : 1ull)*REDRAFT_LARGURA_HIDDEN)
-                        throw std::runtime_error("binding de linha do verify fora do contrato: "+l.nome);
+                        throw std::runtime_error("verify line binding outside the contract: "+l.nome);
                     ++linhas;return hiddenVerify+(residuo ? 0 : uint64_t(r)*bytesLinha);
                 }
                 return 0;
             };
-            if(comoDraft(stem,"dos drafts unidos com re-draft",especial)!=estadosDraft || linhas!=2 || (podados && podados!=3))
-                throw std::runtime_error("drafts unidos com re-draft sem as linhas do verify, os estados do draft M1 ou a cabeça podada");
+            if(comoDraft(stem,"of the joined drafts with re-draft",especial)!=estadosDraft || linhas!=2 || (podados && podados!=3))
+                throw std::runtime_error("joined drafts with re-draft without the verify lines, the draft M1 states or the pruned head");
         }
         for(const auto& l:Fp.ls) {
             const auto it=std::find_if(F4.ls.begin(),F4.ls.end(),[&](const Ligacao& v){return v.nome==l.nome;});
             if(it==F4.ls.end() || it->tipo!=l.tipo || it->elementos!=l.elementos || l.categoria=="peso")
-                throw std::runtime_error("publicador sem buffer compatível do verify: "+l.nome);
+                throw std::runtime_error("publisher without a compatible verify buffer: "+l.nome);
             ligar(sp,l,q.v[s4].end.at(it->buffer));
         }
     }
     if(bytesAnelRawPoupados > 0u) {
-        std::printf("serve lote anel_raw_qsa_tokens=%d vram_poupada_mb=%.2f\n",
+        std::printf("serve lote ring_raw_qsa_tokens=%d vram_poupada_mb=%.2f\n",
                     dimensoes_modelo::QSA_ANEL_RAW_TOKENS,
                     double(bytesAnelRawPoupados) / (1024.0 * 1024.0));
     }
@@ -830,18 +756,17 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                          std::unique_ptr<ExecutorServe> ex; std::function<void()> capturar;
                          std::function<std::pair<uint64_t,double>()> resumo; };
     std::vector<ConjuntoHIP> conjuntos;
-    if(!o.lote_programas.empty()) for(const auto& [stem,f]:formas) {
-        if((o.gdn_mxfp4 || o.mxfp4_delta_e8m0 || poolPaginasQSA) && stem == s1) continue;  // s1 não é justaposto com pool KV / -fast / Delta-E8M0
-        if(stemMtpPersistenteProibido(stem)) continue;  // modos 5/6: redraft-m* roda por ExecutorRedraftAvulsoHIP na DLL
-        const auto base=std::filesystem::path(o.lote_programas)/(stem+"-j"+std::to_string(N));
-        if(N==4 ? !programasJ4.count(stem) : !std::filesystem::exists(base.string()+".mkg1")) continue;
+    for(const auto& [stem,f]:formas) {
+        if(stem == s1) continue;  // prefill roda por ExecutorPrefillGrandeHIP
+        if(stemMtpPersistenteProibido(stem)) continue;  // redraft-m* roda por ExecutorRedraftAvulsoHIP
+        if(!programasJ4.count(stem)) continue;
         ConjuntoHIP c;
         c.stem=stem;
-        c.f=N==4 ? std::move(programasJ4.at(stem)) : carregar_forma_lote(plano,base.string()+".mkg1",base.string()+".tsv");
+        c.f=std::move(programasJ4.at(stem));
         std::vector<uint32_t> todas(N);
         for(uint32_t k=0;k<N;++k) todas[k]=k;
         c.v=ligar_conjunto_lote(c.f.ls,f.ls,stem,todas,seqs,N,c.vistas);
-        std::printf("serve lote programa_justaposto=%s buffers=%zu sequencias=%u\n",stem.c_str(),c.f.ls.size(),N);
+        std::printf("serve lote program_juxtaposed=%s buffers=%zu sequences=%u\n",stem.c_str(),c.f.ls.size(),N);
         conjuntos.push_back(std::move(c));
     }
     // LOTE-PESOS-P6: um conjunto por par e por trinca de vagas em cada forma do plano, sobre o MKG1 compartilhado.
@@ -850,13 +775,13 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                             std::function<std::pair<uint64_t,double>()> resumo; };
     std::vector<SubconjuntoHIP> subconjuntos;
     for(const auto& [chave,programa]:programasSub) {
-        if((o.gdn_mxfp4 || o.mxfp4_delta_e8m0 || poolPaginasQSA) && chave.second == s1) continue;  // s1 não é subconjunto com pool KV / -fast / Delta-E8M0
+        if(chave.second == s1) continue;  // prefill roda por ExecutorPrefillGrandeHIP
         if(stemMtpPersistenteProibido(chave.second)) continue;
         for(const auto& vagas:subconjuntos_de_vagas(N,chave.first)) {
         SubconjuntoHIP s;
         s.stem=chave.second;s.f=&programa;s.vagas=vagas;
         s.v=ligar_conjunto_lote(programa.ls,formas.at(s.stem).ls,s.stem,vagas,seqs,N,s.vistas);
-        std::printf("serve lote programa_subconjunto=%s-j%u vagas=%s buffers=%zu\n",s.stem.c_str(),chave.first,
+        std::printf("serve lote program_subset=%s-j%u vagas=%s buffers=%zu\n",s.stem.c_str(),chave.first,
                     rotulo_vagas(vagas).c_str(),programa.ls.size());
         subconjuntos.push_back(std::move(s));
     }
@@ -879,7 +804,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     if(plugE3) {
         sessaoNPU=std::make_unique<SessaoNPULote>(*plugE3);
         for(uint32_t k=0;k<N;++k) fachadasNPU.push_back(std::make_unique<PlugPrefillE3Vaga>(*sessaoNPU,k));
-        std::printf("serve lote NPU sessao=aberta_unica vagas=%u\n",N);
+        std::printf("serve lote NPU session=open_single vagas=%u\n",N);
     }
     const int64_t vocab=cfg["vocab_size"].inteiro(),eos=cfg["eos_token_id"].inteiro();
     const bool baseCabecaMXFP4Ativa=temCabecaPodadaDraft && reservaGrande.arena!=0 && reservaGrande.bytes>0 &&
@@ -926,7 +851,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     const auto conta=engram::dimensionar_nivel_quente(2ull<<30,S,minimo_engram);
     const uint64_t quente_bytes_alinhados=(conta.bytes+255)/256*256;
     const uint64_t quente_end=mk_alocar(h.s,quente_bytes_alinhados);
-    if(!quente_end) throw std::runtime_error(std::string("nível quente do lote: ")+mk_erro(h.s));
+    if(!quente_end) throw std::runtime_error(std::string("batch hot tier: ")+mk_erro(h.s));
     HIPW(hipMemset(reinterpret_cast<void*>(quente_end),0,size_t(quente_bytes_alinhados)));
     engram::TabelaPLE tabela(o.pesos);
     const size_t numStagings=o.engram_quente_stagings ? size_t(o.engram_quente_stagings) : size_t(N);
@@ -939,7 +864,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     const auto engramNoPrograma=[&](const std::vector<Ligacao>& ls,VinculosLoteHIP& v) {
         for(const auto& l:ls) {
             if(l.nome=="global.engram.nivel_quente") { v.end[l.buffer]=quente_end;v.vs[l.buffer]={quente_end,l.elementos,l.tipo,1}; }
-            if(l.nome=="global.engram.escala") mk(mk_escrever(h.s,v.end[l.buffer],&escala,4),h.s,"escala Engram do lote");
+            if(l.nome=="global.engram.escala") mk(mk_escrever(h.s,v.end[l.buffer],&escala,4),h.s,"batch Engram scale");
         }
     };
     for(auto& q:seqs) for(const auto* stem:{&s1,&s4}) engramNoPrograma(formas.at(*stem).ls,q.v.at(*stem));
@@ -953,24 +878,42 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     // Executores B1 de cada sequência (os bancos dela) e coordenador.
     uint32_t bonus_publicacao=UINT32_MAX;
     for(const auto& l:Fp.ls) if(l.nome=="mtp.num_bonus") bonus_publicacao=l.buffer;
-    if(bonus_publicacao==UINT32_MAX) throw std::runtime_error("publicador sem mtp.num_bonus");
+    if(bonus_publicacao==UINT32_MAX) throw std::runtime_error("publisher without mtp.num_bonus");
     std::vector<ExecucaoSequenciaLoteHIP> exs(N);
     for(uint32_t k=0;k<N;++k) for(auto& [stem,f]:formas) {
         const bool alvo=stem==s1 || stem==s4;
         auto& v=seqs[k].v.at(stem);
-        auto ex=std::make_unique<ExecutorHIP>(h,f.raw,v.vs,f.ls,v.end,alvo ? &tabela : nullptr,
-                                              alvo ? &quente : nullptr,eos,o.modo_serve,zeros,zeros_bytes,false);
+        auto ex=std::make_unique<ExecutorHIP>(h,f.ls,v.end,alvo ? &tabela : nullptr,
+                                              alvo ? &quente : nullptr,eos,zeros,zeros_bytes,false);
         exs[k].ex.emplace(stem,std::move(ex));
+    }
+    // YaRN opt-in (yarn_fator > 1.0): 128 B de frequências NTK-by-parts na GPU + mscale em cos/sin rotacionados (1.0 quando off).
+    const float* yarnFreqDev = nullptr;
+    const float yarnMscale = mscale_yarn_qwen(o.yarn_fator);
+    if (o.yarn_fator > 1.0) {
+        const auto freqYarn = calcular_frequencias_yarn_qwen(o.yarn_fator, uint32_t(dimensoes_modelo::CONTEXTO_NATIVO));
+        const uint64_t endYarn = alocar_banco_lote(h, freqYarn.size() * sizeof(float), "global.rope_freq.yarn", bytes_proprios);
+        HIPW(hipMemcpy(reinterpret_cast<void*>(endYarn), freqYarn.data(), freqYarn.size() * sizeof(float),
+                       hipMemcpyHostToDevice));
+        yarnFreqDev = reinterpret_cast<const float*>(endYarn);
+        std::printf("serve lote yarn=yes factor=%.3f orig_ctx=%u mscale=%.6f\n",
+                    o.yarn_fator, uint32_t(dimensoes_modelo::CONTEXTO_NATIVO), double(yarnMscale));
     }
     // Verify dedicado hipGraph_t fatiado na ArenaM8B (V ∈ {1, 2, 3, 4}), sempre ativo.
     std::unique_ptr<megakernel::host_win::PesosModeloVerifyM16> pesosVerifyM16;
     const bool usarVerifyM16 = reservaGrande.arena != 0 && reservaGrande.bytes > 0;
     const uint32_t paginasPoolFp8 = kvFp8 ? paginasPoolQSA : 0u;
-    if((o.gdn_mxfp4 || o.mxfp4_delta_e8m0 || kvFp8 || poolPaginasQSA) && !usarVerifyM16)
-        throw std::runtime_error("gdn_mxfp4=sim / mxfp4_delta_e8m0=sim / kv_cache=fp8 / pool KV exige ArenaM8B ativa (execução 100% na DLL)");
+    if(!usarVerifyM16)
+        throw std::runtime_error("native execution requires an active ArenaM8B for ExecutorVerifyLoteHIP");
     if(usarVerifyM16) {
         pesosVerifyM16=std::make_unique<megakernel::host_win::PesosModeloVerifyM16>(
             megakernel::host_win::resolver_pesos_verify_m16(F4.ls,seqs.at(0).v.at(s4).end,&plano));
+        if(yarnFreqDev) {
+            for(int c=0;c<int(dimensoes_modelo::CAMADAS);++c) {
+                if(pesosVerifyM16->camadas[size_t(c)].qsa)
+                    pesosVerifyM16->camadas[size_t(c)].qsa_pesos.frequencias = yarnFreqDev;
+            }
+        }
         if(bancoDeltaE8M0) bancoDeltaE8M0->aplicar_verify(*pesosVerifyM16);
         // Substitui verify-m4 B1 (V = 1, M = 4) por ExecutorVerifyLoteHIP<1> δ = 0 puro.
         for(uint32_t k=0;k<N;++k) {
@@ -981,12 +924,13 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             banco1.escala_engram=escala;
             banco1.cap_gdn=cap;
             banco1.grupos_max_qsa=int32_t(o.contexto/4u);
+            banco1.mscale_yarn=yarnMscale;
             auto ptr=std::make_unique<megakernel::host_win::ExecutorVerifyLoteHIP<1>>(
                 h.s,F4.ls,seqs.at(k).v.at(s4).end,*pesosVerifyM16,banco1,reservaGrande.arena,reservaGrande.bytes,
                 false,exs[k].ex.at(s4).get());
             auto* raw=ptr.get();
             exs[k].verifyM16B1=raw;
-            std::printf("serve lote verify_dedicado_m16=sim J1 wmma=nao vagas=%u arena_bytes=%llu\n",
+            std::printf("serve lote verify_dedicated_m16=yes J1 wmma=no vagas=%u arena_bytes=%llu\n",
                         k,(unsigned long long)raw->bytes_arena_usados());
             exs[k].capturar_dedicados.push_back([raw] { raw->capturar(); });
             exs[k].dedicados.emplace(s4,std::move(ptr));
@@ -1005,6 +949,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         banco.escala_engram=escala;
         banco.cap_gdn=cap;
         banco.grupos_max_qsa=int32_t(o.contexto/4u);
+        banco.mscale_yarn=yarnMscale;
         const bool usarWmma = (o.lote_verify_m16_wmma == "sim") || (o.lote_verify_m16_wmma == "j3j4" && V >= 3);
         auto ptr=std::make_unique<megakernel::host_win::ExecutorVerifyLoteHIP<V>>(
             h.s,ls_conj,end_conj,*pesosVerifyM16,banco,reservaGrande.arena,reservaGrande.bytes,usarWmma);
@@ -1012,8 +957,8 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         if(!vagas.empty() && vagas[0]==0u && !exs.empty() && exs[0].dflash2) {
             raw->configurar_taps_dflash2(exs[0].dflash2->buffer_taps_brutos());
         }
-        std::printf("serve lote verify_dedicado_m16=sim J%d wmma=%s vagas=%s arena_bytes=%llu\n",
-                    V,usarWmma ? "sim" : "nao",rotulo_vagas(vagas).c_str(),(unsigned long long)raw->bytes_arena_usados());
+        std::printf("serve lote verify_dedicated_m16=yes J%d wmma=%s vagas=%s arena_bytes=%llu\n",
+                    V,usarWmma ? "yes" : "no",rotulo_vagas(vagas).c_str(),(unsigned long long)raw->bytes_arena_usados());
         dstCap=[raw] { raw->capturar(); };
         dstResumo=[raw] { return std::pair<uint64_t,double>{raw->lancamentos,raw->captura_ms}; };
         dstEx=std::move(ptr);
@@ -1021,10 +966,10 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     // Draft dedicado hipGraph_t fatiado na ArenaM8B (V ∈ {1, 2, 3, 4}) e redraft-m{1,2,3}, sempre ativo.
     std::unique_ptr<megakernel::host_win::PesosModeloDraftM16> pesosDraftM16;
     const bool usarDraftM16 = temCabecaPodadaDraft && reservaGrande.arena != 0 && reservaGrande.bytes > 0;
-    if((plano.mtp_moe_mxfp4 || mtpDensasMxfp4 || kvFp8 || poolPaginasQSA) && !usarDraftM16)
-        throw std::runtime_error("MK395_MTP_MOE_MXFP4 / modo=5|6 / kv_cache=fp8 / pool KV exige ExecutorDraftLoteHIP ativo (cabeça podada + ArenaM8B)");
+    if(!usarDraftM16)
+        throw std::runtime_error("native execution requires an active ExecutorDraftLoteHIP (pruned head + ArenaM8B)");
     if(deduparBaseCabeca && !usarDraftM16)
-        throw std::runtime_error("deduparBaseCabeca exige ExecutorDraftLoteHIP ativo (ArenaM8B ausente)");
+        throw std::runtime_error("deduparBaseCabeca requires an active ExecutorDraftLoteHIP (ArenaM8B missing)");
     const auto baseComumDraft=[&](const uint8_t*& pesoOut,const float*& escalaOut,const int32_t*& mapaOut) {
         pesoOut=nullptr;escalaOut=nullptr;mapaOut=nullptr;
         const auto& end0=seqs.at(0).v.at(sd3).end;
@@ -1034,7 +979,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             else if(Fd3.ls[i].nome=="global.draft.cabeca_podada.mapa") mapaOut=reinterpret_cast<const int32_t*>(end0.at(Fd3.ls[i].buffer));
         }
         if(!pesoOut || !escalaOut || !mapaOut)
-            throw std::runtime_error("draft M16: base comum da cabeça podada ausente em seqs[0]");
+            throw std::runtime_error("draft M16: shared pruned head base missing in seqs[0]");
     };
     if(usarDraftM16) {
         const uint8_t* basePeso0=nullptr; const float* baseEscala0=nullptr; const int32_t* baseMapa0=nullptr;
@@ -1049,6 +994,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         pesosDraftM16=std::make_unique<megakernel::host_win::PesosModeloDraftM16>(
             megakernel::host_win::resolver_pesos_draft_m16(
                 Fd3.ls,seqs.at(0).v.at(sd3).end,&plano,basePeso0,baseEscala0,baseMapa0,corteComum0));
+        if(yarnFreqDev) pesosDraftM16->qsa_pesos.frequencias = yarnFreqDev;
         for(uint32_t k=0;k<N;++k) {
             // Substitui sd3 (V=1) e redraft-m{1,2,3} da vaga k pelo executor dedicado hipGraph_t. As propostas não
             // são δ = 0 com o persistente (HC por WMMA, fc_hidden do re-draft por WMMA com R ≥ 2); a saída não muda.
@@ -1059,10 +1005,11 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                     Fd3.ls,seqs.at(k).v.at(sd3).end,nPod,deduparBaseCabeca && k>0u,paginasPoolFp8);
                 baseComumDraft(banco1.base_comum_peso,banco1.base_comum_escala,banco1.base_comum_mapa);
                 banco1.grupos_max_qsa=int32_t(o.contexto/4u);
+                banco1.mscale_yarn=yarnMscale;
                 banco1.vocab_podado=int32_t(nPod);
                 if(!megakernel::host_win::parametros_cabeca_podada_draft(
                        nPod,banco1.partes_podadas,banco1.partes_comuns,banco1.largas_podadas,banco1.corte_comum))
-                    throw std::runtime_error("draft M16 B1: N da cabeça podada fora da tabela fechada");
+                    throw std::runtime_error("draft M16 B1: pruned head N outside the closed table");
                 auto ptr=std::make_unique<megakernel::host_win::ExecutorDraftLoteHIP<1,0>>(
                     h.s,Fd3.ls,seqs.at(k).v.at(sd3).end,*pesosDraftM16,banco1,reservaGrande.arena,reservaGrande.bytes);
                 auto* raw=ptr.get();
@@ -1105,7 +1052,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                         uint16_t* tapsBuf=exs[k].dflash2->buffer_taps_brutos();
                         if(exs[k].verifyM16B1) exs[k].verifyM16B1->configurar_taps_dflash2(tapsBuf);
                         rawAd->configurar_taps_dflash2(tapsBuf);
-                        std::printf("serve lote dflash2=sim dir=%s al_min=%.2f cabeca_linhas=%d cabeca_mxfp4=%d cauda_linhas=%d pesos_gpu_mb=%.1f\n",
+                        std::printf("serve lote dflash2=yes dir=%s al_min=%.2f head_rows=%d head_mxfp4=%d tail_rows=%d weights_gpu_mb=%.1f\n",
                                     o.dflash2_pesos.c_str(),cfgDf2.al_min,cabLinhas,cabMx.linhas_mx,cabMx.cauda_linhas,
                                     double(exs[k].dflash2->bytes_pesos_gpu())/(1024.0*1024.0));
                     }
@@ -1123,10 +1070,11 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                     fR.ls,seqs.at(k).v.at(stemR).end,nPodR,deduparBaseCabeca && k>0u,paginasPoolFp8);
                 baseComumDraft(bancoR.base_comum_peso,bancoR.base_comum_escala,bancoR.base_comum_mapa);
                 bancoR.grupos_max_qsa=int32_t(o.contexto/4u);
+                bancoR.mscale_yarn=yarnMscale;
                 bancoR.vocab_podado=int32_t(nPodR);
                 if(!megakernel::host_win::parametros_cabeca_podada_draft(
                        nPodR,bancoR.partes_podadas,bancoR.partes_comuns,bancoR.largas_podadas,bancoR.corte_comum))
-                    throw std::runtime_error("draft M16 B1 redraft: N da cabeça podada fora da tabela fechada");
+                    throw std::runtime_error("draft M16 B1 redraft: pruned head N outside the closed table");
                 auto ptr=std::make_unique<megakernel::host_win::ExecutorDraftLoteHIP<1,RR>>(
                     h.s,fR.ls,seqs.at(k).v.at(stemR).end,*pesosDraftM16,bancoR,reservaGrande.arena,reservaGrande.bytes);
                 auto* raw=ptr.get();
@@ -1142,7 +1090,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                     fR.ls,seqs.at(k).v.at(stemR).end,paginasPoolFp8);
                 auto ptr=std::make_unique<megakernel::host_win::ExecutorRedraftAvulsoHIP<RR>>(
                     h.s,fR.ls,seqs.at(k).v.at(stemR).end,*pesosDraftM16,vagaR,int32_t(o.contexto/4u),
-                    reservaGrande.arena,reservaGrande.bytes);
+                    reservaGrande.arena,reservaGrande.bytes,yarnMscale);
                 auto* raw=ptr.get();
                 exs[k].capturar_dedicados.push_back([raw] { raw->capturar(); });
                 exs[k].dedicados.emplace(stemR,std::move(ptr));
@@ -1195,18 +1143,19 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             banco.vagas[k]=megakernel::host_win::resolver_vaga_draft_m16<R>(
                 formas.at(stem).ls,seqs.at(seqIdx).v.at(stem).end,nk,deduparBaseCabeca && seqIdx>0u,paginasPoolFp8);
             if(k==0) nPod=nk;
-            else if(nk!=nPod) throw std::runtime_error("draft M16: cabeça podada divergente entre vagas");
+            else if(nk!=nPod) throw std::runtime_error("draft M16: pruned head differs across slots");
         }
         baseComumDraft(banco.base_comum_peso,banco.base_comum_escala,banco.base_comum_mapa);
         banco.grupos_max_qsa=int32_t(o.contexto/4u);
+        banco.mscale_yarn=yarnMscale;
         banco.vocab_podado=int32_t(nPod);
         if(!megakernel::host_win::parametros_cabeca_podada_draft(
                nPod,banco.partes_podadas,banco.partes_comuns,banco.largas_podadas,banco.corte_comum))
-            throw std::runtime_error("draft M16: N da cabeça podada fora da tabela fechada");
+            throw std::runtime_error("draft M16: pruned head N outside the closed table");
         auto ptr=std::make_unique<megakernel::host_win::ExecutorDraftLoteHIP<V,R>>(
             h.s,ls_conj,end_conj,*pesosDraftM16,banco,reservaGrande.arena,reservaGrande.bytes);
         auto* raw=ptr.get();
-        std::printf("serve lote draft_dedicado_m16=sim forma=%s J%d R%d vagas=%s arena_bytes=%llu\n",
+        std::printf("serve lote draft_dedicated_m16=yes shape=%s J%d R%d vagas=%s arena_bytes=%llu\n",
                     stem.c_str(),V,R,rotulo_vagas(vagas).c_str(),(unsigned long long)raw->bytes_arena_usados());
         dstCap=[raw] { raw->capturar(); };
         dstResumo=[raw] { return std::pair<uint64_t,double>{raw->lancamentos,raw->captura_ms}; };
@@ -1223,18 +1172,6 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         else if(r==1) criarDraftDedicadoVR.template operator()<V,1>(stem,ls_conj,end_conj,vagas,dstEx,dstCap,dstResumo);
         else if(r==2) criarDraftDedicadoVR.template operator()<V,2>(stem,ls_conj,end_conj,vagas,dstEx,dstCap,dstResumo);
         else criarDraftDedicadoVR.template operator()<V,3>(stem,ls_conj,end_conj,vagas,dstEx,dstCap,dstResumo);
-    };
-    const auto usaMtpMoe=[](const std::vector<Ligacao>& lsForma) -> bool {
-        return std::any_of(lsForma.begin(),lsForma.end(),[](const Ligacao& l) {
-            return l.categoria=="peso" && l.banco.rfind("mtp.moe.",0)==0;
-        });
-    };
-    const auto usaMtpDensaMxfp4=[](const std::vector<Ligacao>& lsForma) -> bool {
-        return std::any_of(lsForma.begin(),lsForma.end(),[](const Ligacao& l) {
-            return l.categoria=="peso" &&
-                   (l.banco.rfind("mtp.fc_embedding.",0)==0 || l.banco.rfind("mtp.fc_hidden.",0)==0 ||
-                    l.banco.rfind("mtp.qsa.entrada.",0)==0 || l.banco.rfind("mtp.qsa.o_proj.",0)==0);
-        });
     };
     for(auto& c:conjuntos) {
         const int rDraft = usarDraftM16 ? redraftDoStem(c.stem) : -1;
@@ -1257,15 +1194,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             else if(N==3u) criarPublicarDedicado.template operator()<3>(c.f.ls,c.v.end,todas,c.ex,c.capturar,c.resumo);
             else criarPublicarDedicado.template operator()<4>(c.f.ls,c.v.end,todas,c.ex,c.capturar,c.resumo);
         } else {
-            if(plano.mtp_moe_mxfp4 && usaMtpMoe(c.f.ls))
-                throw std::runtime_error("MK395_MTP_MOE_MXFP4 / modo=5 proíbe conjunto persistente com mtp.moe.*: "+c.stem);
-            if(mtpDensasMxfp4 && usaMtpDensaMxfp4(c.f.ls))
-                throw std::runtime_error("modo gdn_mxfp4=5|6 proíbe conjunto persistente com densas MTP em MXFP4: "+c.stem);
-            auto ptr=std::make_unique<ExecutorHIP>(h,c.f.raw,c.v.vs,c.f.ls,c.v.end,nullptr,nullptr,eos,o.modo_serve,zeros,zeros_bytes,false);
-            auto* raw=ptr.get();
-            c.capturar=[raw] { raw->capturar(); };
-            c.resumo=[raw] { return std::pair<uint64_t,double>{raw->lancamentos,raw->captura_ms}; };
-            c.ex=std::move(ptr);
+            throw std::runtime_error("set without a native dedicated executor: "+c.stem);
         }
     }
     for(auto& s:subconjuntos) {
@@ -1280,16 +1209,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             if(s.vagas.size()==2u) criarPublicarDedicado.template operator()<2>(s.f->ls,s.v.end,s.vagas,s.ex,s.capturar,s.resumo);
             else criarPublicarDedicado.template operator()<3>(s.f->ls,s.v.end,s.vagas,s.ex,s.capturar,s.resumo);
         } else {
-            if(plano.mtp_moe_mxfp4 && usaMtpMoe(s.f->ls))
-                throw std::runtime_error("MK395_MTP_MOE_MXFP4 / modo=5 proíbe subconjunto persistente com mtp.moe.*: "+s.stem);
-            if(mtpDensasMxfp4 && usaMtpDensaMxfp4(s.f->ls))
-                throw std::runtime_error("modo gdn_mxfp4=5|6 proíbe subconjunto persistente com densas MTP em MXFP4: "+s.stem);
-            auto ptr=std::make_unique<ExecutorHIP>(h,s.f->raw,s.v.vs,s.f->ls,s.v.end,nullptr,nullptr,eos,o.modo_serve,zeros,
-                                                   zeros_bytes,false);
-            auto* raw=ptr.get();
-            s.capturar=[raw] { raw->capturar(); };
-            s.resumo=[raw] { return std::pair<uint64_t,double>{raw->lancamentos,raw->captura_ms}; };
-            s.ex=std::move(ptr);
+            throw std::runtime_error("subset without a native dedicated executor: "+s.stem);
         }
     }
     LoteDecodeMTPHIP real(h);
@@ -1323,7 +1243,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         lacosDonos.push_back(std::make_unique<LacoServeMTP>(F1.ls,*px.at(s1),F4.ls,*px.at(s4),Fd.ls,*px.at(sd),
                                                             int32_t(o.contexto),cap,vocab,eos));
         auto& laco=*lacosDonos.back();
-        laco.configurar_gdn_mxfp4(o.gdn_mxfp4!=0 || o.mxfp4_delta_e8m0 || kvFp8 || bool(poolPaginasQSA));
+        laco.configurar_gdn_mxfp4(true);
         laco.registrar_drafts_unidos(Fd3.ls,*px.at(sd3));
         if(q.cabecaTexto) laco.registrar_cabeca_texto(q.cabecaTexto);
         std::map<uint32_t,ExecutorRedraftMTP*> vistasRedraft;
@@ -1358,6 +1278,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         g.configurar_tokens_fixados(reservaGrande.tokensFixados,capacidade_tokens_prefill(o));
         if(bancoDeltaE8M0) g.configurar_delta_e8m0(&bancoDeltaE8M0->overlay_prefill());
         if(poolPaginasQSA) g.configurar_pool_paginas_qsa(paginasPoolQSA, kvFp8);
+        if(yarnFreqDev || yarnMscale != 1.0f) g.configurar_yarn(yarnFreqDev, yarnMscale);
         {
             ControlesGDN controlesLigacao;
             controlesLigacao.preparar(F1.ls,1,cap_do_programa(F1.ls));
@@ -1373,14 +1294,16 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         // DRAFT-PREFILL-BLOCO sempre ativo no lote.
         {
             const auto& redraft1=formas.at(sm.at(1));
-            const auto vinculosDraft=resolver_draft_prefill_bloco(
+            auto vinculosDraft=resolver_draft_prefill_bloco(
                 redraft1.ls,q.v.at(sm.at(1)).end,plano.gdn_mxfp4_modo==5 || plano.gdn_mxfp4_modo==6,paginasPoolFp8);
+            if(yarnFreqDev) vinculosDraft.frequencias=reinterpret_cast<uint64_t>(yarnFreqDev);
+            vinculosDraft.mscaleYarn=yarnMscale;
             x.draftBloco=std::make_unique<ExecutorDraftPrefillBlocoHIP>(
                 vinculosDraft,reservaDraftBloco.orcamento,
                 reservaDraftBloco.arena,reservaDraftBloco.orcamento.bytes,reservaDraftBloco.inicio,reservaDraftBloco.fim,
                 reservaDraftBloco.stagingTokens,reservaDraftBloco.stagingAnteriores);
             laco.registrar_draft_prefill_bloco(*x.draftBloco);
-            std::printf("serve draft_prefill caminho=bloco linhas=%u blocos=%u\n",
+            std::printf("serve draft_prefill path=block rows=%u blocks=%u\n",
                         reservaDraftBloco.orcamento.linhas,reservaDraftBloco.orcamento.blocos);
             if(!publicadoresMultimodal.empty()) {
                 publicadoresMultimodal.at(k)->ligar_embedding(vinculosDraft.embedding,vinculosDraft.escalaEmbedding);
@@ -1396,8 +1319,8 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 laco.registrar_dflash2(*x.dflash2, usarVerifyM16, N == 1u && usarDraftM16);
             }
             if(k==0u)
-                std::printf("serve lote frente_g=sim lookup=sim min_ngram=%d adaptativo_b1=sim streak=%d dflash2=%s\n",
-                            o.lote_lookup_min_ngram,o.lote_adaptativo_streak,x.dflash2 ? "sim" : "nao");
+                std::printf("serve lote front_g=yes lookup=yes min_ngram=%d adaptive_b1=yes streak=%d dflash2=%s\n",
+                            o.lote_lookup_min_ngram,o.lote_adaptativo_streak,x.dflash2 ? "yes" : "no");
         }
         lacos.push_back(&laco);
     }
@@ -1419,7 +1342,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     if(desacoplarRedraftDraftM16) {
         const std::set<std::string> adiantam={sp,sm.at(1),sm.at(2),sm.at(3)};
         coordenador.configurar_espera_drafts({sd3},adiantam,true);
-        std::printf("serve lote drafts_juntos=sim espera=%s adiantam=%s,%s,%s,%s redraft=avulso espera_ativa=frenteE\n",
+        std::printf("serve lote drafts_joined=yes wait=%s advance=%s,%s,%s,%s redraft=standalone wait_active=frenteE\n",
                     sd3.c_str(),sp.c_str(),sm.at(1).c_str(),sm.at(2).c_str(),sm.at(3).c_str());
     }
     if(N==4) coordenador.configurar_agrupamento_por_forma(true);
@@ -1429,29 +1352,11 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     const auto c0=std::chrono::steady_clock::now();
     size_t capturas=0;
     for(auto& x:exs) {
-        for(auto& [stem,ex]:x.ex) {
-            if(x.dedicados.count(stem)) continue;  // substituído por executor dedicado hipGraph_t
-            if((o.gdn_mxfp4 || o.mxfp4_delta_e8m0) && stem == s1) {
-                ex->proibicao_persistente="execução persistente proibida para "+stem+" com gdn_mxfp4 / mxfp4_delta_e8m0 ativo";
-                continue;
-            }
-            if(o.gdn_mxfp4 == 5 || o.gdn_mxfp4 == 6 || kvFp8 || poolPaginasQSA) {
-                ex->proibicao_persistente="execução persistente proibida para "+stem+
-                                          " nos modos gdn_mxfp4=5|6, kv_cache=fp8 ou pool KV compartilhado (use DLL)";
-                continue;
-            }
-            if(plano.mtp_moe_mxfp4 && usaMtpMoe(formas.at(stem).ls)) {
-                ex->proibicao_persistente="execução persistente proibida para "+stem+
-                                          " com mtp_moe_mxfp4=sim (exige executor dedicado na DLL)";
-                continue;
-            }
-            ex->capturar();++capturas;
-        }
         for(auto& capFn:x.capturar_dedicados) { capFn();++capturas; }
     }
     for(auto& c:conjuntos) { c.capturar();++capturas; }
     for(auto& s:subconjuntos) { s.capturar();++capturas; }
-    std::printf("serve MTP capturas_antecipadas=%zu tempo=%.1fms\n",capturas,
+    std::printf("serve MTP captures_early=%zu time=%.1fms\n",capturas,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-c0).count());
     if(o.lote_prefixo_vaga) {
         const size_t slotsRadix = (o.lote_radix_slots >= 0) ? size_t(o.lote_radix_slots) : 6u;
@@ -1462,15 +1367,50 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         if(poolPaginasQSA) {
             auto* rx=arvoreRadix.get();
             poolPaginasQSA->registrar_despejo_radix([rx](size_t n) { return rx->despejar_para_paginas(n); });
+            poolPaginasQSA->registrar_contar_despejaveis_radix(
+                [rx](const std::unordered_map<int32_t, uint32_t>& refExt) { return rx->contar_despejaveis(refExt); });
         }
+    }
+    if(poolPaginasQSA) {
+        auto* pool=poolPaginasQSA.get();
+        pool->registrar_despejo_prefixo_local(
+            [pool,&lacos](uint32_t vagaSolicitante, bool preservarPropria, size_t paginasNecessarias) -> size_t {
+                const size_t livresIni = pool->paginas_livres();
+                const size_t alvo = livresIni + paginasNecessarias;
+                // Primeiro invalida o prefixo local da própria vaga quando ela entra fria (base == 0), depois as
+                // demais vagas ociosas em ordem decrescente de páginas retidas para liberar espaço rapidamente.
+                std::vector<uint32_t> candidatas;
+                if (!preservarPropria && !lacos.at(vagaSolicitante)->requisicao_aberta() &&
+                    !pool->paginas_prefixo_local(vagaSolicitante).empty()) {
+                    candidatas.push_back(vagaSolicitante);
+                }
+                std::vector<uint32_t> outras;
+                for (uint32_t k = 0u; k < lacos.size(); ++k) {
+                    if (k == vagaSolicitante) continue;
+                    if (lacos.at(k)->requisicao_aberta() || pool->paginas_ativas_vaga(k) != 0u ||
+                        pool->prefixo_local_fixado(k))
+                        continue;
+                    if (!pool->paginas_prefixo_local(k).empty()) outras.push_back(k);
+                }
+                std::sort(outras.begin(), outras.end(), [&](uint32_t a, uint32_t b) {
+                    return pool->paginas_prefixo_local(a).size() > pool->paginas_prefixo_local(b).size();
+                });
+                candidatas.insert(candidatas.end(), outras.begin(), outras.end());
+                for (const uint32_t k : candidatas) {
+                    if (pool->paginas_livres() >= alvo) break;
+                    lacos.at(k)->invalidar_prefixo();
+                }
+                return pool->paginas_livres() - livresIni;
+            });
     }
     std::printf("serve decode_mtp modo=lote drafts_unidos=1 lote_justaposto=%u programas_justapostos=%zu subbloco_prefill=2048\n",N,conjuntos.size());
     if(N==4)
-        std::printf("serve lote subconjuntos=j2j3 programas_subconjuntos=%zu agrupamento=forma\n",subconjuntos.size());
+        std::printf("serve lote subsets=j2j3 programs_subsets=%zu grouping=shape\n",subconjuntos.size());
     std::fflush(stdout);
-    std::printf("serve MTP pronto k=3 prefill_formas=0 prefill_grande=%u redraft_formas=%zu cabeca_draft=%s proprios_sem_quente=%llu %s cap=%d lote=%u%s\n",
-                o.prefill_grande,sm.size(),o.draft_cabeca.c_str(),(unsigned long long)bytes_proprios,conta.resumo().c_str(),cap,N,
-                o.lote_prefixo_vaga ? " prefixo=vaga" : "");
+    const std::string campoPool = poolPaginasQSA ? (" kv_pool_paginas=" + std::to_string(paginasPoolQSA)) : "";
+    std::printf("serve MTP pronto k=3 prefill_formas=0 prefill_grande=%u redraft_formas=%zu cabeca_draft=%s proprios_sem_quente=%llu %s cap=%d%s lote=%u%s\n",
+                o.prefill_grande,sm.size(),o.draft_cabeca.c_str(),(unsigned long long)bytes_proprios,conta.resumo().c_str(),cap,
+                campoPool.c_str(),N,o.lote_prefixo_vaga ? " prefixo=vaga" : "");
     std::fflush(stdout);
     PlanoTextoLote planoTexto;
     planoTexto.contexto=o.contexto;
@@ -1500,7 +1440,21 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         planoTexto.torre_visao=[t=torreVisao.get()](const std::vector<std::array<uint32_t,3>>& grades) {
             return t->motivo_recusa(grades);
         };
-    // Zeragem limitada ao alcance do `entrar` sempre ativa no lote.
+    // Zeragem limitada ao alcance do `entrar` sempre ativa no lote; com pool KV compartilhado, confere capacidade já no `entrar`.
+    if(poolPaginasQSA) {
+        auto* pool=poolPaginasQSA.get();
+        const uint32_t ctx=o.contexto;
+        planoTexto.verificar_pool_kv=[pool,ctx](uint32_t vaga,uint32_t total,uint32_t maximo,uint32_t base,bool radixExterno) {
+            const uint32_t alcance=calcular_alcance_zeragem(total,maximo,ctx);
+            const uint32_t paginasTotal=alcance ? (alcance/uint32_t(QSA_TOKENS_PAGINA)) : (ctx/uint32_t(QSA_TOKENS_PAGINA));
+            const uint32_t paginasReap=base/uint32_t(QSA_TOKENS_PAGINA);
+            const bool preservarLocal=(base>0u && !radixExterno);
+            pool->garantir_capacidade_admissao(vaga,paginasTotal,paginasReap,preservarLocal);
+        };
+        planoTexto.cancelar_reserva_pool_kv=[pool](uint32_t vaga) {
+            pool->cancelar_reserva_admissao(vaga);
+        };
+    }
     planoTexto.admitir=[&lacos](uint32_t vaga,uint32_t total,uint32_t maximo) {
         lacos.at(vaga)->definir_alcance_zeragem(total,maximo);
     };
@@ -1527,7 +1481,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         try {
             const uint64_t contagem=serve.rodar(std::cin,protocolo);
             serve.concluir_tudo();
-            if(!std::cin.eof() || std::cin.bad()) throw std::runtime_error("falha de leitura do protocolo do lote");
+            if(!std::cin.eof() || std::cin.bad()) throw std::runtime_error("batch protocol read failure");
             if(plugE3) plugE3->conferir_sessao_consumida();
             return contagem;
         } catch(...) {
@@ -1544,15 +1498,15 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 (unsigned long long)n.rodadas);
     for(auto& c:conjuntos) {
         const auto [lanc,capMs]=c.resumo();
-        std::printf("MTP lote justaposto=%s lancamentos=%llu captura=%.3fms\n",c.stem.c_str(),(unsigned long long)lanc,capMs);
+        std::printf("MTP lote juxtaposed=%s launches=%llu capture=%.3fms\n",c.stem.c_str(),(unsigned long long)lanc,capMs);
     }
     for(auto& s:subconjuntos) {
         const auto [lanc,capMs]=s.resumo();
-        std::printf("MTP lote subconjunto=%s-j%zu vagas=%s lancamentos=%llu captura=%.3fms\n",s.stem.c_str(),
+        std::printf("MTP lote subset=%s-j%zu vagas=%s launches=%llu capture=%.3fms\n",s.stem.c_str(),
                     s.vagas.size(),rotulo_vagas(s.vagas).c_str(),(unsigned long long)lanc,capMs);
     }
     for(uint32_t k=0;k<N;++k) for(auto& [stem,ex]:exs[k].ex)
-        std::printf("MTP lote seq=%u forma=%s lancamentos=%llu\n",k,stem.c_str(),(unsigned long long)ex->lancamentos);
+        std::printf("MTP lote seq=%u shape=%s launches=%llu\n",k,stem.c_str(),(unsigned long long)ex->lancamentos);
     std::fflush(stdout);
     return 0;
 }

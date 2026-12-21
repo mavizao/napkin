@@ -79,15 +79,15 @@ inline PlanoDraftPrefillMTP planejar_draft_prefill_mtp(const std::vector<int64_t
     if(tokens.empty() || tokens.size()>uint64_t(INT32_MAX) || posicao<0 ||
        contexto_maximo<1 || contexto_maximo>INT32_MAX || posicao>=contexto_maximo ||
        tokens.size()>uint64_t(contexto_maximo-posicao) || vocabulario<1 || vocabulario>INT32_MAX)
-        throw std::runtime_error("bloco de draft-prefill fora do contexto/I32");
+        throw std::runtime_error("draft-prefill block outside the context/I32");
     for(const auto forma:formas_largas)
         if(forma<=8 || !forma_draft_prefill_valida(forma))
-            throw std::runtime_error("forma larga de draft-prefill fora dos múltiplos de 8 até 64");
+            throw std::runtime_error("wide draft-prefill shape outside the multiples of 8 up to 64");
     PlanoDraftPrefillMTP plano;
     plano.tokens.reserve(tokens.size());
     for(const auto token:tokens) {
         if(token<0 || token>=vocabulario)
-            throw std::runtime_error("token de draft-prefill fora do vocabulário");
+            throw std::runtime_error("draft-prefill token outside the vocabulary");
         plano.tokens.push_back(int32_t(token));
     }
     uint32_t inicio=1;
@@ -148,7 +148,7 @@ struct PlanoDraftPrefillSubblocosMTP {
  */
 inline PlanoDraftPrefillSubblocosMTP planejar_draft_prefill_subblocos_mtp(const std::vector<int64_t>& tokens,
     int64_t posicao,int64_t contexto_maximo,int64_t vocabulario,const std::vector<uint32_t>& formas_largas={}) {
-    if(tokens.empty()) throw std::runtime_error("draft-prefill por sub-blocos sem tokens");
+    if(tokens.empty()) throw std::runtime_error("sub-block draft-prefill without tokens");
     PlanoDraftPrefillSubblocosMTP resultado;
     for(size_t inicio=0;inicio<tokens.size();inicio+=LINHAS_SUBBLOCO_DRAFT_PREFILL) {
         const size_t fim=std::min(tokens.size(),inicio+LINHAS_SUBBLOCO_DRAFT_PREFILL);
@@ -185,7 +185,7 @@ struct LigacoesDraftPrefillMTP {
  */
 inline void conferir_faixa_draft_prefill(uint64_t endereco,uint64_t bytes) {
     if(!endereco || !bytes || endereco%alignof(float) || bytes>UINT64_MAX-endereco)
-        throw std::runtime_error("faixa GPU de draft-prefill inválida");
+        throw std::runtime_error("invalid draft-prefill GPU range");
 }
 
 /**
@@ -243,7 +243,7 @@ inline LigacoesDraftPrefillMTP conferir_ligacoes_draft_prefill(const Ligacoes& l
         conferir_faixa_draft_prefill(endereco,bytesFisicos);
         resultado.faixas.push_back({endereco,bytesFisicos});
         if(ligacao.nome=="global.hyper_connection_mixer.hyper_input") {
-            if(residuo) throw std::runtime_error("resíduo draft-prefill duplicado");
+            if(residuo) throw std::runtime_error("duplicate draft-prefill residual");
             resultado.buffer_residuos=ligacao.buffer;resultado.endereco_residuos=endereco;residuo=true;
         }
         if(ligacao.categoria!="estado") continue;
@@ -252,16 +252,16 @@ inline LigacoesDraftPrefillMTP conferir_ligacoes_draft_prefill(const Ligacoes& l
             if(par || original.categoria!="estado" || original.tipo!=ligacao.tipo ||
                original.elementos!=ligacao.elementos || original.bytes!=ligacao.bytes ||
                enderecos_m1.at(original.buffer)!=endereco)
-                throw std::runtime_error("cache draft-prefill não compartilha endereço do M1: "+ligacao.nome);
+                throw std::runtime_error("draft-prefill cache does not share the M1 address: "+ligacao.nome);
             par=true;
         }
-        if(!par) throw std::runtime_error("cache draft-prefill sem par M1: "+ligacao.nome);
+        if(!par) throw std::runtime_error("draft-prefill cache without an M1 pair: "+ligacao.nome);
     }
-    if(!residuo) throw std::runtime_error("draft-prefill sem destino HC");
+    if(!residuo) throw std::runtime_error("draft-prefill without an HC destination");
     for(size_t i=0;i<resultado.faixas.size();++i)
         for(size_t j=i+1;j<resultado.faixas.size();++j)
             if(sobrepoe_draft_prefill(resultado.faixas[i],resultado.faixas[j]))
-                throw std::runtime_error("bindings do prefixo draft-prefill sobrepostos");
+                throw std::runtime_error("overlapping draft-prefill prefix bindings");
     return resultado;
 }
 
@@ -295,7 +295,7 @@ struct ExecutorDraftPrefillMTP {
     virtual void enfileirar(const int32_t* tokens,const int32_t* comprimentos,uint32_t quantidade,
                             const FonteResiduoDraftMTP& fonte) {
         (void)tokens;(void)comprimentos;(void)quantidade;(void)fonte;
-        throw std::runtime_error("executor draft-prefill sem enfileiramento em lote");
+        throw std::runtime_error("draft-prefill executor without batch enqueueing");
     }
 };
 
@@ -364,17 +364,17 @@ inline void concluir_lote_com_relancamento(const char* dono,const char* nome,Con
         if(!falha.relancavel) return;
         const size_t enfileirados=contar();
         if(falha.lancamentos!=enfileirados || falha.lancamento>=enfileirados)
-            throw std::runtime_error(std::string("lote ")+dono+": lançamentos do dispositivo não casam com as etapas do HOST");
+            throw std::runtime_error(std::string("batch ")+dono+": device launches do not match the HOST stages");
         // O 1º concluir é o lote original: falhar no lançamento 0 dele não é relançamento repetido.
         semAvanco=(tentativa>1 && falha.lancamento==0) ? semAvanco+1 : 1;
         if(semAvanco>RELANCAMENTOS_LOTE_MAXIMOS)
-            throw std::runtime_error(std::string("lote ")+dono+" "+nome+": TIMEOUT erro="+std::to_string(falha.erro)+
-                                     " persiste depois de "+std::to_string(RELANCAMENTOS_LOTE_MAXIMOS)+
-                                     " relançamentos seguidos sem avanço");
+            throw std::runtime_error(std::string("batch ")+dono+" "+nome+": TIMEOUT error="+std::to_string(falha.erro)+
+                                     " persists after "+std::to_string(RELANCAMENTOS_LOTE_MAXIMOS)+
+                                     " consecutive relaunches without progress");
         const std::string etapa=descrever(falha.lancamento);
         const std::string carimbo=carimbo_parede_HOST();
-        std::fprintf(stderr,"RELANCAMENTO-TF lote=%s tentativa=%u sem_avanco=%u lancamento=%u/%u etapa=%s refazer=%zu "
-                     "erro=%u %s\n",nome,tentativa,semAvanco,falha.lancamento,falha.lancamentos,etapa.c_str(),
+        std::fprintf(stderr,"RELAUNCH-TF batch=%s attempt=%u without_progress=%u launch=%u/%u stage=%s redo=%zu "
+                     "error=%u %s\n",nome,tentativa,semAvanco,falha.lancamento,falha.lancamentos,etapa.c_str(),
                      enfileirados-falha.lancamento,falha.erro,carimbo.c_str());
         std::fflush(stderr);
         refazer(falha.lancamento);
@@ -409,7 +409,7 @@ struct LoteDraftPrefillMTP {
     virtual VistaLoteDraftPrefillMTP anexar(const std::vector<int32_t>& tokens,
                                             const std::vector<int32_t>& comprimentos,const float* anterior) {
         (void)tokens;(void)comprimentos;(void)anterior;
-        throw std::runtime_error("lote draft-prefill sem anexação de blocos");
+        throw std::runtime_error("draft-prefill batch without appended blocks");
     }
     /**
      * Uma cerca e a auditoria do lote inteiro, com o TIMEOUT relançável devolvido em vez de lançado.
@@ -443,7 +443,7 @@ inline void conferir_plano_draft_prefill(const PlanoDraftPrefillMTP& plano,uint6
     const uint64_t bytes_linha=uint64_t(REDRAFT_LARGURA_HIDDEN)*sizeof(float);
     if(plano.tokens.empty() || !residuos_alvo || residuos_alvo%alignof(float) ||
        plano.tokens.size()>(std::numeric_limits<uint64_t>::max()-residuos_alvo)/bytes_linha)
-        throw std::runtime_error("fonte HC alvo de draft-prefill inválida");
+        throw std::runtime_error("invalid draft-prefill target HC source");
     uint64_t proximo=plano.janelas.empty() ? 1 : plano.janelas.front().inicio;
     if(proximo>1) throw std::runtime_error("draft-prefill omite prefixo causal");
     int64_t comprimento_anterior=-1;
@@ -460,7 +460,7 @@ inline void conferir_plano_draft_prefill(const PlanoDraftPrefillMTP& plano,uint6
            (fronteira && (!anterior || janela.quantidade!=1)) ||
            (!fronteira && ((janela.inicio-1)%8 || (janela.quantidade%8 && !ultima))) ||
            it==executores.end() || !it->second)
-            throw std::runtime_error("janela causal/fonte/forma exata de draft-prefill inválida");
+            throw std::runtime_error("invalid draft-prefill causal window/source/exact shape");
         proximo+=janela.quantidade;
         comprimento_anterior=int64_t(janela.primeiro_comprimento)+janela.quantidade;
     }
@@ -579,7 +579,7 @@ inline TemposDraftPrefillMTP enfileirar_draft_prefill_mtp(const PlanoDraftPrefil
     enfileirar_desde(0);
     tempos.envio_ms=ms_desde_inicio(inicioEnvio);
     const auto inicioConclusao=std::chrono::steady_clock::now();
-    concluir_lote_com_relancamento("do draft-prefill","draft-prefill",
+    concluir_lote_com_relancamento("of the draft-prefill","draft-prefill",
         [&] { return lote.concluir(); },
         [&] { return plano.janelas.size()-primeira; },
         [&](uint32_t ordinal) { return "janela_M"+std::to_string(plano.janelas.at(primeira+ordinal).quantidade); },
@@ -609,7 +609,7 @@ inline void anexar_subblocos_draft_prefill(std::vector<BlocoDraftPrefillUnidoMTP
     const PlanoDraftPrefillSubblocosMTP& planos,uint64_t residuo,const float* anteriorPrimeiro) {
     if(planos.planos.empty() || planos.linhasIniciais.size()!=planos.planos.size() ||
        planos.anteriores.size()+1!=planos.planos.size())
-        throw std::runtime_error("draft-prefill por sub-blocos sem linhas iniciais ou anteriores completos");
+        throw std::runtime_error("sub-block draft-prefill without complete initial or previous rows");
     const uint64_t bytes_linha=uint64_t(REDRAFT_LARGURA_HIDDEN)*sizeof(float);
     for(size_t k=0;k<planos.planos.size();++k)
         blocos.push_back({&planos.planos[k],residuo+uint64_t(planos.linhasIniciais[k])*bytes_linha,
@@ -634,13 +634,13 @@ inline void anexar_subblocos_draft_prefill(std::vector<BlocoDraftPrefillUnidoMTP
 inline TemposDraftPrefillMTP enfileirar_drafts_prefill_unidos_mtp(const std::vector<BlocoDraftPrefillUnidoMTP>& blocos,
                                        const std::map<uint32_t,ExecutorDraftPrefillMTP*>& executores,
                                        LoteDraftPrefillMTP& lote) {
-    if(blocos.empty()) throw std::runtime_error("draft-prefill unido sem blocos");
+    if(blocos.empty()) throw std::runtime_error("joined draft-prefill without blocks");
     const uint64_t bytes_linha=uint64_t(REDRAFT_LARGURA_HIDDEN)*sizeof(float);
     std::vector<std::vector<int32_t>> comprimentos(blocos.size());
     std::vector<std::pair<size_t,size_t>> ordem;  // (bloco, janela) na ordem global do lote
     for(size_t b=0;b<blocos.size();++b) {
         const auto& bloco=blocos[b];
-        if(!bloco.plano) throw std::runtime_error("draft-prefill unido com bloco sem plano");
+        if(!bloco.plano) throw std::runtime_error("joined draft-prefill with a block without a plan");
         conferir_plano_draft_prefill(*bloco.plano,bloco.residuo,bloco.anterior,executores);
         comprimentos[b].resize(bloco.plano->tokens.size());
         for(size_t k=0;k<bloco.plano->janelas.size();++k) {
@@ -687,7 +687,7 @@ inline TemposDraftPrefillMTP enfileirar_drafts_prefill_unidos_mtp(const std::vec
     enfileirar_desde(0);
     tempos.envio_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-inicioEnvio).count();
     const auto inicioConclusao=std::chrono::steady_clock::now();
-    concluir_lote_com_relancamento("do draft-prefill","draft-prefill-unido",
+    concluir_lote_com_relancamento("of the draft-prefill","draft-prefill-unido",
         [&] { return lote.concluir(); },
         [&] { return ordem.size()-primeira; },
         [&](uint32_t ordinal) {

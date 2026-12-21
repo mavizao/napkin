@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(256) gemm_torre(ParametrosGEMMTorre p) {
         #pragma unroll
         for (int t = 0; t < 4; ++t) acc[f][t] = RealTorre8{0, 0, 0, 0, 0, 0, 0, 0};
     constexpr int PEDACOS_LINHA = GEMM_KT / 8, POR_THREAD = GEMM_MT * PEDACOS_LINHA / 256;
-    static_assert(GEMM_MT == GEMM_NT && GEMM_MT * PEDACOS_LINHA % 256 == 0, "ladrilho da GEMM fora da repartição");
+    static_assert(GEMM_MT == GEMM_NT && GEMM_MT * PEDACOS_LINHA % 256 == 0, "GEMM tile outside the partition");
     PalavraTorre4 registrosA[POR_THREAD], registrosW[POR_THREAD];
     auto carregar = [&](uint32_t k0) {
         #pragma unroll
@@ -403,7 +403,7 @@ inline constexpr int ATENCAO_CONSULTAS = 8 * 16;
 
 static_assert(TOKENS_ALINHAMENTO % ATENCAO_CONSULTAS == 0 && TOKENS_ALINHAMENTO % ATENCAO_CHAVES == 0 &&
                   TOKENS_ALINHAMENTO % PREPARO_TOKENS == 0,
-              "o preenchimento por imagem tem de cobrir os blocos de consultas, de chaves e do preparo sem sair da imagem");
+              "per-image filling must cover the query, key and preparation blocks without leaving the image");
 
 /**
  * Atenção bidirecional completa de uma imagem, no estilo flash, em WMMA.

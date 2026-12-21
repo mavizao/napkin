@@ -73,12 +73,12 @@ inline void conferir_vidas_prefill(const PlanoMemoriaPorFases& plano) {
         const auto& a=plano.vidas[i];
         if(!a.bytes || !a.fases || a.deslocamento%256 ||
            a.deslocamento>plano.comum.bytes || a.bytes>plano.comum.bytes-a.deslocamento)
-            throw std::runtime_error("banco por fases fora da arena: "+a.nome);
+            throw std::runtime_error("phased bank outside the arena: "+a.nome);
         for(size_t j=0;j<i;++j) {
             const auto& b=plano.vidas[j];
             if((a.fases&b.fases) && a.deslocamento<somar_bytes(b.deslocamento,b.bytes) &&
                b.deslocamento<somar_bytes(a.deslocamento,a.bytes))
-                throw std::runtime_error("lifetimes simultâneos sobrepostos: "+a.nome+" / "+b.nome);
+                throw std::runtime_error("overlapping simultaneous lifetimes: "+a.nome+" / "+b.nome);
         }
     }
 }
@@ -104,7 +104,7 @@ inline void conferir_vidas_prefill(const PlanoMemoriaPorFases& plano) {
  */
 inline PlanoMemoriaPorFases planejar_memoria_por_fases(uint32_t tokens,const TemporariosPrefill& temporarios) {
     conferir_quantidade_prefill(tokens);
-    if(tokens<=64) throw std::runtime_error("layout por fases é exclusivo de blocos maiores que64");
+    if(tokens<=64) throw std::runtime_error("phased layout is exclusive to blocks larger than64");
     using F=FaseMemoriaPrefill;
     const auto fases=[](std::initializer_list<F> lista) {
         uint32_t bits=0;for(auto fase:lista) bits|=bit_fase(fase);return bits;
@@ -114,7 +114,7 @@ inline PlanoMemoriaPorFases planejar_memoria_por_fases(uint32_t tokens,const Tem
     std::array<uint32_t,uint32_t(BancoPrefill::TOTAL)> comuns{};
     std::array<uint32_t,uint32_t(ClasseTemporariaPrefill::TOTAL)> temporariosPorClasse{};
     const auto adicionar=[&](const std::string& nome,uint64_t bytes,uint32_t vivos,bool fixado=false,uint64_t deslocamento=0) {
-        if(!bytes || !vivos) throw std::runtime_error("banco por fases vazio: "+nome);
+        if(!bytes || !vivos) throw std::runtime_error("phased bank empty: "+nome);
         const auto id=uint32_t(plano.vidas.size());
         plano.vidas.push_back({nome,bytes,deslocamento,vivos,fixado});return id;
     };
@@ -235,7 +235,7 @@ inline PlanoMemoriaPrefill planejar_memoria_executor(const prefill_recorrencias:
 inline FaixaPrefill temporario_prefill(const PlanoMemoriaPrefill& plano,const PlanoMemoriaPorFases* fases,
                                      ClasseTemporariaPrefill classe) {
     if(uint32_t(classe)>=uint32_t(ClasseTemporariaPrefill::TOTAL))
-        throw std::runtime_error("classe temporária prefill inválida");
+        throw std::runtime_error("invalid prefill temporary class");
     return fases ? fases->temporarios[uint32_t(classe)] : plano.bancos[uint32_t(BancoPrefill::TEMPORARIOS)];
 }
 
@@ -250,7 +250,7 @@ inline FaixaPrefill temporario_prefill(const PlanoMemoriaPrefill& plano,const Pl
  */
 inline void conferir_arena_por_fases(const PlanoMemoriaPorFases& plano,uint64_t endereco,uint64_t capacidade) {
     if(!endereco || endereco%256 || capacidade<plano.comum.bytes)
-        throw std::runtime_error("arena por fases ausente, desalinhada ou curta");
+        throw std::runtime_error("phased arena missing, misaligned or short");
     (void)somar_bytes(endereco,plano.comum.bytes);
     conferir_vidas_prefill(plano);
 }

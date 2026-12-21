@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w4a16_wmma_m16(con
                                                                              const uint16_t* __restrict__ x,
                                                                              int N,
                                                                              float* __restrict__ saida) {
-    static_assert(M >= 1 && M <= 16 && K % 64 == 0, "draft_densa_w4a16_wmma_m16: M em 1..16 e K múltiplo de 64");
+    static_assert(M >= 1 && M <= 16 && K % 64 == 0, "draft_densa_w4a16_wmma_m16: M in 1..16 and K multiple of 64");
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int NBLOCOS64 = K / 64;
     constexpr size_t GRUPOS_K = size_t(K / 32);
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(128) draft_densa_w4a16_wmma_splitk4_m16(const 
                                                                           const uint16_t* __restrict__ x,
                                                                           int N,
                                                                           float* __restrict__ saida) {
-    static_assert(M >= 1 && M <= 16 && K % 256 == 0, "draft_densa_w4a16_wmma_splitk4_m16: M em 1..16 e K múltiplo de 256");
+    static_assert(M >= 1 && M <= 16 && K % 256 == 0, "draft_densa_w4a16_wmma_splitk4_m16: M in 1..16 and K multiple of 256");
     constexpr int M_PARES = (M + 1) / 2;
     constexpr int KT = 256;
     constexpr int NFATIAS = K / KT;
@@ -341,7 +341,7 @@ __global__ void __launch_bounds__(256) draft_cabeca_base_mxfp4_lote_m16(const ui
                                                                         int partes_totais,
                                                                         float* __restrict__ argmax_val,
                                                                         int64_t* __restrict__ argmax_idx) {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "draft_cabeca_base_mxfp4_lote_m16: V em 1..4");
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "draft_cabeca_base_mxfp4_lote_m16: V in 1..4");
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int NBLOCOS64 = K / 64;
     constexpr size_t GRUPOS_K = size_t(K / 32);

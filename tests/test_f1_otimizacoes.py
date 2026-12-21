@@ -130,11 +130,11 @@ def test_sonda_wsl_recupera_de_timeout_transitorio():
 def test_sonda_wsl_motivo_real_sem_retentativa():
     """Motivo real da fila retorna na 1ª chamada sem nenhuma retentativa."""
     sonda = cessao.SondaFilaGPU(tentativas=3, espera_entre_tentativas_s=0.0)
-    res_motivo = subprocess.CompletedProcess([], 0, stdout=b'{"motivo": "pedido manual"}\n', stderr=b"")
+    res_motivo = subprocess.CompletedProcess([], 0, stdout=b'{"motivo": "manual request"}\n', stderr=b"")
     with mock.patch.object(cessao.os, "name", "nt"), \
          mock.patch.object(cessao, "caminho_no_wsl", return_value="/root/cessao.py"), \
          mock.patch.object(cessao.subprocess, "run", return_value=res_motivo) as mrun:
-        assert sonda() == "pedido manual"
+        assert sonda() == "manual request"
         assert mrun.call_count == 1
         assert sonda.falhas_transitorias == 0
 
@@ -157,7 +157,7 @@ def test_sonda_wsl_falha_persistente_fail_closed():
     with mock.patch.object(cessao.os, "name", "nt"), \
          mock.patch.object(cessao, "caminho_no_wsl", return_value="/root/cessao.py"), \
          mock.patch.object(cessao.subprocess, "run", side_effect=subprocess.TimeoutExpired("wsl.exe", 15.0)) as mrun:
-        with pytest.raises(cessao.ErroSonda, match="3 tentativas"):
+        with pytest.raises(cessao.ErroSonda, match="3 attempts"):
             sonda()
         assert mrun.call_count == 3
         assert sonda.falhas_transitorias == 3

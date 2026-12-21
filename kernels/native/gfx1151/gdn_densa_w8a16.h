@@ -106,9 +106,9 @@ __device__ bool contrato_gdn_densa_w8a16_bloco(const ConfigRuntime& c,const Tare
     const uint64_t m=parametro(c,t,Parametro::M),n=parametro(c,t,Parametro::N),k=parametro(c,t,Parametro::K);
     const uint64_t q=t.quantidade;
     static_assert(dimensoes_modelo::PLE_DIM==dimensoes_modelo::OCULTO,
-        "PLE_DIM != OCULTO: as formas da key e do value da PLE abaixo usam K = OCULTO e N = PLE_DIM, e o despacho do "
-        "corpo do in_proj escolhe por K == OCULTO; generalizar para (HC_LARGURA, PLE_DIM) e (OCULTO, PLE_DIM) aqui, em "
-        "gdn_densa_bloco (contratos_w8a16_host.h) e nos despachos por K deste arquivo");
+        "PLE_DIM != OCULTO: the PLE key and value shapes below use K = OCULTO and N = PLE_DIM, and the dispatch of "
+        "in_proj body chooses by K == OCULTO; generalize to (HC_LARGURA, PLE_DIM) and (OCULTO, PLE_DIM) here, in "
+        "gdn_densa_bloco (contratos_w8a16_host.h) and in the per-K dispatches of this file");
     // PLE no a16 (DEVICE-SERVE A4): key HC_LARGURA x OCULTO e value PLE_DIM x OCULTO andam pelo caminho do in_proj
     if(t.opcode!=uint32_t(Opcode::GEMM) ||
        !((n==uint64_t(dimensoes_modelo::GDN_LINHAS_ENTRADA) && k==uint64_t(dimensoes_modelo::OCULTO)) ||
@@ -364,7 +364,7 @@ __device__ __forceinline__ void onda_da_vaga_lote(uint32_t partes,int& por_vaga,
 template<class S,int M,int K,int R,int D,bool NT = true>
 __device__ __forceinline__ void gdn_densa_w8a16_anel_corpo(const uint16_t* x,const int8_t* w,const float* esc,S* y,int N,
                                                           int lane,int lim,int l_onda,int passo) {
-    static_assert(K%512==0 && D>=2 && R>=1 && (R&(R-1))==0 && R<=32,"anel W8A16: K múltiplo de 512, D ≥ 2, R potência de 2");
+    static_assert(K%512==0 && D>=2 && R>=1 && (R&(R-1))==0 && R<=32,"W8A16 ring: K multiple of 512, D ≥ 2, R power of 2");
     constexpr int P=K/512;
     using V4=::f3_gdn::v4i32;
     using Passo=GdnDensaAnelPasso<M,R>;
@@ -531,7 +531,7 @@ __device__ __noinline__ void executar_gdn_densa_w8a16_anel_partes(const ConfigRu
  */
 template<class S,int M,int MB,int K,int KC>
 __device__ __noinline__ void executar_gdn_densa_w8a16_wmma(const ConfigRuntime& c,const TarefaGPU& t) {
-    static_assert(M%MB==0,"blocos inteiros de tokens");
+    static_assert(M%MB==0,"whole token blocks");
     const auto* a=c.acessos+t.acessos_inicio;
     const int N=int(parametro(c,t,Parametro::N));
     const uint16_t* x=reinterpret_cast<const uint16_t*>(c.vinculos[a[0].buffer].endereco);

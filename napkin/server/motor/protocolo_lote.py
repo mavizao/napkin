@@ -153,7 +153,7 @@ class RecusaLinha(Exception):
         @return None
         @llmdoc A mensagem leva o motivo.
         """
-        super().__init__("motor recusou a linha sem executar nada: %s" % motivo)
+        super().__init__("engine refused the line without executing anything: %s" % motivo)
         self.motivo = motivo
 
 
@@ -173,7 +173,7 @@ class RecusaSequencia(Exception):
         @return None
         @llmdoc A mensagem leva o motivo para o cliente.
         """
-        super().__init__("motor recusou a linha da vaga %d sem mudar de estado: %s" % (vaga, motivo))
+        super().__init__("engine refused the line of slot %d without changing state: %s" % (vaga, motivo))
         self.vaga = vaga
         self.motivo = motivo
 
@@ -185,7 +185,8 @@ def argv_troca_lote(argv: list[str], capacidade: int, lote_programas: str | None
                     lote_radix_slots: int | None = None,
                     lote_quente_linhas: int | None = None,
                     lote_kv_paginas: int | None = None,
-                    kv_cache: str | None = None) -> list[str]:
+                    kv_cache: str | None = None,
+                    yarn_fator: float | None = None) -> list[str]:
     """Argv da troca em lote: o argv base, sem as opções da rota NPU quando a rota GPU é declarada (com elas na rota
     NPU), mais o pedaço do M8B (se vier da configuração), `serve_lote=<N>`, `lote_programas=<pasta>` e
     `lote_prefixo_reaproveitado=vaga`.
@@ -229,34 +230,38 @@ def argv_troca_lote(argv: list[str], capacidade: int, lote_programas: str | None
             `prefixo`, o argv sai byte a byte igual ao de antes da opção existir.
     """
     if not isinstance(capacidade, int) or isinstance(capacidade, bool) or capacidade < 1:
-        raise ValueError("lote justaposto exige capacidade inteira >= 1: %r" % (capacidade,))
+        raise ValueError("juxtaposed batch requires an integer capacity >= 1: %r" % (capacidade,))
     if rota is not None and rota not in ROTAS_LOTE:
-        raise ValueError("rota da troca em lote desconhecida: %r (só %s)" % (rota, ", ".join(ROTAS_LOTE)))
+        raise ValueError("unknown batch session route: %r (only %s)" % (rota, ", ".join(ROTAS_LOTE)))
     if prefixo not in (None, PREFIXO_POR_VAGA):
-        raise ValueError("%s aceita só %s: %r" % (OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, prefixo))
+        raise ValueError("%s accepts only %s: %r" % (OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, prefixo))
+    if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) and a for a in argv):
+        raise ValueError("batch session argv requires an executable and key=value options")
     opcoes, mantidas = {}, []
-    for argumento in argv[2:]:
-        chave, _, valor = argumento.partition("=")
+    for argumento in argv[1:]:
+        chave, separador, valor = argumento.partition("=")
+        if not separador or not chave:
+            raise ValueError("batch argument without key=value (positional HSACO is not accepted): %r" % argumento)
         if chave in (OPCAO_LOTE, OPCAO_PROGRAMAS_LOTE, OPCAO_PREFIXO_LOTE, "lote_radix_slots", "lote_kv_paginas",
-                     "kv_cache"):
-            raise ValueError("argv base já traz %s; a opção vem da configuração do lote" % chave)
+                     "kv_cache", "yarn_fator"):
+            raise ValueError("base argv already has %s; the option comes from the batch configuration" % chave)
         if chave == "quente_linhas" and lote_quente_linhas is not None:
             if isinstance(lote_quente_linhas, bool) or not isinstance(lote_quente_linhas, int) or not (1 <= lote_quente_linhas <= 100000000):
-                raise ValueError("lote_quente_linhas deve ser inteiro de 1 a 100000000: %r" % (lote_quente_linhas,))
+                raise ValueError("lote_quente_linhas must be an integer from 1 to 100000000: %r" % (lote_quente_linhas,))
             valor = str(lote_quente_linhas)
             argumento = "quente_linhas=%d" % lote_quente_linhas
         if chave == "prefill_prompt_tokens":
-            raise ValueError("argv da troca em lote não leva prefill_prompt_tokens (vai em `entrar`)")
+            raise ValueError("batch session argv does not take prefill_prompt_tokens (it goes in `entrar`)")
         if chave == "despejo_residuo_prefill":
-            raise ValueError("argv da troca em lote não leva despejo_residuo_prefill (diagnóstico recusado pelo HOST "
-                             "no lote)")
+            raise ValueError("batch session argv does not take despejo_residuo_prefill (diagnostic refused by the HOST "
+                             "in batch)")
         if chave in OPCOES_ROTA_NPU or chave.startswith("prefill_NPU"):
             if rota is None:
-                raise ValueError("troca em lote sem rota declarada com %s no argv: declare lote_rota=%s (retira as "
-                                 "opções NPU) ou %s (NPU no prefill de todas as vagas) na configuração"
+                raise ValueError("batch session without a declared route with %s in the argv: declare lote_rota=%s (removes the "
+                                 "NPU options) or %s (NPU in the prefill of all slots) in the configuration"
                                  % (chave, ROTA_LOTE_GPU, ROTA_LOTE_NPU))
             if chave not in OPCOES_ROTA_NPU:
-                raise ValueError("opção da rota NPU fora da lista conhecida: %s" % chave)
+                raise ValueError("NPU route option outside the known list: %s" % chave)
             if rota == ROTA_LOTE_GPU:
                 continue
         opcoes[chave] = valor
@@ -264,60 +269,65 @@ def argv_troca_lote(argv: list[str], capacidade: int, lote_programas: str | None
     if rota == ROTA_LOTE_NPU:
         faltantes = [chave for chave in CHAVES_ROTA_NPU_EXIGIDAS if chave not in opcoes]
         if faltantes:
-            raise ValueError("rota %s exige no argv base %s" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
+            raise ValueError("route %s requires %s in the base argv" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
     extras = []
     if pedaco is not None:
         if "prefill_pedaco_M8B" in opcoes:
-            raise ValueError("prefill_pedaco_M8B no argv e na configuração do lote ao mesmo tempo")
+            raise ValueError("prefill_pedaco_M8B in the argv and in the batch configuration at the same time")
         if isinstance(pedaco, bool) or not isinstance(pedaco, int):
-            raise ValueError("pedaço do M8B da configuração tem de ser inteiro: %r" % (pedaco,))
+            raise ValueError("configured M8B chunk must be an integer: %r" % (pedaco,))
         opcoes["prefill_pedaco_M8B"] = str(pedaco)
         extras.append("prefill_pedaco_M8B=%d" % pedaco)
     if opcoes.get("prefill_M8B") == "sim":
         pedaco_M8B(opcoes)
     elif "prefill_pedaco_M8B" in opcoes:
-        raise ValueError("prefill_pedaco_M8B exige prefill_M8B=sim (regra do HOST)")
+        raise ValueError("prefill_pedaco_M8B requires prefill_M8B=sim (HOST rule)")
     extras.append("%s=%d" % (OPCAO_LOTE, capacidade))
     if lote_programas is not None:
         if not isinstance(lote_programas, str) or not lote_programas:
-            raise ValueError("lote_programas exige uma pasta não vazia: %r" % (lote_programas,))
+            raise ValueError("lote_programas requires a non-empty folder: %r" % (lote_programas,))
         extras.append("%s=%s" % (OPCAO_PROGRAMAS_LOTE, lote_programas))
     if prefixo is not None:
         extras.append("%s=%s" % (OPCAO_PREFIXO_LOTE, prefixo))
     if dflash2_pesos is not None:
         if "dflash2_pesos" in opcoes:
-            raise ValueError("dflash2_pesos no argv e na configuração do lote ao mesmo tempo")
+            raise ValueError("dflash2_pesos in the argv and in the batch configuration at the same time")
         if not isinstance(dflash2_pesos, str) or not dflash2_pesos:
-            raise ValueError("dflash2_pesos exige uma pasta não vazia: %r" % (dflash2_pesos,))
+            raise ValueError("dflash2_pesos requires a non-empty folder: %r" % (dflash2_pesos,))
         extras.append("dflash2_pesos=%s" % dflash2_pesos)
     if dflash2_al_min is not None:
         if "dflash2_al_min" in opcoes:
-            raise ValueError("dflash2_al_min no argv e na configuração do lote ao mesmo tempo")
+            raise ValueError("dflash2_al_min in the argv and in the batch configuration at the same time")
         if isinstance(dflash2_al_min, bool) or not isinstance(dflash2_al_min, (int, float)) or not (1.0 <= float(dflash2_al_min) <= 8.0):
-            raise ValueError("dflash2_al_min deve estar entre 1.0 e 8.0: %r" % (dflash2_al_min,))
+            raise ValueError("dflash2_al_min must be between 1.0 and 8.0: %r" % (dflash2_al_min,))
         extras.append("dflash2_al_min=%.2f" % float(dflash2_al_min))
     if lote_quente_linhas is not None and "quente_linhas" not in opcoes:
         if isinstance(lote_quente_linhas, bool) or not isinstance(lote_quente_linhas, int) or not (1 <= lote_quente_linhas <= 100000000):
-            raise ValueError("lote_quente_linhas deve ser inteiro de 1 a 100000000: %r" % (lote_quente_linhas,))
+            raise ValueError("lote_quente_linhas must be an integer from 1 to 100000000: %r" % (lote_quente_linhas,))
         extras.append("quente_linhas=%d" % lote_quente_linhas)
     if lote_radix_slots is not None:
         if prefixo != PREFIXO_POR_VAGA:
-            raise ValueError("lote_radix_slots exige lote_prefixo_reaproveitado=%r" % (PREFIXO_POR_VAGA,))
+            raise ValueError("lote_radix_slots requires lote_prefixo_reaproveitado=%r" % (PREFIXO_POR_VAGA,))
         if isinstance(lote_radix_slots, bool) or not isinstance(lote_radix_slots, int) or not (0 <= lote_radix_slots <= 32):
-            raise ValueError("lote_radix_slots deve ser inteiro de 0 a 32: %r" % (lote_radix_slots,))
+            raise ValueError("lote_radix_slots must be an integer from 0 to 32: %r" % (lote_radix_slots,))
         extras.append("lote_radix_slots=%d" % lote_radix_slots)
     if lote_kv_paginas is not None:
         if (isinstance(lote_kv_paginas, bool) or not isinstance(lote_kv_paginas, int) or
-                (lote_kv_paginas != 0 and not (256 <= lote_kv_paginas <= 262144))):
-            raise ValueError("lote_kv_paginas deve ser 0 ou inteiro de 256 a 262144: %r" % (lote_kv_paginas,))
+                (lote_kv_paginas != 0 and not (256 <= lote_kv_paginas <= 262143))):
+            raise ValueError("lote_kv_paginas must be 0 or an integer from 256 to 262143: %r" % (lote_kv_paginas,))
         extras.append("lote_kv_paginas=%d" % lote_kv_paginas)
     if kv_cache is not None:
         if kv_cache not in ("bf16", "fp8"):
-            raise ValueError("kv_cache aceita somente 'bf16' ou 'fp8': %r" % (kv_cache,))
+            raise ValueError("kv_cache accepts only 'bf16' or 'fp8': %r" % (kv_cache,))
         if kv_cache == "fp8" and lote_kv_paginas == 0:
-            raise ValueError("kv_cache='fp8' exige pool compartilhado de páginas KV (incompatível com lote_kv_paginas=0)")
+            raise ValueError("kv_cache='fp8' requires a shared KV page pool (incompatible with lote_kv_paginas=0)")
         extras.append("kv_cache=%s" % kv_cache)
-    return list(argv[:2]) + mantidas + extras
+    if yarn_fator is not None:
+        if isinstance(yarn_fator, bool) or not isinstance(yarn_fator, (int, float)) or not (1.0 <= float(yarn_fator) <= 16.0):
+            raise ValueError("yarn_fator must be between 1.0 and 16.0: %r" % (yarn_fator,))
+        if float(yarn_fator) > 1.0:
+            extras.append("yarn_fator=%.4f" % float(yarn_fator))
+    return list(argv[:1]) + mantidas + extras
 
 
 def pedaco_M8B(opcoes: dict) -> int:
@@ -333,14 +343,14 @@ def pedaco_M8B(opcoes: dict) -> int:
     """
     texto = opcoes.get("prefill_pedaco_M8B")
     if texto is None:
-        raise ValueError("troca em lote com prefill_M8B=sim exige prefill_pedaco_M8B=<P> no argv (arena fixa do M8B)")
+        raise ValueError("batch session with prefill_M8B=sim requires prefill_pedaco_M8B=<P> in the argv (fixed M8B arena)")
     if (not texto.isdecimal() or int(texto) < PEDACO_M8B_MINIMO or int(texto) > PEDACO_M8B_MAXIMO
             or int(texto) % 2048):
-        raise ValueError("prefill_pedaco_M8B tem de ser múltiplo de 2048 de %d a %d: %r"
+        raise ValueError("prefill_pedaco_M8B must be a multiple of 2048 from %d to %d: %r"
                          % (PEDACO_M8B_MINIMO, PEDACO_M8B_MAXIMO, texto))
     contexto = opcoes.get("contexto")
     if contexto is not None and contexto.isdecimal() and int(texto) > int(contexto):
-        raise ValueError("prefill_pedaco_M8B=%s acima do contexto=%s" % (texto, contexto))
+        raise ValueError("prefill_pedaco_M8B=%s above contexto=%s" % (texto, contexto))
     return int(texto)
 
 
@@ -359,20 +369,35 @@ def conferir_prontidao_lote(linha: str, capacidade: int, prefixo_por_vaga: bool 
             linha na guarda): o modo declarado tem de ser o pedido, nos dois sentidos.
     """
     if not linha.startswith(MARCA_PRONTO_LOTE):
-        raise ErroProtocoloLote("linha de prontidão fora do serve MTP: %r" % linha)
+        raise ErroProtocoloLote("readiness line outside serve MTP: %r" % linha)
     campos = linha.split()
     valores = [campo.partition("=")[2] for campo in campos if campo.startswith("lote=")]
     if valores != [str(capacidade)]:
-        raise ErroProtocoloLote("motor da troca não declarou lote=%d na prontidão (a DLL não é a do lote "
-                                "justaposto ou foi ligada com outra capacidade): %r" % (capacidade, linha))
+        raise ErroProtocoloLote("session engine did not declare lote=%d at readiness (the DLL is not the juxtaposed "
+                                "batch one or was linked with another capacity): %r" % (capacidade, linha))
     prefixos = [campo for campo in campos if campo.startswith("prefixo=")]
     if prefixo_por_vaga and (prefixos != [MARCA_PRONTO_PREFIXO]
                              or campos[-2:] != ["lote=%d" % capacidade, MARCA_PRONTO_PREFIXO]):
-        raise ErroProtocoloLote("motor da troca não declarou `lote=%d %s` no fim da prontidão (a DLL de lote não "
-                                "guarda o prefixo por vaga): %r" % (capacidade, MARCA_PRONTO_PREFIXO, linha))
+        raise ErroProtocoloLote("session engine did not declare `lote=%d %s` at the end of readiness (the batch DLL does not "
+                                "keep the per-slot prefix): %r" % (capacidade, MARCA_PRONTO_PREFIXO, linha))
     if not prefixo_por_vaga and prefixos:
-        raise ErroProtocoloLote("motor da troca declarou %s na prontidão sem %s=%s no argv: %r"
+        raise ErroProtocoloLote("session engine declared %s at readiness without %s=%s in the argv: %r"
                                 % (" ".join(prefixos), OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, linha))
+
+
+def ler_kv_pool_paginas(linha: str) -> int | None:
+    """Extrai `kv_pool_paginas=<P>` publicado na linha de prontidão do motor em lote, se presente.
+
+    @param linha linha de prontidão lida do stderr (sem a quebra).
+    @return int | None número de páginas físicas do pool KV compartilhado, ou None sem o campo.
+    @throws ErroProtocoloLote se `kv_pool_paginas=` estiver malformado ou repetido.
+    """
+    valores = [campo.partition("=")[2] for campo in linha.split() if campo.startswith("kv_pool_paginas=")]
+    if not valores:
+        return None
+    if len(valores) > 1 or not valores[0].isdecimal() or int(valores[0]) < 256:
+        raise ErroProtocoloLote("invalid kv_pool_paginas field at readiness: %r" % linha)
+    return int(valores[0])
 
 
 MARCA_DECODE_LOTE = "serve decode_mtp modo=lote "
@@ -395,10 +420,10 @@ def ler_programas_justapostos(texto_stderr: str, capacidade: int) -> int | None:
     if not achadas:
         return None
     if len(achadas) > 1:
-        raise ErroProtocoloLote("linha `%s` repetida no stderr da troca" % MARCA_DECODE_LOTE.strip())
+        raise ErroProtocoloLote("line `%s` repeated in the session stderr" % MARCA_DECODE_LOTE.strip())
     campos = dict(campo.partition("=")[::2] for campo in achadas[0].split() if "=" in campo)
     if campos.get("lote_justaposto") != str(capacidade) or not campos.get("programas_justapostos", "").isdecimal():
-        raise ErroProtocoloLote("linha do decode em lote fora do contrato para lote=%d: %r" % (capacidade, achadas[0]))
+        raise ErroProtocoloLote("batch decode line outside the contract for lote=%d: %r" % (capacidade, achadas[0]))
     return int(campos["programas_justapostos"])
 
 
@@ -416,13 +441,13 @@ def ler_suporte_subbloco_prefill(texto_stderr: str) -> bool:
     if not achadas:
         return False
     if len(achadas) > 1:
-        raise ErroProtocoloLote("linha `%s` repetida no stderr da troca" % MARCA_DECODE_LOTE.strip())
+        raise ErroProtocoloLote("line `%s` repeated in the session stderr" % MARCA_DECODE_LOTE.strip())
     campos = dict(campo.partition("=")[::2] for campo in achadas[0].split() if "=" in campo)
     valor = campos.get("subbloco_prefill")
     if valor is None:
         return False
     if valor != "2048":
-        raise ErroProtocoloLote("subbloco_prefill fora do contrato na abertura do lote: %r" % (achadas[0],))
+        raise ErroProtocoloLote("subbloco_prefill outside the contract when opening the batch: %r" % (achadas[0],))
     return True
 
 
@@ -447,7 +472,7 @@ def linhas_imagem_max(argv: list[str]) -> int | None:
     if not valores:
         return None
     if len(valores) > 1 or not valores[0].isdecimal() or not int(valores[0]):
-        raise ValueError("%s fora do contrato no argv da troca: %r" % (OPCAO_IMAGEM, valores))
+        raise ValueError("%s outside the contract in the session argv: %r" % (OPCAO_IMAGEM, valores))
     return int(valores[0])
 
 
@@ -455,8 +480,8 @@ FONTE_IMAGEM_PREFIXO = "prefixo"
 """Fonte da linha `imagem` sem dado, para a imagem que termina inteira antes da base G confirmada pelo `entrou`: o KV
 dela já está no prefixo reaproveitado, a torre não roda de novo e o residente confere a assinatura dela contra a do
 prefixo guardado."""
-RECUSAS_IMAGEM_DO_PEDIDO = ("acima de imagem_linhas_max", "acima do teto da torre", "acima da reserva da torre",
-                            "acima da memoria reservada da torre")
+RECUSAS_IMAGEM_DO_PEDIDO = ("above imagem_linhas_max", "above the tower cap", "above the tower reservation",
+                            "above the tower reserved memory")
 """Trechos dos motivos de `recusado_seq` à linha `imagem` que vêm do tamanho do pedido (host_win/lote_justaposto.h,
 atender_imagem e atender_imagem_pixels, e torre_visao_serve_hip.h, motivo_recusa): o cliente resolve mandando menos
 imagens ou imagens menores. Qualquer outro motivo é do servidor ou da troca."""
@@ -505,7 +530,7 @@ def linha_imagem(vaga: int, imagem: ImagemLinha) -> str:
     """
     if (imagem.t != 1 or imagem.h < 1 or imagem.w < 1 or imagem.inicio < 0 or not 0 <= imagem.hash < 1 << 64
             or not imagem.fonte.strip()):
-        raise ValueError("imagem fora do contrato: %r" % (imagem,))
+        raise ValueError("image outside the contract: %r" % (imagem,))
     return "imagem %d %d %d %d %d %x %s" % (vaga, imagem.inicio, imagem.t, imagem.h, imagem.w, imagem.hash,
                                              imagem.fonte)
 
@@ -524,7 +549,7 @@ def ler_imagem(resposta: str, vaga: int, linhas: int) -> None:
     """
     conferir_recusas(resposta, vaga)
     if resposta.split() != ["imagem", str(vaga), str(linhas)]:
-        raise ErroProtocoloLote("resposta fora do protocolo para imagem da vaga %d (%d linhas): %r"
+        raise ErroProtocoloLote("out-of-protocol response to image of slot %d (%d rows): %r"
                                 % (vaga, linhas, resposta))
 
 
@@ -544,13 +569,13 @@ def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | N
             a byte; o HOST confere G e o fnv contra o prefixo guardado e recusa limpo (`recusado_seq`) se divergirem.
     """
     if vaga < 0 or total < 1 or maximo < 1:
-        raise ValueError("entrar fora do contrato: vaga=%r total=%r maximo=%r" % (vaga, total, maximo))
+        raise ValueError("entrar outside the contract: vaga=%r total=%r maximo=%r" % (vaga, total, maximo))
     if not base:
         if fnv is not None:
-            raise ValueError("entrar com base 0 não leva fnv")
+            raise ValueError("entrar with base 0 does not take fnv")
         return "entrar %d %d %d" % (vaga, total, maximo)
     if base < 0 or base % 2048 or base >= total or fnv is None or not 0 <= fnv < 1 << 64:
-        raise ValueError("entrar com reaproveitamento fora do contrato: base=%r total=%r fnv=%r" % (base, total, fnv))
+        raise ValueError("entrar with reuse outside the contract: base=%r total=%r fnv=%r" % (base, total, fnv))
     return "entrar %d %d %d reaproveitar=%d fnv=%016x" % (vaga, total, maximo, base, fnv)
 
 
@@ -587,12 +612,12 @@ def linha_mtp_lote(entradas: list[tuple[int, int, int, int]]) -> str:
     @llmdoc A ordem da resposta é a ordem desta lista.
     """
     if not entradas:
-        raise ValueError("mtp_lote exige ao menos uma sequência")
+        raise ValueError("mtp_lote requires at least one sequence")
     vagas = [e[0] for e in entradas]
     if len(set(vagas)) != len(vagas):
-        raise ValueError("mtp_lote com vaga repetida: %r" % vagas)
+        raise ValueError("mtp_lote with a repeated slot: %r" % vagas)
     if any(not 1 <= e[3] <= LIMITE_MTP_LOTE for e in entradas):
-        raise ValueError("limite do mtp_lote fora de 1..%d: %r" % (LIMITE_MTP_LOTE, entradas))
+        raise ValueError("mtp_lote limit outside 1..%d: %r" % (LIMITE_MTP_LOTE, entradas))
     return "mtp_lote " + " ".join("%d %d %d %d" % e for e in entradas)
 
 
@@ -616,7 +641,7 @@ def _inteiros(partes: list[str], resposta: str) -> list[int]:
     @llmdoc Auxiliar das leituras.
     """
     if not all(p.isdecimal() for p in partes):
-        raise ErroProtocoloLote("resposta com campo não decimal: %r" % resposta)
+        raise ErroProtocoloLote("response with a non-decimal field: %r" % resposta)
     return [int(p) for p in partes]
 
 
@@ -631,12 +656,12 @@ def conferir_recusas(resposta: str, vaga: int | None) -> None:
     @llmdoc Chamada por todas as leituras antes de conferir a resposta de sucesso.
     """
     if resposta == "recusado" or resposta.startswith("recusado "):
-        raise RecusaLinha(resposta[len("recusado "):] or "sem motivo")
+        raise RecusaLinha(resposta[len("recusado "):] or "no reason")
     partes = resposta.split(" ", 2)
     if partes[0] == "recusado_seq":
         if vaga is None or len(partes) < 2 or partes[1] != str(vaga):
-            raise ErroProtocoloLote("recusado_seq fora da vaga do comando: %r" % resposta)
-        raise RecusaSequencia(vaga, partes[2] if len(partes) == 3 and partes[2] else "sem motivo")
+            raise ErroProtocoloLote("recusado_seq outside the command slot: %r" % resposta)
+        raise RecusaSequencia(vaga, partes[2] if len(partes) == 3 and partes[2] else "no reason")
 
 
 def ler_entrada(resposta: str, vaga: int) -> None:
@@ -651,7 +676,7 @@ def ler_entrada(resposta: str, vaga: int) -> None:
     """
     conferir_recusas(resposta, vaga)
     if resposta.split() != ["entrou", str(vaga)]:
-        raise ErroProtocoloLote("resposta fora do protocolo para entrar %d: %r" % (vaga, resposta))
+        raise ErroProtocoloLote("out-of-protocol response to entrar %d: %r" % (vaga, resposta))
 
 
 def ler_argmax(
@@ -677,17 +702,17 @@ def ler_argmax(
     conferir_recusas(resposta, vaga)
     partes = resposta.split()
     if len(partes) != 3 or partes[0] != "argmax":
-        raise ErroProtocoloLote("resposta fora do protocolo para bloco/passo: %r" % resposta)
+        raise ErroProtocoloLote("out-of-protocol response to bloco/passo: %r" % resposta)
     if aceitar_omitido and partes[2] == "omitido":
         (vaga_lida,) = _inteiros([partes[1]], resposta)
         if vaga_lida != vaga:
-            raise ErroProtocoloLote("argmax da vaga %d na resposta a um comando da vaga %d" % (vaga_lida, vaga))
+            raise ErroProtocoloLote("argmax of slot %d in the response to a command of slot %d" % (vaga_lida, vaga))
         return None
     vaga_lida, token = _inteiros(partes[1:], resposta)
     if vaga_lida != vaga:
-        raise ErroProtocoloLote("argmax da vaga %d na resposta a um comando da vaga %d" % (vaga_lida, vaga))
+        raise ErroProtocoloLote("argmax of slot %d in the response to a command of slot %d" % (vaga_lida, vaga))
     if vocabulario is not None and token >= vocabulario:
-        raise ErroProtocoloLote("argmax %d fora do vocabulário" % token)
+        raise ErroProtocoloLote("argmax %d outside the vocabulary" % token)
     return token
 
 
@@ -705,19 +730,19 @@ def ler_aceitos_lote(resposta: str, entradas: list[tuple[int, int, int, int]]) -
     conferir_recusas(resposta, None)
     partes = resposta.split()
     if not partes or partes[0] != "aceitos_lote":
-        raise ErroProtocoloLote("resposta fora do protocolo para mtp_lote: %r" % resposta)
+        raise ErroProtocoloLote("out-of-protocol response to mtp_lote: %r" % resposta)
     numeros = _inteiros(partes[1:], resposta)
     saida, i = [], 0
     for vaga, _ancora, _posicao, limite in entradas:
         if i + 2 > len(numeros) or numeros[i] != vaga:
-            raise ErroProtocoloLote("aceitos_lote fora da ordem do pedido (esperada a vaga %d): %r" % (vaga, resposta))
+            raise ErroProtocoloLote("aceitos_lote out of request order (expected slot %d): %r" % (vaga, resposta))
         n = numeros[i + 1]
         if not 1 <= n <= limite or i + 2 + n > len(numeros):
-            raise ErroProtocoloLote("contagem fora do contrato na vaga %d: %r" % (vaga, resposta))
+            raise ErroProtocoloLote("count outside the contract on slot %d: %r" % (vaga, resposta))
         saida.append(numeros[i + 2:i + 2 + n])
         i += 2 + n
     if i != len(numeros):
-        raise ErroProtocoloLote("aceitos_lote com campos sobrando: %r" % resposta)
+        raise ErroProtocoloLote("aceitos_lote with leftover fields: %r" % resposta)
     return saida
 
 
@@ -734,4 +759,4 @@ def ler_fim(resposta: str, vaga: int) -> None:
     """
     conferir_recusas(resposta, vaga)
     if resposta.split() != ["fim", str(vaga)]:
-        raise ErroProtocoloLote("motor não confirmou o fim da vaga %d: %r" % (vaga, resposta))
+        raise ErroProtocoloLote("engine did not confirm the end of slot %d: %r" % (vaga, resposta))

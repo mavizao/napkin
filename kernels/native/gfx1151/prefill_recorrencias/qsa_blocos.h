@@ -80,7 +80,7 @@ constexpr int ONDAS_PONTUACAO_FUNDIDA = 8;
 
 /** @llmdoc Linhas da janela por CTA da pontuação aos pares: a linha 2b e a 2b + 1 no CTA b. */
 constexpr int LINHAS_PAR_PONTUACAO_QSA = 2;
-static_assert(32 * ONDAS_PONTUACAO_FUNDIDA == 256, "o histograma de 256 baldes é zerado por uma thread cada");
+static_assert(32 * ONDAS_PONTUACAO_FUNDIDA == 256, "the 256-bucket histogram is zeroed by one thread each");
 /**
  * @llmdoc Ondas por SIMD exigidas do alocador na pontuação aos pares: mínimo 8 (sem teto máximo, permitindo 10 ondas
  *   por SIMD quando o alocador fecha em <= 144 VGPRs, sem acionar o escalonador MinReg). A LDS do CTA é 22.816 B
@@ -414,13 +414,13 @@ inline void conferir_ligacao_qsa(const ContratoBloco& contrato,
         atender.entrada != preparar.entrada || !atender.y ||
         atender.partes != int(contrato.partes) ||
         atender.tiles_por_parte != int(contrato.tiles_por_parte))
-        throw std::invalid_argument("ligação causal da QSA grande inválida");
+        throw std::invalid_argument("invalid causal binding of the large QSA");
     if ((preparar.escala_k == nullptr) != (preparar.escala_v == nullptr) ||
         atender.escala_k != preparar.escala_k || atender.escala_v != preparar.escala_v)
-        throw std::invalid_argument("ligação causal da QSA grande: escalas KV FP8 inconsistentes");
+        throw std::invalid_argument("causal binding of the large QSA: inconsistent KV FP8 scales");
     if (usar_selecao_ladrilhos_QSA(contrato) &&
         ladrilhos_selecao_QSA(contrato.grupos) > uint32_t(LADRILHOS_SELECAO_MAX))
-        throw std::invalid_argument("seleção QSA em ladrilhos com mais ladrilhos por linha que a fusão aceita");
+        throw std::invalid_argument("QSA tiled selection with more tiles per row than the fusion accepts");
 }
 
 /** Combina a cabeça com a primitiva original e observa sua publicação local.
@@ -792,7 +792,7 @@ constexpr int LOTE_K_PREFILL = f3_qsahc::DIM / 16;
  * (qsa-lote-v-r2).
  */
 constexpr int LOTE_K_PRESO = 4;
-static_assert(LOTE_K_PRESO == 4 && LOTE_K_PREFILL == 16, "segurar_lote_K_QSA lista os 4 primeiros passos dc");
+static_assert(LOTE_K_PRESO == 4 && LOTE_K_PREFILL == 16, "segurar_lote_K_QSA lists the first 4 dc steps");
 
 /**
  * Prende o lote de K: os LOTE_K_PRESO primeiros blocos têm de estar em VGPRs, todos de uma vez, antes de qualquer uso.
@@ -814,7 +814,7 @@ __device__ __forceinline__ void segurar_lote_K_QSA(f3_qsahc::v4u (&k)[LOTE_K_PRE
  */
 constexpr int LOTE_V_PREFILL = 2;
 static_assert((f3_qsahc::DIM / 16) % LOTE_K_PREFILL == 0 && f3_qsahc::TILE % LOTE_V_PREFILL == 0,
-              "lotes de K e V dividem o tile em partes inteiras");
+              "K and V batches split the tile into whole parts");
 /**
  * Passo, em elementos BF16, entre as linhas de Q na LDS da atenção do prefill: DIM + 8 (528 B). Com o passo de 512 B
  * as 16 linhas que o operando B do QK lê de uma vez (linha = lane % 16) caíam nos mesmos 4 bancos da LDS, um
@@ -822,7 +822,7 @@ static_assert((f3_qsahc::DIM / 16) % LOTE_K_PREFILL == 0 && f3_qsahc::TILE % LOT
  * ocupam 64 bancos distintos. Só o endereço muda: os mesmos bytes de Q chegam aos mesmos registradores.
  */
 constexpr int PASSO_Q_LDS_PREFILL = f3_qsahc::DIM + 8;
-static_assert(PASSO_Q_LDS_PREFILL * 2 % 16 == 0, "linhas de Q na LDS alinhadas a 16 B (ds_load_b128)");
+static_assert(PASSO_Q_LDS_PREFILL * 2 % 16 == 0, "Q rows in LDS aligned to 16 B (ds_load_b128)");
 
 /**
  * Lê 16 bytes da lane indicada da wave32, palavra a palavra, pelo caminho da LDS.
@@ -1014,7 +1014,7 @@ __device__ __forceinline__ InicioOndaQSA copiar_q_iniciar_onda_QSA_prefill(const
 /** @llmdoc Tupla contígua de 8 floats por lane (ATENCAO_DIM_CABECA / 32) para pareamento VOPD garantido no PV (A3.5). */
 using Vetor8FP32QSA = float __attribute__((ext_vector_type(8)));
 static_assert(dimensoes_modelo::ATENCAO_DIM_CABECA / 32 == 8,
-              "A3.5 exige ATENCAO_DIM_CABECA / 32 == 8 floats por lane");
+              "A3.5 requires ATENCAO_DIM_CABECA / 32 == 8 floats per lane");
 
 /**
  * Softmax online de uma parte numa onda, sem gravar nada: o laço de tiles da atenção parcial do prefill.
@@ -1050,7 +1050,7 @@ __device__ __forceinline__ void atender_QSA_onda_prefill(const f3_qsahc::ParamAt
     const int tile_fim = parte < p.partes ? min(tiles, tile_ini + p.tiles_por_parte) : tile_ini;
     const int* tabela = p.tabela + m * p.passo_tabela;
     const int* ids = p.ids + size_t(m) * TOKENS_MAX;
-    const float escala = 1.4426950408889634f / 16.0f;
+    constexpr float escala = 1.4426950408889634f / 16.0f;
     maximo_corrido = -INFINITY;
     denominador_corrido = 0.0f;
 #pragma unroll
@@ -1278,11 +1278,11 @@ static __global__ __launch_bounds__(32 * ONDAS_ATENCAO_PREFILL)
 constexpr int PARTES_MAXIMAS_FUNDIDA = 12;
 /** Cabeças Q do grupo combinadas por rodada da atenção fundida: 2 × 12 partes × 256 dims × 4 B = 24 KB de LDS. */
 constexpr int CABECAS_RODADA_FUNDIDA = 2;
-static_assert(f3_qsahc::Q_POR_KV % CABECAS_RODADA_FUNDIDA == 0, "rodadas inteiras de cabeças Q");
+static_assert(f3_qsahc::Q_POR_KV % CABECAS_RODADA_FUNDIDA == 0, "whole rounds of Q heads");
 /** Gates de cada rodada da combinação pedidos por thread logo depois do laço de tiles: cobrem CTAs de ≥ 8 ondas
  *  (2·256 saídas por rodada); CTAs de 4 ondas leem os demais na rodada. 6 rodadas × 2 = 12 registradores. */
 constexpr int GATES_ANTECIPADOS_FUNDIDA = 2;
-static_assert(f3_qsahc::CAB_KV * f3_qsahc::Q_POR_KV == f3_qsahc::CAB_Q, "dois CTAs por linha cobrem as 24 cabeças Q");
+static_assert(f3_qsahc::CAB_KV * f3_qsahc::Q_POR_KV == f3_qsahc::CAB_Q, "two CTAs per row cover the 24 Q heads");
 
 /**
  * Barreira do CTA que ordena só a LDS: as escritas e leituras de LDS de cada onda antes dela ficam visíveis/concluídas
@@ -1545,9 +1545,9 @@ inline uint32_t ondas_atencao_fundida(const ContratoBloco& contrato, uint32_t li
 /** Itens da preparação QSA por linha: CAB_Q Q, CAB_KV K, CAB_KV V, CAB_IDX IQ e o raw com a comprimida. */
 constexpr int ITENS_PREPARACAO_QSA = f3_qsahc::CAB_Q + 2 * f3_qsahc::CAB_KV + f3_qsahc::CAB_IDX + 1;
 static_assert(dimensoes_modelo::MODELO_ID != 1 || ITENS_PREPARACAO_QSA == 33,
-              "33 itens por linha em Qwen3.8, como a grade (33, M) da preparação original");
+              "33 items per line in Qwen3.8, like the grid (33, M) of the original preparation");
 static_assert(dimensoes_modelo::MODELO_ID != 2 || ITENS_PREPARACAO_QSA == 25,
-              "25 itens por linha em Qwen4 (16 Q + 2 K + 2 V + 4 IQ + 1 raw)");
+              "25 items per line in Qwen4 (16 Q + 2 K + 2 V + 4 IQ + 1 raw)");
 
 #ifndef MK_QSA_PREPARACAO_ONDAS_CTA
 /** Seletor de compilação: ondas por CTA da preparação; 1 restaura os lançamentos originais. */
@@ -1570,10 +1570,10 @@ constexpr int LINHAS_GRUPO_PRIVADO_QSA = 8;
 constexpr bool ANGULOS_ROPE_POR_ONDA_QSA = true;
 static_assert(ONDAS_PREPARACAO_QSA_PREFILL == 1 || ONDAS_PREPARACAO_QSA_PREFILL == 2 ||
               ONDAS_PREPARACAO_QSA_PREFILL == 4 || ONDAS_PREPARACAO_QSA_PREFILL == 8,
-              "preparação QSA agrupada aceita 1, 2, 4 ou 8 ondas por CTA");
+              "grouped QSA preparation accepts 1, 2, 4 or 8 waves per CTA");
 static_assert(!LINHAS_CACHE_PREPARACAO_QSA_PREFILL || ONDAS_PREPARACAO_QSA_PREFILL == 1 ||
               ONDAS_PREPARACAO_QSA_PREFILL == LINHAS_GRUPO_PRIVADO_QSA,
-              "o mapeamento por linha de cache põe as oito linhas do grupo privado num CTA de oito ondas");
+              "cache-line mapping puts the eight rows of the private group in an eight-wave CTA");
 
 /**
  * Prepara QSA com várias ondas independentes por CTA, cada uma num item (item, linha) próprio.
@@ -1605,9 +1605,9 @@ static_assert(!LINHAS_CACHE_PREPARACAO_QSA_PREFILL || ONDAS_PREPARACAO_QSA_PREFI
 template <bool PROJECAO_QSA_BLOCADA, int ONDAS, bool LINHAS_CACHE>
 static __global__ __launch_bounds__(32 * ONDAS, 1) void preparar_QSA_ondas_prefill(
     const f3_qsahc::ParamPreparar parametros, uint32_t linhas) {
-    static_assert(ONDAS == 2 || ONDAS == 4 || ONDAS == 8, "ondas por CTA da preparação agrupada");
+    static_assert(ONDAS == 2 || ONDAS == 4 || ONDAS == 8, "waves per CTA of the grouped preparation");
     static_assert(!LINHAS_CACHE || (PROJECAO_QSA_BLOCADA && ONDAS == LINHAS_GRUPO_PRIVADO_QSA),
-                  "mapeamento por linha de cache só na rota privada, com uma onda por linha do grupo");
+                  "cache-line mapping only on the private route, with one wave per group row");
     f3_qsahc::carimbar_inicio(parametros.carimbos);
     const uint32_t onda = uint32_t(__builtin_amdgcn_readfirstlane(int(threadIdx.x >> 5)));
     if constexpr (LINHAS_CACHE) {
@@ -1654,7 +1654,7 @@ inline void lancar_preparacao_QSA(f3_qsahc::ParamPreparar preparar, uint32_t lin
     if (linhas > uint32_t(f3_qsahc::ANEL_RAW_TOKENS - f3_qsahc::COMPRESSAO) &&
         (primeiroPos & (f3_qsahc::COMPRESSAO - 1)) != 0) {
         if (projecaoQSABlocada)
-            throw std::invalid_argument("preparação QSA blocada exige posição inicial múltipla de 4");
+            throw std::invalid_argument("blocked QSA preparation requires an initial position multiple of 4");
         const uint32_t k = uint32_t(f3_qsahc::COMPRESSAO - (primeiroPos & (f3_qsahc::COMPRESSAO - 1)));
         auto prepararPrefixo = preparar;
         prepararPrefixo.carimbos = nullptr;
@@ -1763,7 +1763,7 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
         contrato.posicao == 0 && contrato.tokens == 2048;
     if (observarProdutores) {
         if (preparar.escala_k != nullptr || preparar.escala_v != nullptr)
-            throw std::invalid_argument("produtores507 QSA incompatível com kv_cache=fp8");
+            throw std::invalid_argument("produtores507 QSA incompatible with kv_cache=fp8");
         moe_grande::conferir_capacidades_produtores_QSA(diagnosticoHC, capacidadesProdutores);
         const auto& fisicas = diagnosticoHC.capacidadesFisicasQSA;
         if (contrato.janela != 64 || contrato.partes != 9 || contrato.tiles_por_parte != 16 ||
@@ -1778,24 +1778,24 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
                 sizeof(float) ||
             capacidadesProdutores.parciaisML < uint64_t(contrato.janela) * dimensoes_modelo::ATENCAO_CABECAS_KV *
                 contrato.partes * dimensoes_modelo::ATENCAO_Q_POR_KV * 2 * sizeof(float))
-            throw std::invalid_argument("produtores QSA sem forma, vínculos ou capacidades reais da arena");
+            throw std::invalid_argument("QSA producers without real arena shape, bindings or capacities");
     }
     const bool observarLocal = diagnosticoHC.controlePublicacaoLocalQSA != nullptr;
     const bool observarFontes = diagnosticoHC.controleFontesCombinarQSA != nullptr;
     if (observarFontes && (contrato.tokens != 2048 || contrato.janela != 64 ||
         contrato.partes != moe_grande::PARTES_FONTES_COMBINAR_QSA_MOE || contrato.tiles_por_parte != 16))
-        throw std::invalid_argument("fontes da combinação QSA exigem M2048/janela64/partes9/tilesPorParte16");
+        throw std::invalid_argument("QSA combination sources require M2048/janela64/partes9/tilesPorParte16");
     if (observarLocal || observarFontes) {
         static_assert(moe_grande::CABECAS_PROJECAO_QSA_MOE == f3_qsahc::CAB_Q &&
             moe_grande::ELEMENTOS_CABECA_PROJECAO_QSA_MOE == f3_qsahc::DIM,
-            "publicação local deve acompanhar as cabeças e dimensões da QSA");
-        if (!diagnosticoHC.controle) throw std::invalid_argument("publicação local QSA sem controle HC");
+            "local publication must follow the QSA heads and dimensions");
+        if (!diagnosticoHC.controle) throw std::invalid_argument("QSA local publication without HC control");
         moe_grande::conferir_vista_HC(diagnosticoHC,&diagnosticoHC.controle->rotas,contrato.tokens);
         const uint32_t janelaEsperada = contrato.tokens < moe_grande::TOKENS_JANELA_PUBLICACAO_QSA_MOE ?
             contrato.tokens : moe_grande::TOKENS_JANELA_PUBLICACAO_QSA_MOE;
         if (contrato.posicao != uint32_t(diagnosticoHC.identidade.posicao) || contrato.janela != janelaEsperada ||
             bytesSaidaDiagnostico < size_t(contrato.tokens) * f3_qsahc::DIM_ATENCAO * sizeof(uint16_t))
-            throw std::invalid_argument("publicação local QSA sem posição, janela ou capacidade real");
+            throw std::invalid_argument("QSA local publication without position, window or real capacity");
         moe_grande::exigir_ponteiro(atender.y,16);
         moe_grande::conferir_disjuncao_HC(diagnosticoHC,atender.y,bytesSaidaDiagnostico);
         struct Faixa { const void* ponteiro; size_t bytes; };
@@ -1814,7 +1814,7 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
                 dimensoes_modelo::ATENCAO_Q_POR_KV * 2 * sizeof(float)}};
         for (const auto& faixa : faixas) moe_grande::conferir_disjuncao_HC(diagnosticoHC,faixa.ponteiro,faixa.bytes);
     } else if (bytesSaidaDiagnostico) {
-        throw std::invalid_argument("capacidade de publicação local QSA sem modo explícito");
+        throw std::invalid_argument("QSA local publication capacity without explicit mode");
     }
     const bool fundir = !observarProdutores && !observarLocal && !observarFontes && !observacao.notificar &&
         contrato.partes <= uint32_t(PARTES_MAXIMAS_FUNDIDA);
@@ -1827,14 +1827,14 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
     const bool fundirPontuacao = rotaSelecao == RotaSelecaoQSA::FUNDIDA;
     if (!fundir && (contrato.parciais_o < size_t(contrato.janela) * 2 * contrato.partes * f3_qsahc::Q_POR_KV * f3_qsahc::DIM ||
                     contrato.parciais_ml < size_t(contrato.janela) * 2 * contrato.partes * f3_qsahc::Q_POR_KV * 2))
-        throw std::invalid_argument("cadeia QSA de quatro etapas sem parciais globais da janela");
+        throw std::invalid_argument("four-stage QSA chain without global window partials");
     lancar_preparacao_QSA(preparar, contrato.tokens, projecaoQSABlocada, fluxo, int32_t(contrato.posicao));
-    conferir_lancamento(hipGetLastError(), "QSA preparar bloco grande");
+    conferir_lancamento(hipGetLastError(), "QSA prepare large block");
     observacao.marcar("QSA_preparacao_concluida");
     uint32_t lancamentos = 1;
     if (observarProdutores) {
         hipLaunchKernelGGL(resumir_KV_produtores_QSA, dim3(1), dim3(1), 0, fluxo, preparar, diagnosticoHC);
-        conferir_lancamento(hipGetLastError(), "QSA resumir fontesKV produtores507");
+        conferir_lancamento(hipGetLastError(), "QSA summarize fontesKV produtores507");
         ++lancamentos;
     }
     for (uint32_t inicio = 0; inicio < contrato.tokens; inicio += contrato.janela) {
@@ -1848,7 +1848,7 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
         if (janela == 31) observacao.marcar("QSA_inicio_janela31", janela);
         if (rotaSelecao == RotaSelecaoQSA::ATALHO_DIRETO) {
             hipLaunchKernelGGL(preencher_atalho_direto_QSA, dim3(linhas), dim3(256), 0, fluxo, indice);
-            conferir_lancamento(hipGetLastError(), "QSA preencher atalho direto");
+            conferir_lancamento(hipGetLastError(), "QSA fill direct shortcut");
             ++lancamentos;
             if (janela == 0 || janela == 31) observacao.marcar("QSA_selecao_concluida", janela);
         } else if (selecaoLadrilhos) {
@@ -1856,12 +1856,12 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
             hipLaunchKernelGGL(pontuar_selecionar_ladrilho_QSA_prefill,
                                dim3(ladrilhos, linhas),
                                dim3(32 * ONDAS_SELECAO_LADRILHOS), 0, fluxo, indice);
-            conferir_lancamento(hipGetLastError(), "QSA pontuar e selecionar ladrilhos");
+            conferir_lancamento(hipGetLastError(), "QSA score and select tiles");
             ++lancamentos;
             if (precisaFundirLadrilhos) {
                 hipLaunchKernelGGL(fundir_ladrilhos_QSA_prefill, dim3(linhas), dim3(32 * ONDAS_SELECAO_LADRILHOS), 0,
                                    fluxo, indice);
-                conferir_lancamento(hipGetLastError(), "QSA fundir ladrilhos");
+                conferir_lancamento(hipGetLastError(), "QSA merge tiles");
                 ++lancamentos;
             }
             if (janela == 0 || janela == 31) observacao.marcar("QSA_selecao_concluida", janela);
@@ -1870,17 +1870,17 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
             hipLaunchKernelGGL(pontuar_selecionar_QSA_pares_prefill,
                                dim3((linhas + LINHAS_PAR_PONTUACAO_QSA - 1) / LINHAS_PAR_PONTUACAO_QSA),
                                dim3(32 * ONDAS_PONTUACAO_FUNDIDA), 0, fluxo, indice, linhas);
-            conferir_lancamento(hipGetLastError(), "QSA pontuar e selecionar janela");
+            conferir_lancamento(hipGetLastError(), "QSA score and select window");
             ++lancamentos;
         } else
         {
             hipLaunchKernelGGL(f3_qsahc::qsa_indexador_escores,
                               dim3((contrato.grupos + 255) / 256, linhas), dim3(256),
                               0, fluxo, indice);
-            conferir_lancamento(hipGetLastError(), "QSA pontuar janela");
+            conferir_lancamento(hipGetLastError(), "QSA score window");
             if (janela == 0 || janela == 31) observacao.marcar("QSA_escores_concluidos", janela);
             hipLaunchKernelGGL(f3_qsahc::qsa_selecionar, dim3(linhas), dim3(1024), 0, fluxo, indice);
-            conferir_lancamento(hipGetLastError(), "QSA selecionar janela");
+            conferir_lancamento(hipGetLastError(), "QSA select window");
             if (janela == 0 || janela == 31) observacao.marcar("QSA_selecao_concluida", janela);
             lancamentos += 2;
         }
@@ -1906,7 +1906,7 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
                     hipLaunchKernelGGL((atender_combinar_QSA_prefill<false>), dim3(f3_qsahc::CAB_KV, fim - primeira),
                                       dim3(32 * ondas), 0, fluxo, faixa, fim - primeira);
                 }
-                conferir_lancamento(hipGetLastError(), "QSA atender e combinar faixa");
+                conferir_lancamento(hipGetLastError(), "QSA attend and combine range");
                 ++lancamentos;
                 primeira = fim;
             }
@@ -1915,7 +1915,7 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
         if (observarProdutores) {
             hipLaunchKernelGGL(resumir_A0_produtores_QSA, dim3((linhas + 127) / 128), dim3(128),
                               0, fluxo, atencao, diagnosticoHC, inicio, linhas);
-            conferir_lancamento(hipGetLastError(), "QSA resumir entrada parcial produtores507");
+            conferir_lancamento(hipGetLastError(), "QSA summarize partial input produtores507");
             ++lancamentos;
         }
         if (atencao.escala_k != nullptr) {
@@ -1929,12 +1929,12 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
                                    dimensoes_modelo::ATENCAO_CABECAS_KV, linhas),
                               dim3(32 * ONDAS_ATENCAO_PREFILL), 0, fluxo, atencao);
         }
-        conferir_lancamento(hipGetLastError(), "QSA atender janela");
+        conferir_lancamento(hipGetLastError(), "QSA attend window");
         if (janela == 0 || janela == 31) observacao.marcar("QSA_atencao_parcial_concluida", janela);
         if (observarProdutores) {
             hipLaunchKernelGGL(resumir_A1_produtores_QSA, dim3((linhas + 127) / 128), dim3(128),
                               0, fluxo, atencao, diagnosticoHC, inicio, linhas);
-            conferir_lancamento(hipGetLastError(), "QSA resumir saída parcial produtores507");
+            conferir_lancamento(hipGetLastError(), "QSA summarize partial output produtores507");
             ++lancamentos;
         }
         if (observarFontes)
@@ -1947,7 +1947,7 @@ inline uint32_t executar_qsa_bloco(const ContratoBloco& contrato,
         else
             hipLaunchKernelGGL(f3_qsahc::qsa_combinar, dim3(dimensoes_modelo::ATENCAO_CABECAS_Q, linhas), dim3(256),
                               0, fluxo, atencao);
-        conferir_lancamento(hipGetLastError(), "QSA combinar janela");
+        conferir_lancamento(hipGetLastError(), "QSA combine window");
         if (janela == 0) observacao.marcar("QSA_combinacao_concluida", janela);
         lancamentos += 2;
     }

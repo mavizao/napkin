@@ -91,7 +91,7 @@ template<uint32_t R>
 __device__ __attribute__((noinline)) bool selecionar_expandir_p5(const float* pf,int64_t* ids,uint32_t grupos,
         uint32_t n,uint32_t ratio,uint32_t total,uint32_t* lds) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    static_assert(R<=64,"um bloco por lane na soma prefixada");
+    static_assert(R<=64,"one block per lane in the prefix sum");
     if (blockDim.x!=128 || blockDim.y!=1 || blockDim.z!=1 || !n || n>grupos || grupos>128*R || !ratio) return false;
     uint32_t* hist=lds+P5_LDS_HIST;   // [2][256], alternados por passada
     uint32_t* red=lds+P5_LDS_RED;     // [wave][and, or, nan]

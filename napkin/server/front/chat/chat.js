@@ -42,10 +42,10 @@
   const TITULO_PADRAO_LEGADO = 'Nova conversa';
   const LOCALIDADE = 'en-US';
   const ROTULOS_MODO_MOTOR = {
-    sessao_continua: 'continuous session',
-    troca_por_requisicao: 'session per request',
-    sessao_aberta: 'open session',
-    lote: 'batch'
+    continuous_session: 'continuous session',
+    session_per_request: 'session per request',
+    open_session: 'open session',
+    batch: 'batch'
   };
   const ROTULO_MODO_MOTOR_DESCONHECIDO = 'other';
   // Separador entre o ID do modelo e o ID do perfil no valor das opções do seletor de perfil (`<modelo>|<perfil>`):
@@ -1162,6 +1162,35 @@
   }
 
   /**
+   * Converte a resposta de `POST /api/anexos/extrair` (chaves públicas em inglês) no anexo local do chat.
+   *
+   * @param {Object} dados Corpo 200 da extração (`name`, `category`, `extension`, `language`, `size_bytes`, `pages`,
+   *        `characters`, `original_characters`, `truncated`, `estimated_tokens`, `extractor`, `text`).
+   * @return {Object} Os mesmos dados com os nomes do anexo local (`nome`, `categoria`, `texto`...).
+   * @llmdoc O anexo local fica com os nomes de antes porque as mensagens gravadas no `localStorage` os usam; só os
+   *         campos que vieram na resposta entram, para não apagar o que o item pendente já tinha. Pelo mesmo motivo a
+   *         `category` pública (`code`, `text`, `pdf`) volta à categoria interna (`codigo`, `texto`, `pdf`), que o chat
+   *         compara (`pdf`), põe em `data-categoria` (o CSS do chip) e que o histórico já salvo guarda; valor já
+   *         interno passa igual.
+   */
+  function anexoDaResposta(dados) {
+    const categoriasInternas = { code: 'codigo', text: 'texto' };
+    const nomes = {
+      name: 'nome', category: 'categoria', extension: 'extensao', language: 'linguagem', size_bytes: 'tamanho_bytes',
+      pages: 'paginas', characters: 'caracteres', original_characters: 'caracteres_originais', truncated: 'truncado',
+      estimated_tokens: 'tokens_estimados', extractor: 'extrator', text: 'texto'
+    };
+    const anexo = {};
+    Object.keys(nomes).forEach(function (chave) {
+      if (dados && Object.prototype.hasOwnProperty.call(dados, chave)) anexo[nomes[chave]] = dados[chave];
+    });
+    if (Object.prototype.hasOwnProperty.call(categoriasInternas, anexo.categoria)) {
+      anexo.categoria = categoriasInternas[anexo.categoria];
+    }
+    return anexo;
+  }
+
+  /**
    * Envia arquivos selecionados/arrastados ao backend (`POST /api/anexos/extrair`) e adiciona à fila pendente.
    *
    * @param {FileList|Array<File>} listaArquivos Arquivos recebidos do input, drag-and-drop ou área de transferência.
@@ -1203,11 +1232,11 @@
         });
         const dados = await resposta.json().catch(function () { return {}; });
         if (!resposta.ok) {
-          throw new Error(dados.erro || ('HTTP ' + resposta.status));
+          throw new Error(dados.error || ('HTTP ' + resposta.status));
         }
         const alvo = estado.anexosPendentes.find(function (a) { return a.id === id; });
         if (alvo) {
-          Object.assign(alvo, dados, { carregando: false });
+          Object.assign(alvo, anexoDaResposta(dados), { carregando: false });
         }
       } catch (erro) {
         estado.anexosPendentes = estado.anexosPendentes.filter(function (a) { return a.id !== id; });
@@ -1337,7 +1366,7 @@
    * @throws {Error} Quando o servidor envia um objeto `error` no fluxo.
    * @llmdoc Lê `choices[0].delta.content` (resposta), `choices[0].delta.reasoning_content` (raciocínio separado
    *         pelo servidor), `finish_reason`, `usage` (com `prompt_tokens_details.cached_tokens`) e, se o servidor
-   *         mandar, as métricas do motor em `metricas`, `usage.metricas` ou `x_napkin.metricas`.
+   *         mandar, as métricas do motor em `x_napkin.metrics` (chaves públicas em inglês, `chaves_api.CHAVES_API`).
    */
   function interpretarBlocoSSE(bloco, acumulador) {
     const dados = bloco.split('\n')
@@ -1374,8 +1403,7 @@
     if (pedaco.usage) {
       acumulador.uso = pedaco.usage;
     }
-    const metricasMotor = pedaco.metricas || (pedaco.usage && pedaco.usage.metricas) ||
-      (pedaco.x_napkin && pedaco.x_napkin.metricas);
+    const metricasMotor = pedaco.x_napkin && pedaco.x_napkin.metrics;
     if (metricasMotor) {
       acumulador.metricasMotor = metricasMotor;
     }
@@ -1397,22 +1425,22 @@
     const tokensSaida = uso.completion_tokens;
     const metricas = {
       tokens_prompt: uso.prompt_tokens,
-      tokens_reaproveitados: detalhes.cached_tokens !== undefined ? detalhes.cached_tokens : motor.tokens_reaproveitados,
+      tokens_reaproveitados: detalhes.cached_tokens !== undefined ? detalhes.cached_tokens : motor.reused_tokens,
       tokens_saida: tokensSaida,
       medicao_separada: true,
       cache_prefixo_disponivel: estado.cachePrefixo,
       prefill_tok_s: motor.prefill_tok_s ?? null,
       decode_tok_s: motor.decode_tok_s ?? null,
-      preparo_ms: motor.preparo_ms ?? null,
+      preparo_ms: motor.setup_ms ?? null,
       ttft_ms: motor.ttft_ms ?? null,
-      ttft_com_preparo_ms: motor.ttft_com_preparo_ms ?? null,
+      ttft_com_preparo_ms: motor.ttft_with_setup_ms ?? null,
       primeiro_trecho_ms: acumulador.primeiroTrecho === null ? null : acumulador.primeiroTrecho - acumulador.inicio,
       primeira_resposta_ms: acumulador.primeiraResposta === null ? null : acumulador.primeiraResposta - acumulador.inicio,
       duracao_ms: fim - acumulador.inicio,
       motivo: acumulador.interrompida ? 'interrompida' : acumulador.motivo
     };
-    if (motor.mtp_aceitacao !== undefined) {
-      metricas.mtp_aceitacao = motor.mtp_aceitacao;
+    if (motor.mtp_acceptance !== undefined) {
+      metricas.mtp_aceitacao = motor.mtp_acceptance;
     }
     return metricas;
   }
@@ -1731,9 +1759,10 @@
   }
 
   /**
-   * Traduz o modo do motor real (`modelo_ativo.modo`, um de `MODOS` de motor/real.py) para o tooltip do seletor.
+   * Traduz o modo do motor real (`active_model.mode`, o valor público de um de `MODOS` de motor/real.py, por
+   * `chaves_api.VALORES_PUBLICOS_EN["modo_motor"]`) para o tooltip do seletor.
    *
-   * @param {string} modo Modo interno do motor.
+   * @param {string} modo Modo público do motor (`continuous_session`, `session_per_request`, `open_session`, `batch`).
    * @return {string} Rótulo de `ROTULOS_MODO_MOTOR`, ou `ROTULO_MODO_MOTOR_DESCONHECIDO` para modo fora da tabela.
    * @llmdoc O identificador interno não aparece na interface: modo novo sem entrada na tabela sai como texto genérico.
    */
@@ -1743,7 +1772,7 @@
   }
 
   /**
-   * Traduz o modo dos pesos (`gdn_mxfp4_modo` do estado, os códigos de MODOS_GDN_MXFP4 de motor/base.py) para o
+   * Traduz o modo dos pesos (`gdn_mxfp4_mode` do estado, os códigos de MODOS_GDN_MXFP4 de motor/base.py) para o
    * indicador do motor e para a dica do seletor.
    *
    * @param {number|undefined} modo Código do modo (0 a 6), ou ausente.
@@ -1785,45 +1814,45 @@
    * Preenche e trava o seletor de perfil (vagas × contexto) com os perfis do modelo carregado e o perfil vivo marcado.
    *
    * @return {void}
-   * @llmdoc As opções são só os `perfis` do modelo ativo em `/api/modelos`, sem título de grupo nem código da
-   *         produção, com o valor `<modelo>|<perfil>`; trocar de modelo é no seletor de modelo. O perfil vivo vem de `perfil_ativo` do `/api/estado` (a verdade do motor), e o "fora
-   *         do catálogo" é o `catalogado` dado pelo servidor, não a comparação com o catálogo do navegador, que pode
+   * @llmdoc As opções são só os `profiles` do modelo ativo em `/api/modelos`, sem título de grupo nem código da
+   *         produção, com o valor `<modelo>|<perfil>`; trocar de modelo é no seletor de modelo. O perfil vivo vem de `active_profile` do `/api/estado` (a verdade do motor), e o "fora
+   *         do catálogo" é o `cataloged` dado pelo servidor, não a comparação com o catálogo do navegador, que pode
    *         estar atrasado logo depois de uma troca. Perfil vivo que nenhuma produção declara aparece como opção extra
    *         "(not in catalog)" e o selo fica em aviso, para nunca esconder um perfil que subiu
-   *         sem escolha. Perfil que o servidor não troca (`trocavel=false`; "(in validation)" quando `em_prova`, o perfil
+   *         sem escolha. Perfil que o servidor não troca (`switchable=false`; "(in validation)" quando `on_trial`, o perfil
    *         cadastrado que ainda espera a prova física) aparece desabilitado; o seletor só destrava com pelo menos um destino trocável diferente do vivo. As opções só são
    *         refeitas quando mudam, para a consulta periódica não fechar a lista aberta.
    */
   function atualizarSeletorPerfil() {
     if (!seletorPerfilUI) return;
     const modeloAtivo = (estado.modeloNome && estado.modelosCatalogo.find(function (m) { return m.id === estado.modeloNome; })) ||
-      estado.modelosCatalogo.find(function (m) { return m.ativo; }) || null;
+      estado.modelosCatalogo.find(function (m) { return m.active; }) || null;
     const vivo = estado.perfilAtivo;
     const trocando = Boolean(estado.trocandoModelo);
-    const catalogado = !vivo || !vivo.id || vivo.catalogado !== false;
-    const rotuloVivo = (vivo && (vivo.rotulo || vivo.id)) || '';
+    const catalogado = !vivo || !vivo.id || vivo.cataloged !== false;
+    const rotuloVivo = (vivo && (vivo.label || vivo.id)) || '';
     const valorVivo = modeloAtivo && vivo && vivo.id ? modeloAtivo.id + SEPARADOR_MODELO_PERFIL + vivo.id : '';
     let destinos = 0;
     const grupos = estado.modelosCatalogo.filter(function (modelo) {
-      return modeloAtivo ? modelo.id === modeloAtivo.id : Boolean(modelo.ativo);
+      return modeloAtivo ? modelo.id === modeloAtivo.id : Boolean(modelo.active);
     }).map(function (modelo) {
-      const perfis = Array.isArray(modelo.perfis) ? modelo.perfis : [];
+      const perfis = Array.isArray(modelo.profiles) ? modelo.profiles : [];
       const opcoes = perfis.map(function (perfil) {
         const valor = modelo.id + SEPARADOR_MODELO_PERFIL + perfil.id;
-        const desligada = !perfil.trocavel && valor !== valorVivo;
+        const desligada = !perfil.switchable && valor !== valorVivo;
         if (!desligada && valor !== valorVivo) destinos += 1;
         const partesDica = [];
-        const vagasNum = Number(perfil.vagas);
-        const ctxNum = Number(perfil.contexto);
-        if (perfil.vagas !== undefined && perfil.vagas !== null && Number.isFinite(vagasNum) &&
-            perfil.contexto !== undefined && perfil.contexto !== null && Number.isFinite(ctxNum)) {
+        const vagasNum = Number(perfil.slots);
+        const ctxNum = Number(perfil.context);
+        if (perfil.slots !== undefined && perfil.slots !== null && Number.isFinite(vagasNum) &&
+            perfil.context !== undefined && perfil.context !== null && Number.isFinite(ctxNum)) {
           partesDica.push(formatarNumero(vagasNum, 0) +
             (vagasNum === 1 ? ' concurrent request, ' : ' concurrent requests, ') +
             formatarNumero(ctxNum, 0) + ' tokens each (prompt + output)');
         }
         return {
           valor: valor,
-          texto: (perfil.rotulo || perfil.id) + (perfil.trocavel ? '' : perfil.em_prova ? ' (in validation)' : ' (not switchable)'),
+          texto: (perfil.label || perfil.id) + (perfil.switchable ? '' : perfil.on_trial ? ' (in validation)' : ' (not switchable)'),
           detalhe: '',
           dica: partesDica.join(' · '),
           desligada: desligada
@@ -1894,15 +1923,15 @@
   /**
    * Abre o progresso no modal comum quando o servidor relata uma troca em andamento que este chat não pediu.
    *
-   * @param {Object|undefined} troca `troca_modelo` do `/api/estado` ou `troca` do `/api/modelos`.
+   * @param {Object|undefined} troca `model_switch` do `/api/estado` ou `switch` do `/api/modelos`.
    * @return {void}
    * @llmdoc `ModalNapkin.acompanharTroca` não abre com outro modal aberto (a troca pedida aqui já está no modal dela)
    *         nem duas vezes a mesma troca; sem efeito no modo de demonstração.
    */
   function acompanharTrocaEmCurso(troca) {
-    if (estado.demo || estado.trocandoModelo || !troca || !troca.em_andamento) return;
+    if (estado.demo || estado.trocandoModelo || !troca || !troca.in_progress) return;
     const promessa = window.ModalNapkin.acompanharTroca(troca);
-    if (promessa) seguirTrocaNoModal(troca.modelo || troca.producao, troca.perfil || null, promessa);
+    if (promessa) seguirTrocaNoModal(troca.model || troca.production, troca.profile || null, promessa);
   }
 
   /**
@@ -1914,32 +1943,32 @@
    *         (`acompanharTrocaEmCurso`).
    */
   function aplicarCatalogoModelos(catalogo) {
-    if (!catalogo || !Array.isArray(catalogo.modelos)) return;
-    estado.modelosCatalogo = catalogo.modelos;
+    if (!catalogo || !Array.isArray(catalogo.models)) return;
+    estado.modelosCatalogo = catalogo.models;
     estado.ultimoCatalogoMs = Date.now();
-    estado.trocaHabilitada = Boolean(catalogo.troca_habilitada);
-    if (catalogo.perfil_ativo) estado.perfilAtivo = catalogo.perfil_ativo;
+    estado.trocaHabilitada = Boolean(catalogo.switch_enabled);
+    if (catalogo.active_profile) estado.perfilAtivo = catalogo.active_profile;
     if (seletorModeloUI) {
-      seletorModeloUI.definirOpcoes(catalogo.modelos.map(function (item) {
+      seletorModeloUI.definirOpcoes(catalogo.models.map(function (item) {
         const dims = [];
-        if (item.camadas) dims.push(item.camadas + 'L');
-        if (item.especialistas) dims.push(item.especialistas + 'E' + (item.top_k ? ' top-' + item.top_k : ''));
+        if (item.layers) dims.push(item.layers + 'L');
+        if (item.experts) dims.push(item.experts + 'E' + (item.top_k ? ' top-' + item.top_k : ''));
         if (item.precisao) dims.push(item.precisao);
         return {
           valor: item.id,
-          texto: item.nome + (item.disponivel === false ? ' (unavailable)' : ''),
+          texto: item.name + (item.available === false ? ' (unavailable)' : ''),
           detalhe: dims.join(' · '),
-          dica: item.descricao || '',
-          desligada: item.disponivel === false && !item.ativo
+          dica: item.description || '',
+          desligada: item.available === false && !item.active
         };
       }));
     }
-    if (catalogo.modelo_ativo) {
-      estado.modelo = catalogo.modelo_ativo;
-      estado.modeloNome = catalogo.modelo_ativo;
+    if (catalogo.active_model) {
+      estado.modelo = catalogo.active_model;
+      estado.modeloNome = catalogo.active_model;
     }
     atualizarSeletorModeloEstado();
-    acompanharTrocaEmCurso(catalogo.troca);
+    acompanharTrocaEmCurso(catalogo.switch);
   }
 
   /**
@@ -1951,17 +1980,17 @@
   async function consultarCatalogoModelos() {
     if (estado.demo) {
       aplicarCatalogoModelos({
-        modelo_ativo: 'Qwen3.8-Flash-Next',
-        perfil_ativo: { id: '4x65536', vagas: 4, contexto: 65536, rotulo: '4 slots × 65,536 tokens', producao: 'B41439RMP17', catalogado: true },
-        troca_habilitada: false,
-        modelos: [
-          { id: 'Qwen3.8-Flash-Next', nome: 'Qwen3.8-Flash-Next', ativo: true, disponivel: true, gdn_mxfp4: false, gdn_mxfp4_modo: 0,
-            perfis: [{ id: '4x65536', vagas: 4, contexto: 65536, rotulo: '4 slots × 65,536 tokens', producao: 'B41439RMP17', trocavel: true }] },
-          { id: 'Qwen3.8-Flash-Next-fast', nome: 'Qwen3.8-Flash-Next-fast', ativo: false, disponivel: true, gdn_mxfp4: true, gdn_mxfp4_modo: 1 },
-          { id: 'Qwen4-35B-A3B', nome: 'Qwen4-35B-A3B', ativo: false, disponivel: true, gdn_mxfp4: false, gdn_mxfp4_modo: 0 },
-          { id: 'Qwen4-35B-A3B-fast', nome: 'Qwen4-35B-A3B-fast', ativo: false, disponivel: true, gdn_mxfp4: true, gdn_mxfp4_modo: 3 }
+        active_model: 'Qwen3.8-Flash-Next',
+        active_profile: { id: '4x65536', slots: 4, context: 65536, label: '4 slots × 65,536 tokens', production: 'B41439RMP17', cataloged: true },
+        switch_enabled: false,
+        models: [
+          { id: 'Qwen3.8-Flash-Next', name: 'Qwen3.8-Flash-Next', active: true, available: true, gdn_mxfp4: false, gdn_mxfp4_mode: 0,
+            profiles: [{ id: '4x65536', slots: 4, context: 65536, label: '4 slots × 65,536 tokens', production: 'B41439RMP17', switchable: true }] },
+          { id: 'Qwen3.8-Flash-Next-fast', name: 'Qwen3.8-Flash-Next-fast', active: false, available: true, gdn_mxfp4: true, gdn_mxfp4_mode: 1 },
+          { id: 'Qwen4-35B-A3B', name: 'Qwen4-35B-A3B', active: false, available: true, gdn_mxfp4: false, gdn_mxfp4_mode: 0 },
+          { id: 'Qwen4-35B-A3B-fast', name: 'Qwen4-35B-A3B-fast', active: false, available: true, gdn_mxfp4: true, gdn_mxfp4_mode: 3 }
         ],
-        troca: { em_andamento: false, fase: 'ocioso' }
+        switch: { in_progress: false, phase: 'idle' }
       });
       return;
     }
@@ -1997,16 +2026,16 @@
       return;
     }
     const modeloCatalogo = estado.modelosCatalogo.find(function (m) { return m.id === modeloDestino; }) || null;
-    const perfisDestino = (modeloCatalogo && Array.isArray(modeloCatalogo.perfis)) ? modeloCatalogo.perfis : [];
+    const perfisDestino = (modeloCatalogo && Array.isArray(modeloCatalogo.profiles)) ? modeloCatalogo.profiles : [];
     const perfilEscolhido = perfil ? perfisDestino.find(function (p) { return p.id === perfil; }) || null
-      : perfisDestino.find(function (p) { return p.padrao; }) || null;
+      : perfisDestino.find(function (p) { return p.default; }) || null;
     const vivo = estado.perfilAtivo || {};
     const focoOrigem = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     await seguirTrocaNoModal(modeloDestino, perfil, window.ModalNapkin.trocarModelo({
       titulo: mesmoModelo ? 'Switch profile' : 'Switch model',
-      origem: { modelo: estado.modeloNome, perfilRotulo: vivo.rotulo || vivo.id || null, producao: vivo.producao || null },
-      destino: { modelo: modeloDestino, perfil: perfil, perfilRotulo: perfilEscolhido ? perfilEscolhido.rotulo : null,
-        producao: perfilEscolhido ? perfilEscolhido.producao : null },
+      origem: { modelo: estado.modeloNome, perfilRotulo: vivo.label || vivo.id || null, producao: vivo.production || null },
+      destino: { modelo: modeloDestino, perfil: perfil, perfilRotulo: perfilEscolhido ? perfilEscolhido.label : null,
+        producao: perfilEscolhido ? perfilEscolhido.production : null },
       observacao: 'The context kept in the engine for this chat is dropped; the chat history in this browser stays.'
     }), focoOrigem);
   }
@@ -2026,11 +2055,11 @@
         throw new Error('HTTP ' + resposta.status);
       }
       const dadosEstado = await resposta.json();
-      const trocaAtivaAgora = Boolean(dadosEstado && dadosEstado.troca_modelo && dadosEstado.troca_modelo.em_andamento);
+      const trocaAtivaAgora = Boolean(dadosEstado && dadosEstado.model_switch && dadosEstado.model_switch.in_progress);
       const trocaAcabou = estado.trocaRemotaAtiva && !trocaAtivaAgora;
       estado.trocaRemotaAtiva = trocaAtivaAgora;
       aplicarEstadoMotor(dadosEstado);
-      const catAtivo = estado.modelosCatalogo.find(function (m) { return m.ativo; }) || null;
+      const catAtivo = estado.modelosCatalogo.find(function (m) { return m.active; }) || null;
       const modeloMudou = Boolean(catAtivo && estado.idModeloEstadoReal && catAtivo.id !== estado.idModeloEstadoReal);
       const catalogoExpirado = !estado.gerando && (Date.now() - estado.ultimoCatalogoMs >= 15000);
       if (!estado.modelosCatalogo.length || trocaAcabou || (!estado.gerando && modeloMudou) || catalogoExpirado) {
@@ -2040,10 +2069,10 @@
       const trocaDesde = window.ModalNapkin.trocaEmProgressoDesde();
       if (trocaDesde !== null) {
         const segundos = Math.max(1, Math.round((Date.now() - trocaDesde) / 1000));
-        elementos.estadoMotor.dataset.estado = 'fila';
+        elementos.estadoMotor.dataset.estado = 'queued';
         elementos.estadoTexto.textContent = 'Restarting HTTP (' + segundos + ' s)…';
       } else {
-        elementos.estadoMotor.dataset.estado = 'indisponivel';
+        elementos.estadoMotor.dataset.estado = 'unavailable';
         elementos.estadoTexto.textContent = 'Engine unavailable';
         elementos.estadoMotor.title = 'Engine unavailable';
         if (!estado.demo) atualizarAndamento('No engine update; waiting for the stream…');
@@ -2057,42 +2086,43 @@
   /**
    * Aplica o dicionário de `estado()` do motor ao indicador e à barra de progresso.
    *
-   * @param {Object} dados Resposta de `/api/estado` (formato do contrato).
+   * @param {Object} dados Resposta de `/api/estado` (chaves públicas em inglês, `chaves_api.CHAVES_API`).
    * @return {void}
    * @llmdoc Mostra fila, contexto usado e o modo `-fast` (`gdn_mxfp4`, também na dica do seletor); a barra só reflete
    *         o motor durante a geração desta aba. No modo de demonstração o andamento é do fluxo simulado e o motor real
-   *         não o altera. Guarda o perfil vivo (`perfil_ativo`) para o seletor de perfil e mostra a partida do motor
-   *         (`partida_motor`): "Engine starting" enquanto a partida pedida pelas ferramentas de troca abre a troca do
-   *         perfil carregado. Uma troca de modelo ou de perfil em andamento (`troca_modelo`) abre o progresso no modal
+   *         não o altera. Guarda o perfil vivo (`active_profile`) para o seletor de perfil e mostra a partida do motor
+   *         (`engine_start`): "Engine starting" enquanto a partida pedida pelas ferramentas de troca abre a troca do
+   *         perfil carregado. Uma troca de modelo ou de perfil em andamento (`model_switch`) abre o progresso no modal
    *         (`acompanharTrocaEmCurso`).
    */
   function aplicarEstadoMotor(dados) {
-    const nomeEstado = dados.estado || 'desconhecido';
-    const partida = (dados.partida_motor && typeof dados.partida_motor === 'object') ? dados.partida_motor : null;
-    const iniciando = Boolean(partida && partida.fase === 'starting');
-    elementos.estadoMotor.dataset.estado = iniciando ? 'fila' : nomeEstado;
-    const rotulos = { ocioso: 'Engine ready', fila: 'Engine busy', lendo: 'Reading prompt', gerando: 'Generating', erro: 'Engine error' };
+    const nomeEstado = dados.state || 'desconhecido';
+    const partida = (dados.engine_start && typeof dados.engine_start === 'object') ? dados.engine_start : null;
+    const iniciando = Boolean(partida && partida.phase === 'starting');
+    elementos.estadoMotor.dataset.estado = iniciando ? 'queued' : nomeEstado;
+    // Rótulo de cada `state` público do motor (`chaves_api.VALORES_PUBLICOS_EN["estado_motor"]`).
+    const rotulos = { idle: 'Engine ready', queued: 'Engine busy', reading: 'Reading prompt', generating: 'Generating', error: 'Engine error' };
     let texto = iniciando ? 'Engine starting' : (rotulos[nomeEstado] || 'State not reported');
-    if (dados.perfil_ativo && typeof dados.perfil_ativo === 'object') {
-      estado.perfilAtivo = dados.perfil_ativo;
+    if (dados.active_profile && typeof dados.active_profile === 'object') {
+      estado.perfilAtivo = dados.active_profile;
     }
-    const modoPesos = rotularModoPesos(dados.gdn_mxfp4_modo);
+    const modoPesos = rotularModoPesos(dados.gdn_mxfp4_mode);
     if (dados.gdn_mxfp4 === true) {
       texto += ' · ' + modoPesos.curto;
     }
-    if (dados.fila) {
-      texto += ' · queue ' + dados.fila;
+    if (dados.queue) {
+      texto += ' · queue ' + dados.queue;
     }
-    if (Number.isFinite(dados.contexto_usado) && dados.contexto_usado > 0 && Number.isFinite(dados.contexto_max)) {
-      texto += ' · context ' + formatarNumero(dados.contexto_usado, 0) + '/' + formatarNumero(dados.contexto_max, 0);
+    if (Number.isFinite(dados.context_used) && dados.context_used > 0 && Number.isFinite(dados.max_context)) {
+      texto += ' · context ' + formatarNumero(dados.context_used, 0) + '/' + formatarNumero(dados.max_context, 0);
     }
-    const ativo = (dados.modelo_ativo && typeof dados.modelo_ativo === 'object') ? dados.modelo_ativo : null;
-    const idBruto = (ativo && ativo.id) || dados.modelo || dados.modelo_nome || (ativo && ativo.nome) || '';
+    const ativo = (dados.active_model && typeof dados.active_model === 'object') ? dados.active_model : null;
+    const idBruto = (ativo && ativo.id) || dados.model || dados.model_name || (ativo && ativo.name) || '';
     const idEstadoReal = (!idBruto || String(idBruto).toLowerCase() === 'mk395') ? '' : String(idBruto);
     estado.idModeloEstadoReal = idEstadoReal;
-    const catAtivoEstado = estado.modelosCatalogo.find(function (m) { return m.ativo; }) || null;
+    const catAtivoEstado = estado.modelosCatalogo.find(function (m) { return m.active; }) || null;
     const idModelo = idEstadoReal || (catAtivoEstado && catAtivoEstado.id) || estado.modeloNome || 'Qwen3.8-Flash-Next';
-    const nomeBruto = dados.modelo_nome || (ativo && ativo.nome) || (catAtivoEstado && catAtivoEstado.nome) || idModelo;
+    const nomeBruto = dados.model_name || (ativo && ativo.name) || (catAtivoEstado && catAtivoEstado.name) || idModelo;
     const nomeModelo = String(nomeBruto).toLowerCase() === 'mk395' ? idModelo : nomeBruto;
     estado.modeloNome = idModelo;
     estado.modelo = idModelo;
@@ -2100,38 +2130,38 @@
     if (seletorModeloUI && !estado.modelosCatalogo.length) {
       seletorModeloUI.definirOpcoes([{ valor: idModelo, texto: nomeModelo, desligada: false }]);
     }
-    const familiaCss = (ativo && (ativo.familia_ui || ativo.id)) || String(idModelo).toLowerCase();
+    const familiaCss = (ativo && (ativo.ui_family || ativo.id)) || String(idModelo).toLowerCase();
     elementos.seloModelo.dataset.familia = String(familiaCss).toLowerCase();
     const linhasTooltip = ['Active model: ' + (nomeModelo !== idModelo ? nomeModelo + ' (' + idModelo + ')' : idModelo)];
     if (ativo) {
       const dims = [];
-      if (ativo.camadas) dims.push(ativo.camadas + ' layers');
-      if (ativo.oculto) dims.push('hidden=' + ativo.oculto);
-      if (ativo.especialistas) dims.push(ativo.especialistas + ' experts' + (ativo.top_k ? ' top-' + ativo.top_k : ''));
+      if (ativo.layers) dims.push(ativo.layers + ' layers');
+      if (ativo.hidden) dims.push('hidden=' + ativo.hidden);
+      if (ativo.experts) dims.push(ativo.experts + ' experts' + (ativo.top_k ? ' top-' + ativo.top_k : ''));
       if (dims.length) linhasTooltip.push('Architecture: ' + dims.join(' · '));
-      if (ativo.pasta_pesos) linhasTooltip.push('Weights: ' + ativo.pasta_pesos);
-      if (ativo.dll_pasta || ativo.dll) linhasTooltip.push('Build: ' + [ativo.dll_pasta, ativo.dll].filter(Boolean).join('\\'));
-      if (ativo.modo) linhasTooltip.push('Mode: ' + rotularModoMotor(ativo.modo) + (ativo.vagas ? ' (' + ativo.vagas + ' slots)' : '') + (ativo.rota_lote ? ' · ' + ativo.rota_lote : ''));
+      if (ativo.weights_dir) linhasTooltip.push('Weights: ' + ativo.weights_dir);
+      if (ativo.dll_dir || ativo.dll) linhasTooltip.push('Build: ' + [ativo.dll_dir, ativo.dll].filter(Boolean).join('\\'));
+      if (ativo.mode) linhasTooltip.push('Mode: ' + rotularModoMotor(ativo.mode) + (ativo.slots ? ' (' + ativo.slots + ' slots)' : '') + (ativo.batch_route ? ' · ' + ativo.batch_route : ''));
     }
-    if (Number.isInteger(dados.gdn_mxfp4_modo)) {
+    if (Number.isInteger(dados.gdn_mxfp4_mode)) {
       linhasTooltip.push('Weights mode: ' + modoPesos.longo);
     }
-    if (Number.isFinite(dados.contexto_max)) {
-      linhasTooltip.push('Max context: ' + formatarNumero(dados.contexto_max, 0) + ' tokens per slot');
+    if (Number.isFinite(dados.max_context)) {
+      linhasTooltip.push('Max context: ' + formatarNumero(dados.max_context, 0) + ' tokens per slot');
     }
-    if (estado.perfilAtivo && estado.perfilAtivo.rotulo) {
-      linhasTooltip.push('Profile: ' + estado.perfilAtivo.rotulo + (estado.perfilAtivo.catalogado !== false ? '' : ' (not in catalog)'));
+    if (estado.perfilAtivo && estado.perfilAtivo.label) {
+      linhasTooltip.push('Profile: ' + estado.perfilAtivo.label + (estado.perfilAtivo.cataloged !== false ? '' : ' (not in catalog)'));
     }
-    if (partida && partida.fase === 'failed') {
-      linhasTooltip.push('Engine start failed: ' + (partida.erro || 'no message'));
-    } else if (partida && partida.fase === 'deferred') {
-      linhasTooltip.push('Engine start deferred (the GPU queue asked for the bench): ' + (partida.motivo || ''));
+    if (partida && partida.phase === 'failed') {
+      linhasTooltip.push('Engine start failed: ' + (partida.error || 'no message'));
+    } else if (partida && partida.phase === 'deferred') {
+      linhasTooltip.push('Engine start deferred (the GPU queue asked for the bench): ' + (partida.reason || ''));
     }
     if (seletorModeloUI) {
       seletorModeloUI.definirEstadoVisual({ titulo: linhasTooltip.join('\n') });
     }
     atualizarSeletorModeloEstado();
-    acompanharTrocaEmCurso(dados.troca_modelo);
+    acompanharTrocaEmCurso(dados.model_switch);
     elementos.entrada.placeholder = 'Message ' + nomeModelo + '…';
     const conversaAtual = obterConversaAtiva();
     const tituloBase = (conversaAtual && conversaAtual.titulo) ? conversaAtual.titulo : 'Chat';
@@ -2141,16 +2171,16 @@
     }
     elementos.estadoTexto.textContent = texto;
     elementos.estadoMotor.title = texto + ' · model ' + nomeModelo;
-    if (dados.cache_prefixo?.disponivel === true) {
+    if (dados.prefix_cache?.available === true) {
       estado.cachePrefixo = true;
       elementos.resumoCache.textContent = 'History saved in this browser. Prefix cache active in the engine.';
-    } else if (dados.cache_prefixo?.disponivel === false) {
+    } else if (dados.prefix_cache?.available === false) {
       estado.cachePrefixo = false;
       elementos.resumoCache.textContent = 'History saved only in this browser. No prefix cache between messages.';
     }
     const envio = estado.envio;
     if (!envio || estado.demo) return;
-    const atual = dados.requisicao_atual;
+    const atual = dados.current_request;
     if (envio.primeiraResposta !== null) {
       atualizarAndamento('Receiving the response…');
     } else if (envio.primeiroTrecho !== null) {
@@ -2159,22 +2189,22 @@
       atualizarAndamento('Sending to the server…');
     } else if (iniciando) {
       atualizarAndamento('Starting the engine with ' + idModelo +
-        (estado.perfilAtivo && estado.perfilAtivo.rotulo ? ' · ' + estado.perfilAtivo.rotulo : '') +
+        (estado.perfilAtivo && estado.perfilAtivo.label ? ' · ' + estado.perfilAtivo.label : '') +
         ' after the server restart (weights already loaded)…');
-    } else if (dados.motor_real?.sessao === 'preparando') {
+    } else if (dados.real_engine?.session === 'preparing') {
       atualizarAndamento('Opening the engine session for ' + idModelo +
-        (estado.perfilAtivo && estado.perfilAtivo.rotulo ? ' · ' + estado.perfilAtivo.rotulo : '') +
+        (estado.perfilAtivo && estado.perfilAtivo.label ? ' · ' + estado.perfilAtivo.label : '') +
         '… (weights already loaded)');
     } else if (atual?.id !== envio.id) {
-      atualizarAndamento(dados.fila > 0 ? 'In the engine queue…' : 'Waiting for inference to start…');
-    } else if (nomeEstado === 'fila' && dados.motor_real) {
+      atualizarAndamento(dados.queue > 0 ? 'In the engine queue…' : 'Waiting for inference to start…');
+    } else if (nomeEstado === 'queued' && dados.real_engine) {
       atualizarAndamento('Opening the engine session for ' + idModelo +
-        (estado.perfilAtivo && estado.perfilAtivo.rotulo ? ' · ' + estado.perfilAtivo.rotulo : '') +
+        (estado.perfilAtivo && estado.perfilAtivo.label ? ' · ' + estado.perfilAtivo.label : '') +
         '… (weights already loaded)');
-    } else if (nomeEstado === 'lendo') {
-      const fracao = Number.isFinite(atual.progresso) ? atual.progresso : null;
+    } else if (nomeEstado === 'reading') {
+      const fracao = Number.isFinite(atual.progress) ? atual.progress : null;
       atualizarAndamento(fracao === null ? 'Reading the prompt…' : `Reading the prompt · ${formatarNumero(fracao * 100, 0)}%`, fracao);
-    } else if (nomeEstado === 'gerando') {
+    } else if (nomeEstado === 'generating') {
       atualizarAndamento('Generating · waiting for the first chunk…');
     } else {
       atualizarAndamento('Waiting for the request stream…');
@@ -2522,7 +2552,7 @@
    * @param {Object} corpoPedido Corpo montado por `montarPedidoAPI`; a última pergunta é citada na resposta.
    * @return {{read: Function}} Leitor no contrato de `ReadableStreamDefaultReader`, com bytes SSE.
    * @llmdoc Simula leitura do prompt com barra determinada, raciocínio em `reasoning_content` (como o servidor o
-   *         separa), resposta em Markdown, `usage` e `x_napkin.metricas`. Os números são fictícios e o pedido nunca
+   *         separa), resposta em Markdown, `usage` e `x_napkin.metrics`. Os números são fictícios e o pedido nunca
    *         sai do navegador.
    */
   function criarLeitorDemo(sinal, corpoPedido) {
@@ -2549,7 +2579,7 @@
     const saida = fila.length;
     fila.push({ atraso: 60, texto: sse({ id: id, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) });
     fila.push({ atraso: 10, texto: sse({ id: id, choices: [], usage: { prompt_tokens: 128, completion_tokens: saida, prompt_tokens_details: { cached_tokens: 0 } },
-      x_napkin: { metricas: { prefill_tok_s: 1650.0, decode_tok_s: 28.4, preparo_ms: 40, ttft_ms: 210, ttft_com_preparo_ms: 250, mtp_aceitacao: 0.68 } } }) });
+      x_napkin: { metrics: { prefill_tok_s: 1650.0, decode_tok_s: 28.4, setup_ms: 40, ttft_ms: 210, ttft_with_setup_ms: 250, mtp_acceptance: 0.68 } } }) });
     fila.push({ atraso: 0, texto: 'data: [DONE]\n\n' });
     let indice = 0;
     let leuPrompt = false;

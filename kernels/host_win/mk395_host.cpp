@@ -1,18 +1,19 @@
 // PORTE-395 F6: host Windows do megakernel no gfx1151 (Radeon 8060S, Ryzen AI MAX+ 395), compilado como a DLL do motor
 // trocável (mk395_motor_hip.hip).
 // Responsabilidades:
-//   1. sessão HIP da receita Linux sem mudança de ABI: o sessao_runtime.cpp do native/gfx1151 entra inteiro nesta
-//      unidade (mk_criar carrega o persistente.hsaco por hipModuleLoadDataEx, sonda a residência com o próprio kernel,
-//      mk_alocar/mk_escrever/mk_ler, mk_capturar + mk_captura_cadeia + mk_replay, latch DEF-A3);
+//   1. sessão HIP nativa sem HSACO externo: o sessao_runtime.cpp do native/gfx1151 entra inteiro nesta unidade
+//      (mk_criar() fornece gestão de arenas/faixas, mk_alocar/mk_escrever/mk_ler e eventos de lote; toda a
+//      computação roda nos executores dedicados hipGraph_t compilados diretamente na biblioteca compartilhada);
 //   2. plano dos bancos pelos cabeçalhos dos 131 shards crus e pelo config.json (leiaute_pesos.h: leiautes fundidos
 //      dos contratos da INTEG, experts MXFP4 no ladrilho da F3-MoE, não-expert INT8 por canal, router e
 //      shared_expert_gate BF16, vetores do contrato F32) e do estado do decode (KV da QSA, estado e conv da GDN, conv
 //      da PLE, residual HC, P4 com 320 faixas), alocação e zeramento;
 //   3. carga do checkpoint cru (C:\mk395\pesos, NTFS) shard a shard e tensor a tensor, com o INT8 por canal e a
 //      reordenação MXFP4 feitos na subida para a GPU (shard que falta é erro);
-//   4. modo=serve: processo filho do runtime/serve_395.py (laço de modo_serve.h sobre o ExecutorHIP: escritas do
-//      passo pela sessão, Engram síncrono de engram/engram_sincrono.h, captura única do programa no 1º passo com o
-//      programa estático de produção anexado e mk_replay por passo, leitura do argmax);
+//   4. modo=serve (serve_lote=<1..8>): processo filho do servidor NAPKIN (laço LOTE-MUX v1 de servir_lote_justaposto.h
+//      sobre os executores nativos hipGraph_t compilados na DLL — ExecutorPrefillGrandeHIP, ExecutorDraftPrefillBlocoHIP,
+//      ExecutorVerifyLoteHIP, ExecutorDraftLoteHIP, ExecutorRedraftAvulsoHIP e ExecutorPublicarLoteHIP — com ExecutorHIP
+//      fornecendo ligações de buffers, zeragem D2D, Engram síncrono/no fluxo e dispersão de entradas);
 //   5. MK395_MOTOR_DLL (mk395_motor_hip.hip, MOTOR-RESIDENTE): DLL trocável do residente_pesos.exe, com o ponto de
 //      entrada mk395_motor_executar e os bancos de peso do residente (faixas externas da sessão) no lugar da alocação,
 //      zeragem e carga próprias; só modo=serve.
@@ -27,8 +28,8 @@
 //      (com imagem_linhas_max) carrega a torre e reserva a memória dela na abertura da troca
 //      (torre_visao_serve_hip.h), e a fonte `pixels` das linhas `imagem` a roda antes do prefill, na publicação de
 //      cada vaga.
-// Uso (argv do InterfaceMotor): mk395_host <persistente.hsaco> pesos=<dir> [cabecalhos=<dir>] [config=<config.json>] [carregar=1]
-//                 [grid=0|1] [bancos=completo] [contexto=32768] [lote=1] [m=4]
+// Uso (argv do InterfaceMotor): mk395_host pesos=<dir> [cabecalhos=<dir>] [config=<config.json>] [carregar=1]
+//                 [bancos=completo] [contexto=32768] [lote=1] [m=4]
 //                 [modo=serve programa=<mkg1> manifesto=<tsv> [contexto=32768] [cap=<CAP>] [quente_linhas=<S>]
 //                  [prefill16=<mkg1> manifesto16=<tsv>] [prefill32=<mkg1> manifesto32=<tsv>]
 //                  [prefill64=<mkg1> manifesto64=<tsv>] [pedidos=<arquivo de protocolo>]
@@ -82,8 +83,8 @@
 //   O parser ainda lê modo=producao|programa, so_carga, amostra, execucoes, tokens e modo_producao; o executar_motor
 //   recusa qualquer modo fora do serve, so_carga, amostra e carregar=0 logo depois de ler as opções; o protocolo é
 //   separado antes da leitura, então toda recusa sai no stderr da captura.
-//   series=1 (serve): depois do último passo, as séries passo a passo de cada executor (linhas SERIE: kernel
-//   hipEvent, parede do replay, sobra e passo do host), para a janela quieta; não muda nenhum passo.
+//   series=1 (serve): depois do último passo, as séries passo a passo de cada executor (linhas SERIE: tempo_hipEvent,
+//   parede, sobra e passo do host), para a janela quieta; não muda nenhum passo.
 //   MTP (programa_mtp/draft/publicar): o protocolo ganha `mtp <âncora> <posição> <limite>` e o replay forçado do
 //   contrato A16 `forcar <âncora> <posição> <p1> <p2> <p3> <n>` (modo_serve.h::LacoServeMTP); cada passo MTP imprime
 //   no stderr a linha `mtp tempos` (modo=sincrono: parede e kernel hipEvent de cada draft, verify, publicação e
@@ -93,9 +94,8 @@
 //   modo=serve: processo filho do orquestrador (runtime/serve_395.py): só os bancos de peso do plano, programa ligado,
 //   Engram síncrono sobre a tabela de <pesos> e o protocolo de linha de modo_serve.h no stdin/stdout. O stdout do
 //   processo vira o stderr (as linhas da sessão e do host) e o protocolo sai num descritor duplicado do stdout
-//   original. prefillM=/manifestoM= (M = 16, 32, 64): formas do
-//   prefill em blocos (linha `bloco <posição> <t0> ... <tM-1>` do protocolo), cada uma com sua captura estática e seu
-//   programa estático anexado, sobre os mesmos pesos, estados e nível quente do decode M1; pedidos=<arquivo>: o mesmo
+//   original. prefillM=/manifestoM= (M = 16, 32, 64): compatibilidade de manifesto das formas de prefill (o motor
+//   nativo executa todo prefill pelo ExecutorPrefillGrandeHIP / ExecutorDraftPrefillBlocoHIP); pedidos=<arquivo>: o mesmo
 //   protocolo lido de um arquivo em vez do stdin (provas e TTFT), com uma linha "serve pedido ..." por pedido. O nível quente do serve tem o S do programa
 //   (elementos do manifesto / 160, gerador --engram-slots), porque o gather Engram do MKG1 lê o banco inteiro com a
 //   quantidade fixada na emissão; o vínculo global.engram.nivel_quente é alocado por último e o S tem de caber em
@@ -108,26 +108,16 @@
 //   cabecalhos: os 131 shards, ou só os cabeçalhos deles com os mesmos nomes (padrão: pesos); config: padrão
 //   <pesos>/config.json;
 //   bancos=completo: o plano inteiro (o serve exige completo).
-//   grid: política do grid operacional da sessão (1 = todos os sondados, padrão do 395: grid 80 pela sonda, guia
-//   de-para v2 §5; 0 = sondados/2, a margem D-022 do MI300).
-//   O serve anexa à captura o programa estático de produção (mk_captura_cadeia com o descritor de
-//   programa_estatico::montar_descritor, a lista MKG1 em rodízio por nível no grid da captura); recusa é erro. O host
-//   imprime "serve programa_estatico=sim ...".
-//   modo_serve=<bits> (padrão 24588 = CADEIA|INV|PRODUCAO|VALIDA_MEMO): o MKG1 do serve tem
-//   tarefas de classe VIVA (PLE_GATHER lê os ids que o PLE_HASH do mesmo passo grava, validacao_r77b.h), que o
-//   prevalidar() inteiro do início do lançamento (8204, sem VALIDA_MEMO) recusa com DESCRITOR_INVALIDO; com o bit
-//   16384 a parte DESCRITOR é validada uma vez por memo e a parte VIVA na CTA dona, depois dos pais (calibracao.h).
-//   Com o bit 16 (MODO_CADEIA_PRE; 24604 = padrão + 16) as entradas do down do HC W8A16 com M 4 (verify M4 e redraft-m4) pré-carregam o
-//   próprio peso durante a espera dos pais (PRE-HC-BAIXO, programa_do_serve); o host imprime no stderr
-//   "pre_carga_hc_baixo entradas=<n> ..." por programa anexado.
+//   modo_serve=<bits>: aceita por compatibilidade com os JSONs de motor já publicados (sem efeito nos executores
+//   nativos hipGraph_t da biblioteca compartilhada).
 //   DRAFT-PREFILL-BLOCO (draft_prefill_caminho=bloco): reserva a arena antes do Engram (ReservaDraftPrefillBlocoHIP) e
 //   liga ExecutorDraftPrefillBlocoHIP (draft_prefill_bloco_hip.h) ao laço; o KV do draft dos sub-blocos do prompt sai
 //   dos kernels de bloco do prefill sobre os pesos MTP do re-draft M1. Com serve_lote (servir_lote_justaposto.h), uma
 //   reserva para as N vagas e um executor por vaga, ligado aos caches do draft M1 dela. Sem a opção, nada muda.
-// Saída: linhas "chave=valor" e, por caminho, "RESULTADO <caminho> ok|falhou ..." (o chamador grava no registro.tsv).
+// Saída: linhas "chave=valor" e, por caminho, "RESULTADO <caminho> ok|failed ..." (o chamador grava no registro.tsv).
 // Compilação: pela receita versionada (scripts/receita_build_395.sh), na unidade mk395_motor_hip.hip.
 // @package megakernel.host_win
-// @llmdoc Host C++ padrão + HIP (sem POSIX no Windows), com pesos carregados por tensor e programa estático finito.
+// @llmdoc Host C++ padrão + HIP (sem POSIX no Windows), com pesos carregados por tensor e executores nativos hipGraph_t na DLL.
 //   Decode M1/MTP3 e prefill M16/M32/M64 compartilham pesos, estados target e Engram; entradas e temporários são
 //   privados por forma. prefill_prompt_tokens admite de uma a quatro requisições textuais conhecidas antes de HIP,
 //   mantém stdin para a cauda (um bloco externo só na GPU ou passos M1) e o MTP, e não renova capacidade NPU
@@ -239,13 +229,857 @@
 //   densa E3 cedida (entrada ou saida): antecipado enfileira preparar_B_W8_E3 antes da
 //   espera de entrada; antecipado_faixa_apos_X também faz a faixa GPU complementar
 //   esperar o preparo de X. Substitui MEGAKERNEL_E3_PREPARO_B_ANTECIPADO, que recusa a sessão E3.
+#if defined(MK395_MODELO_MISTRAL5_NANO)
+// Motor nativo gfx1151 do Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): 44 blocos físicos + MTP depth=3.
+// Compila exclusivamente os 25 kernels nativos do Mistral 5 Nano (`0 B/lane` spill) com o mesmo símbolo ABI
+// `mk395_motor_executar(const InterfaceMotor*)` usado pelo residente e pelo servidor HTTP.
+#include "interface_motor.h"
+#include "interface_mistral5_abi.h"
+#include "executor_mistral5_hip.h"
+#include "torre_visao_pixtral_hip.h"
+#include "secao_pixels.h"
+#if !defined(__HIP_DEVICE_COMPILE__)
+#if defined(_WIN32)
+#include "memoria_processo.h"
+#include "secao_pixels_win32.h"
+#else
+#include "memoria_processo_posix.h"
+#include "secao_pixels_posix.h"
+#endif
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#define MK395_M5_EXPORTAR __declspec(dllexport)
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#define MK395_M5_EXPORTAR __attribute__((visibility("default")))
+#endif
+
+namespace {
+
+using namespace megakernel::host_win;
+using namespace megakernel::host_win::mistral5;
+
+/**
+ * Separa o descritor 1 (protocolo) e redireciona stdout para stderr na DLL do Mistral 5 Nano.
+ *
+ * @return std::FILE* fluxo de protocolo pronto para linhas `pronto`/`token`/`fim`
+ * @throws std::runtime_error falha ao duplicar descritor
+ */
+std::FILE* separar_protocolo_m5() {
+    std::fflush(stdout);
+#if defined(_WIN32)
+    const int fd_prot=_dup(1);
+    if(fd_prot<0) throw std::runtime_error("separar_protocolo_m5: _dup(1) failed");
+    if(_dup2(2,1)<0) { _close(fd_prot); throw std::runtime_error("separar_protocolo_m5: _dup2(2,1) failed"); }
+    (void)_setmode(fd_prot,_O_BINARY);
+    std::FILE* f=_fdopen(fd_prot,"wb");
+    if(!f) { _close(fd_prot); throw std::runtime_error("separar_protocolo_m5: _fdopen failed"); }
+    return f;
+#else
+    const int fd_prot=::fcntl(1,F_DUPFD_CLOEXEC,0);
+    if(fd_prot<0) throw std::runtime_error("separar_protocolo_m5: fcntl(F_DUPFD_CLOEXEC) failed");
+    if(::dup2(2,1)<0) { ::close(fd_prot); throw std::runtime_error("separar_protocolo_m5: dup2(2,1) failed"); }
+    std::FILE* f=::fdopen(fd_prot,"wb");
+    if(!f) { ::close(fd_prot); throw std::runtime_error("separar_protocolo_m5: fdopen failed"); }
+    return f;
+#endif
+}
+
+/** Opções de execução do motor nativo Mistral 5 Nano lidas de `argv`. */
+struct OpcoesMistral5 {
+    std::string pesos;
+    uint32_t contexto=65536u;
+    uint32_t vagas=1u;
+    uint32_t gdn_mxfp4=0u;
+    bool gdn_mxfp4_explicito=false;
+    bool delta_e8m0=true;
+    bool delta_e8m0_explicito=false;
+    std::string kv_cache="fp8";
+    std::string modo="serve";
+    std::string torre_visao;
+    uint32_t imagem_linhas_max=0u;
+    bool usar_mtp=true;
+    uint32_t mtp_profundidade=1u;
+    bool mtp_adaptativo=false;
+    bool mtp_hibrido=true;
+    bool usar_lookup=true;
+    bool dedup_moe_m4=true;
+    bool usar_grafo=true;
+    bool usar_triagem=true;
+    bool usar_prefill_wmma=true;
+    bool perfil=false;
+};
+
+/**
+ * Converte string decimal não-negativa estrita em `uint64_t` (recusa sinal, lixo ou overflow).
+ *
+ * @param s texto decimal
+ * @param valor_out resultado validado
+ * @return bool verdadeiro se válido
+ */
+bool analisar_u64_estrito(const std::string& s,uint64_t& valor_out) {
+    if(s.empty()) return false;
+    uint64_t acc=0ull;
+    for(const char c:s) {
+        if(c<'0' || c>'9') return false;
+        const uint64_t d=uint64_t(c-'0');
+        if(acc>(UINT64_MAX-d)/10ull) return false;
+        acc=acc*10ull+d;
+    }
+    valor_out=acc;
+    return true;
+}
+
+/**
+ * Converte string inteira com sinal estrita em `int64_t` (recusa lixo ou overflow).
+ *
+ * @param s texto inteiro
+ * @param valor_out resultado validado
+ * @return bool verdadeiro se válido
+ */
+bool analisar_i64_estrito(const std::string& s,int64_t& valor_out) {
+    if(s.empty()) return false;
+    size_t i=0u;
+    bool neg=false;
+    if(s[0]=='-') { neg=true; i=1u; }
+    if(i>=s.size()) return false;
+    uint64_t mag=0ull;
+    if(!analisar_u64_estrito(s.substr(i),mag)) return false;
+    if(neg) {
+        if(mag>uint64_t(INT64_MAX)+1ull) return false;
+        valor_out=(mag==uint64_t(INT64_MAX)+1ull) ? INT64_MIN : -int64_t(mag);
+    } else {
+        if(mag>uint64_t(INT64_MAX)) return false;
+        valor_out=int64_t(mag);
+    }
+    return true;
+}
+
+/**
+ * Analisa `argv` do motor Mistral 5 Nano em modo `serve` em modo estritamente fail-loud.
+ *
+ * @param argc número de argumentos
+ * @param argv argumentos (`chave=valor`)
+ * @return OpcoesMistral5 opções validadas
+ * @throws std::runtime_error opção desconhecida, repetida, malformada ou fora da faixa
+ */
+OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
+    OpcoesMistral5 o;
+    bool viu_pesos=false,viu_modo=false,viu_ctx=false,viu_vagas=false,viu_kv=false;
+    bool viu_mtp=false,viu_mtp_prof=false,viu_mtp_adapt=false,viu_mtp_hib=false,viu_lookup=false,viu_dedup=false;
+    bool viu_grafo=false,viu_triagem=false,viu_prefill_wmma=false,viu_perfil=false;
+    for(int i=1;i<argc;++i) {
+        const std::string arg=argv[i];
+        const size_t eq=arg.find('=');
+        if(eq==std::string::npos) {
+            throw std::runtime_error("mistral5: invalid argument without '=': "+arg);
+        }
+        const std::string k=arg.substr(0,eq),v=arg.substr(eq+1);
+        if(k=="pesos") {
+            if(viu_pesos || v.empty()) throw std::runtime_error("mistral5: pesos= repeated or empty");
+            o.pesos=v; viu_pesos=true;
+        } else if(k=="modo") {
+            if(viu_modo) throw std::runtime_error("mistral5: modo= repeated");
+            o.modo=v; viu_modo=true;
+        } else if(k=="contexto") {
+            if(viu_ctx) throw std::runtime_error("mistral5: contexto= repeated");
+            uint64_t c=0ull;
+            if(!analisar_u64_estrito(v,c) || c==0ull || (c%16ull)!=0ull ||
+               c>uint64_t(dimensoes_mistral5::CONTEXTO_MAX_NATIVO))
+                throw std::runtime_error("mistral5: invalid contexto: "+v);
+            o.contexto=uint32_t(c); viu_ctx=true;
+        } else if(k=="serve_lote") {
+            if(viu_vagas) throw std::runtime_error("mistral5: serve_lote= repeated");
+            uint64_t n=0ull;
+            if(!analisar_u64_estrito(v,n) || n<1ull || n>8ull)
+                throw std::runtime_error("mistral5: serve_lote accepts 1..8: "+v);
+            o.vagas=uint32_t(n); viu_vagas=true;
+        } else if(k=="gdn_mxfp4") {
+            if(o.gdn_mxfp4_explicito) throw std::runtime_error("mistral5: gdn_mxfp4= repeated");
+            uint64_t m=0ull;
+            if(!analisar_u64_estrito(v,m) || (m!=0ull && m!=6ull))
+                throw std::runtime_error("mistral5: gdn_mxfp4 accepts 0 (Normal) or 6 (--fast): "+v);
+            o.gdn_mxfp4=uint32_t(m); o.gdn_mxfp4_explicito=true;
+        } else if(k=="mxfp4_delta_e8m0") {
+            if(o.delta_e8m0_explicito) throw std::runtime_error("mistral5: mxfp4_delta_e8m0= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.delta_e8m0=true;
+            else if(v=="0" || v=="nao" || v=="false") o.delta_e8m0=false;
+            else throw std::runtime_error("mistral5: invalid mxfp4_delta_e8m0: "+v);
+            o.delta_e8m0_explicito=true;
+        } else if(k=="kv_cache") {
+            if(viu_kv) throw std::runtime_error("mistral5: kv_cache= repeated");
+            if(v!="fp8") {
+                throw std::runtime_error("mistral5: only kv_cache=fp8 is supported by ExecutorMistral5HIP (got: "+v+")");
+            }
+            o.kv_cache=v; viu_kv=true;
+        } else if(k=="torre_visao") {
+            if(!o.torre_visao.empty() || v.empty()) throw std::runtime_error("mistral5: torre_visao= repeated or empty");
+            o.torre_visao=v;
+        } else if(k=="imagem_linhas_max") {
+            if(o.imagem_linhas_max!=0u) throw std::runtime_error("mistral5: imagem_linhas_max= repeated");
+            uint64_t lim=0ull;
+            if(!analisar_u64_estrito(v,lim) || lim==0ull || lim>16384ull)
+                throw std::runtime_error("mistral5: invalid imagem_linhas_max: "+v);
+            o.imagem_linhas_max=uint32_t(lim);
+        } else if(k=="mtp") {
+            if(viu_mtp) throw std::runtime_error("mistral5: mtp= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.usar_mtp=true;
+            else if(v=="0" || v=="nao" || v=="false") o.usar_mtp=false;
+            else throw std::runtime_error("mistral5: invalid mtp: "+v);
+            viu_mtp=true;
+        } else if(k=="mtp_profundidade") {
+            if(viu_mtp_prof) throw std::runtime_error("mistral5: mtp_profundidade= repeated");
+            uint64_t pr=0ull;
+            if(!analisar_u64_estrito(v,pr) || pr<1ull || pr>3ull)
+                throw std::runtime_error("mistral5: mtp_profundidade accepts 1..3: "+v);
+            o.mtp_profundidade=uint32_t(pr);
+            viu_mtp_prof=true;
+        } else if(k=="mtp_adaptativo") {
+            if(viu_mtp_adapt) throw std::runtime_error("mistral5: mtp_adaptativo= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.mtp_adaptativo=true;
+            else if(v=="0" || v=="nao" || v=="false") o.mtp_adaptativo=false;
+            else throw std::runtime_error("mistral5: invalid mtp_adaptativo: "+v);
+            viu_mtp_adapt=true;
+        } else if(k=="mtp_hibrido") {
+            if(viu_mtp_hib) throw std::runtime_error("mistral5: mtp_hibrido= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.mtp_hibrido=true;
+            else if(v=="0" || v=="nao" || v=="false") o.mtp_hibrido=false;
+            else throw std::runtime_error("mistral5: invalid mtp_hibrido: "+v);
+            viu_mtp_hib=true;
+        } else if(k=="lookup") {
+            if(viu_lookup) throw std::runtime_error("mistral5: lookup= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.usar_lookup=true;
+            else if(v=="0" || v=="nao" || v=="false") o.usar_lookup=false;
+            else throw std::runtime_error("mistral5: invalid lookup: "+v);
+            viu_lookup=true;
+        } else if(k=="dedup_moe") {
+            if(viu_dedup) throw std::runtime_error("mistral5: dedup_moe= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.dedup_moe_m4=true;
+            else if(v=="0" || v=="nao" || v=="false") o.dedup_moe_m4=false;
+            else throw std::runtime_error("mistral5: invalid dedup_moe: "+v);
+            viu_dedup=true;
+        } else if(k=="grafo") {
+            if(viu_grafo) throw std::runtime_error("mistral5: grafo= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.usar_grafo=true;
+            else if(v=="0" || v=="nao" || v=="false") o.usar_grafo=false;
+            else throw std::runtime_error("mistral5: invalid grafo: "+v);
+            viu_grafo=true;
+        } else if(k=="triagem") {
+            if(viu_triagem) throw std::runtime_error("mistral5: triagem= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.usar_triagem=true;
+            else if(v=="0" || v=="nao" || v=="false") o.usar_triagem=false;
+            else throw std::runtime_error("mistral5: invalid triagem: "+v);
+            viu_triagem=true;
+        } else if(k=="prefill_wmma") {
+            if(viu_prefill_wmma) throw std::runtime_error("mistral5: prefill_wmma= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.usar_prefill_wmma=true;
+            else if(v=="0" || v=="nao" || v=="false") o.usar_prefill_wmma=false;
+            else throw std::runtime_error("mistral5: invalid prefill_wmma: "+v);
+            viu_prefill_wmma=true;
+        } else if(k=="perfil") {
+            if(viu_perfil) throw std::runtime_error("mistral5: perfil= repeated");
+            if(v=="1" || v=="sim" || v=="true") o.perfil=true;
+            else if(v=="0" || v=="nao" || v=="false") o.perfil=false;
+            else throw std::runtime_error("mistral5: invalid perfil: "+v);
+            viu_perfil=true;
+        } else {
+            throw std::runtime_error("mistral5: unknown option: "+k);
+        }
+    }
+    if(o.modo!="serve") throw std::runtime_error("mistral5: only modo=serve is supported");
+    if(!o.torre_visao.empty() && o.imagem_linhas_max==0u)
+        throw std::runtime_error("mistral5: torre_visao= requires imagem_linhas_max=");
+    if(o.imagem_linhas_max>0u && o.torre_visao.empty())
+        throw std::runtime_error("mistral5: imagem_linhas_max= requires torre_visao=");
+    return o;
+}
+
+/**
+ * Bloco zerado único de 30,19 MiB compartilhado entre vagas para resetar os estados recorrentes GDP via D2D
+ * (`~0,15 ms` a ~200 GB/s em vez de `~65 ms` no `hipMemset` do ROCm Windows em `gfx1151`).
+ */
+struct BlocoZerosGDPMistral5 {
+    float* s_zeros = nullptr;
+    float* conv_zeros = nullptr;
+    BlocoZerosGDPMistral5() = default;
+    BlocoZerosGDPMistral5(const BlocoZerosGDPMistral5&) = delete;
+    BlocoZerosGDPMistral5& operator=(const BlocoZerosGDPMistral5&) = delete;
+    ~BlocoZerosGDPMistral5() {
+        if (s_zeros) (void)hipFree(s_zeros);
+        if (conv_zeros) (void)hipFree(conv_zeros);
+    }
+    void inicializar() {
+        const size_t bs = size_t(EstadoVagaMistral5HIP::FLOATS_S_TOTAL) * sizeof(float);
+        const size_t bc = size_t(EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL) * sizeof(float);
+        if (hipMalloc(reinterpret_cast<void**>(&s_zeros), bs) != hipSuccess || hipMemset(s_zeros, 0, bs) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&conv_zeros), bc) != hipSuccess || hipMemset(conv_zeros, 0, bc) != hipSuccess) {
+            throw std::runtime_error("mistral5: failed to allocate zeroed GDP reset template");
+        }
+    }
+};
+
+/**
+ * Zera in-place os estados recorrentes GDP (30,19 MiB) via cópia D2D de `zeros` (~0,15 ms) e reseta contadores.
+ *
+ * @param vaga estado pré-alocado da vaga
+ * @param zeros bloco zerado de referência para D2D rápido
+ * @return void
+ * @throws std::runtime_error falha HIP no `hipMemcpyAsync`
+ */
+void resetar_vaga_mistral5_inplace(EstadoVagaMistral5HIP& vaga,const BlocoZerosGDPMistral5& zeros) {
+    using namespace dimensoes_mistral5;
+    if(vaga.contaminada) {
+        throw std::runtime_error("mistral5: slot contaminated by an earlier HIP failure");
+    }
+    if(hipMemcpyAsync(vaga.gdp_estado_s_bloco,zeros.s_zeros,size_t(EstadoVagaMistral5HIP::FLOATS_S_TOTAL)*sizeof(float),
+                      hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipMemcpyAsync(vaga.gdp_conv_bloco,zeros.conv_zeros,size_t(EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL)*sizeof(float),
+                      hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipStreamSynchronize(vaga.stream_exec)!=hipSuccess) {
+        vaga.contaminada=true;
+        throw std::runtime_error("mistral5: D2D reset of GDP states failed");
+    }
+    vaga.posicao_atual=0u;
+    vaga.mtp_kv_posicao=0u;
+    vaga.ultimo_oculto_pronto=false;
+    vaga.mtp_ema_aceitos=2.5f;
+    vaga.mtp_pular_restantes=0u;
+    vaga.mtp_pausa_atual=4u;
+    vaga.mtp_rodadas_baixas=0u;
+    vaga.mtp_streak_cheio=0u;
+    vaga.mtp_em_m4=false;
+    vaga.historico_tokens.clear();
+    vaga.lookup_falhas_seguidas=0u;
+    vaga.lookup_pular_restantes=0u;
+}
+
+/** Imagem Pixtral registrada numa vaga (grade pós-merge 2×2 e deslocamento no banco `buf_visao_emb`). */
+struct ImagemVagaM5 {
+    uint32_t inicio=0u;   ///< primeiro slot `[IMG]` no prompt
+    uint32_t h_m=0u;      ///< linhas pós-merge
+    uint32_t w_m=0u;      ///< colunas pós-merge
+    uint32_t off_emb=0u;  ///< índice inicial em `vaga.buf_visao_emb`
+    uint32_t span_prompt() const noexcept { return h_m * (w_m + 1u); }  ///< `h_m` linhas × (`w_m` `[IMG]` + 1 `[IMG_BREAK]`/`[IMG_END]`)
+};
+
+/** Estado de sessão de protocolo LOTE-MUX v1 associado a cada vaga `EstadoVagaMistral5HIP`. */
+struct SessaoVagaMistral5 {
+    EstadoVagaMistral5HIP vaga;
+    uint32_t total_prompt=0u;
+    uint32_t recebidos=0u;
+    uint32_t max_saida=0u;
+    int32_t ultimo_token=-1;
+    bool ativa=false;
+    std::vector<ImagemVagaM5> imagens;
+    uint32_t linhas_visao_usadas=0u;
+};
+
+/**
+ * Converte string hexadecimal sem prefixo em `uint64_t` (recusa vazia, caracteres inválidos ou overflow).
+ *
+ * @param s texto hexadecimal
+ * @param out valor decodificado
+ * @return bool verdadeiro se válido
+ */
+bool analisar_hex64_estrito(const std::string& s,uint64_t& out) {
+    if(s.empty() || s.size()>16u) return false;
+    uint64_t acc=0ull;
+    for(const char c:s) {
+        uint64_t d=0ull;
+        if(c>='0' && c<='9') d=uint64_t(c-'0');
+        else if(c>='a' && c<='f') d=10ull+uint64_t(c-'a');
+        else if(c>='A' && c<='F') d=10ull+uint64_t(c-'A');
+        else return false;
+        acc=(acc<<4)|d;
+    }
+    out=acc;
+    return true;
+}
+
+/**
+ * Valida e calcula o vetor `visao_idx` (`-1` para texto/separadores ou índice em `buf_visao_emb` para `[IMG]`) de um bloco.
+ *
+ * @param s sessão da vaga
+ * @param pos_base posição inicial no prompt
+ * @param ids tokens do bloco
+ * @param n_tokens quantidade de tokens do bloco
+ * @param out_idx vetor preenchido quando há sobreposição com alguma imagem
+ * @param motivo_erro mensagem descritiva se algum token violar o contrato visual
+ * @return int `1` se há embeddings visuais válidos, `0` se texto puro válido, `-1` se inválido (`motivo_erro` preenchido)
+ * @llmdoc Exige `ID_IMG = 10` em cada coluna `[0..w_m-1]`, `ID_IMG_QUEBRA = 12` nas linhas intermediárias e
+ *   `ID_IMG_FIM = 13` na última linha de cada imagem registrada, além de recusar qualquer token `10` fora de imagem.
+ */
+int mapear_visao_bloco_m5(const SessaoVagaMistral5& s,uint32_t pos_base,const int32_t* ids,uint32_t n_tokens,
+                          std::vector<int32_t>& out_idx,std::string& motivo_erro) {
+    out_idx.assign(n_tokens,-1);
+    bool achou=false;
+    for(uint32_t i=0u;i<n_tokens;++i) {
+        const uint32_t pos=pos_base+i;
+        bool dentro_img=false;
+        for(const auto& img:s.imagens) {
+            const uint32_t fim=img.inicio+img.span_prompt();
+            if(pos>=img.inicio && pos<fim) {
+                dentro_img=true;
+                const uint32_t rel=pos-img.inicio;
+                const uint32_t lin=rel/(img.w_m+1u);
+                const uint32_t col=rel%(img.w_m+1u);
+                if(col<img.w_m) {
+                    if(ids[i]!=10) {
+                        motivo_erro="expected [IMG] token (10) at image slot "+std::to_string(pos)+
+                                    ", got "+std::to_string(ids[i]);
+                        return -1;
+                    }
+                    out_idx[i]=int32_t(img.off_emb+lin*img.w_m+col);
+                    achou=true;
+                } else {
+                    const int32_t sep_esp=(lin+1u<img.h_m) ? 12 : 13;
+                    if(ids[i]!=sep_esp) {
+                        motivo_erro="expected image separator token ("+std::to_string(sep_esp)+") at slot "+
+                                    std::to_string(pos)+", got "+std::to_string(ids[i]);
+                        return -1;
+                    }
+                }
+                break;
+            }
+        }
+        if(!dentro_img && ids[i]==10) {
+            motivo_erro="unexpected [IMG] token (10) outside any registered image at slot "+std::to_string(pos);
+            return -1;
+        }
+    }
+    return achou ? 1 : 0;
+}
+
+/**
+ * Executa o laço de atendimento LOTE-MUX v1 (`serve_lote`) do Mistral 5 Nano sobre `ExecutorMistral5HIP`.
+ *
+ * @param argc contagem de argumentos
+ * @param argv argumentos recebidos pelo residente ou lançador
+ * @param residentes bancos de peso entregues pelo residente (`quantidade_bancos == 1` com `TabelaPesosMistral5ABI`,
+ *        ou `0` para carga autônoma via `pesos=`)
+ * @return int 0 ok, 2 erro
+ * @llmdoc Fala exatamente o contrato LOTE-MUX v1 de `napkin/server/motor/protocolo_lote.py`:
+ *   prontidão `serve MTP pronto k=3 ... lote=<N>` no stderr, `entrar <s> <total> <maximo>` -> `entrou <s>`,
+ *   `bloco <s> <posicao> <ids...>` -> `argmax <s> <id|omitido>`, `passo <s> <id> <posicao>` -> `argmax <s> <id>`,
+ *   `mtp_lote <s> <ancora> <posicao> <limite> ...` -> `aceitos_lote <s> <n> <ids...>`, `fim <s>` -> `fim <s>`.
+ *   Erros de validação de protocolo antes da GPU (`entrar`, `imagem`, sintaxe/bounds/tokens visuais de `bloco`/`passo`,
+ *   `mtp_lote` malformado, `fim`) devolvem `recusado_seq <s> <motivo>` / `recusado <motivo>` preservando todas as
+ *   vagas intactas; falhas de execução na GPU (logits não-finitos, erro HIP ou reset D2D falho) encerram a troca
+ *   fail-loud (`rc=2`) conforme o contrato de `protocolo_lote.py:34-37,640-642` e `condutor_lote.py:949`, impedindo
+ *   dessincronização em `mtp_lote` multi-vaga e vagas permanentemente envenenadas.
+ */
+int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residentes) {
+    try {
+        std::FILE* protocolo=separar_protocolo_m5();
+#if !defined(_WIN32)
+        struct FecharProtM5 {
+            std::FILE* f;
+            ~FecharProtM5() { if(f) { std::fflush(f); std::fclose(f); } }
+        } guarda_prot{protocolo};
+#endif
+        const OpcoesMistral5 o=ler_opcoes_mistral5(argc,argv);
+        if(hipSetDevice(0)!=hipSuccess) throw std::runtime_error("mistral5: hipSetDevice(0) failed");
+
+        PesosMistral5GPU pesos_proprios;
+        PesosMistral5GPU pesos_view;
+        const PesosMistral5GPU* pesos_ativos=nullptr;
+        if(residentes.quantidade_bancos==1u && residentes.bancos!=nullptr) {
+            if(residentes.bancos[0].bytes!=uint64_t(sizeof(TabelaPesosMistral5ABI)) ||
+               residentes.bancos[0].endereco==0ull) {
+                throw std::runtime_error("mistral5: BancoResidente[0] incompatible with TabelaPesosMistral5ABI");
+            }
+            const auto* abi=reinterpret_cast<const TabelaPesosMistral5ABI*>(residentes.bancos[0].endereco);
+            pesos_view=importar_abi_mistral5(*abi);
+            if(o.gdn_mxfp4_explicito) {
+                const ModoCargaMistral5 esperado=(o.gdn_mxfp4!=0u) ? ModoCargaMistral5::FastMXFP4 : ModoCargaMistral5::NormalINT8;
+                if(pesos_view.modo!=esperado) {
+                    throw std::runtime_error("mistral5: argv gdn_mxfp4 differs from the mode loaded in the resident");
+                }
+            }
+            if(o.delta_e8m0_explicito && pesos_view.delta_e8m0!=o.delta_e8m0) {
+                throw std::runtime_error("mistral5: argv mxfp4_delta_e8m0 differs from the resident");
+            }
+            pesos_ativos=&pesos_view;
+        } else if(residentes.quantidade_bancos==0u) {
+            if(o.pesos.empty()) throw std::runtime_error("mistral5: pesos= required without a resident");
+            const ModoCargaMistral5 modo_m5=(o.gdn_mxfp4!=0u)
+                ? ModoCargaMistral5::FastMXFP4
+                : ModoCargaMistral5::NormalINT8;
+            pesos_proprios=carregar_pesos_mistral5_gpu(o.pesos,modo_m5,o.delta_e8m0);
+            pesos_ativos=&pesos_proprios;
+        } else {
+            throw std::runtime_error("mistral5: quantidade_bancos inesperada: "+
+                                     std::to_string(residentes.quantidade_bancos));
+        }
+
+        ExecutorMistral5HIP executor(*pesos_ativos,o.usar_mtp,o.usar_grafo,o.perfil,o.usar_triagem,
+                                     o.mtp_profundidade,o.mtp_adaptativo,o.dedup_moe_m4,o.mtp_hibrido,o.usar_lookup);
+        std::unique_ptr<ExecutorTorrePixtralHIP> torre_pixtral;
+        if(o.imagem_linhas_max>0u) {
+            torre_pixtral=std::make_unique<ExecutorTorrePixtralHIP>(o.torre_visao,o.imagem_linhas_max);
+            std::fprintf(stderr,"VISAO_PIXTRAL torre_carregada linhas_max=%u shard=%s\n",
+                         o.imagem_linhas_max,o.torre_visao.c_str());
+            std::fflush(stderr);
+        }
+        BlocoZerosGDPMistral5 zeros_gdp;
+        zeros_gdp.inicializar();
+        std::vector<SessaoVagaMistral5> sessoes(o.vagas);
+        for(auto& s:sessoes) s.vaga.inicializar(o.contexto,16u,o.imagem_linhas_max);
+
+#if !defined(__HIP_DEVICE_COMPILE__)
+        try {
+            const auto mem_pronta=medir_memoria_processo(luid_do_dispositivo());
+            std::fprintf(stderr,"%s\n",memoria_linha("troca_pronta",mem_pronta).c_str());
+        } catch(const std::exception& e) {
+            std::fprintf(stderr,"MEMORIA_TROCA_AVISO erro=%s\n",e.what());
+        }
+#endif
+
+        // Linha de prontidão compatível com protocolo_lote.MARCA_PRONTO_LOTE ("serve MTP pronto k=3 ... lote=<N>")
+        std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d lote=%u\n",
+                     o.contexto,o.kv_cache.c_str(),int(pesos_ativos->delta_e8m0),o.vagas);
+        std::fflush(stderr);
+
+        auto responder_recusado=[&](const std::string& motivo) {
+            std::fprintf(stderr,"recusa_protocolo estado=sem_mudanca motivo=%s\n",motivo.c_str());
+            std::fflush(stderr);
+            std::fprintf(protocolo,"recusado %s\n",motivo.c_str());
+            std::fflush(protocolo);
+        };
+        auto responder_recusado_seq=[&](uint32_t slot,const std::string& motivo) {
+            std::fprintf(stderr,"recusa_protocolo estado=sem_mudanca seq=%u motivo=%s\n",slot,motivo.c_str());
+            std::fflush(stderr);
+            std::fprintf(protocolo,"recusado_seq %u %s\n",slot,motivo.c_str());
+            std::fflush(protocolo);
+        };
+
+        std::string linha;
+        while(std::getline(std::cin,linha)) {
+            if(!linha.empty() && linha.back()=='\r') linha.pop_back();
+            if(linha.empty()) continue;
+            std::istringstream iss(linha);
+            std::string cmd;
+            if(!(iss>>cmd)) continue;
+
+            if(cmd=="entrar") {
+                std::string s_slot,s_total,s_max,extra;
+                if(!(iss>>s_slot>>s_total>>s_max)) { responder_recusado("malformed entrar"); continue; }
+                uint64_t slot=0ull,total=0ull,maximo=0ull;
+                if(!analisar_u64_estrito(s_slot,slot) || slot>=o.vagas) {
+                    responder_recusado("invalid slot in entrar"); continue;
+                }
+                if((iss>>extra) || !analisar_u64_estrito(s_total,total) || !analisar_u64_estrito(s_max,maximo) ||
+                   total<1ull || maximo<1ull || total>uint64_t(o.contexto) || maximo>uint64_t(o.contexto) ||
+                   total+maximo>uint64_t(o.contexto)) {
+                    responder_recusado_seq(uint32_t(slot),"invalid parameters in entrar"); continue;
+                }
+                auto& s=sessoes[size_t(slot)];
+                if(s.ativa) { responder_recusado_seq(uint32_t(slot),"slot occupied"); continue; }
+                resetar_vaga_mistral5_inplace(s.vaga,zeros_gdp);
+                s.imagens.clear();
+                s.linhas_visao_usadas=0u;
+                s.total_prompt=uint32_t(total);
+                s.recebidos=0u;
+                s.max_saida=uint32_t(maximo);
+                s.ultimo_token=-1;
+                s.ativa=true;
+                std::fprintf(protocolo,"entrou %u\n",uint32_t(slot));
+                std::fflush(protocolo);
+            } else if(cmd=="imagem") {
+                std::string s_slot,s_ini,s_t,s_h,s_w,s_hash,s_fonte;
+                if(!(iss>>s_slot>>s_ini>>s_t>>s_h>>s_w>>s_hash>>s_fonte)) {
+                    responder_recusado("malformed imagem"); continue;
+                }
+                uint64_t slot=0ull,ini=0ull,gt=0ull,gh=0ull,gw=0ull,hash_u64=0ull;
+                if(!analisar_u64_estrito(s_slot,slot) || slot>=o.vagas) {
+                    responder_recusado("invalid slot in imagem"); continue;
+                }
+                auto& s=sessoes[size_t(slot)];
+                if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
+                auto recusar_img=[&](const std::string& motivo) {
+                    s.ativa=false;
+                    s.imagens.clear();
+                    s.linhas_visao_usadas=0u;
+                    responder_recusado_seq(uint32_t(slot),motivo);
+                };
+                if(s.recebidos>0u) {
+                    recusar_img("imagem after prompt tokens"); continue;
+                }
+                if(!torre_pixtral) {
+                    recusar_img("vision tower not loaded"); continue;
+                }
+                if(!analisar_u64_estrito(s_ini,ini) || !analisar_u64_estrito(s_t,gt) ||
+                   !analisar_u64_estrito(s_h,gh) || !analisar_u64_estrito(s_w,gw) ||
+                   !analisar_hex64_estrito(s_hash,hash_u64) || hash_u64>0xFFFFFFFFull ||
+                   gt!=1ull || gh==0ull || gw==0ull ||
+                   ini>=uint64_t(s.total_prompt) || gh>uint64_t(o.imagem_linhas_max) ||
+                   gw>uint64_t(o.imagem_linhas_max)) {
+                    recusar_img("invalid geometry or hash in imagem"); continue;
+                }
+                const uint64_t linhas64=gh*gw;
+                const uint64_t span64=gh*(gw+1ull);
+                if(linhas64==0ull || linhas64>uint64_t(o.imagem_linhas_max) ||
+                   uint64_t(s.linhas_visao_usadas)+linhas64>uint64_t(o.imagem_linhas_max) ||
+                   span64>uint64_t(s.total_prompt)-ini) {
+                    recusar_img("above imagem_linhas_max or prompt length"); continue;
+                }
+                if(!s.imagens.empty() && ini<uint64_t(s.imagens.back().inicio)+uint64_t(s.imagens.back().span_prompt())) {
+                    recusar_img("overlapping or out-of-order images"); continue;
+                }
+                if(s_fonte!="pixels") {
+                    recusar_img("mistral5 supports only pixels source in imagem"); continue;
+                }
+                std::string s_sec,s_off,s_bytes,extra;
+                uint64_t off_b=0ull,tam_b=0ull;
+                if(!(iss>>s_sec>>s_off>>s_bytes) || (iss>>extra) ||
+                   !analisar_u64_estrito(s_off,off_b) || !analisar_u64_estrito(s_bytes,tam_b)) {
+                    recusar_img("malformed pixels source in imagem"); continue;
+                }
+                const uint64_t esp_bytes=linhas64*uint64_t(dimensoes_pixtral::PATCHES_POR_TOKEN)*
+                                         uint64_t(dimensoes_pixtral::ENTRADA_PATCH)*2ull;
+                if(tam_b!=esp_bytes) {
+                    recusar_img("pixel byte count mismatch for Pixtral"); continue;
+                }
+                std::vector<uint16_t> pixels;
+                try {
+                    pixels=ler_secao_pixels(s_sec,off_b,tam_b);
+                } catch(const std::exception& e) {
+                    recusar_img(std::string("pixel section read failed: ")+e.what()); continue;
+                }
+                const uint32_t crc_calc=crc32_bytes_pixtral(pixels.data(),pixels.size()*sizeof(uint16_t));
+                if(crc_calc!=uint32_t(hash_u64)) {
+                    recusar_img("CRC-32 mismatch in image pixels"); continue;
+                }
+                const uint32_t off_emb=s.linhas_visao_usadas;
+                uint16_t* dst_emb=s.vaga.buf_visao_emb+uint64_t(off_emb)*uint64_t(dimensoes_mistral5::OCULTO);
+                torre_pixtral->executar_imagem(pixels,uint32_t(gh),uint32_t(gw),dst_emb,s.vaga.stream_exec);
+                s.imagens.push_back({uint32_t(ini),uint32_t(gh),uint32_t(gw),off_emb});
+                s.linhas_visao_usadas+=uint32_t(linhas64);
+                std::fprintf(protocolo,"imagem %u %u\n",uint32_t(slot),s.linhas_visao_usadas);
+                std::fflush(protocolo);
+            } else if(cmd=="bloco") {
+                std::string s_slot,s_pos;
+                if(!(iss>>s_slot>>s_pos)) { responder_recusado("malformed bloco"); continue; }
+                uint64_t slot=0ull,pos=0ull;
+                if(!analisar_u64_estrito(s_slot,slot) || slot>=o.vagas) {
+                    responder_recusado("invalid slot in bloco"); continue;
+                }
+                auto& s=sessoes[size_t(slot)];
+                if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
+                auto recusar_bloco=[&](const std::string& motivo) {
+                    s.ativa=false;
+                    s.imagens.clear();
+                    s.linhas_visao_usadas=0u;
+                    responder_recusado_seq(uint32_t(slot),motivo);
+                };
+                if(!analisar_u64_estrito(s_pos,pos) || pos!=uint64_t(s.recebidos)) {
+                    recusar_bloco("invalid position in bloco"); continue;
+                }
+                const uint32_t restante=s.total_prompt-s.recebidos;
+                std::vector<int32_t> ids;
+                std::string tok_s;
+                bool erro_tok=false;
+                while(iss>>tok_s) {
+                    if(ids.size()>=restante) { erro_tok=true; break; }
+                    int64_t tid=0;
+                    if(!analisar_i64_estrito(tok_s,tid) || tid<0 || tid>=dimensoes_mistral5::VOCABULARIO) {
+                        erro_tok=true; break;
+                    }
+                    ids.push_back(int32_t(tid));
+                }
+                if(erro_tok || ids.empty()) {
+                    recusar_bloco("invalid or excess tokens in bloco"); continue;
+                }
+                std::vector<int32_t> vis_idx_total;
+                std::string motivo_vis;
+                const int map_rc=mapear_visao_bloco_m5(s,s.recebidos,ids.data(),uint32_t(ids.size()),vis_idx_total,motivo_vis);
+                if(map_rc<0) {
+                    recusar_bloco(motivo_vis); continue;
+                }
+                for(size_t off=0u;off<ids.size();) {
+                    const size_t rem=ids.size()-off;
+                    const bool usar_wmma=(o.usar_prefill_wmma && rem>=16u);
+                    const uint32_t chunk=usar_wmma
+                        ? uint32_t(std::min<size_t>(ArenaPrefillMistral5HIP::M_MAX,rem))
+                        : uint32_t(std::min<size_t>(16u,rem));
+                    const bool eh_ultimo=(s.recebidos+chunk==s.total_prompt);
+                    bool tem_v=false;
+                    if(map_rc>0) {
+                        for(uint32_t k=0u;k<chunk;++k) if(vis_idx_total[off+k]>=0) { tem_v=true; break; }
+                    }
+                    if(usar_wmma) {
+                        s.ultimo_token=executor.executar_prefill_bloco(
+                            s.vaga,ids.data()+off,chunk,eh_ultimo,nullptr,
+                            tem_v ? (vis_idx_total.data()+off) : nullptr);
+                    } else {
+                        s.ultimo_token=executor.executar_passo_alvo(
+                            s.vaga,ids.data()+off,chunk,nullptr,
+                            tem_v ? (vis_idx_total.data()+off) : nullptr);
+                    }
+                    s.recebidos+=chunk;
+                    off+=chunk;
+                }
+                if(s.recebidos==s.total_prompt) {
+                    std::fprintf(protocolo,"argmax %u %d\n",uint32_t(slot),s.ultimo_token);
+                } else {
+                    std::fprintf(protocolo,"argmax %u omitido\n",uint32_t(slot));
+                }
+                std::fflush(protocolo);
+            } else if(cmd=="passo") {
+                std::string s_slot,s_id,s_pos,extra;
+                if(!(iss>>s_slot>>s_id>>s_pos) || (iss>>extra)) { responder_recusado("malformed passo"); continue; }
+                uint64_t slot=0ull,pos=0ull;
+                int64_t tid=0;
+                if(!analisar_u64_estrito(s_slot,slot) || slot>=o.vagas) {
+                    responder_recusado("invalid slot in passo"); continue;
+                }
+                auto& s=sessoes[size_t(slot)];
+                if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
+                auto recusar_passo=[&](const std::string& motivo) {
+                    s.ativa=false;
+                    s.imagens.clear();
+                    s.linhas_visao_usadas=0u;
+                    responder_recusado_seq(uint32_t(slot),motivo);
+                };
+                if(!analisar_i64_estrito(s_id,tid) || tid<0 || tid>=dimensoes_mistral5::VOCABULARIO ||
+                   !analisar_u64_estrito(s_pos,pos) || pos!=uint64_t(s.recebidos) || s.recebidos>=s.total_prompt) {
+                    recusar_passo("invalid parameters in passo"); continue;
+                }
+                const int32_t id32=int32_t(tid);
+                std::vector<int32_t> vis_idx;
+                std::string motivo_vis;
+                const int map_rc=mapear_visao_bloco_m5(s,s.recebidos,&id32,1u,vis_idx,motivo_vis);
+                if(map_rc<0) {
+                    recusar_passo(motivo_vis); continue;
+                }
+                s.ultimo_token=executor.executar_passo_alvo(s.vaga,&id32,1u,nullptr,(map_rc>0) ? vis_idx.data() : nullptr);
+                s.recebidos+=1u;
+                std::fprintf(protocolo,"argmax %u %d\n",uint32_t(slot),s.ultimo_token);
+                std::fflush(protocolo);
+            } else if(cmd=="mtp_lote") {
+                struct EntradaMTP { uint32_t slot; int32_t ancora; uint32_t lim; };
+                std::vector<EntradaMTP> entradas;
+                std::vector<bool> usada(o.vagas,false);
+                std::string s_slot,s_anc,s_pos,s_lim;
+                bool ok_lote=true;
+                while(iss>>s_slot) {
+                    if(!(iss>>s_anc>>s_pos>>s_lim)) { ok_lote=false; break; }
+                    uint64_t slot=0ull,pos=0ull,lim=0ull;
+                    int64_t anc=0;
+                    if(!analisar_u64_estrito(s_slot,slot) || slot>=o.vagas || usada[size_t(slot)] ||
+                       !analisar_i64_estrito(s_anc,anc) || anc<0 || anc>=dimensoes_mistral5::VOCABULARIO ||
+                       !analisar_u64_estrito(s_pos,pos) || !analisar_u64_estrito(s_lim,lim) || lim<1ull || lim>4ull) {
+                        ok_lote=false; break;
+                    }
+                    const auto& s=sessoes[size_t(slot)];
+                    const uint32_t passos_dec=s.vaga.posicao_atual-s.total_prompt;
+                    if(!s.ativa || s.recebidos!=s.total_prompt || pos!=uint64_t(s.vaga.posicao_atual) ||
+                       passos_dec+1u>=s.max_saida || s.vaga.posicao_atual>=o.contexto) {
+                        ok_lote=false; break;
+                    }
+                    usada[size_t(slot)]=true;
+                    const uint32_t restante_saida=s.max_saida-1u-passos_dec;
+                    const uint32_t lim_efetivo=uint32_t(std::min<uint64_t>(lim,uint64_t(restante_saida)));
+                    entradas.push_back({uint32_t(slot),int32_t(anc),lim_efetivo});
+                }
+                if(!ok_lote || entradas.empty()) {
+                    responder_recusado("invalid mtp_lote"); continue;
+                }
+                std::string resp="aceitos_lote";
+                for(const auto& e:entradas) {
+                    auto& s=sessoes[e.slot];
+                    int32_t aceitos_ids[4]={0,0,0,0};
+                    const uint32_t n_ac=executor.executar_verificar_mtp_m4(s.vaga,e.ancora,e.lim,aceitos_ids);
+                    s.ultimo_token=aceitos_ids[n_ac-1u];
+                    resp+=" "+std::to_string(e.slot)+" "+std::to_string(n_ac);
+                    for(uint32_t i=0u;i<n_ac;++i) resp+=" "+std::to_string(aceitos_ids[i]);
+                }
+                std::fprintf(protocolo,"%s\n",resp.c_str());
+                std::fflush(protocolo);
+            } else if(cmd=="fim") {
+                std::string s_slot,extra;
+                if(!(iss>>s_slot)) break;  // `fim` sem argumentos encerra o laço do motor limpo
+                if(iss>>extra) { responder_recusado("malformed fim"); continue; }
+                uint64_t slot=0ull;
+                if(!analisar_u64_estrito(s_slot,slot) || slot>=o.vagas) {
+                    responder_recusado("invalid slot in fim"); continue;
+                }
+                auto& s=sessoes[size_t(slot)];
+                if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
+                if(s.recebidos<s.total_prompt) {
+                    responder_recusado_seq(uint32_t(slot),"fim before consuming the prompt"); continue;
+                }
+                s.ativa=false;
+                s.imagens.clear();
+                s.linhas_visao_usadas=0u;
+                s.total_prompt=s.recebidos=s.max_saida=0u;
+                s.ultimo_token=-1;
+                std::fprintf(protocolo,"fim %u\n",uint32_t(slot));
+                std::fflush(protocolo);
+            } else {
+                responder_recusado("unknown command: "+cmd);
+            }
+        }
+        return 0;
+    } catch(const std::exception& e) {
+        std::fprintf(stderr,"RESULTADO mistral5 failed with exception: %s\n",e.what());
+        std::fflush(stderr);
+        return 2;
+    } catch(...) {
+        std::fprintf(stderr,"RESULTADO mistral5 failed excecao_nao_padrao=sim\n");
+        std::fflush(stderr);
+        return 2;
+    }
+}
+
+}  // namespace
+
+extern "C" MK395_M5_EXPORTAR int mk395_motor_executar(const megakernel::host_win::InterfaceMotor* residentes) {
+    if(!residentes || residentes->argc<2 || !residentes->argv) {
+        std::fprintf(stderr,"RESULTADO engine rejected interface: null or without arguments argc=%d\n",
+                     residentes ? residentes->argc : -1);
+        megakernel::host_win::fechar_CRT_da_troca();
+        return 2;
+    }
+    std::string relato;
+    if(!megakernel::host_win::descritores_da_troca(*residentes,relato)) {
+        std::fprintf(stderr,"RESULTADO engine rejected descriptors: %s\n",relato.c_str());
+        megakernel::host_win::fechar_CRT_da_troca();
+        return 2;
+    }
+    int rc=executar_motor_mistral5(residentes->argc,residentes->argv,*residentes);
+    const hipError_t pend=hipPeekAtLastError();
+    const hipError_t sinc=hipDeviceSynchronize();
+    if(pend!=hipSuccess || sinc!=hipSuccess) {
+        rc=2;
+    } else if(rc!=0) {
+        rc=megakernel::host_win::CODIGO_ERRO_HOST_LIMPO;
+    }
+    megakernel::host_win::fechar_CRT_da_troca();
+    return rc;
+}
+
+#else
 #include "../native/gfx1151/sessao_runtime.cpp"
 #include "../native/gfx1151/engram/engram_sincrono.h"
 #include "../native/gfx1151/grafo_abi.h"
 #include "../native/gfx1151/calibracao.h"
 #include "../native/gfx1151/programa_estatico_host.h"
 #include "carregador_pesos.h"
-#include "programa_mkg1.h"
+#include "estado_vaga_qwen_hip.h"
 #include "contrato_draft_sem_cabeca.h"
 #include "modo_serve.h"
 #include "lote_justaposto.h"
@@ -263,7 +1097,11 @@
 #include "multimodal_hip.h"
 #include "torre_visao_serve_hip.h"
 #include "secao_pixels.h"
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
 #include "../native/gfx1151/npu_e3_prefill/dono_HOST_prefill_e3.h"
+#else
+#include "dono_HOST_prefill_e3_stub.h"
+#endif
 #include "sessao_NPU_lote.h"
 #include "draft_prefill_mtp.h"
 #include "cabeca_draft_hip.h"
@@ -305,25 +1143,29 @@ using namespace megakernel::programa_estatico;
 static_assert(host_win::EXPERTS_BLOCOS == uint32_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR) &&
                   host_win::EXPERT_COMPARTILHADO == uint32_t(dimensoes_modelo::MOE_INDICE_COMPARTILHADO) &&
                   host_win::CAMADA_MTP == uint32_t(dimensoes_modelo::CAMADA_MTP),
-              "leiaute_pesos.h: blocos de expert e camada do MTP diferentes do dimensoes_modelo.h");
+              "leiaute_pesos.h: expert blocks and MTP layer differ from dimensoes_modelo.h");
 static_assert(host_win::GDN_LINHAS == uint64_t(dimensoes_modelo::GDN_LINHAS_ENTRADA) &&
                   host_win::QSA_ENTRADA_LINHAS == uint64_t(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) &&
                   host_win::HC_RAMOS == uint64_t(dimensoes_modelo::HC_RAMOS) &&
                   host_win::HC_H == uint64_t(dimensoes_modelo::OCULTO) &&
                   host_win::HC_BAIXO == uint64_t(dimensoes_modelo::HC_POSTO),
-              "leiaute_pesos.h: linhas da GDN, da atenção ou das HC diferentes do dimensoes_modelo.h");
+              "leiaute_pesos.h: GDN, attention or HC rows differ from dimensoes_modelo.h");
 
-#if !defined(_WIN32)
-#error "MK395_MOTOR_DLL: o motor trocável só existe no Windows (LoadLibrary do residente_pesos)"
-#endif
 #if !defined(__HIP_DEVICE_COMPILE__)
+#if defined(_WIN32)
 #include "memoria_processo.h"  // só host: nada dos cabeçalhos do Windows/DXCore entra no objeto de código da GPU
 #include "secao_pixels_win32.h"  // VISAO-PREFILL: fonte `pixels` da linha `imagem` (seção nomeada do Windows)
+#else
+#include "memoria_processo_posix.h"  // só host POSIX: hipMemGetInfo + sysfs amdgpu + /proc
+#include "secao_pixels_posix.h"      // VISAO-PREFILL POSIX: shm_open + mmap
+#endif
 #endif
 #if defined(__HIP_DEVICE_COMPILE__)
 #define MK395_EXPORTAR  // passada de dispositivo: as funções do motor são de host e o dllexport não se aplica
-#else
+#elif defined(_WIN32)
 #define MK395_EXPORTAR __declspec(dllexport)
+#else
+#define MK395_EXPORTAR __attribute__((visibility("default")))
 #endif
 
 namespace {
@@ -338,7 +1180,7 @@ namespace {
  * @llmdoc Preserva o erro da sessão antes de qualquer avanço do HOST.
  */
 void mk(int rc,void* s,const char* onde) {
-    if(rc) throw std::runtime_error(std::string(onde)+": "+(mk_erro(s) ? mk_erro(s) : "sem mensagem"));
+    if(rc) throw std::runtime_error(std::string(onde)+": "+(mk_erro(s) ? mk_erro(s) : "no message"));
 }
 /**
  * Falha explícita de chamada HIP.
@@ -365,15 +1207,9 @@ struct CasoPrefillLote {
  * @llmdoc Diagnósticos são seleções explícitas, desligadas no padrão. HC_camada3
  * não altera a semântica nem o volume do modo primeira_rota anterior. */
 struct Opcoes {
-    /// modo=serve: bits do programa estático (padrão 24588 = CADEIA|INV|PRODUCAO|VALIDA_MEMO)
+    /// modo=serve: aceito por compatibilidade com os JSONs de motor já publicados (sem efeito nos executores nativos)
     uint32_t modo_serve=MODO_PRODUCAO_MEMO;
-    std::string hsaco, pesos, cabecalhos, config, modo="producao", bancos="completo", amostra, amostra_saida="amostra_int8.bin",
-                programa, manifesto,
-                programa_mtp, manifesto_mtp, programa_draft, manifesto_draft, programa_publicar, manifesto_publicar,
-                redraft_diretorio, ///< formas estáticas prefixo M1..M8 com caches compartilhados do draft
-                programa_draft_sem_cabeca, manifesto_draft_sem_cabeca,
-                programa_draft3, manifesto_draft3, ///< draft-passo-m1x3: os três drafts do passo MTP num lançamento
-                programa_draft3_redraft, ///< REDRAFT-FUNDIDO: diretório dos draft-passo-m1x3-r1..r3 (re-draft + drafts)
+    std::string pesos, cabecalhos, config, modo="producao", bancos="completo", amostra, amostra_saida="amostra_int8.bin",
                 draft_cabeca="inteira", draft_selecao,
                 draft_selecao_manifesto, ///< opcional, só registro: vai às linhas `draft cabeca=…` e não é lido
                 pedidos,    ///< modo=serve: arquivo opcional com o mesmo protocolo do stdin
@@ -382,7 +1218,7 @@ struct Opcoes {
     int32_t despejo_de=0, despejo_ate=-1;  ///< faixa de posições despejadas (ate < 0 = sem limite)
     /// despejo_residuo_prefill=<dir>: resíduo final F32 de cada chamada do prefill grande (prova de bits); vazio desliga
     std::string despejo_residuo_prefill;
-    uint32_t execucoes=5, grid=1,
+    uint32_t execucoes=5,
              modo_producao=calibracao::MODO_CADEIA|calibracao::MODO_CADEIA_INV|calibracao::MODO_CADEIA_PRODUCAO,
              contexto=32768, lote=1, m=4, carregar=1, tokens=1, so_carga=0,
              series=0,  ///< modo=serve: 1 = séries passo a passo de cada executor no fim (SERIE), fora da medição
@@ -416,16 +1252,17 @@ struct Opcoes {
     uint32_t prefill_pedaco_M8B=0;
     /// serve_lote=<N>: serve MTP de produção para N sequências justapostas (0 = fora do lote; 1..8 = N vagas).
     uint32_t serve_lote=0;
-    std::string lote_programas;
     /// lote_prefixo_reaproveitado=vaga: prefixo guardado por vaga + árvore Radix compartilhada.
     bool lote_prefixo_vaga=false;
     /// lote_radix_slots=<0..32>: slots pré-alocados na ArvorePrefixoRadixHIP (-1 = padrão 6).
     int32_t lote_radix_slots=-1;
-    /// lote_kv_paginas=<0|>=256>: páginas físicas do pool compartilhado KV QSA (-1 = automático, 0 = legado por vaga).
+    /// lote_kv_paginas=<0|256..262143>: páginas físicas do pool compartilhado KV QSA (-1 = automático, 0 = legado por vaga).
     int32_t lote_kv_paginas=-1;
     /// kv_cache=<bf16|fp8>: formato de k_cache e v_cache da QSA (bf16 = padrão δ=0; fp8 = opt-in OCP FP8 E4M3FN).
     std::string kv_cache="bf16";
     bool kv_cache_explicito=false;
+    /// yarn_fator=<1.0..16.0>: extensão YaRN opt-in (1.0 = desligado δ=0; 2.0 = 262k -> 512k no Flash-Next).
+    double yarn_fator=1.0;
     /// lote_estacionamento_sozinha=<teto>: bancos do draft-prefill estacionado para vaga sozinha.
     uint32_t lote_estacionamento_sozinha=0;
     /// imagem_linhas_max=<linhas>: capacidade de tokens de imagem por requisição (0 = texto puro).
@@ -454,7 +1291,6 @@ struct Opcoes {
     std::string prefill_preparo_B;
     std::string diagnostico_prefill_MOE="desligado";  ///< primeiros escritores por classe de erro, opt-in
     uint64_t quente_linhas=0;  ///< S forçado do nível quente (0 = memória livre − 2 GiB)
-    std::map<uint32_t,std::string> programas_prefill, manifestos_prefill;  ///< formas opcionais 16/32/64 do prefill
 };
 /**
  * Maior linha `bloco` que o executor do prefill grande aceita.
@@ -517,6 +1353,7 @@ inline uint32_t prefixo_grande_texto(uint32_t total) {
  *   prefixo for reaproveitado). Com serve_lote (NPU-LOTE-B4) também: o plano vem do prompt de cada vaga, aberto pelo
  *   protocolo do lote (abrir_requisicao_sessao com o total e a base da vaga).
  */
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
 prefill_grande::npu::PoliticaPrefillE3 politica_prefill_E3(const Opcoes& o) {
     namespace npu=prefill_grande::npu;
     npu::PoliticaPrefillE3 politica;
@@ -527,7 +1364,7 @@ prefill_grande::npu::PoliticaPrefillE3 politica_prefill_E3(const Opcoes& o) {
     else if(o.prefill_preparo_B=="antecipado_faixa_apos_X")
         politica.modoPreparoB=npu::e3::ModoPreparoBE3::ANTECIPADO_FAIXA_APOS_X;
     else if(!o.prefill_preparo_B.empty())
-        throw std::runtime_error("prefill_preparo_B aceita somente antecipado|antecipado_faixa_apos_X");
+        throw std::runtime_error("prefill_preparo_B accepts only antecipado|antecipado_faixa_apos_X");
     politica.divisoes=npu::carregar_divisoes_plano_densas_E3(politica.diretorioE3);
     politica.tokensEntrada=o.prefill_prompt_tokens.size()==1 ? o.prefill_prompt_tokens.front()/2048*2048 :
         o.prefill_NPU_tokens ? o.prefill_NPU_tokens : 2048;
@@ -540,38 +1377,38 @@ prefill_grande::npu::PoliticaPrefillE3 politica_prefill_E3(const Opcoes& o) {
         politica.basesRequisicoes=bases;
     }
     if(o.prefill_NPU.empty() || o.prefill_NPU.back()==',')
-        throw std::runtime_error("prefill_NPU exige lista não vazia de operadores, sem item vazio");
+        throw std::runtime_error("prefill_NPU requires a non-empty list of operators, without empty items");
     std::stringstream lista(o.prefill_NPU);
     for(std::string item;std::getline(lista,item,',');) {
         npu::OperadorPrefillE3 operador;
         if(item=="moe") operador=npu::OperadorPrefillE3::MOE;
         else if(item=="entrada") operador=npu::OperadorPrefillE3::DENSA_ENTRADA;
         else if(item=="saida") operador=npu::OperadorPrefillE3::DENSA_SAIDA;
-        else throw std::runtime_error("prefill_NPU aceita moe,entrada,saida: "+item);
-        if(politica.cedidos[size_t(operador)]) throw std::runtime_error("operador prefill_NPU repetido: "+item);
+        else throw std::runtime_error("prefill_NPU accepts moe,entrada,saida: "+item);
+        if(politica.cedidos[size_t(operador)]) throw std::runtime_error("repeated prefill_NPU operator: "+item);
         politica.cedidos[size_t(operador)]=true;
     }
     auto parsear_camadas_lista=[&](const std::string& texto,const char* nome,
                                    std::array<bool,dimensoes_modelo::CAMADAS>& destino) {
         if(texto.empty() || texto.back()==',')
-            throw std::runtime_error(std::string(nome)+" exige lista não vazia, sem item vazio");
+            throw std::runtime_error(std::string(nome)+" requires a non-empty list, without empty items");
         std::stringstream camadas(texto);
         for(std::string item;std::getline(camadas,item,',');) {
             if(item.empty() || item.find_first_not_of("0123456789")!=std::string::npos)
-                throw std::runtime_error(std::string(nome)+" inválida: "+item);
+                throw std::runtime_error(std::string(nome)+" invalid: "+item);
             size_t camada=0;
             for(char digito:item) {
                 camada=camada*10+size_t(digito-'0');
                 if(camada>=destino.size())
-                    throw std::runtime_error(std::string(nome)+" fora de 0.."+std::to_string(destino.size()-1)+": "+item);
+                    throw std::runtime_error(std::string(nome)+" outside 0.."+std::to_string(destino.size()-1)+": "+item);
             }
-            if(destino[camada]) throw std::runtime_error(std::string(nome)+" repetida: "+item);
+            if(destino[camada]) throw std::runtime_error(std::string(nome)+" repeated: "+item);
             destino[camada]=true;
         }
     };
     const bool porOp=o.prefill_NPU_camadas_entrada_explicitas || o.prefill_NPU_camadas_saida_explicitas;
     if(porOp && o.prefill_NPU_camadas_explicitas)
-        throw std::runtime_error("prefill_NPU_camadas não combina com prefill_NPU_camadas_entrada/saida");
+        throw std::runtime_error("prefill_NPU_camadas cannot be combined with prefill_NPU_camadas_entrada/saida");
     politica.selecaoCamadasExplicita=o.prefill_NPU_camadas_explicitas || porOp;
     politica.selecaoCamadasPorOperador=porOp;
     if(porOp) {
@@ -589,6 +1426,7 @@ prefill_grande::npu::PoliticaPrefillE3 politica_prefill_E3(const Opcoes& o) {
     npu::validar_selecao_camadas_E3(politica);
     return politica;
 }
+#endif  // defined(_WIN32) || defined(MK395_COM_NPU_E3)
 
 /** Admite o protocolo real inteiro e recorta apenas o prompt em blocos2048.
  * @param o opções explícitas, incluindo pedidos e total finito da intervenção
@@ -603,20 +1441,20 @@ prefill_grande::npu::PoliticaPrefillE3 politica_prefill_E3(const Opcoes& o) {
 std::string preparar_protocolo_prefill(const Opcoes& o,int64_t vocabulario) {
     const uint32_t total=o.prefill_total_tokens ? o.prefill_total_tokens : o.prefill_NPU_tokens;
     if(total!=2048 && total!=4096 && total!=8192 && total!=16384 && total!=32768)
-        throw std::runtime_error("prefill frozen exige total exato2048/4096/8192/16384/32768");
+        throw std::runtime_error("prefill frozen requires an exact total of 2048/4096/8192/16384/32768");
     const uint32_t comandos=total/2048;
     if(o.pedidos.empty() || o.contexto!=32768 || o.quente_linhas!=100000000 ||
        o.draft_cabeca!="inteira" || vocabulario<=0)
-        throw std::runtime_error("prefill frozen exige pedidos, contexto32768, S100000000 e cabeça inteira");
+        throw std::runtime_error("prefill frozen requires pedidos, contexto32768, S100000000 and the full head");
     std::ifstream entrada(o.pedidos);
-    if(!entrada) throw std::runtime_error("protocolo frozen ilegível: "+o.pedidos);
+    if(!entrada) throw std::runtime_error("unreadable frozen protocol: "+o.pedidos);
     std::string linha;
-    if(!std::getline(entrada,linha)) throw std::runtime_error("protocolo frozen sem prompt real");
+    if(!std::getline(entrada,linha)) throw std::runtime_error("frozen protocol without a real prompt");
     std::istringstream prompt(linha);
     std::string comando;
     int64_t posicao=-1;
     if(!(prompt>>comando>>posicao) || comando!="bloco" || posicao!=0)
-        throw std::runtime_error("prefill frozen exige um bloco original na posição0");
+        throw std::runtime_error("prefill frozen requires an original block at position 0");
     std::vector<int64_t> tokens;
     tokens.reserve(total);
     for(;;) {
@@ -624,11 +1462,11 @@ std::string preparar_protocolo_prefill(const Opcoes& o,int64_t vocabulario) {
         if(prompt.eof()) break;
         int64_t token=-1;
         if(!(prompt>>token) || token<0 || token>=vocabulario || token>INT32_MAX || tokens.size()>=total)
-            throw std::runtime_error("prompt frozen fora do vocabulário ou do total declarado");
+            throw std::runtime_error("frozen prompt outside the vocabulary or the declared total");
         tokens.push_back(token);
     }
     if(tokens.size()!=total || tokens.size()>o.contexto)
-        throw std::runtime_error("prompt frozen não cobre o plano finito exato, sem cauda");
+        throw std::runtime_error("frozen prompt does not cover the exact finite plan, without a tail");
     std::ostringstream protocolo;
     for(uint32_t bloco=0;bloco<comandos;++bloco) {
         const uint32_t inicio=bloco*2048;
@@ -640,21 +1478,21 @@ std::string preparar_protocolo_prefill(const Opcoes& o,int64_t vocabulario) {
     bool terminou=false;
     while(std::getline(entrada,linha)) {
         if(!linha.empty() && linha.back()=='\r') linha.pop_back();
-        if(terminou) throw std::runtime_error("protocolo frozen contém dados após o fim da única requisição");
+        if(terminou) throw std::runtime_error("frozen protocol contains data after the end of the only request");
         if(linha=="fim") { terminou=true;protocolo<<"fim\n";continue; }
         if(linha.rfind("passo ",0)!=0)
-            throw std::runtime_error("prefill frozen admite somente prompt integral, passos M1 e fim");
+            throw std::runtime_error("prefill frozen admits only a full prompt, M1 steps and fim");
         const auto pedido=ler_pedido(linha);
         if(pedido.posicao!=proxima || proxima>=o.contexto || pedido.token<0 ||
            pedido.token>=vocabulario || pedido.token>INT32_MAX)
-            throw std::runtime_error("passo frozen fora da ordem, contexto ou vocabulário");
+            throw std::runtime_error("frozen step out of order, context or vocabulary");
         protocolo<<"passo "<<pedido.token<<' '<<pedido.posicao<<'\n';
         ++proxima;
     }
     if(!entrada.eof() || entrada.bad() || !terminou)
-        throw std::runtime_error("protocolo frozen incompleto ou sem fim explícito");
+        throw std::runtime_error("frozen protocol incomplete or without an explicit fim");
     if(o.prefill_total_tokens && proxima!=int64_t(total)+(total==32768 ? 0 : 15))
-        throw std::runtime_error("prefill total exige15M1 originais, exceto32768 com somente prompt/fim");
+        throw std::runtime_error("prefill total requires 15 original M1 steps, except 32768 with only prompt/fim");
     return protocolo.str();
 }
 
@@ -667,15 +1505,15 @@ std::string preparar_protocolo_prefill(const Opcoes& o,int64_t vocabulario) {
  *   Não aceita stdin, mistura A/B ou renovação depois de criar recursos. */
 void preparar_lote_prefill(Opcoes& o) {
     std::ifstream arquivo(o.prefill_lote);
-    if(!arquivo) throw std::runtime_error("manifesto prefill_lote ilegível");
+    if(!arquivo) throw std::runtime_error("unreadable prefill_lote manifest");
     std::ostringstream conteudo;conteudo<<arquivo.rdbuf();
-    if(arquivo.bad()) throw std::runtime_error("falha de leitura do manifesto prefill_lote");
+    if(arquivo.bad()) throw std::runtime_error("failed to read the prefill_lote manifest");
     const auto manifesto=json::analisar(conteudo.str());
     if(manifesto.chaves!=std::vector<std::string>{"versao","casos"} || manifesto["versao"].inteiro()!=1)
-        throw std::runtime_error("prefill_lote exige manifesto versao1 com chaves versao,casos nessa ordem");
+        throw std::runtime_error("prefill_lote requires a versao1 manifest with keys versao,casos in that order");
     const auto& casos=manifesto["casos"];
     if(casos.tipo!=json::Valor::Tipo::LISTA || casos.lista.empty() || casos.lista.size()>4)
-        throw std::runtime_error("prefill_lote exige1..4 casos finitos");
+        throw std::runtime_error("prefill_lote requires 1..4 finite cases");
     const int64_t vocabulario=ler_config(o.config)["vocab_size"].inteiro();
     std::vector<CasoPrefillLote> admitidos;
     std::set<std::string> identificadores;
@@ -683,14 +1521,14 @@ void preparar_lote_prefill(Opcoes& o) {
     for(const auto& item:casos.lista) {
         if(item.chaves!=std::vector<std::string>{"identificador","tokens_prompt","pedidos","rota"} ||
            item["rota"].str()!="NPU_entrada_GDN_camada0")
-            throw std::runtime_error("caso lote exige identificador,tokens_prompt,pedidos,rota NPU_entrada_GDN_camada0");
+            throw std::runtime_error("batch case requires identificador,tokens_prompt,pedidos,rota NPU_entrada_GDN_camada0");
         const auto total=item["tokens_prompt"].inteiro();
         if(total!=4096 && total!=8192 && total!=16384 && total!=32768)
-            throw std::runtime_error("lote exige casos4/8/16/32k; não reabre2k");
+            throw std::runtime_error("batch requires 4/8/16/32k cases; does not reopen 2k");
         CasoPrefillLote caso{item["identificador"].str(),item["pedidos"].str(),uint32_t(total)};
         if(caso.identificador.empty() || caso.identificador.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::string::npos ||
            !identificadores.insert(caso.identificador).second)
-            throw std::runtime_error("identificador lote vazio, inválido ou repetido");
+            throw std::runtime_error("empty, invalid or repeated batch identifier");
         Opcoes individual=o;
         individual.prefill_total_tokens=caso.tokens;individual.prefill_NPU_tokens=caso.tokens;
         individual.pedidos=caso.pedidos;
@@ -702,46 +1540,36 @@ void preparar_lote_prefill(Opcoes& o) {
 }
 
 /**
- * Lê as opções.
+ * Lê as opções `chave=valor` do argv do motor nativo (sem argumento posicional HSACO).
  *
  * @param argc número de argumentos
- * @param argv hsaco e chave=valor
- * @return Opcoes
- * @throws std::runtime_error: argumento ausente ou chave desconhecida
- * @llmdoc Valida capacidades e artefatos E3 antes de criar a sessão ou alocar memória. No texto, quente_linhas aceita
- *   de 1 a 100000000 (a igualdade com o S do programa MTP é conferida na carga) e prefill_estacionamento_bancos põe
- *   teto nos bancos do draft estacionado (MEMORIA262K: orçamento da GPU em 262144 tokens).
+ * @param argv executável/DLL em argv[0] seguido apenas de opções chave=valor
+ * @return Opcoes validadas
+ * @throws std::runtime_error: ausência de argumentos, argumento sem '=', chave desconhecida ou combinação inválida
+ * @llmdoc Valida capacidades e artefatos E3 antes de criar a sessão ou alocar memória. Recusa qualquer argumento
+ *   posicional sem '=' (como um caminho `.hsaco` legado) e exige `serve_lote=<1..8>` para execução 100% nativa na DLL.
+ *   No texto, quente_linhas aceita de 1 a 100000000 (a igualdade com o S do programa MTP é conferida na carga) e
+ *   prefill_estacionamento_bancos põe teto nos bancos do draft estacionado (MEMORIA262K: orçamento da GPU em 262144 tokens).
  */
 Opcoes ler_opcoes(int argc,char** argv) {
-    if(argc<3) throw std::runtime_error("uso: mk395_host <persistente.hsaco> pesos=<dir> [chave=valor ...]");
-    Opcoes o;o.hsaco=argv[1];
-    for(int i=2;i<argc;++i) {
+    if(argc<2) throw std::runtime_error("usage: mk395_host pesos=<dir> [key=value ...]");
+    Opcoes o;
+    for(int i=1;i<argc;++i) {
         const std::string a=argv[i];const auto p=a.find('=');
-        if(p==std::string::npos) throw std::runtime_error("opção sem '=': "+a);
+        if(p==std::string::npos) throw std::runtime_error("option without '=': "+a);
         const std::string k=a.substr(0,p),v=a.substr(p+1);
         if(k=="pesos") o.pesos=v; else if(k=="cabecalhos") o.cabecalhos=v; else if(k=="config") o.config=v;
         else if(k=="amostra") o.amostra=v; else if(k=="amostra_saida") o.amostra_saida=v;
         else if(k=="contexto") o.contexto=uint32_t(std::stoul(v)); else if(k=="lote") o.lote=uint32_t(std::stoul(v));
         else if(k=="m") o.m=uint32_t(std::stoul(v)); else if(k=="carregar") o.carregar=uint32_t(std::stoul(v));
         else if(k=="modo") o.modo=v; else if(k=="bancos") o.bancos=v;
-        else if(k=="execucoes") o.execucoes=uint32_t(std::stoul(v)); else if(k=="grid") o.grid=uint32_t(std::stoul(v));
+        else if(k=="execucoes") o.execucoes=uint32_t(std::stoul(v));
         else if(k=="modo_producao") o.modo_producao=uint32_t(std::stoul(v));
-        else if(k=="programa") o.programa=v; else if(k=="manifesto") o.manifesto=v;
-        else if(k=="programa_mtp") o.programa_mtp=v; else if(k=="manifesto_mtp") o.manifesto_mtp=v;
-        else if(k=="programa_draft") o.programa_draft=v; else if(k=="manifesto_draft") o.manifesto_draft=v;
-        else if(k=="programa_draft3") o.programa_draft3=v; else if(k=="manifesto_draft3") o.manifesto_draft3=v;
-        else if(k=="programa_draft3_redraft") o.programa_draft3_redraft=v;
-        else if(k=="programa_publicar") o.programa_publicar=v; else if(k=="manifesto_publicar") o.manifesto_publicar=v;
-        else if(k=="prefill16" || k=="prefill32" || k=="prefill64") o.programas_prefill[uint32_t(std::stoul(k.substr(7)))]=v;
-        else if(k=="manifesto16" || k=="manifesto32" || k=="manifesto64") o.manifestos_prefill[uint32_t(std::stoul(k.substr(9)))]=v;
-        else if(k=="redraft_diretorio") o.redraft_diretorio=v;
-        else if(k=="programa_draft_sem_cabeca") o.programa_draft_sem_cabeca=v;
-        else if(k=="manifesto_draft_sem_cabeca") o.manifesto_draft_sem_cabeca=v;
         else if(k=="draft_cabeca") o.draft_cabeca=v;
         else if(k=="draft_selecao") o.draft_selecao=v;
         else if(k=="draft_selecao_manifesto") o.draft_selecao_manifesto=v;
         else if(k=="draft_selecao_texto") {
-            if(v!="sim") throw std::runtime_error("draft_selecao_texto só aceita sim");
+            if(v!="sim") throw std::runtime_error("draft_selecao_texto only accepts sim");
             o.draft_selecao_texto=true;
         }
         else if(k=="pedidos") o.pedidos=v;
@@ -754,17 +1582,17 @@ Opcoes ler_opcoes(int argc,char** argv) {
         else if(k=="prefill_CPU_modo") o.prefill_CPU_modo=v;
         else if(k=="prefill_NPU") o.prefill_NPU=v;
         else if(k=="prefill_NPU_camadas") {
-            if(o.prefill_NPU_camadas_explicitas) throw std::runtime_error("opção prefill_NPU_camadas repetida");
+            if(o.prefill_NPU_camadas_explicitas) throw std::runtime_error("repeated prefill_NPU_camadas option");
             o.prefill_NPU_camadas_explicitas=true;o.prefill_NPU_camadas=v;
         }
         else if(k=="prefill_NPU_camadas_entrada") {
             if(o.prefill_NPU_camadas_entrada_explicitas)
-                throw std::runtime_error("opção prefill_NPU_camadas_entrada repetida");
+                throw std::runtime_error("repeated prefill_NPU_camadas_entrada option");
             o.prefill_NPU_camadas_entrada_explicitas=true;o.prefill_NPU_camadas_entrada=v;
         }
         else if(k=="prefill_NPU_camadas_saida") {
             if(o.prefill_NPU_camadas_saida_explicitas)
-                throw std::runtime_error("opção prefill_NPU_camadas_saida repetida");
+                throw std::runtime_error("repeated prefill_NPU_camadas_saida option");
             o.prefill_NPU_camadas_saida_explicitas=true;o.prefill_NPU_camadas_saida=v;
         }
         else if(k=="prefill_NPU_diretorio") o.prefill_NPU_diretorio=v;
@@ -773,110 +1601,106 @@ Opcoes ler_opcoes(int argc,char** argv) {
                 k=="prefill_NPU_espera_lote_assincrona" || k=="prefill_NPU_politica_lote" ||
                 k=="prefill_NPU_diagnostico") {
             for(const auto& itemF4:o.prefill_NPU_opcoes_F4)
-                if(itemF4.first==k) throw std::runtime_error("opção repetida: "+k);
+                if(itemF4.first==k) throw std::runtime_error("repeated option: "+k);
             o.prefill_NPU_opcoes_F4.emplace_back(k,v);
         }
         else if(k=="prefill_lote") {
-            if(!o.prefill_lote.empty() || v.empty()) throw std::runtime_error("prefill_lote exige manifesto não vazio, uma vez");
+            if(!o.prefill_lote.empty() || v.empty()) throw std::runtime_error("prefill_lote requires a non-empty manifest, once");
             o.prefill_lote=v;
         }
         else if(k=="prefill_total_tokens") {
             if(o.prefill_total_explicito || (v!="0" && v!="2048" && v!="4096" && v!="8192" && v!="16384" && v!="32768"))
-                throw std::runtime_error("prefill_total_tokens exige0/2048/4096/8192/16384/32768, uma vez");
+                throw std::runtime_error("prefill_total_tokens requires 0/2048/4096/8192/16384/32768, once");
             o.prefill_total_explicito=true;o.prefill_total_tokens=uint32_t(std::stoul(v));
         }
         else if(k=="prefill_prompt_tokens") {
             if(!o.prefill_prompt_tokens.empty() || v.empty() || v.back()==',' ||
                v.find_first_not_of("0123456789,")!=std::string::npos)
-                throw std::runtime_error("prefill_prompt_tokens exige lista de1 a4 inteiros1..262143, uma vez");
+                throw std::runtime_error("prefill_prompt_tokens requires a list of 1 to 4 integers in 1..262143, once");
             std::stringstream lista(v);
             for(std::string item;std::getline(lista,item,',');) {
                 if(item.empty() || item.size()>6 || o.prefill_prompt_tokens.size()>=4)
-                    throw std::runtime_error("prefill_prompt_tokens exige lista de1 a4 inteiros1..262143, uma vez");
+                    throw std::runtime_error("prefill_prompt_tokens requires a list of 1 to 4 integers in 1..262143, once");
                 const auto total=std::stoull(item);
                 // o teto do contexto escolhido (32768 ou 262144) é conferido depois de ler todas as opções
                 if(!total || total>=prefill_recorrencias::CONTEXTO_MAXIMO_BLOCOS)
-                    throw std::runtime_error("prompt textual fora de1..262143");
+                    throw std::runtime_error("text prompt outside 1..262143");
                 o.prefill_prompt_tokens.push_back(uint32_t(total));
             }
         }
         else if(k=="draft_prefill_formas") {
             if(!o.draft_prefill_formas.empty() || v.empty() || v.back()==',' ||
                v.find_first_not_of("0123456789,")!=std::string::npos)
-                throw std::runtime_error("draft_prefill_formas exige lista de múltiplos de 8 de 16 a 64, uma vez");
+                throw std::runtime_error("draft_prefill_formas requires a list of multiples of 8 from 16 to 64, once");
             std::stringstream lista(v);
             for(std::string item;std::getline(lista,item,',');) {
                 const auto forma=item.empty() || item.size()>2 ? 0u : uint32_t(std::stoul(item));
                 if(forma<=8 || !forma_draft_prefill_valida(forma) ||
                    std::find(o.draft_prefill_formas.begin(),o.draft_prefill_formas.end(),forma)!=o.draft_prefill_formas.end())
-                    throw std::runtime_error("draft_prefill_formas exige lista de múltiplos de 8 de 16 a 64, sem repetição");
+                    throw std::runtime_error("draft_prefill_formas requires a list of multiples of 8 from 16 to 64, without repetition");
                 o.draft_prefill_formas.push_back(forma);
             }
         }
         else if(k=="draft_prefill_caminho") {
-            if(v!="bloco") throw std::runtime_error("draft_prefill_caminho fixo em bloco");
+            if(v!="bloco") throw std::runtime_error("draft_prefill_caminho is fixed to bloco");
         }
         else if(k=="prefill_sessao") {
             if(o.prefill_sessao_aberta || v!="aberta")
-                throw std::runtime_error("prefill_sessao aceita somente aberta, uma vez");
+                throw std::runtime_error("prefill_sessao accepts only aberta, once");
             o.prefill_sessao_aberta=true;
         }
         else if(k=="prefill_prefixo_reaproveitado") {
             if(!o.prefill_prefixo_reaproveitado.empty() || o.prefill_prefixo_sessao || v.empty())
-                throw std::runtime_error("prefill_prefixo_reaproveitado exige lista de 1 a 4 bases múltiplas de 2048 ou sessao, uma vez");
+                throw std::runtime_error("prefill_prefixo_reaproveitado requires a list of 1 to 4 bases that are multiples of 2048, or sessao, once");
             if(v=="sessao") o.prefill_prefixo_sessao=true;
             else {
                 if(v.back()==',' || v.find_first_not_of("0123456789,")!=std::string::npos)
-                    throw std::runtime_error("prefill_prefixo_reaproveitado exige lista de 1 a 4 bases múltiplas de 2048 ou sessao, uma vez");
+                    throw std::runtime_error("prefill_prefixo_reaproveitado requires a list of 1 to 4 bases that are multiples of 2048, or sessao, once");
                 std::stringstream lista(v);
                 for(std::string item;std::getline(lista,item,',');) {
                     if(item.empty() || item.size()>5 || o.prefill_prefixo_reaproveitado.size()>=4)
-                        throw std::runtime_error("prefill_prefixo_reaproveitado exige lista de 1 a 4 bases múltiplas de 2048 ou sessao, uma vez");
+                        throw std::runtime_error("prefill_prefixo_reaproveitado requires a list of 1 to 4 bases that are multiples of 2048, or sessao, once");
                     const auto base=std::stoull(item);
-                    if(base>=32768 || base%2048) throw std::runtime_error("base do prefixo reaproveitado fora de múltiplo de 2048 abaixo de 32768");
+                    if(base>=32768 || base%2048) throw std::runtime_error("reused prefix base is not a multiple of 2048 below 32768");
                     o.prefill_prefixo_reaproveitado.push_back(uint32_t(base));
                 }
             }
         }
         else if(k=="prefill_continuacao") {
             if(o.prefill_continuacao_GPU || v!="GPU")
-                throw std::runtime_error("prefill_continuacao aceita somente GPU, uma vez");
+                throw std::runtime_error("prefill_continuacao accepts only GPU, once");
             o.prefill_continuacao_GPU=true;
         }
         else if(k=="prefill_pedaco_M8B") {
             const bool numerico=!v.empty() && v.size()<=5 && std::all_of(v.begin(),v.end(),[](char c){ return c>='0' && c<='9'; });
             const uint32_t pedaco=numerico ? uint32_t(std::stoul(v)) : 0u;
             if(o.prefill_pedaco_M8B || pedaco<4096 || pedaco>32768 || pedaco%2048)
-                throw std::runtime_error("prefill_pedaco_M8B aceita somente um múltiplo de 2048 de 4096 a 32768, uma vez");
+                throw std::runtime_error("prefill_pedaco_M8B accepts only a multiple of 2048 from 4096 to 32768, once");
             o.prefill_pedaco_M8B=pedaco;
         }
         else if(k=="serve_lote") {
-            if(o.serve_lote || v.size()!=1 || v[0]<'1' || v[0]>'8') throw std::runtime_error("serve_lote aceita somente 1..8, uma vez");
+            if(o.serve_lote || v.size()!=1 || v[0]<'1' || v[0]>'8') throw std::runtime_error("serve_lote accepts only 1..8, once");
             o.serve_lote=uint32_t(v[0]-'0');
-        }
-        else if(k=="lote_programas") {
-            if(!o.lote_programas.empty() || v.empty()) throw std::runtime_error("lote_programas exige diretório não vazio, uma vez");
-            o.lote_programas=v;
         }
         else if(k=="engram_quente_stagings") {
             const bool num=!v.empty() && v.size()<=2 && std::all_of(v.begin(),v.end(),[](char c){ return c>='0' && c<='9'; });
             const uint32_t kst=num ? uint32_t(std::stoul(v)) : 0u;
-            if(kst<1 || kst>16) throw std::runtime_error("engram_quente_stagings exige inteiro em [1, 16]");
+            if(kst<1 || kst>16) throw std::runtime_error("engram_quente_stagings requires an integer in [1, 16]");
             o.engram_quente_stagings=kst;
         }
         else if(k=="lote_verify_m16_wmma") {
             if(v=="sim" || v=="nao" || v=="j3j4") o.lote_verify_m16_wmma=v;
-            else throw std::runtime_error("lote_verify_m16_wmma aceita somente sim, j3j4 ou nao");
+            else throw std::runtime_error("lote_verify_m16_wmma accepts only sim, j3j4 or nao");
         }
         else if(k=="lote_lookup_min_ngram") {
             o.lote_lookup_min_ngram=int32_t(std::stoi(v));
             if(o.lote_lookup_min_ngram<3 || o.lote_lookup_min_ngram>8)
-                throw std::runtime_error("lote_lookup_min_ngram deve estar entre 3 e 8");
+                throw std::runtime_error("lote_lookup_min_ngram must be between 3 and 8");
         }
         else if(k=="lote_adaptativo_streak") {
             o.lote_adaptativo_streak=int32_t(std::stoi(v));
             if(o.lote_adaptativo_streak<0 || o.lote_adaptativo_streak>10)
-                throw std::runtime_error("lote_adaptativo_streak deve estar entre 0 e 10");
+                throw std::runtime_error("lote_adaptativo_streak must be between 0 and 10");
         }
         else if(k=="dflash2_pesos") {
             o.dflash2_pesos=v;
@@ -884,70 +1708,75 @@ Opcoes ler_opcoes(int argc,char** argv) {
         else if(k=="dflash2_al_min") {
             o.dflash2_al_min=std::stof(v);
             if(!(o.dflash2_al_min>=1.0f && o.dflash2_al_min<=8.0f))
-                throw std::runtime_error("dflash2_al_min deve estar entre 1.0 e 8.0");
+                throw std::runtime_error("dflash2_al_min must be between 1.0 and 8.0");
         }
         else if(k=="gdn_mxfp4") {
             o.gdn_mxfp4=interpretar_gdn_mxfp4(v);
         }
         else if(k=="mxfp4_delta_e8m0") {
             if(o.mxfp4_delta_e8m0_explicito)
-                throw std::runtime_error("mxfp4_delta_e8m0 especificado mais de uma vez");
+                throw std::runtime_error("mxfp4_delta_e8m0 given more than once");
             o.mxfp4_delta_e8m0=mxfp4_delta_e8m0::interpretar_delta_e8m0_texto(v.c_str(),"mxfp4_delta_e8m0");
             o.mxfp4_delta_e8m0_explicito=true;
         }
         else if(k=="lote_prefixo_reaproveitado") {
-            if(o.lote_prefixo_vaga || v!="vaga") throw std::runtime_error("lote_prefixo_reaproveitado aceita somente vaga, uma vez");
+            if(o.lote_prefixo_vaga || v!="vaga") throw std::runtime_error("lote_prefixo_reaproveitado accepts only vaga, once");
             o.lote_prefixo_vaga=true;
         }
         else if(k=="lote_radix_slots") {
             const bool numerico=!v.empty() && v.size()<=2 && std::all_of(v.begin(),v.end(),[](char c){ return c>='0' && c<='9'; });
             const int32_t slots=numerico ? int32_t(std::stol(v)) : -1;
             if(o.lote_radix_slots>=0 || slots<0 || slots>32)
-                throw std::runtime_error("lote_radix_slots aceita somente um inteiro de 0 a 32, uma vez");
+                throw std::runtime_error("lote_radix_slots accepts only an integer from 0 to 32, once");
             o.lote_radix_slots=slots;
         }
         else if(k=="lote_kv_paginas") {
             const bool numerico=!v.empty() && v.size()<=7 && std::all_of(v.begin(),v.end(),[](char c){ return c>='0' && c<='9'; });
             const int32_t paginas=numerico ? int32_t(std::stol(v)) : -1;
-            if(o.lote_kv_paginas>=0 || paginas<0 || (paginas>0 && paginas<256) || paginas>262144)
-                throw std::runtime_error("lote_kv_paginas aceita somente 0 (legado) ou um inteiro de 256 a 262144, uma vez");
+            if(o.lote_kv_paginas>=0 || paginas<0 || (paginas>0 && paginas<256) || paginas>262143)
+                throw std::runtime_error("lote_kv_paginas accepts only 0 (legacy) or an integer from 256 to 262143, once");
             o.lote_kv_paginas=paginas;
         }
         else if(k=="kv_cache") {
             if(o.kv_cache_explicito || (v!="bf16" && v!="fp8"))
-                throw std::runtime_error("kv_cache aceita somente bf16 ou fp8, uma vez");
+                throw std::runtime_error("kv_cache accepts only bf16 or fp8, once");
             o.kv_cache=v;
             o.kv_cache_explicito=true;
+        }
+        else if(k=="yarn_fator") {
+            o.yarn_fator=std::stod(v);
+            if(!(o.yarn_fator>=1.0 && o.yarn_fator<=16.0))
+                throw std::runtime_error("yarn_fator must be between 1.0 and 16.0");
         }
         else if(k=="lote_estacionamento_sozinha") {
             const bool numerico=!v.empty() && v.size()<=4 && std::all_of(v.begin(),v.end(),[](char c){ return c>='0' && c<='9'; });
             const uint32_t bancos=numerico ? uint32_t(std::stoul(v)) : 0u;
             if(o.lote_estacionamento_sozinha || bancos<1 || bancos>4096)
-                throw std::runtime_error("lote_estacionamento_sozinha aceita somente um inteiro de 1 a 4096, uma vez");
+                throw std::runtime_error("lote_estacionamento_sozinha accepts only an integer from 1 to 4096, once");
             o.lote_estacionamento_sozinha=bancos;
         }
         else if(k=="imagem_linhas_max") {
             const bool numerico=!v.empty() && v.size()<=6 && std::all_of(v.begin(),v.end(),[](char c){ return c>='0' && c<='9'; });
             const uint32_t linhas=numerico ? uint32_t(std::stoul(v)) : 0u;
             if(o.imagem_linhas_max || linhas<1 || linhas>262144)
-                throw std::runtime_error("imagem_linhas_max aceita somente um inteiro de 1 a 262144, uma vez");
+                throw std::runtime_error("imagem_linhas_max accepts only an integer from 1 to 262144, once");
             o.imagem_linhas_max=linhas;
         }
         else if(k=="torre_visao") {
             if(!o.torre_visao.empty() || v.empty())
-                throw std::runtime_error("torre_visao aceita somente um caminho de shard não vazio, uma vez");
+                throw std::runtime_error("torre_visao accepts only a non-empty shard path, once");
             o.torre_visao=v;
         }
         else if(k=="despejo_residuo_prefill") {
             if(!o.despejo_residuo_prefill.empty() || v.empty())
-                throw std::runtime_error("despejo_residuo_prefill exige diretório não vazio, uma vez");
+                throw std::runtime_error("despejo_residuo_prefill requires a non-empty directory, once");
             o.despejo_residuo_prefill=v;
         }
         else if(k=="prefill_estacionamento_bancos") {
             const bool numerico=!v.empty() && v.size()<=4 && std::all_of(v.begin(),v.end(),[](char c){ return c>='0' && c<='9'; });
             const uint32_t bancos=numerico ? uint32_t(std::stoul(v)) : UINT32_MAX;
             if(o.prefill_estacionamento_bancos!=UINT32_MAX || bancos>4096)
-                throw std::runtime_error("prefill_estacionamento_bancos aceita somente um inteiro de 0 a 4096, uma vez");
+                throw std::runtime_error("prefill_estacionamento_bancos accepts only an integer from 0 to 4096, once");
             o.prefill_estacionamento_bancos=bancos;
         }
         // Compatibilidade de manifestos de produção: flags históricas já consolidadas sempre ligadas (ou removidas) no motor.
@@ -974,105 +1803,55 @@ Opcoes ler_opcoes(int argc,char** argv) {
         }
         else if(k=="prefill_NPU_tokens") {
             if(o.prefill_NPU_tokens || (v!="2048" && v!="4096" && v!="8192" && v!="16384" && v!="32768"))
-                throw std::runtime_error("prefill_NPU_tokens exige total exato2048/4096/8192/16384/32768, uma vez");
+                throw std::runtime_error("prefill_NPU_tokens requires an exact total of 2048/4096/8192/16384/32768, once");
             o.prefill_NPU_tokens=uint32_t(std::stoul(v));
         }
         else if(k=="perfil_prefill") o.perfil_prefill=v;
         else if(k=="sonda_NPU_GPU") o.sonda_NPU_GPU=v;
         else if(k=="prefill_preparo_B") {
             if(!o.prefill_preparo_B.empty() || (v!="antecipado" && v!="antecipado_faixa_apos_X"))
-                throw std::runtime_error("prefill_preparo_B aceita somente antecipado|antecipado_faixa_apos_X, uma vez");
+                throw std::runtime_error("prefill_preparo_B accepts only antecipado|antecipado_faixa_apos_X, once");
             o.prefill_preparo_B=v;
         }
         else if(k=="diagnostico_prefill_MOE") o.diagnostico_prefill_MOE=v;
-        else if(k=="perfil_395") { if(v!="desligado") throw std::runtime_error("perfil_395 foi removido na poda"); }
+        else if(k=="perfil_395") { if(v!="desligado") throw std::runtime_error("perfil_395 was removed in the pruning"); }
         else if(k=="prefill_blocos") o.prefill_blocos=uint32_t(std::stoul(v));
         else if(k=="quente_linhas") o.quente_linhas=std::stoull(v);
         else if(k=="despejo") o.despejo=v; else if(k=="despejar") o.despejar=v;
         else if(k=="despejo_posicoes") {
             const auto h=v.find('-');
-            if(h==std::string::npos) throw std::runtime_error("despejo_posicoes=<de>-<ate>");
+            if(h==std::string::npos) throw std::runtime_error("despejo_posicoes=<from>-<to>");
             o.despejo_de=int32_t(std::stol(v.substr(0,h)));o.despejo_ate=int32_t(std::stol(v.substr(h+1)));
         }
-        else throw std::runtime_error("opção desconhecida: "+k);
+        else throw std::runtime_error("unknown option: "+k);
     }
-    if(o.prefill_sessao_aberta && !o.prefill_prompt_tokens.empty())
-        throw std::runtime_error("prefill_sessao=aberta e prefill_prompt_tokens são excludentes");
-    if(o.prefill_sessao_aberta && o.programa_mtp.empty())
-        throw std::runtime_error("prefill_sessao=aberta exige decode MTP");
-    // A sonda GPU do primeiro comando E3 só é coletada com o plano inteiro conhecido antes de HIP.
-    if(o.prefill_sessao_aberta && o.sonda_NPU_GPU=="primeiro_comando")
-        throw std::runtime_error("prefill_sessao=aberta recusa sonda_NPU_GPU=primeiro_comando");
-    if(o.prefill_continuacao_GPU && (!texto_interativo(o) || o.programa_mtp.empty()))
-        throw std::runtime_error("prefill_continuacao=GPU exige texto (prefill_prompt_tokens ou prefill_sessao) e decode MTP");
-    if(texto_interativo(o)) {
-        // O S do nível quente é o do programa MTP emitido (--engram-slots do emissor), conferido contra quente_linhas
-        // na carga ("quente_linhas diferente do programa MTP"); aqui só o teto de 100000000 da produção de 32768. O
-        // nível quente é um cache zerado a cada troca: o gather lê a mesma linha da tabela qualquer que seja o slot.
-        const bool contextoTextoValido=(o.contexto==32768 || o.contexto==prefill_recorrencias::CONTEXTO_MAXIMO_BLOCOS);
-        if(o.modo!="serve" || o.so_carga || o.lote!=1 || o.prefill_grande!=2048 ||
-           !contextoTextoValido ||
-           !o.quente_linhas || o.quente_linhas>100000000 || o.draft_cabeca!="inteira" ||
-           !o.pedidos.empty() || !o.prefill_lote.empty() || !o.programas_prefill.empty() || !o.manifestos_prefill.empty() ||
-           o.prefill_total_explicito || o.prefill_NPU_tokens ||
-           o.perfil_prefill!="desligado" || o.diagnostico_prefill_MOE!="desligado" ||
-           !o.despejo.empty())
-            throw std::runtime_error("texto exige serve B1 M2048, contexto32768 ou 262144/S de 1 a 100000000/cabeça inteira e stdin, sem diagnóstico congelado");
-        // Na sessão aberta a lista é vazia: o total de cada requisição é conferido contra o contexto no cabeçalho.
-        for(const uint32_t total:o.prefill_prompt_tokens)
-            if(total>=o.contexto) throw std::runtime_error("prompt textual de "+std::to_string(total)+" tokens não cabe no contexto "+
-                                                           std::to_string(o.contexto));
-        // Na sessão aberta a NPU fica montada para a sessão inteira e o prompt menor que 2048 só não a usa (M < 2048
-        // nunca vai à NPU); a recusa vale só para os tamanhos declarados no argv.
-        if(!o.prefill_NPU.empty() && !o.prefill_prompt_tokens.empty() &&
-           *std::min_element(o.prefill_prompt_tokens.begin(),o.prefill_prompt_tokens.end())<2048)
-            throw std::runtime_error("prompt menor que2048 exige rota GPU declarada, sem montar NPU");
-    }
+    if(!o.serve_lote)
+        throw std::runtime_error("native execution requires modo=serve with serve_lote=<1..8>");
     const bool temCamadasNPU=o.prefill_NPU_camadas_explicitas || o.prefill_NPU_camadas_entrada_explicitas ||
         o.prefill_NPU_camadas_saida_explicitas;
     const bool NPUDensaValida=!o.prefill_NPU.empty() && o.prefill_NPU.find("moe")==std::string::npos &&
         temCamadasNPU && !o.prefill_NPU_diretorio.empty();
-    if(!o.prefill_lote.empty()) {
-        if(o.modo!="serve" || o.so_carga || o.lote!=1 || o.prefill_grande!=2048 ||
-           !NPUDensaValida ||
-           o.prefill_NPU_tokens || o.prefill_total_explicito || !o.pedidos.empty() || !o.programa_mtp.empty() ||
-           !o.programas_prefill.empty() || !o.manifestos_prefill.empty() ||
-           o.perfil_prefill!="desligado" || o.diagnostico_prefill_MOE!="desligado" ||
-           o.series)
-            throw std::runtime_error("lote exige serve simples B1 NPU densa com camadas explícitas M2048 e manifesto exclusivo, sem perfil/MTP");
-        if(!o.despejo.empty() && (o.despejar!="global.logits" || o.despejo_de!=0 || o.despejo_ate!=-1))
-            throw std::runtime_error("despejo funcional do lote exige somente global.logits e posições derivadas de cada caso");
-        if(!o.despejo.empty()) {
-            if(std::filesystem::exists(o.despejo)) throw std::runtime_error("raiz do despejo funcional do lote já existe");
-            const auto manifestoM1=ler_manifesto(o.manifesto);
-            const auto logits=std::find_if(manifestoM1.begin(),manifestoM1.end(),[](const BufferManifesto& b) {
-                return b.nome=="global.logits";
-            });
-            if(logits==manifestoM1.end() || logits->dtype!="f32" || logits->elementos!=dimensoes_modelo::VOCABULARIO)
-                throw std::runtime_error("logits M1 do lote exigem F32[248320] no manifesto original");
-        }
-        if(o.config.empty()) o.config=(std::filesystem::path(o.pesos)/"config.json").string();
-        preparar_lote_prefill(o);
-    }
     if((!o.despejo.empty() || !o.despejar.empty()) && (o.modo!="serve" || o.despejo.empty() || o.despejar.empty()))
-        throw std::runtime_error("despejo=<dir> e despejar=<nomes> vão juntos e são do modo=serve");
+        throw std::runtime_error("despejo=<dir> and despejar=<nomes> go together and belong to modo=serve");
     if(o.prefill_grande && (o.modo!="serve" || o.so_carga || o.lote!=1 || o.prefill_grande>32768 ||
        o.prefill_grande>o.contexto || !o.prefill_blocos || o.prefill_blocos>4096))
-        throw std::runtime_error("prefill_grande exige serve B1, capacidade1..32768 dentro do contexto e grade1..4096");
-    if(o.prefill_estacionamento_bancos!=UINT32_MAX &&
-       (!o.prefill_grande || o.programa_mtp.empty() || !texto_interativo(o)))
-        throw std::runtime_error("prefill_estacionamento_bancos exige texto (prefill_prompt_tokens ou prefill_sessao) com prefill_grande no serve MTP");
+        throw std::runtime_error("prefill_grande requires serve B1, capacity 1..32768 within the context and grid 1..4096");
     if(!o.despejo_residuo_prefill.empty() && !o.prefill_grande)
-        throw std::runtime_error("despejo_residuo_prefill exige prefill_grande");
+        throw std::runtime_error("despejo_residuo_prefill requires prefill_grande");
     // Rota M8B sempre ativa na produção de texto/lote (sem perfil, diagnóstico MoE ou prefill congelado).
     const bool m8bPermitido=(o.modo=="serve" && o.prefill_grande==2048 && (texto_interativo(o) || o.serve_lote) &&
         o.perfil_prefill=="desligado" && o.diagnostico_prefill_MOE=="desligado" &&
         o.prefill_lote.empty() && !o.prefill_total_tokens);
     if(o.prefill_pedaco_M8B && (!m8bPermitido || o.prefill_pedaco_M8B>o.contexto))
-        throw std::runtime_error("prefill_pedaco_M8B exige serve texto/lote M2048 sem diagnóstico e pedaço dentro do contexto");
+        throw std::runtime_error("prefill_pedaco_M8B requires a text/batch M2048 serve without diagnostics and a chunk within the context");
     if(m8bPermitido) {
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
         if(!o.prefill_NPU.empty() && politica_prefill_E3(o).cedidos[size_t(prefill_grande::npu::OperadorPrefillE3::MOE)])
-            throw std::runtime_error("M8B recusa MoE cedido à NPU: o MoE de N linhas não tem artefato E3");
+            throw std::runtime_error("M8B rejects MoE handed to the NPU: the N-row MoE has no E3 artifact");
+#else
+        if(!o.prefill_NPU.empty())
+            throw std::runtime_error("prefill_NPU unavailable in this build without XRT/NPU; use the GPU_declarada route (--no-npu)");
+#endif
         if(o.prefill_sessao_aberta || o.serve_lote) o.prefill_M8B_maximo=o.prefill_pedaco_M8B;
         for(const uint32_t total:o.prefill_prompt_tokens) {
             const uint32_t prefixo=prefixo_grande_texto(total);
@@ -1081,67 +1860,41 @@ Opcoes ler_opcoes(int argc,char** argv) {
                     o.prefill_pedaco_M8B ? std::min(o.prefill_pedaco_M8B,prefixo) : prefixo);
         }
     }
-    // KVPREFIXO: a base de cada requisição é 0 (recalcula desde o início e descarta o prefixo guardado) ou a guarda
-    // vigente, deixada pela última requisição que avançou além da própria base. O plano NPU do lote cobre de base a G.
-    if(!o.prefill_prefixo_reaproveitado.empty()) {
-        const auto& bases=o.prefill_prefixo_reaproveitado;
-        if(bases.size()!=o.prefill_prompt_tokens.size() || o.prefill_grande!=2048 || o.programa_mtp.empty() ||
-           o.prefill_continuacao_GPU || bases.front())
-            throw std::runtime_error("prefill_prefixo_reaproveitado exige uma base por prompt textual, serve MTP com prefill_grande=2048, sem prefill_continuacao e base 0 na primeira requisição");
-        uint32_t vigente=0;
-        for(size_t i=0;i<bases.size();++i) {
-            const uint32_t base=bases[i],total=o.prefill_prompt_tokens[i],guarda=total/2048*2048;
-            if((base && base!=vigente) || total<=base)
-                throw std::runtime_error("requisição "+std::to_string(i)+" com base "+std::to_string(base)+
-                    " fora do prefixo guardado ("+std::to_string(vigente)+") ou sem token depois dela");
-            if(!o.prefill_NPU.empty() && bases.size()>1 && guarda-base<2048)
-                throw std::runtime_error("lote E3 com prefixo reaproveitado exige ao menos um bloco de 2048 depois da base em cada requisição (requisição "+std::to_string(i)+")");
-            if(guarda>base) vigente=guarda;
-            else if(!base) vigente=0;
-        }
-    }
-    // JUNCAO-KV-SESSAO: na sessão aberta a base vem do cabeçalho de cada requisição e é conferida contra o prefixo
-    // guardado na hora (recusa limpa); aqui só a combinação de opções.
-    if(o.prefill_prefixo_sessao &&
-       (!o.prefill_sessao_aberta || o.prefill_grande!=2048 || o.programa_mtp.empty() || o.prefill_continuacao_GPU))
-        throw std::runtime_error("prefill_prefixo_reaproveitado=sessao exige prefill_sessao=aberta, serve MTP com prefill_grande=2048 e sem prefill_continuacao");
-    if(!o.lote_programas.empty() && !o.serve_lote) throw std::runtime_error("lote_programas exige serve_lote");
-    // NPU-LOTE-B4: no lote a rota NPU só entra com o conjunto exato da E3 (projeção de entrada da GDN da camada 0 com a
-    // camada explícita e o diretório; prefill_preparo_B opcional, sem sonda); sem prefill_NPU, nenhum insumo NPU.
-    // prefill_NPU_fontes, quando vier, é só registro (linha prefill_NPU registro_fontes) e não entra nesta regra.
+    const bool contextoLoteValido = (o.contexto==32768 || o.contexto==65536 || o.contexto==131072 ||
+                                     o.contexto==262144 || o.contexto==524288 ||
+                                     o.contexto==prefill_recorrencias::CONTEXTO_MAXIMO_BLOCOS);
     const bool NPULoteExato=NPUDensaValida && o.sonda_NPU_GPU=="desligado";
-    if(o.serve_lote==4 && ((o.contexto!=32768 && o.contexto!=65536 && o.contexto!=131072 && o.contexto!=262144) ||
-                          o.lote_programas.empty() ||
+    if(o.serve_lote==4 && (!contextoLoteValido ||
                           (o.prefill_NPU.empty() ? !o.prefill_NPU_diretorio.empty() : !NPULoteExato)))
-        throw std::runtime_error("serve_lote=4 exige contexto 32768, 65536, 131072 ou 262144, lote_programas com plano J4 e rota GPU sem insumos NPU ou a rota NPU da E3 (prefill_NPU, prefill_NPU_camadas e diretório)");
-    // Contexto por vaga 32768, 65536, 131072 ou 262144 (os programas B1/J4 de cada T definem os bancos; a tabela da QSA
-    // do programa é conferida contra o contexto em laco_tokens.h); S de 1 a 100000000, igual ao do programa MTP na carga.
-    // A sessão aberta e o prefixo da E17/E3 (prefill_sessao, prefill_prefixo_reaproveitado) são do condutor de texto de
-    // uma vaga; no lote o prefixo é por vaga (lote_prefixo_reaproveitado=vaga).
-    if(o.serve_lote && (o.modo!="serve" || o.so_carga || o.lote!=1 || o.programa_mtp.empty() ||
-       o.programa_draft3.empty() || o.programa_draft3_redraft.empty() || o.redraft_diretorio.empty() ||
+        throw std::runtime_error("serve_lote=4 requires contexto 32768..1048576 and the GPU route without NPU inputs or the E3 NPU route");
+    // Contexto por vaga 32768..1048576; S de 1 a 100000000.
+    if(o.modo!="serve" || o.so_carga || o.lote!=1 ||
        o.prefill_grande!=2048 ||
-       (o.contexto!=32768 && o.contexto!=65536 && o.contexto!=131072 && o.contexto!=prefill_recorrencias::CONTEXTO_MAXIMO_BLOCOS) ||
+       !contextoLoteValido ||
        !o.quente_linhas || o.quente_linhas>100000000 || o.draft_cabeca!="inteira" ||
        (!o.prefill_NPU.empty() && !NPULoteExato) || !o.prefill_prompt_tokens.empty() || o.prefill_continuacao_GPU || !o.pedidos.empty() ||
-       !o.prefill_lote.empty() || !o.programas_prefill.empty() || !o.manifestos_prefill.empty() ||
+       !o.prefill_lote.empty() ||
        o.prefill_total_explicito || o.prefill_NPU_tokens || o.perfil_prefill!="desligado" ||
        o.diagnostico_prefill_MOE!="desligado" || !o.despejo.empty() ||
        !o.despejo_residuo_prefill.empty() || o.series ||
-       o.prefill_sessao_aberta || !o.prefill_prefixo_reaproveitado.empty() || o.prefill_prefixo_sessao))
-        throw std::runtime_error("serve_lote exige o serve MTP de produção (drafts unidos, re-draft fundido, prefill_grande=2048, contexto 32768, 65536, 131072 ou 262144, S de 1 a 100000000, cabeça inteira), rota GPU declarada ou a rota NPU da E3 (prefill_NPU, prefill_NPU_camadas, diretório e fontes opcionais, sem prefill_NPU_tokens), prompts pelo protocolo; sem diagnóstico, despejo, perfil, prova, replay, sessão aberta ou prefixo de uma vaga");
+       o.prefill_sessao_aberta || !o.prefill_prefixo_reaproveitado.empty() || o.prefill_prefixo_sessao)
+        throw std::runtime_error("serve_lote requires the production MTP serve (prefill_grande=2048, contexto 32768..1048576, S from 1 to 100000000, full head), the declared GPU route or the E3 NPU route, prompts through the protocol; without diagnostics, dump, profiling, proof, replay, open session or a single-slot prefix");
     if(o.lote_prefixo_vaga && !o.serve_lote)
-        throw std::runtime_error("lote_prefixo_reaproveitado=vaga exige serve_lote");
+        throw std::runtime_error("lote_prefixo_reaproveitado=vaga requires serve_lote");
     if(o.lote_radix_slots>=0 && (!o.serve_lote || !o.lote_prefixo_vaga))
-        throw std::runtime_error("lote_radix_slots exige serve_lote com lote_prefixo_reaproveitado=vaga");
+        throw std::runtime_error("lote_radix_slots requires serve_lote with lote_prefixo_reaproveitado=vaga");
     if(o.lote_kv_paginas>=0 && !o.serve_lote)
-        throw std::runtime_error("lote_kv_paginas exige serve_lote");
+        throw std::runtime_error("lote_kv_paginas requires serve_lote");
     if(o.kv_cache=="fp8" && !o.serve_lote)
-        throw std::runtime_error("kv_cache=fp8 exige serve_lote");
+        throw std::runtime_error("kv_cache=fp8 requires serve_lote");
     if(o.kv_cache=="fp8" && o.lote_kv_paginas==0)
-        throw std::runtime_error("kv_cache=fp8 exige pool compartilhado de páginas KV (não compatível com lote_kv_paginas=0)");
+        throw std::runtime_error("kv_cache=fp8 requires a shared KV page pool (not compatible with lote_kv_paginas=0)");
+    if(o.lote_kv_paginas>0 && uint64_t(o.lote_kv_paginas)*16ull<uint64_t(o.contexto))
+        throw std::runtime_error("lote_kv_paginas must hold at least one full slot context (" +
+                                 std::to_string(o.contexto) + " tokens = " + std::to_string(o.contexto / 16u) +
+                                 " pages)");
     if(o.lote_estacionamento_sozinha && !o.serve_lote)
-        throw std::runtime_error("lote_estacionamento_sozinha exige serve_lote");
+        throw std::runtime_error("lote_estacionamento_sozinha requires serve_lote");
     {
         bool env_delta_def=false;
         const bool env_delta_val=host_win::delta_e8m0_ambiente_opcional(env_delta_def);
@@ -1150,47 +1903,57 @@ Opcoes ler_opcoes(int argc,char** argv) {
         }
     }
     if(o.mxfp4_delta_e8m0 && !o.serve_lote)
-        throw std::runtime_error("mxfp4_delta_e8m0=sim exige serve_lote");
+        throw std::runtime_error("mxfp4_delta_e8m0=sim requires serve_lote");
     if(o.mxfp4_delta_e8m0 && o.prefill_NPU.find("moe")!=std::string::npos)
-        throw std::runtime_error("mxfp4_delta_e8m0=sim é incompatível com cessão NPU E3 de MoE");
+        throw std::runtime_error("mxfp4_delta_e8m0=sim is incompatible with handing MoE to the E3 NPU");
     if(o.imagem_linhas_max && !o.serve_lote)
-        throw std::runtime_error("imagem_linhas_max exige serve_lote");
+        throw std::runtime_error("imagem_linhas_max requires serve_lote");
+    if(!o.serve_lote)
+        throw std::runtime_error("native execution requires modo=serve with serve_lote=<1..8>");
     if(!o.torre_visao.empty() && !o.imagem_linhas_max)
-        throw std::runtime_error("torre_visao exige imagem_linhas_max (a torre só serve à fonte `pixels` das linhas imagem)");
+        throw std::runtime_error("torre_visao requires imagem_linhas_max (the tower only serves the `pixels` source of imagem lines)");
     if(o.prefill_total_tokens) {
         if(o.modo!="serve" || o.so_carga || o.lote!=1 || o.prefill_grande!=2048 ||
-           !o.programa_mtp.empty() || !o.despejo.empty() ||
+           !o.despejo.empty() ||
            o.perfil_prefill!="desligado" || o.diagnostico_prefill_MOE!="desligado" ||
            o.series)
-            throw std::runtime_error("prefill total exige serve simples B1 M2048, sem despejos/perfil/séries/provas");
+            throw std::runtime_error("prefill total requires a simple B1 M2048 serve, without dumps/profiling/series/proofs");
         if(o.prefill_NPU.empty()) {
             if(temCamadasNPU || o.prefill_NPU_tokens ||
                !o.prefill_NPU_diretorio.empty())
-                throw std::runtime_error("controle GPU-only não admite opções NPU");
+                throw std::runtime_error("GPU-only control does not admit NPU options");
         } else if(o.prefill_NPU_tokens!=o.prefill_total_tokens)
-            throw std::runtime_error("controle NPU exige prefill_NPU_tokens explícito igual a prefill_total_tokens");
+            throw std::runtime_error("NPU control requires an explicit prefill_NPU_tokens equal to prefill_total_tokens");
     }
     if((temCamadasNPU || o.prefill_NPU_tokens) && o.prefill_NPU.empty())
-        throw std::runtime_error("prefill_NPU_camadas/tokens exigem operadores em prefill_NPU");
+        throw std::runtime_error("prefill_NPU_camadas/tokens require operators in prefill_NPU");
     if(!o.prefill_NPU.empty()) {
         if(!o.prefill_grande || o.prefill_NPU_diretorio.empty())
-            throw std::runtime_error("prefill_NPU exige prefill_grande e o diretório dos artefatos E3");
+            throw std::runtime_error("prefill_NPU requires prefill_grande and the E3 artifacts directory");
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
         (void)prefill_grande::npu::validar_politica_E3(politica_prefill_E3(o),o.prefill_grande);
+#else
+        throw std::runtime_error("prefill_NPU unavailable in this build without XRT/NPU; use the GPU_declarada route (--no-npu)");
+#endif
     }
     if(o.sonda_NPU_GPU!="desligado" && o.sonda_NPU_GPU!="primeiro_comando")
-        throw std::runtime_error("sonda_NPU_GPU exige desligado|primeiro_comando");
+        throw std::runtime_error("sonda_NPU_GPU requires desligado|primeiro_comando");
     if(o.sonda_NPU_GPU=="primeiro_comando" &&
        (o.prefill_NPU.empty() || o.prefill_grande!=2048 || o.perfil_prefill!="desligado" ||
         o.diagnostico_prefill_MOE!="desligado" || o.series ||
         !o.despejo.empty() || !o.amostra.empty()))
-        throw std::runtime_error("sonda_NPU_GPU exige E3 admitida M2048 e demais diagnósticos desligados");
+        throw std::runtime_error("sonda_NPU_GPU requires an admitted E3 M2048 and all other diagnostics off");
     if(!o.prefill_preparo_B.empty()) {
+        if(o.prefill_NPU.empty()) throw std::runtime_error("prefill_preparo_B requires a dense E3 handed over in prefill_NPU");
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
         namespace npu=prefill_grande::npu;
-        if(o.prefill_NPU.empty()) throw std::runtime_error("prefill_preparo_B exige densa E3 cedida em prefill_NPU");
         const auto politica=politica_prefill_E3(o);
         if(!politica.cedidos[size_t(npu::OperadorPrefillE3::DENSA_ENTRADA)] &&
            !politica.cedidos[size_t(npu::OperadorPrefillE3::DENSA_SAIDA)])
-            throw std::runtime_error("prefill_preparo_B exige densa E3 cedida (prefill_NPU com entrada ou saida)");
+            throw std::runtime_error("prefill_preparo_B requires a dense E3 handed over (prefill_NPU with entrada or saida)");
+#else
+        throw std::runtime_error("prefill_preparo_B unavailable in this build without XRT/NPU");
+#endif
     }
     if(o.prefill_CPU_modo!="serial" && o.prefill_CPU_modo!="antecipado")
         throw std::runtime_error("prefill_CPU_modo=serial|antecipado");
@@ -1200,9 +1963,9 @@ Opcoes ler_opcoes(int argc,char** argv) {
        o.perfil_prefill!="etapas_amostradas_HOST_E3" && o.perfil_prefill!="subetapas_amostradas_HOST_E3")
         throw std::runtime_error("perfil_prefill=desligado|etapas|etapas_amostradas|etapas_amostradas_HOST_E3|subetapas_amostradas_HOST_E3|reserva|registros|registros_sem_temporizacao|registros_faixa_previa");
     if(o.perfil_prefill!="desligado" && !o.prefill_grande)
-        throw std::runtime_error("perfil_prefill=etapas|etapas_amostradas|etapas_amostradas_HOST_E3|subetapas_amostradas_HOST_E3|reserva|registros|registros_sem_temporizacao|registros_faixa_previa exige a rota externa prefill_grande");
+        throw std::runtime_error("perfil_prefill=etapas|etapas_amostradas|etapas_amostradas_HOST_E3|subetapas_amostradas_HOST_E3|reserva|registros|registros_sem_temporizacao|registros_faixa_previa requires the external prefill_grande route");
     if((o.perfil_prefill=="etapas_amostradas_HOST_E3" || o.perfil_prefill=="subetapas_amostradas_HOST_E3") && (o.prefill_NPU.empty() || o.prefill_NPU_tokens!=4096))
-        throw std::runtime_error("telemetria HOST E3 exige a intervenção explícita4096 com recibos E3");
+        throw std::runtime_error("HOST E3 telemetry requires the explicit 4096 intervention with E3 receipts");
     if(o.diagnostico_prefill_MOE!="desligado" && o.diagnostico_prefill_MOE!="primeira_rota" &&
        o.diagnostico_prefill_MOE!="HC_camada3" && o.diagnostico_prefill_MOE!="norma_HC_camada3" &&
        o.diagnostico_prefill_MOE!="projecao_QSA_HC_camada3" && o.diagnostico_prefill_MOE!="publicacao_local_QSA_HC_camada3" &&
@@ -1210,79 +1973,42 @@ Opcoes ler_opcoes(int argc,char** argv) {
        o.diagnostico_prefill_MOE!="HC_atencao_produtores_QSA_camada3" && o.diagnostico_prefill_MOE!="HC_baixo_publicacao_camada3")
         throw std::runtime_error("diagnostico_prefill_MOE=desligado|primeira_rota|HC_camada3|norma_HC_camada3|projecao_QSA_HC_camada3|publicacao_local_QSA_HC_camada3|fontes_combinar_QSA_HC_camada3|produtores_QSA_HC_camada3|HC_atencao_produtores_QSA_camada3|HC_baixo_publicacao_camada3");
     if(o.diagnostico_prefill_MOE=="HC_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("HC_camada3 exige reserva prefill_grande2048 e observa todos os tokens do bloco");
+        throw std::runtime_error("HC_camada3 requires the prefill_grande2048 reservation and observes all tokens of the block");
     if(o.diagnostico_prefill_MOE=="norma_HC_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("norma_HC_camada3 exige reserva prefill_grande2048 e observa todos os tokens do bloco");
+        throw std::runtime_error("norma_HC_camada3 requires the prefill_grande2048 reservation and observes all tokens of the block");
     if(o.diagnostico_prefill_MOE=="projecao_QSA_HC_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("projecao_QSA_HC_camada3 exige reserva prefill_grande2048 e observa todos os tokens do bloco");
+        throw std::runtime_error("projecao_QSA_HC_camada3 requires the prefill_grande2048 reservation and observes all tokens of the block");
     if(o.diagnostico_prefill_MOE=="HC_baixo_publicacao_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("HC_baixo_publicacao_camada3 exige reserva2048; publicador somente camada3/p0/M2048");
+        throw std::runtime_error("HC_baixo_publicacao_camada3 requires reserva2048; publisher only camada3/p0/M2048");
     if(o.diagnostico_prefill_MOE=="HC_atencao_produtores_QSA_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("HC_atencao_produtores_QSA_camada3 exige reserva2048 e escopo camada3/p0/M2048");
+        throw std::runtime_error("HC_atencao_produtores_QSA_camada3 requires reserva2048 and scope camada3/p0/M2048");
     if(o.diagnostico_prefill_MOE=="produtores_QSA_HC_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("produtores_QSA_HC_camada3 exige reserva2048; novas fronteiras somente camada3/p0/M2048/janela64/partes9/tilesPorParte16");
+        throw std::runtime_error("produtores_QSA_HC_camada3 requires reserva2048; new boundaries only camada3/p0/M2048/janela64/partes9/tilesPorParte16");
     if(o.diagnostico_prefill_MOE=="fontes_combinar_QSA_HC_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("fontes_combinar_QSA_HC_camada3 exige M2048/janela64/tilesPorParte16/partes9");
+        throw std::runtime_error("fontes_combinar_QSA_HC_camada3 requires M2048/janela64/tilesPorParte16/partes9");
     if(o.diagnostico_prefill_MOE=="publicacao_local_QSA_HC_camada3" && o.prefill_grande!=2048)
-        throw std::runtime_error("publicacao_local_QSA_HC_camada3 exige reserva prefill_grande2048 e observa todos os tokens/cabeças");
+        throw std::runtime_error("publicacao_local_QSA_HC_camada3 requires the prefill_grande2048 reservation and observes all tokens/heads");
     if(o.diagnostico_prefill_MOE!="desligado" && o.perfil_prefill!="etapas" &&
        o.perfil_prefill!="etapas_amostradas_HOST_E3" && o.perfil_prefill!="subetapas_amostradas_HOST_E3")
-        throw std::runtime_error("diagnóstico de primeiras rotas por classe exige etapas, etapas_amostradas_HOST_E3 ou subetapas_amostradas_HOST_E3 e sua guarda forte");
-    if(o.draft_cabeca!="inteira" && o.draft_cabeca!="podada")
-        throw std::runtime_error("draft_cabeca=inteira|podada");
-    if(o.draft_cabeca=="podada" && (o.programa_mtp.empty() || o.programa_draft_sem_cabeca.empty() ||
-       o.manifesto_draft_sem_cabeca.empty() || o.draft_selecao.empty()))
-        throw std::runtime_error("cabeça draft podada exige MTP, programa/manifesto sem cabeça e o mapa draft_selecao");
-    if(o.draft_cabeca=="podada") {
-        const auto completo=ler_manifesto(o.manifesto_draft);
-        const auto semCabeca=ler_manifesto(o.manifesto_draft_sem_cabeca);
-        const auto estados=conferir_manifestos_draft_sem_cabeca(completo,semCabeca);
-        std::fprintf(stderr,"draft pre_voo_HOST=ok estados_preservados=%zu caches_QSA=4 buffers_corpo=%zu pesos_carregados=0 chamadas_HIP=0\n",
-                     estados,semCabeca.size());
-        std::fflush(stderr);
-    }
-    if(!o.redraft_diretorio.empty() && o.programa_mtp.empty())
-        throw std::runtime_error("redraft_diretorio exige MTP com o draft completo de referência");
-    if(o.programa_draft3.empty()!=o.manifesto_draft3.empty() ||
-       (!o.programa_draft3.empty() && (o.programa_mtp.empty() || o.redraft_diretorio.empty() || o.draft_cabeca!="inteira")))
-        throw std::runtime_error("programa_draft3/manifesto_draft3 juntos, com MTP, redraft_diretorio e cabeça inteira");
-    if(!o.programa_draft3_redraft.empty() && o.programa_draft3.empty())
-        throw std::runtime_error("programa_draft3_redraft exige programa_draft3");
-    if(o.draft_cabeca=="inteira" && !o.draft_selecao.empty() && o.programa_draft3.empty())
-        throw std::runtime_error("seleção da cabeça draft com cabeça inteira só serve ao draft-passo-m1x3 podado");
-    if(o.draft_selecao_texto && (o.draft_cabeca!="inteira" || o.programa_draft3.empty() || o.draft_selecao.empty()))
-        throw std::runtime_error("draft_selecao_texto=sim exige o draft-passo-m1x3 podado com draft_selecao");
-    if(o.prefill_grande && !o.programa_mtp.empty() && o.redraft_diretorio.empty())
-        throw std::runtime_error("prefill grande MTP exige redraft_diretorio com formas exatas1..8");
-    if(!o.draft_prefill_formas.empty() &&
-       (!o.prefill_grande || o.programa_mtp.empty() || o.redraft_diretorio.empty()))
-        throw std::runtime_error("draft_prefill_formas exige a rota grande MTP com redraft_diretorio");
-    if(o.quente_linhas && o.modo!="serve") throw std::runtime_error("quente_linhas é do modo=serve");
-    if(o.modo=="programa" && (o.programa.empty() || o.manifesto.empty() || o.bancos!="completo"))
-        throw std::runtime_error("modo=programa exige programa=<mkg1>, manifesto=<tsv> e bancos=completo");
-    if(o.modo=="serve" && (o.bancos!="completo" || !o.carregar || (!o.so_carga && (o.programa.empty() || o.manifesto.empty()))))
-        throw std::runtime_error("modo=serve exige bancos=completo, carregar=1 e programa=<mkg1> manifesto=<tsv> (ou so_carga=1)");
-    const unsigned partes_mtp=unsigned(!o.programa_mtp.empty())+unsigned(!o.manifesto_mtp.empty())+
-        unsigned(!o.programa_draft.empty())+unsigned(!o.manifesto_draft.empty())+
-        unsigned(!o.programa_publicar.empty())+unsigned(!o.manifesto_publicar.empty());
-    if(partes_mtp && (partes_mtp!=6 || o.modo!="serve" || o.so_carga || o.lote!=1))
-        throw std::runtime_error("MTP exige modo=serve B1 e os três pares programa/manifesto: mtp, draft, publicar");
-    if(!o.programas_prefill.empty() || !o.manifestos_prefill.empty()) {
-        if(o.modo!="serve" || o.so_carga || o.programas_prefill.size()!=o.manifestos_prefill.size())
-            throw std::runtime_error("prefill16/32/64 exige modo=serve e manifesto16/32/64 correspondente");
-        for(const auto& [m,arquivo]:o.programas_prefill)
-            if(arquivo.empty() || !o.manifestos_prefill.count(m) || o.manifestos_prefill.at(m).empty())
-                throw std::runtime_error("programa/manifesto do prefill incompleto");
-    }
+        throw std::runtime_error("first-route-per-class diagnostic requires etapas, etapas_amostradas_HOST_E3 or subetapas_amostradas_HOST_E3 and its strong guard");
+    if(o.draft_cabeca!="inteira")
+        throw std::runtime_error("draft_cabeca=inteira");
+    if(o.draft_selecao_texto && o.draft_selecao.empty())
+        throw std::runtime_error("draft_selecao_texto=sim requires draft_selecao");
+    if(!o.draft_prefill_formas.empty() && !o.prefill_grande)
+        throw std::runtime_error("draft_prefill_formas requires prefill_grande");
+    if(o.quente_linhas && o.modo!="serve") throw std::runtime_error("quente_linhas belongs to modo=serve");
+    if(o.modo=="serve" && (o.bancos!="completo" || !o.carregar))
+        throw std::runtime_error("modo=serve requires bancos=completo and carregar=1");
     if(!o.pedidos.empty() && (o.modo!="serve" || o.so_carga))
-        throw std::runtime_error("pedidos=<arquivo> exige modo=serve com programa (sem so_carga)");
-    if(o.so_carga && o.modo!="serve") throw std::runtime_error("so_carga=1 é do modo=serve");
-    if(o.series && (o.modo!="serve" || o.so_carga)) throw std::runtime_error("series=1 é do modo=serve com programa");
+        throw std::runtime_error("pedidos=<arquivo> requires modo=serve with programa (without so_carga)");
+    if(o.so_carga && o.modo!="serve") throw std::runtime_error("so_carga=1 belongs to modo=serve");
+    if(o.series && (o.modo!="serve" || o.so_carga)) throw std::runtime_error("series=1 belongs to modo=serve with programa");
     if(o.modo!="producao" && o.modo!="programa" && o.modo!="serve")
-        throw std::runtime_error("modo=producao|programa|serve (veio "+o.modo+")");
+        throw std::runtime_error("modo=producao|programa|serve (got "+o.modo+")");
     if(o.bancos!="completo" && o.bancos!="estado") throw std::runtime_error("bancos=completo|estado");
     if(!o.execucoes) throw std::runtime_error("execucoes >= 1");
-    if(o.pesos.empty()) throw std::runtime_error("pesos=<dir> obrigatório");
+    if(o.pesos.empty()) throw std::runtime_error("pesos=<dir> is required");
     if(o.cabecalhos.empty()) o.cabecalhos=o.pesos;
     if(o.config.empty()) o.config=(std::filesystem::path(o.pesos)/"config.json").string();
     if(o.prefill_total_tokens || o.prefill_NPU_tokens)
@@ -1313,7 +2039,7 @@ struct Serie {
 struct Host {
     void* s=nullptr;
     std::vector<Banco> bancos;
-    std::vector<void*> proprios;  // descritores do programa estático (hipMalloc fora da sessão)
+    std::vector<void*> proprios;  // buffers auxiliares fora da sessão (hipMalloc, ex.: origem zerada D2D)
     std::shared_ptr<void> dono;  ///< sessão HIP inteira, com deleter mk_destruir e leases reais
     prefill_grande::npu::DonoHOSTPrefillE3 donoE3;  ///< vivo no executar_motor e nos catches antes de liberar qualquer recurso
     std::shared_ptr<prefill_grande::PerfilEtapasPrefill> perfilPrefill;  ///< dono forte vivo também nos catches do executar_motor
@@ -1328,13 +2054,13 @@ struct Host {
     std::string operadorReciboE3="entrada_GDN";  ///< descrição do(s) operador(es) cedido(s) para os recibos E3
 
     /**
-     * Aloca um vetor do host no device fora da sessão (descritor do programa estático).
+     * Aloca um buffer auxiliar do host no device fora da sessão (ex.: origem zerada da abertura).
      *
      * @param dados bytes
      * @param bytes tamanho (zerado se dados == nullptr)
      * @return uint64_t endereço device alinhado a 256
      * @throws std::runtime_error: falha de hipMalloc/hipMemcpy
-     * @llmdoc Registra o descritor em proprios antes de publicar o conteúdo; ~Host só
+     * @llmdoc Registra o ponteiro em proprios antes de publicar o conteúdo; ~Host só
      *   libera depois da fronteira E3, nunca por encerramento do processo como fence.
      */
     uint64_t copiar(const void* dados,size_t bytes) {
@@ -1444,7 +2170,7 @@ void concluir_E3_HOST(Host& h) {
         // A mesma espera do dono E3 que a fronteira limita (achado A2 do review de 04/12/2026): prazo esgotado com o
         // dono impedido publica `FALHA-FRONTEIRA-E3 origem=concluir_E3_HOST` e sai com o código 70.
         const auto fechado=encerrar_E3_com_prazo(h.donoE3,"concluir_E3_HOST",falha_diagnostica,&std::_Exit);
-        if(!fechado) throw std::logic_error("saída do prazo do dono E3 retornou em concluir_E3_HOST");
+        if(!fechado) throw std::logic_error("the E3 owner's deadline exit returned in concluir_E3_HOST");
         resultado=*fechado;
     } catch(...) {
         const auto falha_fechamento=std::current_exception();
@@ -1453,6 +2179,7 @@ void concluir_E3_HOST(Host& h) {
         if(falha_diagnostica) std::rethrow_exception(falha_diagnostica);
         std::rethrow_exception(falha_fechamento);
     }
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
     if(resultado.ultimo_termino) {
         const auto desfecho=resultado.ultimo_termino->desfecho;
         const char* nome=desfecho==cadeia_NPU_E3::DesfechoFechamentoE3::DESTRUIDA ? "DESTRUIDA" :
@@ -1463,12 +2190,14 @@ void concluir_E3_HOST(Host& h) {
         const auto adicional=resultado.ultimo_termino->resultado.falha_diagnostico;
         if(adicional && adicional!=falha_diagnostica) relatar_falha("fechamento_diagnostico",adicional);
     }
+#endif
     if(resultado.falha && resultado.falha!=falha_diagnostica) relatar_falha("fechamento",resultado.falha);
     if(falha_diagnostica) std::rethrow_exception(falha_diagnostica);
     if(resultado.falha) std::rethrow_exception(resultado.falha);
     if(resultado.impedimento || resultado.houve_impedimento || resultado.diagnostico_incompleto ||
        resultado.capacidades_retidas || resultado.fatais)
-        throw std::runtime_error("rota E3 teve impedimento: sessão de prefill inválida");
+        throw std::runtime_error("E3 route was blocked: invalid prefill session");
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
     if(resultado.ultimo_termino && !h.reciboE3Emitido && h.trocaRecusada) {
         // Recusa limpa: a sessão E3 foi montada antes da primeira linha e nenhum comando NPU foi submetido.
         const auto& termino=*resultado.ultimo_termino;
@@ -1478,7 +2207,7 @@ void concluir_E3_HOST(Host& h) {
            termino.resultado.identidade_comando ||
            termino.resultado.comandos_consumidos ||
            termino.resultado.estado_ERT!=ERT_CMD_STATE_NEW)
-            throw std::runtime_error("troca recusada com comando E3 submetido ou fechamento diferente de DESTRUIDA");
+            throw std::runtime_error("exchange refused with a submitted E3 command or a close state other than DESTRUIDA");
         std::fprintf(stderr,"RESULTADO NPU RECUSA comandos_previstos=%llu comandos_consumidos=0 commandID=0 estado_ERT=NEW fechamento=DESTRUIDA capacidades_retidas=%zu fatais=%zu diagnostico_incompleto=%u\n",
             (unsigned long long)termino.resultado.comandos_previstos,resultado.capacidades_retidas,resultado.fatais,
             unsigned(resultado.diagnostico_incompleto));
@@ -1495,7 +2224,7 @@ void concluir_E3_HOST(Host& h) {
             (termino.resultado.identidade_comando!=termino.resultado.comandos_previstos ||
              termino.resultado.comandos_consumidos!=termino.resultado.comandos_previstos ||
              termino.resultado.estado_ERT!=ERT_CMD_STATE_COMPLETED)))
-            throw std::runtime_error("sessão aberta E3 sem plano acumulado COMPLETED/consumido e fechamento DESTRUIDA");
+            throw std::runtime_error("E3 open session without an accumulated COMPLETED/consumed plan and a DESTRUIDA close");
         std::fprintf(stderr,"RESULTADO NPU SESSAO camada=%s operador=%s M=2048 ops_por_bloco=%u comandos_previstos=%llu comandos_consumidos=%llu commandID_final=%llu estado_ERT_codigo=%u fechamento=DESTRUIDA capacidades_retidas=%zu fatais=%zu diagnostico_incompleto=%u sincronizacoes_B=%llu\n",
             h.camadasReciboE3.c_str(),h.operadorReciboE3.c_str(),h.opsPorBlocoE3,
             (unsigned long long)termino.resultado.comandos_previstos,
@@ -1513,7 +2242,7 @@ void concluir_E3_HOST(Host& h) {
            termino.resultado.identidade_comando!=termino.resultado.comandos_previstos ||
            termino.resultado.comandos_consumidos!=termino.resultado.comandos_previstos ||
            termino.resultado.estado_ERT!=ERT_CMD_STATE_COMPLETED)
-            throw std::runtime_error("entrada E3 sem plano inteiro COMPLETED/consumido e fechamento DESTRUIDA");
+            throw std::runtime_error("E3 input without a whole COMPLETED/consumed plan and a DESTRUIDA close");
         const uint64_t ops=std::max<uint64_t>(1u,h.opsPorBlocoE3);
         const uint64_t blocosPrevistos=termino.resultado.comandos_previstos/ops;
         if(h.requisicoesLoteE3) {
@@ -1542,88 +2271,11 @@ void concluir_E3_HOST(Host& h) {
         std::fflush(stderr);
         h.reciboE3Emitido=true;
     }
+#endif
     if(h.perfilPrefill) {
         if(h.trocaRecusada) h.perfilPrefill->validar_sem_bloco();
         else h.perfilPrefill->validar();
     }
-}
-
-/**
- * Anexa o programa estático de produção a uma captura estática recém-criada (mk_captura_cadeia) do serve.
- *
- * @param h host (sessão; dono dos vetores do descritor)
- * @param cap captura de mk_capturar (flags = 0), antes do primeiro mk_replay
- * @param prog programa (com o FIM)
- * @param modo bits de calibracao.h (CADEIA|INV|PRODUCAO, opcionalmente VALIDA_MEMO)
- * @param grid grid operacional da captura (o nativo exige grid_programa == grid da captura)
- * @param saida recebe o endereço dos registros (RegistroCalib[n])
- * @param bandeiras recebe o endereço das bandeiras
- * @return int 0 = anexado; != 0 = recusado pelo nativo (motivo em mk_erro(h.s))
- * @throws std::runtime_error: falha de alocação do descritor
- * @llmdoc O descritor é o de programa_estatico::montar_descritor (o mesmo das provas da INTEG), com os vetores em
- *   Host::copiar (hipMalloc fora da sessão, liberados no fim do processo). As guardas são as do nativo
- *   (sessao_runtime.cpp, anexar_cadeia: modo de produção, alinhamentos, grid, memo, contadores e prólogo); o serve
- *   encerra na recusa.
- */
-int anexar_programa(Host& h,void* cap,const ProgramaCadeia& prog,uint32_t modo,uint32_t grid,uint64_t& saida,
-                    uint64_t& bandeiras) {
-    const auto d=montar_descritor(prog,modo,grid,[&](const void* dados,size_t bytes){ return h.copiar(dados,bytes); },
-                                  saida,bandeiras);
-    return mk_captura_cadeia(h.s,cap,&d,sizeof d);
-}
-
-/**
- * Programa estático de produção de uma lista MKG1 (o programa do serve) para o grid da captura.
- *
- * @param g lista carregada por carregar_grafo_bytes (grafo_host.h)
- * @param grid grid operacional da captura
- * @return ProgramaCadeia com todas as tarefas (FIM sem pais)
- * @throws std::runtime_error: os de montar_programa_tarefas
- * @llmdoc Os pais de cada entrada são as dependências da tarefa no MKG1, na ordem do arquivo.
- */
-ProgramaCadeia programa_da_lista(const GrafoHost& g,uint32_t grid) {
-    return montar_programa_tarefas(g.tarefas,[&](uint32_t i) -> std::pair<const uint32_t*,size_t> {
-        return {g.deps.data()+g.tarefas[i].deps_inicio,g.tarefas[i].deps_quantidade};
-    },grid);
-}
-
-/**
- * Programa estático do serve: o de programa_da_lista e, com o bit 16 (MODO_CADEIA_PRE) no modo, a
- * pré-carga do peso nas entradas do down do HC do verify (PRE-HC-BAIXO).
- *
- * @param g lista carregada por carregar_grafo_bytes (grafo_host.h)
- * @param grid grid operacional da captura
- * @param modo bits do programa estático (Opcoes::modo_serve)
- * @return ProgramaCadeia com todas as tarefas (FIM sem pais)
- * @throws std::runtime_error: os de montar_programa_tarefas e de marcar_pre_carga_hc_baixo
- * @llmdoc Sem o bit 16 o programa é o de programa_da_lista, byte a byte. Com ele, imprime no stderr
- *   "pre_carga_hc_baixo entradas=<n> tarefas=<lista>" (n = 2036 no verify-m4 de produção, 20 no redraft-m4 e 0
- *   nos drafts e nos outros re-drafts, pela prova de CPU), o recibo de que a marcação chegou ao programa da captura.
- */
-ProgramaCadeia programa_do_serve(const GrafoHost& g,uint32_t grid,uint32_t modo) {
-    ProgramaCadeia prog=programa_da_lista(g,grid);
-    if(modo&calibracao::MODO_CADEIA_PRE) {
-        const uint32_t n=marcar_pre_carga_hc_baixo(prog,g.tarefas,g.acessos,g.parametros);
-        std::fprintf(stderr,"pre_carga_hc_baixo entradas=%u tarefas=%zu\n",n,g.tarefas.size());
-        std::fflush(stderr);
-    }
-    return prog;
-}
-
-/**
- * Grid operacional de uma captura estática da sessão (operacionais × MPs, fixado pela sonda no mk_capturar).
- *
- * @param grafo handle devolvido por mk_capturar
- * @return uint32_t grid
- * @throws std::runtime_error: handle nulo, captura composta ou sem grid
- * @llmdoc O sessao_runtime.cpp entra inteiro nesta unidade de tradução (include no topo) e a ABI mk_* não expõe o grid
- *   de uma captura antes do primeiro replay; a leitura é do campo Captura::grid, escrito uma vez no mk_capturar. O
- *   mk_captura_cadeia confere grid_programa contra esse mesmo campo e recusa o resto.
- */
-uint32_t grid_da_captura(void* grafo) {
-    const auto* c=static_cast<const Captura*>(grafo);
-    if(!c || c->composto || !c->grid) throw std::runtime_error("grid da captura: handle nulo, composto ou sem grid");
-    return c->grid;
 }
 
 /**
@@ -1647,9 +2299,9 @@ uint64_t registrar_memoria_GPU(Host& h,const char* fase) {
                 (unsigned long long)arena.bytes_logicos,(unsigned long long)arena.bytes_reservados,
                 (unsigned long long)arena.tentativas_malloc,(unsigned long long)arena.reservas_logicas);
     std::fflush(stdout);
-    hip_ok(sincronizacao,"sincronização do diagnóstico de memória");
-    hip_ok(consulta,"consulta do diagnóstico de memória");
-    mk(estatisticas,h.s,"estatísticas do diagnóstico de memória");
+    hip_ok(sincronizacao,"memory diagnostic synchronization");
+    hip_ok(consulta,"memory diagnostic query");
+    mk(estatisticas,h.s,"memory diagnostic statistics");
     return livre;
 }
 
@@ -1670,11 +2322,11 @@ uint64_t registrar_memoria_GPU(Host& h,const char* fase) {
 uint64_t ligar_nivel_quente(Host& h,const Ligacao& quente,const engram::ContaNivelQuente& conta,
                            std::vector<VinculoGPU>& vs,std::vector<uint64_t>& enderecos) {
     if(!quente.proprio || conta.bytes!=quente.bytes || quente.buffer>=vs.size() || quente.buffer>=enderecos.size())
-        throw std::runtime_error("nível quente incompatível com o manifesto ou os vínculos");
+        throw std::runtime_error("hot tier incompatible with the manifest or the bindings");
     const uint64_t bytes=(conta.bytes+255)/256*256;
     registrar_memoria_GPU(h,"Engram_antes_alocar");
     const uint64_t endereco=mk_alocar(h.s,bytes);
-    if(!endereco) throw std::runtime_error("mk_alocar("+quente.banco+", "+std::to_string(bytes)+" B do nível quente): "+mk_erro(h.s));
+    if(!endereco) throw std::runtime_error("mk_alocar("+quente.banco+", "+std::to_string(bytes)+" B of the hot tier): "+mk_erro(h.s));
     registrar_memoria_GPU(h,"Engram_apos_alocar_antes_zerar");
     HIPW(hipMemset(reinterpret_cast<void*>(endereco),0,size_t(bytes)));
     registrar_memoria_GPU(h,"Engram_apos_zerar");
@@ -1689,7 +2341,7 @@ uint64_t ligar_nivel_quente(Host& h,const Ligacao& quente,const engram::ContaNiv
  *
  * @param h host (sessão)
  * @param plano plano com os bancos de peso alocados
- * @param ls ligações do programa (programa_mkg1.h::ligar_programa)
+ * @param ls ligações da forma (estado_vaga_qwen_hip.h::ligar_programa)
  * @param vs recebe os vínculos na ordem dos ids
  * @param enderecos recebe o endereço de cada buffer
  * @param quente vínculo global.engram.nivel_quente a dimensionar pela memória livre (nullptr = tamanho do manifesto)
@@ -1722,7 +2374,7 @@ uint64_t ligar_bancos(Host& h,const Plano& plano,const std::vector<Ligacao>& ls,
         for(const auto& l:ls) if(l.proprio && l.categoria!="estado" && &l!=quente &&
                                 !(l.nome=="global.engram.nivel_quente" && quente_compartilhado)) {
             if(l.bytes>UINT64_MAX-255 || adicionais>UINT64_MAX-((l.bytes+255)/256*256))
-                throw std::runtime_error("orçamento das formas do serve excede U64");
+                throw std::runtime_error("serve shapes budget exceeds U64");
             adicionais+=(l.bytes+255)/256*256;
         }
         uint64_t livre=0,total=0;
@@ -1730,9 +2382,9 @@ uint64_t ligar_bancos(Host& h,const Plano& plano,const std::vector<Ligacao>& ls,
         engram::consultar_folga_gpu_real(livre,total,viaDXCore);
         constexpr uint64_t reserva=2ull<<30;
         if(livre<reserva || adicionais>uint64_t(livre)-reserva)
-            throw std::runtime_error("prefill sem memória para bancos privados e reserva de 2 GiB: adicionais="+
-                                     std::to_string(adicionais)+" livre="+std::to_string(livre));
-        std::printf("serve orcamento_prefill privados=%llu reserva=%llu livre_antes=%llu origem=%s\n",
+            throw std::runtime_error("prefill without memory for private banks and the 2 GiB reserve: additional="+
+                                     std::to_string(adicionais)+" free="+std::to_string(livre));
+        std::printf("serve budget_prefill private=%llu reserve=%llu free_before=%llu origin=%s\n",
                     (unsigned long long)adicionais,(unsigned long long)reserva,(unsigned long long)livre,
                     viaDXCore ? "dxcore" : "hip");
     }
@@ -1745,7 +2397,7 @@ uint64_t ligar_bancos(Host& h,const Plano& plano,const std::vector<Ligacao>& ls,
             const auto it=estados->find(l.nome);
             if(it==estados->end() || it->second.first.tipo!=l.tipo || it->second.first.elementos!=l.elementos ||
                it->second.first.bytes!=l.bytes || it->second.first.imutavel!=l.imutavel)
-                throw std::runtime_error("estado incompatível entre prefill e decode: "+l.nome);
+                throw std::runtime_error("incompatible state between prefill and decode: "+l.nome);
             end=it->second.second;
         } else if(l.nome=="global.engram.nivel_quente" && quente_compartilhado) end=quente_compartilhado;
         else if(l.proprio) {
@@ -1756,14 +2408,14 @@ uint64_t ligar_bancos(Host& h,const Plano& plano,const std::vector<Ligacao>& ls,
             HIPW(hipMemset(reinterpret_cast<void*>(end),0,size_t(bytes)));
             proprios+=bytes;
         } else end=plano.bancos[size_t(l.banco_plano)].endereco;
-        if(!end) throw std::runtime_error("peso sem banco alocado: "+l.banco);
+        if(!end) throw std::runtime_error("weight without an allocated bank: "+l.banco);
         enderecos[l.buffer]=end;
         vs.push_back({end,ehRawEstado ? dimensoes_modelo::QSA_ANEL_RAW_ELEMENTOS : l.elementos,l.tipo,l.imutavel ? 1u : 0u});
     }
     HIPW(hipDeviceSynchronize());
     if(quente && !adiar_quente) {
         if(!conta || quente<ls.data() || quente>=ls.data()+ls.size() || !quente->proprio)
-            throw std::runtime_error("ligar_bancos: nível quente fora das ligações próprias do programa");
+            throw std::runtime_error("ligar_bancos: hot tier outside the program's own bindings");
         *conta=engram::dimensionar_nivel_quente(2ull<<30,quente_linhas,quente_minimo);
         proprios+=ligar_nivel_quente(h,*quente,*conta,vs,enderecos);
     }
@@ -1782,14 +2434,18 @@ std::FILE* separar_protocolo() {
     std::fflush(stdout);
 #if defined(_WIN32)
     const int fd=_dup(_fileno(stdout));
-    if(fd<0 || _dup2(_fileno(stderr),_fileno(stdout))) throw std::runtime_error("_dup/_dup2 do stdout do protocolo");
+    if(fd<0 || _dup2(_fileno(stderr),_fileno(stdout))) throw std::runtime_error("_dup/_dup2 of the protocol stdout");
     std::FILE* f=_fdopen(fd,"w");
 #else
-    const int fd=dup(fileno(stdout));
-    if(fd<0 || dup2(fileno(stderr),fileno(stdout))<0) throw std::runtime_error("dup/dup2 do stdout do protocolo");
+    const int fd=::fcntl(fileno(stdout),F_DUPFD_CLOEXEC,0);
+    if(fd<0 || dup2(fileno(stderr),fileno(stdout))<0) {
+        if(fd>=0) ::close(fd);
+        throw std::runtime_error("fcntl(F_DUPFD_CLOEXEC)/dup2 of the protocol stdout");
+    }
     std::FILE* f=fdopen(fd,"w");
+    if(!f) { ::close(fd); throw std::runtime_error("protocol fdopen"); }
 #endif
-    if(!f) throw std::runtime_error("fdopen do protocolo");
+    if(!f) throw std::runtime_error("protocol fdopen");
     return f;
 }
 
@@ -1825,6 +2481,8 @@ std::string memoria_host() {
 int codigo_destruicao_sessao=0;
 /** Mensagem da recusa do mk_destruir_verificado (vazia quando liberou). */
 std::string erro_destruicao_sessao;
+/** Verdadeiro somente quando o fechamento da fronteira E3 terminou sem capacidades retidas nem impedimento. */
+bool g_e3_fechado_limpo=true;
 
 /**
  * Destrói a sessão pelo caminho verificado e guarda o código (o mk_destruir descarta o código).
@@ -1837,7 +2495,7 @@ std::string erro_destruicao_sessao;
  */
 void destruir_sessao_verificada(void* sessao) {
     codigo_destruicao_sessao=mk_destruir_verificado(sessao);
-    if(codigo_destruicao_sessao) erro_destruicao_sessao=mk_erro(sessao) ? mk_erro(sessao) : "sem mensagem";
+    if(codigo_destruicao_sessao) erro_destruicao_sessao=mk_erro(sessao) ? mk_erro(sessao) : "no message";
 }
 
 /**
@@ -1870,16 +2528,16 @@ void marcar_memoria_troca(const char* etapa) {
  * @param bytes tamanho
  * @return void
  * @throws std::runtime_error: endereço nulo, tamanho zero, transbordo ou sobreposição com faixa já registrada
- * @llmdoc O sessao_runtime.cpp entra inteiro nesta unidade de tradução (include no topo), como no grid_da_captura: a
- *   faixa entra em Sessao::faixas pelo mesmo `chamada` do mk_alocar (mesma trava, mesma contagem LATCH-CONFERIDO), sem
+ * @llmdoc O sessao_runtime.cpp entra inteiro nesta unidade de tradução (include no topo): a
+ *   faixa entra em Sessao::faixas pelo mesmo `chamada` do mk_alocar (mesma trava), sem
  *   passar pela Arena, então o ~Sessao não a libera. Só existe na DLL do motor.
  */
 void registrar_faixa_externa(void* sessao,uint64_t endereco,uint64_t bytes) {
     mk(chamada(sessao,[&](Sessao& s) {
-        megakernel::host::exigir(endereco && bytes && bytes<=UINT64_MAX-endereco,"Faixa externa nula, vazia ou transbordando");
+        megakernel::host::exigir(endereco && bytes && bytes<=UINT64_MAX-endereco,"External range null, empty or overflowing");
         for(const auto& f:s.faixas)
             megakernel::host::exigir(endereco+bytes<=f.first || f.first+f.second<=endereco,
-                                     "Faixa externa sobrepõe faixa da sessão");
+                                     "External range overlaps the session range");
         s.faixas.push_back({endereco,bytes});
     }),sessao,"registrar_faixa_externa");
 }
@@ -1904,18 +2562,18 @@ void adotar_bancos_residentes(Host& h,Plano& plano,const std::vector<uint32_t>& 
                               bool aceitar_delta_e8m0=false) {
     const auto a0=std::chrono::steady_clock::now();
     if(!residentes.bancos || residentes.quantidade_bancos<h.bancos.size())
-        throw std::runtime_error("residente entregou "+std::to_string(residentes.quantidade_bancos)+" bancos e o motor usa "+
+        throw std::runtime_error("resident delivered "+std::to_string(residentes.quantidade_bancos)+" banks and the engine uses "+
                                  std::to_string(h.bancos.size()));
     uint64_t total=0;
     for(size_t i=0;i<h.bancos.size();++i) {
         const auto& r=residentes.bancos[i];
-        if(!r.endereco) throw std::runtime_error("banco residente "+h.bancos[i].nome+" sem endereço");
+        if(!r.endereco) throw std::runtime_error("resident bank "+h.bancos[i].nome+" without an address");
         const bool eh_moe_e8m0_alvo = h.bancos[i].classe=="peso" && h.bancos[i].dtype=="E8M0" &&
                                       h.bancos[i].camada>=0 && h.bancos[i].camada<int(dimensoes_modelo::CAMADAS);
         if(r.bytes<h.bancos[i].bytes) {
             if(!eh_moe_e8m0_alvo || r.bytes<sizeof(mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0)) {
-                throw std::runtime_error("estouro: banco residente "+h.bancos[i].nome+" tem "+std::to_string(r.bytes)+
-                                         " bytes e o plano do motor endereça "+std::to_string(h.bancos[i].bytes));
+                throw std::runtime_error("overflow: resident bank "+h.bancos[i].nome+" has "+std::to_string(r.bytes)+
+                                         " bytes and the engine plan addresses "+std::to_string(h.bancos[i].bytes));
             }
             mxfp4_delta_e8m0::CabecalhoBancoDeltaE8M0 hdr{};
             HIPW(hipMemcpy(&hdr,reinterpret_cast<const void*>(r.endereco),sizeof(hdr),hipMemcpyDeviceToHost));
@@ -1925,11 +2583,11 @@ void adotar_bancos_residentes(Host& h,Plano& plano,const std::vector<uint32_t>& 
                hdr.bytes_brutos!=h.bancos[i].bytes ||
                hdr.num_superblocos!=host_win::BancoDeltaE8M0SessaoHIP::NUM_SB_MOE_ESPERADO ||
                bytes_comp_esp>r.bytes) {
-                throw std::runtime_error("estouro/cabeçalho Delta-E8M0 inválido no banco residente "+h.bancos[i].nome);
+                throw std::runtime_error("overflow/invalid Delta-E8M0 header in resident bank "+h.bancos[i].nome);
             }
             if(!aceitar_delta_e8m0) {
-                throw std::runtime_error("banco residente "+h.bancos[i].nome+
-                                         " está em Delta-E8M0; a sessão exige mxfp4_delta_e8m0=sim");
+                throw std::runtime_error("resident bank "+h.bancos[i].nome+
+                                         " is in Delta-E8M0; the session requires mxfp4_delta_e8m0=sim");
             }
             h.bancos[i].bytes_delta_e8m0=bytes_comp_esp;
             plano.bancos[do_plano[i]].bytes_delta_e8m0=bytes_comp_esp;
@@ -1937,32 +2595,23 @@ void adotar_bancos_residentes(Host& h,Plano& plano,const std::vector<uint32_t>& 
         registrar_faixa_externa(h.s,r.endereco,r.bytes);
         h.bancos[i].endereco=r.endereco;plano.bancos[do_plano[i]].endereco=r.endereco;total+=r.bytes;
     }
-    std::printf("RESULTADO carga residente ok bancos_peso=%zu bancos_bytes=%llu (%.3f GB) adocao=%.0fms\n",
+    std::printf("RESULTADO resident load ok bancos_peso=%zu bancos_bytes=%llu (%.3f GB) adocao=%.0fms\n",
                 h.bancos.size(),(unsigned long long)total,total/1e9,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-a0).count());
     std::fflush(stdout);
 }
 
 /**
- * Lado do device do modo=serve: escritas e leituras pela sessão, captura única do programa com replay por passo e o
- * Engram síncrono.
+ * Suporte de buffers e Engram de uma forma no modo=serve: escritas, leituras, zeragem D2D, dispersão de entradas e
+ * preparação síncrona/no fluxo do Engram sobre os bancos da sessão HIP.
  *
- * @llmdoc A admissão, a validação e a montagem do programa (MKG1 de ~49 mil tarefas, programa estático, descritores
- *   na GPU) são pagas uma vez por sessão: o primeiro `executar` captura o programa (mk_capturar, captura estática,
- *   flags = 0), anexa a ela o programa estático de produção (mk_captura_cadeia: a lista MKG1 em rodízio por nível no
- *   grid da captura, o descritor e as guardas de anexar_programa, bits de Opcoes::modo_serve com
- *   VALIDA_MEMO; recusa encerra o serve) e cada passo é um mk_replay do mesmo grafo. Isso vale porque o MKG1 do serve
- *   é constante: tudo o que muda por passo
- *   (token, contexto e tabela do Engram, comprimentos da QSA, controles da GDN, estados) está em vínculos que o laço
- *   escreve antes de lançar. A captura é adiada para o primeiro passo porque a admissão lê a tabela de páginas da QSA
- *   (bijeção), escrita na abertura da primeira requisição. O replay roda num stream non-blocking e as escritas do
- *   passo vão pelo stream nulo (mk_escrever = hipMemcpy, cópia da origem zerada do zerar, gravação do Engram): antes do replay o
- *   stream nulo é esperado (cerca explícita), e o mk_replay só volta com o grafo concluído (hipEventSynchronize),
- *   então na volta a GPU está parada e o laço pode ler o argmax e escrever o passo seguinte. O grafo pertence à
- *   sessão e morre no mk_destruir. Por passo, o tempo do host é decomposto em Engram, escritas, cerca + replay
- *   (parede; a sobra sobre o hipEvent é o lançamento do grafo e a auditoria do controle, das visitas e do latch) e a
- *   leitura do argmax. No lote (draft-prefill e decode MTP), o mesmo grafo vai por mk_replay_enfileirar no stream
- *   nulo, com escritas, cópias D2D e leituras D2H enfileiradas na mesma fila e a cerca/auditoria no mk_lote_concluir.
+ * @llmdoc Não existe mais captura nem replay persistente de módulo HSACO no NAPKIN: toda execução de grafo roda nos
+ *   executores dedicados `hipGraph_t` compilados na biblioteca (`ExecutorVerifyLoteHIP`, `ExecutorDraftLoteHIP`,
+ *   `ExecutorRedraftAvulsoHIP`, `ExecutorPublicarLoteHIP`, `ExecutorPrefillGrandeHIP` e `ExecutorDraftPrefillBlocoHIP`).
+ *   `ExecutorHIP` provê a fachada `ExecutorServe` de acesso aos endereços de dispositivo, zeragem por cópia D2D a partir
+ *   da origem zerada do host, escrita/leitura pela sessão (`mk_escrever`/`mk_ler` e `hipMemcpyAsync` no stream nulo),
+ *   dispersão consolidada das entradas do verify (A1.3b), preparação do Engram (síncrona ou no fluxo) e despejo opcional
+ *   de conferência (`despejo=`). Chamadas a `capturar`/`executar`/`enfileirar_execucao*` falham alto.
  */
 /**
  * ENGRAM-ANTECIPADO: leitura HOST das linhas Engram de um passo em threads fixas, antes do preparar_passo.
@@ -2122,26 +2771,22 @@ class ExecutorHIP : public ExecutorServe {
 public:
     /**
      * @param h host (sessão)
-     * @param mkg1 programa
-     * @param vs vínculos
-     * @param ls ligações
-     * @param enderecos endereço de cada buffer
+     * @param ls ligações do manifesto da forma
+     * @param enderecos endereço de dispositivo de cada buffer
      * @param tabela tabela FP8 da PLE (nullptr sem Engram)
      * @param quente nível quente (nullptr sem Engram)
      * @param eos EOS do n-gram
-     * @param modo_producao bits do programa estático (Opcoes::modo_serve)
      * @param zeros origem zerada no device (Host::copiar(nullptr, …), alocada antes do nível quente)
      * @param zeros_bytes bytes da origem (≥ o maior estado do programa)
-     * @param conferir_origem_zerada roda conferir_zeragem na construção; o serve MTP e o lote passam
-     *   lote_conferir_zeragem_subida (desligada por padrão) e as capturas diagnósticas dos bancos já conferidos, false
+     * @param conferir_origem_zerada roda conferir_zeragem na construção; o serve em lote passa false
      * @throws std::runtime_error: os de conferir_zeragem
-     * @llmdoc Conserva somente referências a bancos da sessão; nenhum peso é copiado.
+     * @llmdoc Conserva somente referências a ligações e endereços da sessão; nenhum peso é copiado.
      */
-    ExecutorHIP(Host& h,const std::vector<char>& mkg1,const std::vector<VinculoGPU>& vs,const std::vector<Ligacao>& ls,
-                const std::vector<uint64_t>& enderecos,const engram::TabelaPLE* tabela,engram::NivelQuente* quente,int64_t eos,
-                uint32_t modo_producao,const void* zeros,size_t zeros_bytes,bool conferir_origem_zerada=true)
-        :h_(h),mkg1_(mkg1),vs_(vs),ls_(ls),end_(enderecos),tabela_(tabela),quente_(quente),eos_(eos),
-         modo_producao_(modo_producao),zeros_(zeros),zeros_bytes_(zeros_bytes) {
+    ExecutorHIP(Host& h,const std::vector<Ligacao>& ls,const std::vector<uint64_t>& enderecos,
+                const engram::TabelaPLE* tabela,engram::NivelQuente* quente,int64_t eos,
+                const void* zeros,size_t zeros_bytes,bool conferir_origem_zerada=true)
+        :h_(h),ls_(ls),end_(enderecos),tabela_(tabela),quente_(quente),eos_(eos),
+         zeros_(zeros),zeros_bytes_(zeros_bytes) {
         for(const auto& l:ls) {
             if(l.nome=="global.engram.ids") ids_=end_[l.buffer];
             if(l.nome=="global.engram.slots") slots_=end_[l.buffer];
@@ -2157,8 +2802,6 @@ public:
     bool possui_enderecos_dispositivo() const noexcept override { return true; }
     /** @copydoc ExecutorServe::capacidade_entradas_lote */
     std::pair<size_t,size_t> capacidade_entradas_lote() const noexcept override {
-        if(h_.s && mk_sessao_entradas_lote_v2(h_.s)>0)
-            return {megakernel::lote::MAX_ESCRITAS_LOTE, megakernel::lote::MAX_COPIAS_LOTE};
         return {2u, 1u};
     }
     /**
@@ -2176,7 +2819,7 @@ public:
                                        const std::vector<const void*>& origens,
                                        const std::vector<uint64_t>& tamanhos) override {
         if(buffers.size()!=origens.size() || buffers.size()!=tamanhos.size())
-            throw std::runtime_error("dispersão de entradas: vetores de tamanhos divergentes");
+            throw std::runtime_error("input scatter: vectors of mismatched sizes");
         if(buffers.empty()) return true;
         uint32_t totalPalavras=0;
         const bool montarPlano=!planoDispersaoMontado_ || planoDispersaoBuffers_!=buffers ||
@@ -2187,7 +2830,7 @@ public:
             const auto& l=ls_.at(buffers[i]);
             if(l.categoria!="entrada" || !l.proprio || termina_com(l.nome,".qsa.tabela") ||
                !origens[i] || !tamanhos[i] || tamanhos[i]%4 || tamanhos[i]>l.bytes)
-                throw std::runtime_error("dispersão de entradas fora do contrato: "+l.nome);
+                throw std::runtime_error("input scatter outside the contract: "+l.nome);
             const uint32_t pal=uint32_t(tamanhos[i]/4);
             if(montarPlano) planoHost.push_back({end_.at(buffers[i]),totalPalavras,pal});
             totalPalavras+=pal;
@@ -2239,8 +2882,8 @@ public:
      * @copydoc ExecutorServe::enfileirar_escrita
      * @throws std::runtime_error: buffer fora das ligações, que não seja `entrada` própria do programa, maior que o
      *   buffer, ou falha de hipMemcpyAsync
-     * @llmdoc Cópia host→device enfileirada no stream nulo, sem esperar o device, no padrão do zerar: a cerca do
-     *   próximo executar (hipStreamSynchronize(nullptr)) a conclui antes do replay ler o buffer, e o chamador mantém os
+     * @llmdoc Cópia host→device enfileirada no stream nulo, sem esperar o device, no padrão do zerar: a ordem do
+     *   stream nulo a conclui antes dos executores nativos lerem o buffer, e o chamador mantém os
      *   dados vivos e inalterados até lá. Só aceita `entrada` própria (banco do programa por mk_alocar, nunca mapeado
      *   nem peso); tabelas de páginas da QSA ficam no escrever, cuja mk_escrever confere o congelamento. Mesma ordem
      *   do stream nulo das demais escritas (mk_escrever usa hipMemcpy no stream nulo), mesmos bytes.
@@ -2298,7 +2941,7 @@ public:
      *   1,08 GB de estado do decode-m1, medido) e o hipMemsetD32 a ~1,7 GB/s (0,62–0,66 s); a cópia device→device de
      *   uma origem zerada leva ~20 ms de parede para os mesmos bytes (medido). Os bytes gravados são os mesmos (zero).
      *   Sem sincronização aqui: as cópias vão pelo stream nulo, que o preparar_passo do Engram (hipDeviceSynchronize) e
-     *   a cerca do executar (hipStreamSynchronize(nullptr)) esperam antes de qualquer replay ler o estado; por isso a
+     *   a ordem do stream nulo concluem antes dos executores nativos lerem o estado; por isso a
      *   espera pelo fim do zerar aparece no Engram do primeiro passo. A origem só é conferida na construção
      *   (conferir_zeragem) quando o chamador pede. O primeiro zerar depois de um passo abre a abertura medida em
      *   depois_do_passo.
@@ -2311,7 +2954,7 @@ public:
             ? dimensoes_modelo::QSA_ANEL_RAW_BYTES
             : l.bytes;
         const size_t bytes=size_t((bytesFisicos+255)/256*256);
-        if(bytes>zeros_bytes_) throw std::runtime_error("zerar: buffer "+l.nome+" maior que a origem zerada");
+        if(bytes>zeros_bytes_) throw std::runtime_error("zero: buffer "+l.nome+" larger than the zeroed source");
         const auto t0=Relogio::now();
         HIPW(hipMemcpyAsync(reinterpret_cast<void*>(end_.at(buffer)),zeros_,bytes,hipMemcpyDeviceToDevice,nullptr));
         const auto t1=Relogio::now();
@@ -2333,7 +2976,7 @@ public:
             ? dimensoes_modelo::QSA_ANEL_RAW_BYTES
             : l.bytes;
         if(!bytes || bytes%256 || bytes>bytesFisicos || bytes>zeros_bytes_)
-            throw std::runtime_error("zerar_inicio fora do contrato: "+l.nome+" bytes="+std::to_string(bytes));
+            throw std::runtime_error("zerar_inicio outside the contract: "+l.nome+" bytes="+std::to_string(bytes));
         if(!abrindo_) { abrindo_=true;inicio_abertura_=Relogio::now();ab_={}; }
         const auto t0=Relogio::now();
         HIPW(hipMemcpyAsync(reinterpret_cast<void*>(end_.at(buffer)),zeros_,size_t(bytes),hipMemcpyDeviceToDevice,nullptr));
@@ -2357,7 +3000,7 @@ public:
         for(const auto& l:ls_) if(l.categoria=="estado" && (!maior || l.bytes>maior->bytes)) maior=&l;
         if(!maior) return;
         const size_t bytes=size_t((maior->bytes+255)/256*256);
-        if(!zeros_ || bytes>zeros_bytes_) throw std::runtime_error("origem zerada nula ou menor que o estado "+maior->nome);
+        if(!zeros_ || bytes>zeros_bytes_) throw std::runtime_error("zeroed source null or smaller than state "+maior->nome);
         void* p=reinterpret_cast<void*>(end_.at(maior->buffer));
         HIPW(hipMemset(p,0xFF,bytes));
         HIPW(hipDeviceSynchronize());
@@ -2366,8 +3009,8 @@ public:
         std::vector<uint8_t> v(bytes);
         mk(mk_ler(h_.s,end_.at(maior->buffer),v.data(),bytes),h_.s,"mk_ler(conferir_zeragem)");
         const auto nz=size_t(std::count_if(v.begin(),v.end(),[](uint8_t x){ return x!=0; }));
-        if(nz) throw std::runtime_error("zerar por cópia deixou "+std::to_string(nz)+" bytes não zero em "+maior->nome);
-        std::printf("serve zeragem copia_d2d conferida estado=%s bytes=%zu nao_zero=0\n",maior->nome.c_str(),bytes);
+        if(nz) throw std::runtime_error("zeroing by copy left "+std::to_string(nz)+" non-zero bytes in "+maior->nome);
+        std::printf("serve zeroing copia_d2d checked state=%s bytes=%zu not_zero=0\n",maior->nome.c_str(),bytes);
         std::fflush(stdout);
     }
     /** @llmdoc Implementa literalmente o contrato herdado. @copydocExecutorServe::ler */
@@ -2404,7 +3047,7 @@ public:
      *   linhas ao LeitorAntecipadoEngram, que volta sem esperar; o próximo preparar_engram_bloco espera o fim dela.
      */
     void antecipar_engram_bloco(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) override {
-        if(!tabela_) throw std::runtime_error("antecipação do Engram sem tabela");
+        if(!tabela_) throw std::runtime_error("Engram prefetch without a table");
         auto ids=ids_do_bloco(tokens,contexto);
         if(quente_) {
             // Não despacha leitura nem cópia para hits já residentes no nível quente.
@@ -2413,25 +3056,13 @@ public:
         }
         leitor_engram().iniciar(std::move(ids));
     }
-    /**
-     * Liga a cabeça externa de um draft cujo MKG1 não contém o sufixo removido.
-     * @param executar callback síncrono que publica ID original e devolve tempo HIP real
-     * @return void
-     * @throws std::runtime_error configuração repetida ou posterior à captura
-     * @llmdoc O alvo e a referência draft completa não recebem esse callback.
-     *   Ausência de cabeça no programa selecionado é conferida pelo integrador.
-     */
-    void configurar_cabeca_draft(std::function<double()> executar) {
-        if(grafo_ || cabecaDraft_ || !executar) throw std::runtime_error("cabeça draft externa configurada fora da fase permitida");
-        cabecaDraft_=std::move(executar);
-    }
     /** @llmdoc Liga o publicador separado, que compartilha normc/histórico com a verificação. */
     void configurar_publicacao(ExecutorHIP& publicador,uint32_t buffer_bonus) {
         publicador_=&publicador;bonus_publicacao_=buffer_bonus;
     }
     /** @llmdoc Implementa literalmente o contrato herdado. @copydocExecutorServe::publicar_ple */
     void publicar_ple(int32_t comprometidos) override {
-        if(!publicador_ || comprometidos<1 || comprometidos>4) throw std::runtime_error("publicação PLE MTP inválida");
+        if(!publicador_ || comprometidos<1 || comprometidos>4) throw std::runtime_error("invalid PLE MTP publication");
         const int32_t bonus=comprometidos-1;
         publicador_->escrever(bonus_publicacao_,&bonus,4);publicador_->executar();publicador_->depois_do_passo(0);
     }
@@ -2442,146 +3073,38 @@ public:
      *   publicar_ple, no stream nulo do lote.
      */
     void enfileirar_publicacao_ple(const int32_t* bonus) override {
-        if(!publicador_) throw std::runtime_error("publicação PLE MTP enfileirada sem publicador");
+        if(!publicador_) throw std::runtime_error("queued PLE MTP publication without a publisher");
         if(bonus) {
-            if(*bonus<0 || *bonus>3) throw std::runtime_error("publicação PLE MTP enfileirada com bônus fora de 0..3");
+            if(*bonus<0 || *bonus>3) throw std::runtime_error("queued PLE MTP publication with a bonus outside 0..3");
             publicador_->enfileirar_escrita(bonus_publicacao_,bonus,4);
         }
         publicador_->enfileirar_execucao();publicador_->depois_do_passo(0);
     }
     /**
-     * Captura o programa (admissão única da sessão), anexa o programa estático e instancia o executável, sem lançar o
-     * modelo.
+     * Captura genérica não existe no motor nativo: todos os operadores do lote usam executores dedicados.
      *
      * @return void
-     * @throws std::runtime_error: captura repetida, captura recusada (mk_capturar), programa estático recusado
-     *   (anexar_estatico) ou instanciação recusada (mk_instanciar)
-     * @llmdoc A captura depende só do MKG1, dos vínculos (endereços já ligados) e das tabelas de páginas da QSA, que o
-     *   mk_capturar lê (confere a bijeção) e congela: elas têm de estar escritas antes, e a sessão recusa qualquer
-     *   escrita nelas depois. Não lê token, posição, Engram nem estado de requisição; a sonda de residência só lança o
-     *   kernel em modo somente_residencia. O serve MTP chama aqui antes de anunciar pronto (servir_mtp); os demais
-     *   modos capturam no primeiro executar.
+     * @throws std::runtime_error sempre
      */
-    std::string proibicao_persistente;  ///< não vazio: proíbe captura/execução no persistente.hsaco (fail-loud MXFP4)
     void capturar() {
-        if(!proibicao_persistente.empty()) throw std::runtime_error(proibicao_persistente);
-        if(grafo_) throw std::runtime_error("captura do serve repetida no mesmo executor");
-        const auto c0=std::chrono::steady_clock::now();
-        const PedidoCaptura pedido{};  // captura estática (flags = 0), limite de espera padrão
-        grafo_=mk_capturar(h_.s,mkg1_.data(),mkg1_.size(),vs_.data(),uint32_t(vs_.size()),nullptr,0,SEMENTE_CAPTURA,&pedido);
-        if(!grafo_) throw std::runtime_error(std::string("mk_capturar(serve): ")+mk_erro(h_.s));
-        anexar_estatico();
-        mk(mk_instanciar(h_.s,grafo_),h_.s,"mk_instanciar(serve)");
-        captura_ms=desde(c0);
-        std::printf("serve captura ok mkg1_bytes=%zu vinculos=%zu tempo=%.1fms\n",mkg1_.size(),vs_.size(),captura_ms);
-        std::fflush(stdout);
+        throw std::runtime_error("generic executor unavailable: use the native batch executors");
     }
-    /**
-     * Um passo: sem captura antecipada, a primeira chamada captura (capturar); em toda chamada, cerca do stream nulo e
-     * replay síncrono do grafo.
-     *
-     * @return void
-     * @throws std::runtime_error: os de capturar, falha da cerca ou replay recusado/com erro (controle, visitas ou
-     *   latch; o mk_replay invalida o grafo e o laço encerra o processo)
-     * @llmdoc Os bits não dependem do grid nem da semente da captura (sem efeito na ABI): cada tarefa é inteira de um
-     *   CTA (sessao_runtime.cpp, operacionais_politica) e o programa estático só muda que CTA executa cada tarefa e
-     *   quando, sempre depois dos pais. A cerca também conclui as escritas enfileiradas por enfileirar_escrita. No
-     *   draft sem cabeça, o callback externo publica o ID antes do retorno e acrescenta somente seu hipEvent real ao
-     *   tempo device; parede inclui replay, callback e transporte, sem estimativa.
-     */
+    /** @copydoc ExecutorServe::executar @throws std::runtime_error sempre (use executores nativos do lote) */
     void executar() override {
-        if(!grafo_) capturar();
-        const auto t0=marcar();
-        // Cerca: as escritas do passo (inclusive as enfileiradas) foram pelo stream nulo e o replay roda num stream
-        // non-blocking (sem ordem implícita).
-        HIPW(hipStreamSynchronize(nullptr));
-        cerca_ultima_=desde(t0);
-        ResultadoSessao r{};
-        const int erro_replay=mk_replay(h_.s,grafo_,&r);
-        if(erro_replay)
-            throw std::runtime_error(std::string("mk_replay(serve) no lançamento ")+std::to_string(lancamentos)+": "+mk_erro(h_.s));
-        const double cabeca_externa=cabecaDraft_ ? cabecaDraft_() : 0.0;
-        const double p=desde(t0);
-        parede_ultima_=p;kernel_ultimo_=double(r.tempo_ms)+cabeca_externa;
-        ms.v.push_back(kernel_ultimo_);parede.v.push_back(p);sobra_replay.v.push_back(p-kernel_ultimo_);
-        ++lancamentos;
+        throw std::runtime_error("generic executor unavailable: use the native batch executors");
     }
-    /**
-     * Enfileira um lançamento do grafo já capturado no lote aberto do stream nulo, sem cerca nem auditoria.
-     *
-     * @return void
-     * @throws std::runtime_error: executor sem captura antecipada, com cabeça draft externa, diagnóstico MOE ou
-     *   perfil395 amostrado pendente (todos exigem o executar síncrono), ou lançamento recusado (mk_replay_enfileirar)
-     * @llmdoc Mesmo grafo e mesmo programa estático do executar; a cerca, a auditoria do controle/visitas e o latch
-     *   ficam no mk_lote_concluir (LoteDraftPrefillHIP, LoteDecodeMTPHIP). As escritas e cópias enfileiradas antes
-     *   (enfileirar_escrita, enfileirar_copia e a cópia HC da fronteira do adaptador) estão no mesmo stream nulo, então
-     *   o grafo as lê concluídas. Não alimenta as séries por lançamento (kernel/parede): o tempo GPU é medido por lote.
-     */
+    /** @copydoc ExecutorServe::enfileirar_execucao @throws std::runtime_error sempre (use executores nativos do lote) */
     void enfileirar_execucao() override {
-        conferir_execucao_enfileirada();
-        mk(mk_replay_enfileirar(h_.s,grafo_,0),h_.s,"mk_replay_enfileirar(serve)");
-        ++lancamentos;
+        throw std::runtime_error("generic executor unavailable: use the native batch executors");
     }
-    /**
-     * Enfileira as entradas de um lançamento e o lançamento, com as entradas gravadas por um kernel antes do grafo.
-     *
-     * @param escritas duas escritas imediatas (bytes HOST múltiplos de 4, até 32, lidos nesta chamada); dados nulos com
-     *   bytes 0 = escrita ausente
-     * @param copia cópia device→device de um endereço GPU para um buffer do programa; origem nula e 0 bytes = ausente
-     * @return void
-     * @throws std::runtime_error: os do enfileirar_execucao, destino que não seja `entrada` própria (ou seja tabela de
-     *   páginas da QSA), bytes nulos com dados, fora do múltiplo de 4, acima de 32 (escrita) ou do buffer, origem
-     *   nula com bytes, ou lançamento recusado (mk_replay_enfileirar_entradas)
-     * @llmdoc LOTE-PREPARO: os mesmos bytes que enfileirar_escrita (H2D) e a cópia D2D gravariam, nos mesmos buffers,
-     *   por um kernel mk_copias_lancamento no stream nulo do lote, antes do grafo; um comando no lugar de três. Mesmo
-     *   contrato de destino do enfileirar_escrita; a sessão confere destinos dentro de tensores próprios e disjuntos.
-     *   Escrita ausente fica com destino 0 e 0 palavras, que o kernel e conferir_entradas_lote já tratam como ausente
-     *   (as formas largas do draft-prefill enfileiram tokens e comprimentos por enfileirar_escrita antes).
-     */
+    /** @copydoc ExecutorServe::enfileirar_execucao_com_entradas */
     void enfileirar_execucao_com_entradas(const EscritaImediataMTP (&escritas)[2],const CopiaDispositivoMTP& copia) override {
         const size_t nc=(copia.origem || copia.bytes) ? 1u : 0u;
         enfileirar_execucao_com_entradas_n(escritas,2,nc ? &copia : nullptr,nc);
     }
-    /**
-     * A1.3a: versão ampliada (até MAX_ESCRITAS_LOTE = 8 escritas imediatas e MAX_COPIAS_LOTE = 4 cópias D2D)
-     * entregue num único kernel mk_copias_lancamento antes do grafo (0 fallback SDMA no J4).
-     *
-     * @param escritas ponteiro para n_escritas escritas imediatas
-     * @param n_escritas quantidade de escritas imediatas (<= MAX_ESCRITAS_LOTE)
-     * @param copias ponteiro para n_copias cópias D2D
-     * @param n_copias quantidade de cópias D2D (<= MAX_COPIAS_LOTE)
-     * @return void
-     * @throws std::runtime_error contrato de entrada/cópia violado ou lançamento recusado
-     */
-    void enfileirar_execucao_com_entradas_n(const EscritaImediataMTP* escritas,size_t n_escritas,
-                                            const CopiaDispositivoMTP* copias,size_t n_copias) override {
-        static_assert(ESCRITA_IMEDIATA_MTP_BYTES==megakernel::lote::PALAVRAS_ESCRITA_MAXIMAS*4,
-                      "teto da escrita imediata do HOST igual ao do kernel de entradas");
-        const auto [capEscritas,capCopias]=capacidade_entradas_lote();
-        if(n_escritas>capEscritas || n_copias>capCopias)
-            throw std::runtime_error("entradas do lote excedem capacidade da EntradasLoteGPU do HSACO carregado");
-        conferir_execucao_enfileirada();
-        megakernel::lote::EntradasLoteGPU entradas{};
-        size_t iw=0;
-        for(size_t i=0;i<n_escritas;++i) {
-            const auto& w=escritas[i];
-            if(!w.dados && !w.bytes) continue;
-            auto& destino=entradas.escritas[iw++];
-            exigir_escrita_imediata(ls_.at(w.buffer),w.dados,w.bytes,sizeof(destino.dados),"");
-            destino.destino=end_.at(w.buffer);destino.palavras=w.bytes/4;
-            std::memcpy(destino.dados,w.dados,w.bytes);
-        }
-        size_t ic=0;
-        for(size_t i=0;i<n_copias;++i) {
-            const auto& cp=copias[i];
-            if(!cp.origem && !cp.bytes) continue;
-            exigir_copia_entrada(ls_.at(cp.buffer),cp.origem,cp.bytes,"");
-            const uint64_t destino=end_.at(cp.buffer);
-            entradas.copias[ic++]={destino,cp.origem,cp.bytes/4,
-                                   uint32_t(destino%16==0 && cp.origem%16==0 && cp.bytes%16==0),0u};
-        }
-        mk(mk_replay_enfileirar_entradas(h_.s,grafo_,0,&entradas),h_.s,"mk_replay_enfileirar_entradas(serve)");
-        ++lancamentos;
+    /** @copydoc ExecutorServe::enfileirar_execucao_com_entradas_n @throws std::runtime_error sempre */
+    void enfileirar_execucao_com_entradas_n(const EscritaImediataMTP*,size_t,const CopiaDispositivoMTP*,size_t) override {
+        throw std::runtime_error("generic executor unavailable: use the native batch executors");
     }
     /** @llmdoc Implementa literalmente o contrato herdado. @copydocExecutorServe::ultimo_kernel_ms */
     double ultimo_kernel_ms() const override { return ms.v.empty() ? 0.0 : ms.v.back(); }
@@ -2596,8 +3119,8 @@ public:
      * @return size_t buffers selecionados
      * @throws std::runtime_error: nenhum buffer casa com algum item da lista ou o diretório não pode ser criado
      * @llmdoc É instrumento da investigação do primeiro token (conferência por camada contra a F5), fora do caminho do
-     *   serve: sem `despejo=` o passo não lê nada além do argmax. Os temporários são os do próprio passo (o programa
-     *   estático tem um buffer por camada), lidos com a GPU parada.
+     *   serve: sem `despejo=` o passo não lê nada além do argmax. Os temporários são os do próprio passo (um buffer
+     *   por camada no manifesto), lidos com a GPU parada.
      */
     size_t pedir_despejo(const std::string& dir,const std::string& lista,int32_t de,int32_t ate) {
         std::filesystem::create_directories(dir);
@@ -2620,7 +3143,7 @@ public:
                 if(std::find(despejar_.begin(),despejar_.end(),&l)==despejar_.end()) despejar_.push_back(&l);
                 ++achados;
             }
-            if(!achados) throw std::runtime_error("despejar: nenhum buffer fora de peso casa com "+item);
+            if(!achados) throw std::runtime_error("despejar: no non-weight buffer matches "+item);
         }
         return despejar_.size();
     }
@@ -2640,7 +3163,7 @@ public:
      * @llmdoc O HOST deriva a faixa do manifesto congelado. Serve apenas à tomada
      *   funcional do lote; não muda aritmética, estado, execução ou capturas MKG1. */
     void selecionar_faixa_despejo(int32_t de,int32_t ate) {
-        if(de<0 || ate<de) throw std::runtime_error("faixa de despejo seletivo inválida");
+        if(de<0 || ate<de) throw std::runtime_error("invalid selective dump range");
         de_=de;ate_=ate;
     }
     /**
@@ -2659,12 +3182,12 @@ public:
             const double total=desde(inicio_abertura_),zerar_parede=std::chrono::duration<double,std::milli>(fim_zerar_-inicio_abertura_).count(),
                          ate_passo=std::chrono::duration<double,std::milli>(inicio_passo_-fim_zerar_).count();
             // O zerar só enfileira as cópias: a espera pelo fim delas cai no Engram (hipDeviceSynchronize) do passo.
-            std::printf("serve abertura requisicao=%llu posicao=%d buffers=%u bytes=%.1fMB zerar_parede=%.3fms enfileirar=%.3fms "
-                        "zerar_ate_passo=%.3fms engram_com_espera_do_zerar=%.3fms "
-                        "escritas=%.3fms cerca=%.3fms replay_parede=%.3fms kernel=%.3fms leitura=%.3fms passo_host=%.3fms "
-                        "abertura_ate_argmax=%.3fms captura=%s\n",(unsigned long long)aberturas_,posicao,ab_.buffers,ab_.bytes/1e6,
-                        zerar_parede,ab_.enfileirar,ate_passo,engram_passo_,escritas_passo_,cerca_ultima_,parede_ultima_-cerca_ultima_,kernel_ultimo_,leitura_passo_,
-                        desde(inicio_passo_),total,lancamentos==1 ? "sim" : "nao");
+            std::printf("serve opening request=%llu position=%d buffers=%u bytes=%.1fMB zero_wall=%.3fms enqueue=%.3fms "
+                        "zero_to_step=%.3fms engram_with_wait_of_zero=%.3fms "
+                        "writes=%.3fms read=%.3fms step_host=%.3fms "
+                        "opening_to_argmax=%.3fms\n",(unsigned long long)aberturas_,posicao,ab_.buffers,ab_.bytes/1e6,
+                        zerar_parede,ab_.enfileirar,ate_passo,engram_passo_,escritas_passo_,leitura_passo_,
+                        desde(inicio_passo_),total);
             std::fflush(stdout);
             abertura_ate_argmax.v.push_back(total);abertura_zerar.v.push_back(zerar_parede);
             abrindo_=false;++aberturas_;
@@ -2674,7 +3197,7 @@ public:
             engram.v.push_back(engram_passo_);escritas.v.push_back(escritas_passo_);leitura.v.push_back(leitura_passo_);
             engram_passo_=escritas_passo_=leitura_passo_=0;em_passo_=false;
             if(!imprimir_passos.empty()) {
-                std::printf("passo_host nome=%s posicao=%d passo_ms=%.4f kernel_ms=%.4f\n",imprimir_passos.c_str(),
+                std::printf("passo_host name=%s position=%d step_ms=%.4f kernel_ms=%.4f\n",imprimir_passos.c_str(),
                             posicao,passo_host.v.back(),ultimo_kernel_ms());
                 std::fflush(stdout);
             }
@@ -2685,10 +3208,10 @@ public:
             v.resize(size_t(l->bytes));
             mk(mk_ler(h_.s,end_.at(l->buffer),v.data(),l->bytes),h_.s,"mk_ler(despejo)");
             const std::string arq=(std::filesystem::path(dir_)/("p"+std::to_string(posicao)+"."+l->nome+".bin")).string();
-            if(std::filesystem::exists(arq)) throw std::runtime_error("despejo já existe, gravação recusada: "+arq);
+            if(std::filesystem::exists(arq)) throw std::runtime_error("dump already exists, write refused: "+arq);
             std::ofstream f(arq,std::ios::binary);
             f.write(v.data(),std::streamsize(v.size()));
-            if(!f) throw std::runtime_error("gravação do despejo falhou: "+arq);
+            if(!f) throw std::runtime_error("dump write failed: "+arq);
             ++despejados;
         }
     }
@@ -2703,8 +3226,8 @@ public:
         if(abrindo_) {
             const double total=desde(inicio_abertura_);
             const double zerar=std::chrono::duration<double,std::milli>(fim_zerar_-inicio_abertura_).count();
-            std::printf("serve abertura requisicao=%llu posicao=%d rota=prefill_grande buffers=%u bytes=%.1fMB "
-                        "zerar_parede=%.6fms abertura_ate_argmax=%.6fms\n",
+            std::printf("serve opening request=%llu position=%d route=prefill_large buffers=%u bytes=%.1fMB "
+                        "zero_wall=%.6fms opening_to_argmax=%.6fms\n",
                 (unsigned long long)aberturas_,posicao,ab_.buffers,ab_.bytes/1e6,zerar,total);
             abertura_ate_argmax.v.push_back(total);abertura_zerar.v.push_back(zerar);
             abrindo_=false;++aberturas_;
@@ -2715,31 +3238,18 @@ public:
 
     uint64_t lancamentos=0, faltas=0, acertos=0, despejados=0;
     std::string imprimir_passos;  ///< series=1: nome impresso na linha `passo_host` de cada passo (vazio = não imprime)
-    double captura_ms=0;  ///< admissão + montagem + sonda + captura (uma vez por sessão)
-    /// Por passo: kernel (hipEvent), parede da cerca + mk_replay, sobra da parede sobre o kernel, Engram, escritas,
-    /// leitura do argmax e o passo inteiro no host (do primeiro trabalho do passo até o argmax lido, sem despejo).
+    /// Séries por passo no host (Engram, escritas, leitura do argmax e passo total no host; ms/parede/sobra_replay
+    /// mantidas para compatibilidade de relatório de imprimir_series).
     Serie ms, parede, sobra_replay, engram, escritas, leitura, passo_host;
     Serie abertura_ate_argmax, abertura_zerar;  ///< paredes medidas da abertura por requisição
 
 private:
-    /**
-     * Confere que este executor pode lançar no lote aberto.
-     * @return void
-     * @throws std::runtime_error: sem captura antecipada, com cabeça draft externa, diagnóstico MOE ou perfil395
-     *   amostrado pendente (todos exigem o executar síncrono)
-     * @llmdoc Só estado HOST; compartilhada por enfileirar_execucao e enfileirar_execucao_com_entradas.
-     */
-    void conferir_execucao_enfileirada() const {
-        if(!grafo_) throw std::runtime_error("execução enfileirada exige a captura antecipada do executor");
-        if(cabecaDraft_) throw std::runtime_error("execução enfileirada recusada: cabeça draft externa é síncrona");
-    }
     /** Soma da abertura de uma requisição (zerar dos estados). */
     struct SomaAbertura {
         double enfileirar=0;  ///< ms de parede enfileirando as cópias
         uint64_t bytes=0;
         uint32_t buffers=0;
     };
-    static constexpr uint32_t SEMENTE_CAPTURA=5000;  ///< semente da ABI de mk_capturar (sem efeito no programa estático)
     using Relogio=std::chrono::steady_clock;
     /**
      * Instante agora; o primeiro trabalho do passo abre o passo.
@@ -2762,34 +3272,7 @@ private:
     static double desde(Relogio::time_point t0) {
         return std::chrono::duration<double,std::milli>(Relogio::now()-t0).count();
     }
-    /**
-     * Anexa o programa estático de produção à captura recém-criada, antes do primeiro replay.
-     *
-     * @return void
-     * @throws std::runtime_error: lista MKG1 recusada por carregar_grafo_bytes, programa não montável
-     *   (montar_programa_tarefas) ou mk_captura_cadeia recusou (o serve encerra)
-     * @llmdoc O grid é o da captura (grid_da_captura); a lista é a do próprio MKG1 (pais = dependências do arquivo,
-     *   refinadas na recorrência GDN por programa_da_lista; com o bit 16 no modo, a pré-carga do down do HC por
-     *   programa_do_serve) e o
-     *   descritor e as guardas são os de anexar_programa. Os vetores do descritor são do Host e vivem
-     *   até o fim do processo, depois do mk_destruir. A lista é relida com o teto do parser (mk_limite_tarefas): a
-     *   captura já a admitiu com o limite da sessão, e o prefill M64 passa das 100.000 tarefas do padrão.
-     */
-    void anexar_estatico() {
-        const auto a0=Relogio::now();
-        const uint32_t grid=grid_da_captura(grafo_);
-        const ProgramaCadeia prog=programa_do_serve(carregar_grafo_bytes(mkg1_,mk_limite_tarefas()),grid,modo_producao_);
-        uint64_t saida=0,bandeiras=0;
-        if(anexar_programa(h_,grafo_,prog,modo_producao_,grid,saida,bandeiras))
-            throw std::runtime_error(std::string("mk_captura_cadeia(serve) recusou o programa estático: ")+mk_erro(h_.s));
-        std::printf("serve programa_estatico=sim modo_producao=%u grid=%u entradas=%zu pais=%zu niveis=%u contadores=%u "
-                    "tempo=%.1fms\n",modo_producao_,grid,prog.entradas.size(),prog.pais.size(),prog.niveis,prog.contadores,
-                    desde(a0));
-        std::fflush(stdout);
-    }
-
     ExecutorHIP* publicador_=nullptr;
-    std::function<double()> cabecaDraft_;
     uint32_t bonus_publicacao_=0;
     /**
      * Ids n-gram de um bloco contíguo de uma requisição, como o preparar_passo os calcula.
@@ -2812,7 +3295,7 @@ private:
      * @llmdoc Só o executor que antecipa ou resolve blocos (verify M4, formas de prefill) cria as threads.
      */
     LeitorAntecipadoEngram& leitor_engram() {
-        if(!tabela_) throw std::runtime_error("leitor antecipado do Engram sem tabela");
+        if(!tabela_) throw std::runtime_error("Engram prefetch reader without a table");
         if(!leitorEngram_) leitorEngram_=std::make_unique<LeitorAntecipadoEngram>(*tabela_);
         return *leitorEngram_;
     }
@@ -2827,7 +3310,7 @@ private:
      *   da gravação (ENGRAM-FLUXO-DECODE).
      */
     void preparar_engram_bloco_em(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto,bool noFluxo) {
-        if(!tabela_ || !quente_ || !ids_ || !slots_) throw std::runtime_error("passo do Engram sem tabela, nível quente ou vínculos");
+        if(!tabela_ || !quente_ || !ids_ || !slots_) throw std::runtime_error("Engram step without a table, hot tier or bindings");
         const auto t0=marcar();
         if(leitorEngram_) leitorEngram_->aguardar();
         const int32_t inicios[2]={0,int32_t(tokens.size())};
@@ -2842,16 +3325,12 @@ private:
         engram_passo_+=desde(t0);
     }
     Host& h_;
-    const std::vector<char>& mkg1_;
-    const std::vector<VinculoGPU>& vs_;
     const std::vector<Ligacao>& ls_;
     const std::vector<uint64_t>& end_;
     const engram::TabelaPLE* tabela_;
     engram::NivelQuente* quente_;
     int64_t eos_;
-    uint32_t modo_producao_;  ///< bits do programa estático (calibracao.h)
     uint64_t ids_=0, slots_=0;
-    void* grafo_=nullptr;  ///< captura do programa (da sessão; morre no mk_destruir)
     bool em_passo_=false;
     Relogio::time_point inicio_passo_{};
     double engram_passo_=0, escritas_passo_=0, leitura_passo_=0;
@@ -2861,7 +3340,6 @@ private:
     const void* zeros_=nullptr;  ///< origem zerada do zerar (do Host, viva até o fim do processo)
     size_t zeros_bytes_=0;
     uint64_t aberturas_=0;
-    double cerca_ultima_=0, kernel_ultimo_=0, parede_ultima_=0;  ///< do último executar, ms
     std::vector<const Ligacao*> despejar_;
     std::string dir_;
     int32_t de_=0, ate_=-1;
@@ -2898,10 +3376,9 @@ static FalhaLoteMTP concluir_lote_recuperavel(Host& h,const char* nome,double& u
 /**
  * Lote HIP do draft-prefill: entradas do bloco em memória HOST fixada, uma abertura, uma cerca e uma auditoria.
  *
- * @llmdoc D-MI350-12: as microjanelas do bloco (até 257 por bloco M2048) deixam de voltar ao HOST uma a uma
- *   (hipMemcpy + hipStreamSynchronize + mk_replay com leituras D2H de controle, visitas e latch por janela). As
+ * @llmdoc D-MI350-12: as microjanelas do bloco (até 257 por bloco M2048) não voltam ao HOST uma a uma. As
  *   entradas (um kernel por janela) e os lançamentos vão em ordem para o stream nulo e o mk_lote_concluir faz a
- *   única cerca e a auditoria. A memória fixada (hipHostMalloc, só HOST, ~50 KiB para M2048) torna as cópias H2D da
+ *   única cerca. A memória fixada (hipHostMalloc, só HOST, ~50 KiB para M2048) torna as cópias H2D da
  *   janela de fronteira (tokens, comprimentos e hidden anterior) assíncronas de fato e as mantém vivas até a cerca;
  *   tokens e comprimentos das demais janelas vão nos argumentos do kernel de entradas. Uma requisição abre no máximo um lote
  *   por vez; o dono conclui antes de ler o último hidden ou liberar o resíduo do alvo. A conclusão é a recuperável:
@@ -2942,7 +3419,7 @@ public:
      *   tem o leiaute de antes (tokens, comprimentos, hidden da fronteira) e começa em múltiplo de 256 bytes.
      */
     LoteDraftPrefillHIP(Host& h,uint32_t capacidade,size_t segmentos):h_(h),capacidade_(capacidade),segmentos_(segmentos) {
-        if(!capacidade || !segmentos) throw std::runtime_error("lote draft-prefill sem capacidade ou sem segmentos");
+        if(!capacidade || !segmentos) throw std::runtime_error("draft-prefill batch without capacity or segments");
         const size_t bytes=size_t(capacidade)*2*sizeof(int32_t)+size_t(REDRAFT_LARGURA_HIDDEN)*sizeof(float);
         passoSegmento_=(bytes+255)/256*256;
         HIPW(hipHostMalloc(&bloco_,passoSegmento_*segmentos_,hipHostMallocDefault));
@@ -2962,7 +3439,7 @@ public:
     VistaLoteDraftPrefillMTP iniciar(const std::vector<int32_t>& tokens,const std::vector<int32_t>& comprimentos,
                                      const float* anterior) override {
         if(aberto_ || tokens.empty() || tokens.size()>capacidade_ || comprimentos.size()!=tokens.size())
-            throw std::runtime_error("lote draft-prefill já aberto ou fora da capacidade fixada");
+            throw std::runtime_error("draft-prefill batch already open or outside the pinned capacity");
         const auto vista=copiar_segmento(0,tokens,comprimentos,anterior);
         mk(mk_lote_iniciar(h_.s,0),h_.s,"mk_lote_iniciar(draft-prefill)");
         aberto_=true;
@@ -2974,7 +3451,7 @@ public:
                                     const float* anterior) override {
         if(!aberto_ || segmentosUsados_>=segmentos_ || tokens.empty() || tokens.size()>capacidade_ ||
            comprimentos.size()!=tokens.size())
-            throw std::runtime_error("anexação ao lote draft-prefill fechado, sem segmento livre ou fora da capacidade");
+            throw std::runtime_error("append to a closed draft-prefill batch, without a free segment or outside the capacity");
         return copiar_segmento(segmentosUsados_++,tokens,comprimentos,anterior);
     }
     /**
@@ -2982,7 +3459,7 @@ public:
      * @llmdoc Conclusão recuperável no stream nulo (concluir_lote_recuperavel); guarda o hipEvent do lote.
      */
     FalhaLoteMTP concluir() override {
-        if(!aberto_) throw std::runtime_error("conclusão de lote draft-prefill sem lote aberto");
+        if(!aberto_) throw std::runtime_error("draft-prefill batch completion without an open batch");
         aberto_=false;
         return concluir_lote_recuperavel(h_,"draft-prefill",ultimo_GPU_ms_);
     }
@@ -3061,7 +3538,7 @@ public:
             if(areasAuxiliares_.empty() || estado==hipSuccess) {
                 for(void* area:areasAuxiliares_) (void)hipHostFree(area);
                 (void)hipHostFree(area_);
-            } else std::fprintf(stderr,"lote B4 áreas fixadas retidas: %s\n",hipGetErrorString(estado));
+            } else std::fprintf(stderr,"B4 batch pinned areas retained: %s\n",hipGetErrorString(estado));
         }
     }
     /**
@@ -3078,7 +3555,7 @@ public:
     }
     /** @copydoc LoteDecodeMTP::iniciar @llmdoc mk_lote_iniciar no stream nulo. */
     void iniciar() override {
-        if(aberto_) throw std::runtime_error("lote do decode MTP já aberto");
+        if(aberto_) throw std::runtime_error("MTP decode batch already open");
         mk(mk_lote_iniciar(h_.s,0),h_.s,"mk_lote_iniciar(decode MTP)");
         aberto_=true;
     }
@@ -3088,7 +3565,7 @@ public:
      *   o ordinal do lançamento relançável que a sessão identificou.
      */
     FalhaLoteMTP concluir() override {
-        if(!aberto_) throw std::runtime_error("conclusão de lote do decode MTP sem lote aberto");
+        if(!aberto_) throw std::runtime_error("MTP decode batch completion without an open batch");
         aberto_=false;
         return concluir_lote_recuperavel(h_,"decode MTP",ultimo_GPU_ms_);
     }
@@ -3099,7 +3576,7 @@ public:
      *   lançamentos enquanto o HOST segue. A conclusão seguinte é a de sempre (concluir_lote_recuperavel).
      */
     void fechar() override {
-        if(!aberto_) throw std::runtime_error("fechamento de lote do decode MTP sem lote aberto");
+        if(!aberto_) throw std::runtime_error("MTP decode batch close without an open batch");
         mk(mk_lote_fechar(h_.s,0),h_.s,"mk_lote_fechar(decode MTP)");
         megakernel::prefill_denso::enviar_fluxo_sem_espera(nullptr);
     }
@@ -3130,7 +3607,7 @@ private:
 uint32_t cap_resolvido(const Opcoes& o,const std::vector<Ligacao>& ls) {
     const int32_t programa=cap_do_programa(ls);
     if(programa && o.cap && o.cap!=uint32_t(programa))
-        throw std::runtime_error("cap="+std::to_string(o.cap)+" diferente do CAP da GDN do programa ("+std::to_string(programa)+")");
+        throw std::runtime_error("cap="+std::to_string(o.cap)+" differs from the program GDN CAP ("+std::to_string(programa)+")");
     return programa ? uint32_t(programa) : o.cap;
 }
 
@@ -3140,8 +3617,8 @@ uint32_t cap_resolvido(const Opcoes& o,const std::vector<Ligacao>& ls) {
  * @param nome prefixo das séries (ex.: "m1", "draft_m1")
  * @param ex executor
  * @return void
- * @llmdoc Uma linha `SERIE <nome>.<série> n=<N> ms=<v0>,<v1>,...` por série (kernel hipEvent, parede do replay, sobra
- *   do replay e passo do host), na ordem dos lançamentos. Fora de toda medição: só formata o que já foi medido.
+ * @llmdoc Uma linha `SERIE <nome>.<série> n=<N> ms=<v0>,<v1>,...` por série (tempo_hipEvent, parede, sobra e passo
+ *   do host), na ordem dos lançamentos. Fora de toda medição: só formata o que já foi medido.
  */
 void imprimir_series(const char* nome,const ExecutorHIP& ex) {
     const std::pair<const char*,const Serie*> todas[]={{"tempo_hipEvent",&ex.ms},{"parede_replay",&ex.parede},
@@ -3178,14 +3655,10 @@ struct DestinoCabecaPodada {
  * @llmdoc A1.4: preparar_pesos_faixa (cabeca_podada.h) copia linha a linha em uint4 os mesmos bytes que preparar_pesos
  *   copia byte a byte. Sem conferir nem sincronizarAntes, nada espera: a cópia fica na fila do stream nulo. Contrato
  *   de ordem: todo leitor dos bancos global.draft.cabeca_podada.* lança no stream nulo ou espera o stream nulo antes
- *   de lançar noutro stream. Hoje os leitores são estes:
- *   - no B1 e nas vagas do lote sem executor dedicado, os ExecutorHIP dos drafts unidos, avulsos ou com re-draft:
- *     ExecutorHIP::enfileirar_execucao lança no mesmo stream nulo, e ExecutorHIP::executar espera o stream nulo
- *     (hipStreamSynchronize) antes do mk_replay no stream non-blocking da captura;
- *   - no lote com o draft M16 dedicado, ExecutorDraftLoteHIP e ExecutorRedraftAvulsoHIP (executor_draft_m16_hip.h) e
- *     ExecutorAdaptativoB1HIP (executor_verify_adaptativo_hip.h), que recebem os bancos da vaga e a base comum
- *     (servir_lote_justaposto.h, laço dos executores dedicados) e lançam seus grafos com hipGraphLaunch no stream
- *     nulo; o stream non-blocking deles só serve para a captura.
+ *   de lançar noutro stream. Os leitores são os executores dedicados do lote — ExecutorDraftLoteHIP e
+ *   ExecutorRedraftAvulsoHIP (executor_draft_m16_hip.h) e ExecutorAdaptativoB1HIP (executor_verify_adaptativo_hip.h) —
+ *   que recebem os bancos da vaga e a base comum (servir_lote_justaposto.h) e lançam seus grafos com hipGraphLaunch no
+ *   stream nulo; o stream non-blocking deles só serve para a captura.
  *   Um executor novo que leia esses bancos, ou um destes que passe a lançar noutro stream, precisa esperar o stream
  *   nulo antes, ou a cauda da requisição anterior (ou uma cópia pela metade) é lida.
  */
@@ -3210,7 +3683,7 @@ inline void compactar_faixa_cabeca_podada(const DestinoCabecaPodada& d,uint64_t 
         HIPW(hipMemcpy(contagem.data(),reinterpret_cast<const void*>(d.divergencias),8,hipMemcpyDeviceToHost));
         HIPW(hipDeviceSynchronize());
         if(contagem[0] || contagem[1])
-            throw std::runtime_error("cabeça podada do draft-passo-m1x3: compactação divergiu em pesos/escalas");
+            throw std::runtime_error("pruned head of draft-passo-m1x3: compaction diverged in weights/scales");
     }
 }
 
@@ -3238,9 +3711,9 @@ inline void compactar_faixa_cabeca_podada(const DestinoCabecaPodada& d,uint64_t 
 inline std::function<void(const std::vector<int32_t>&)> montar_cauda_texto_podada(const DestinoCabecaPodada& d,
     const std::vector<int32_t>& base,uint64_t cauda,uint64_t primeiraCauda,int64_t vocabLogico,bool conferir) {
     if(vocabLogico<=0 || vocabLogico>int64_t(dimensoes_modelo::VOCABULARIO))
-        throw std::runtime_error("cauda guiada da cabeça draft: vocabulário lógico fora do intervalo");
+        throw std::runtime_error("guided tail of the draft head: logical vocabulary out of range");
     if(d.pesoCompleto%16!=0 || d.pesoDestino%16!=0)
-        throw std::runtime_error("alinhamento de 16 B exigido para cópia uint4 da cabeça podada (A1.4)");
+        throw std::runtime_error("16 B alignment required for the uint4 copy of the pruned head (A1.4)");
     struct EstadoCaudaRapida {
         std::vector<uint8_t> na_base;
         std::vector<uint32_t> contagem;
@@ -3265,7 +3738,7 @@ inline std::function<void(const std::vector<int32_t>&)> montar_cauda_texto_podad
         st->tocados.clear();
         for(const int32_t t:prompt) {
             if(t<0 || int64_t(t)>=vocabLogico)
-                throw std::runtime_error("cauda guiada da cabeça draft: token fora do vocabulário lógico");
+                throw std::runtime_error("guided tail of the draft head: token outside the logical vocabulary");
             if(!st->na_base[size_t(t)]) {
                 if(st->contagem[size_t(t)]++==0) st->tocados.push_back(t);
             }
@@ -3295,10 +3768,10 @@ inline std::function<void(const std::vector<int32_t>&)> montar_cauda_texto_podad
         HIPW(hipEventRecord(st->eventoCauda,nullptr));
         st->eventoPendente=true;
         compactar_faixa_cabeca_podada(d,primeiraCauda,uint32_t(cauda),conferir,false);
-        std::fprintf(stderr,"draft cabeca_texto prompt=%zu fora_selecao=%zu cauda=%llu usados=%llu truncados=%llu %s%s\n",
+        std::fprintf(stderr,"draft head_text prompt=%zu outside_selection=%zu tail=%llu used=%llu truncated=%llu %s%s\n",
             prompt.size(),st->fora.size(),(unsigned long long)cauda,(unsigned long long)usados,
             (unsigned long long)(st->fora.size()-usados),
-            conferir ? "pesos_divergentes=0 escalas_divergentes=0" : "conferida=nao",marca_sequencia_stderr());
+            conferir ? "weights_mismatched=0 scales_mismatched=0" : "checked=no",marca_sequencia_stderr());
     };
 }
 
@@ -3352,11 +3825,11 @@ struct ReservaPrefillGrandeHIP {
     ReservaPrefillGrandeHIP(Host& h,const Opcoes& o) {
         if(!o.prefill_grande) return;
         hipFuncAttributes modulo{};
-        HIPW(hipFuncGetAttributes(&modulo,prefill_grande::expandir_embedding));
+        HIPW(hipFuncGetAttributes(&modulo,reinterpret_cast<const void*>(prefill_grande::expandir_embedding)));
         bytes=bytes_arena_prefill_grande(o.prefill_grande,o.contexto,o.prefill_blocos);
         if(o.prefill_M8B_maximo) {
             bytes=bytes_arena_prefill_com_M8B(o.prefill_grande,o.prefill_M8B_maximo,o.contexto,o.prefill_blocos);
-            std::printf("serve arena_M8B reserva_pre_Engram=sim maximo=%u bloco_legado=%u bytes=%llu\n",
+            std::printf("serve arena_M8B reserve_pre_Engram=yes max=%u block_legacy=%u bytes=%llu\n",
                 o.prefill_M8B_maximo,o.prefill_grande,(unsigned long long)bytes);
         }
         arena=mk_alocar(h.s,bytes);
@@ -3366,12 +3839,16 @@ struct ReservaPrefillGrandeHIP {
             if(!logits) throw std::runtime_error(std::string("logits prefill grande: ")+mk_erro(h.s));
         }
         if(!o.prefill_NPU.empty()) {
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
             const auto politica=politica_prefill_E3(o);
             bytesExtrasE3=prefill_grande::alinhar_bytes(prefill_grande::npu::bytes_reserva_E3(politica,o.prefill_grande));
             extrasE3=mk_alocar(h.s,bytesExtrasE3);
-            if(!extrasE3) throw std::runtime_error(std::string("reserva E3 do prefill: ")+mk_erro(h.s));
-            std::printf("serve reserva_E3_antes_engram=%llu BO_XRT_E3=%llu maximo=%u\n",(unsigned long long)bytesExtrasE3,
+            if(!extrasE3) throw std::runtime_error(std::string("prefill E3 reservation: ")+mk_erro(h.s));
+            std::printf("serve reserve_E3_before_engram=%llu BO_XRT_E3=%llu max=%u\n",(unsigned long long)bytesExtrasE3,
                 (unsigned long long)prefill_grande::npu::bytes_BO_reserva_E3(politica,o.prefill_grande),o.prefill_grande);
+#else
+            throw std::runtime_error("prefill_NPU unavailable in this build without XRT/NPU; use the GPU_declarada route (--no-npu)");
+#endif
         }
         HIPW(hipEventCreate(&inicio));HIPW(hipEventCreate(&fim));
         HIPW(hipEventCreate(&eventoCarimbo));
@@ -3382,18 +3859,18 @@ struct ReservaPrefillGrandeHIP {
             int dispositivo=0,kHz=0;
             HIPW(hipGetDevice(&dispositivo));
             HIPW(hipDeviceGetAttribute(&kHz,hipDeviceAttributeWallClockRate,dispositivo));
-            if(kHz<=0) throw std::runtime_error("relógio de parede da GPU sem frequência para os carimbos da abertura");
+            if(kHz<=0) throw std::runtime_error("GPU wall clock without a frequency for the opening stamps");
             nsPorTiqueGPU=1e6/double(kHz);
             // Só a reserva: o custo por bloco sai na linha `serve carimbos_abertura ligados=sim` do configurar_carimbos,
             // quando o serve liga os carimbos.
-            std::printf("serve carimbos_abertura reserva_pre_Engram=sim palavras_HOST=%u relogio_GPU_kHz=%d bancos_do_modelo_tocados=0 ligados=so_com_configurar_carimbos\n",
+            std::printf("serve stamps_opening reserve_pre_Engram=yes words_HOST=%u clock_GPU_kHz=%d banks_of_model_touched=0 on=only_with_configure_stamps\n",
                 host_win::PALAVRAS_CARIMBO_GPU,kHz);
         }
         {
             const uint32_t capacidadeTokens=capacidade_tokens_prefill(o);
             HIPW(hipHostMalloc(reinterpret_cast<void**>(&tokensFixados),size_t(capacidadeTokens)*sizeof(int64_t),
                                hipHostMallocDefault));
-            std::printf("serve tokens_fixados reserva_pre_Engram=sim capacidade=%u bytes=%llu\n",capacidadeTokens,
+            std::printf("serve tokens_pinned reserve_pre_Engram=yes capacity=%u bytes=%llu\n",capacidadeTokens,
                 (unsigned long long)(uint64_t(capacidadeTokens)*sizeof(int64_t)));
         }
         if(o.perfil_prefill!="desligado") {
@@ -3407,22 +3884,22 @@ struct ReservaPrefillGrandeHIP {
             if(o.diagnostico_prefill_MOE=="primeira_rota") {
                 const auto bytesControle=prefill_grande::alinhar_bytes(sizeof(moe_grande::ControleDiagnosticoMOE));
                 diagnosticoRota=mk_alocar(h.s,bytesControle);
-                if(!diagnosticoRota) throw std::runtime_error(std::string("controle diagnóstico MoE: ")+mk_erro(h.s));
-                std::printf("prefill_roteamento reserva_real_antes_Engram=%llu bytes_logicos=%zu primeiros_escritores_por_classe=2 classes=ID_REPETIDO,PESO_INVALIDO padding_legado_usado=nao zeragens_adicionais=0 copias_D2H_adicionais=0 cercas_adicionais=0 perturbacao_possivel=sim resumos_GPU=entrada_BF16_2560,logits_F32_512 fronteira=apos_cauda_em_contar_rotas_antes_reuso operandos_originais=nao_certificados corrupcao_transitoria_anterior=nao_excluida\n",
+                if(!diagnosticoRota) throw std::runtime_error(std::string("MoE diagnostic control: ")+mk_erro(h.s));
+                std::printf("prefill_routing reserve_real_before_Engram=%llu bytes_logical=%zu first_writers_per_class=2 classes=ID_REPETIDO,PESO_INVALIDO padding_legacy_used=no zeroings_additional=0 copies_D2H_additional=0 fences_additional=0 perturbation_possible=yes summaries_GPU=input_BF16_2560,logits_F32_512 boundary=after_tail_in_count_routes_before_reuse operands_original=not_certified corruption_transient_previous=not_excluded\n",
                     (unsigned long long)bytesControle,sizeof(moe_grande::ControleDiagnosticoMOE));
             } else if(o.diagnostico_prefill_MOE=="HC_camada3") {
                 const auto bytesControle=prefill_grande::alinhar_bytes(sizeof(moe_grande::ControleDiagnosticoHCMOE));
                 const auto bytesTabela=prefill_grande::alinhar_bytes(prefill_grande::multiplicar_bytes(
                     o.prefill_grande,sizeof(moe_grande::RegistroHCMOE)));
                 const auto controle=mk_alocar(h.s,bytesControle);
-                if(!controle) throw std::runtime_error(std::string("controle HC_camada3: ")+mk_erro(h.s));
+                if(!controle) throw std::runtime_error(std::string("HC_camada3 control: ")+mk_erro(h.s));
                 const auto tabela=mk_alocar(h.s,bytesTabela);
-                if(!tabela) throw std::runtime_error(std::string("tabela HC_camada3: ")+mk_erro(h.s));
+                if(!tabela) throw std::runtime_error(std::string("HC_camada3 table: ")+mk_erro(h.s));
                 reservaHC={reinterpret_cast<moe_grande::RegistroHCMOE*>(tabela),
                     reinterpret_cast<moe_grande::ControleDiagnosticoHCMOE*>(controle),
                     size_t(bytesTabela),size_t(bytesControle),o.prefill_grande,{}};
                 diagnosticoRota=reinterpret_cast<uint64_t>(&reservaHC.controle->rotas);
-                std::printf("prefill_HC modo=HC_camada3 reserva_pre_Engram=sim fora_arena_por_fases=sim alinhamento=256 capacidade_tokens=%u registro_bytes=%zu tabela_bytes_logicos=%zu tabela_bytes_reservados=%llu controle_bytes_logicos=%zu controle_bytes_reservados=%llu reserva_total_bytes=%llu kernels_adicionais_por_bloco=2 zeragens_adicionais=0 tabela_memset_bytes=0 controle_memset_bytes_por_bloco=%zu copias_D2H_adicionais=0 controle_D2H_bytes_por_bloco=%zu cercas_adicionais=0 resumos_GPU=normado_BF16_10240,baixo_BF16_320,X_BF16_2560 camada=3 somente_HC_MoE=sim associacao=vencedoresCAS_dinamicos operandos_originais=nao_certificados corrupcao_transitoria=nao_excluida perturbacao_possivel=sim neutralidade=nao_declarada\n",
+                std::printf("prefill_HC modo=HC_camada3 reserve_pre_Engram=yes outside_arena_per_phases=yes alignment=256 capacity_tokens=%u record_bytes=%zu table_bytes_logical=%zu table_bytes_reserved=%llu control_bytes_logical=%zu control_bytes_reserved=%llu reserve_total_bytes=%llu kernels_additional_per_block=2 zeroings_additional=0 table_memset_bytes=0 control_memset_bytes_per_block=%zu copies_D2H_additional=0 control_D2H_bytes_per_block=%zu fences_additional=0 summaries_GPU=normed_BF16_10240,low_BF16_320,X_BF16_2560 layer=3 only_HC_MoE=yes association=vencedoresCAS_dynamic operands_original=not_certified corruption_transient=not_excluded perturbation_possible=yes neutrality=not_declared\n",
                     o.prefill_grande,sizeof(moe_grande::RegistroHCMOE),size_t(o.prefill_grande)*sizeof(moe_grande::RegistroHCMOE),
                     (unsigned long long)bytesTabela,sizeof(moe_grande::ControleDiagnosticoHCMOE),
                     (unsigned long long)bytesControle,(unsigned long long)prefill_grande::somar_bytes(bytesControle,bytesTabela),
@@ -3435,13 +3912,13 @@ struct ReservaPrefillGrandeHIP {
                     o.prefill_grande,sizeof(moe_grande::RegistroNormaHCMOE)));
                 const auto bytesPeso=prefill_grande::alinhar_bytes(sizeof(moe_grande::RegistroPesoNormaHCMOE));
                 const auto controle=mk_alocar(h.s,bytesControle);
-                if(!controle) throw std::runtime_error(std::string("controle norma_HC_camada3: ")+mk_erro(h.s));
+                if(!controle) throw std::runtime_error(std::string("norma_HC_camada3 control: ")+mk_erro(h.s));
                 const auto tabelaHC=mk_alocar(h.s,bytesTabelaHC);
-                if(!tabelaHC) throw std::runtime_error(std::string("tabela HC do modo norma: ")+mk_erro(h.s));
+                if(!tabelaHC) throw std::runtime_error(std::string("HC table of norm mode: ")+mk_erro(h.s));
                 const auto tabelaNorma=mk_alocar(h.s,bytesTabelaNorma);
-                if(!tabelaNorma) throw std::runtime_error(std::string("tabela por token da norma: ")+mk_erro(h.s));
+                if(!tabelaNorma) throw std::runtime_error(std::string("per-token norm table: ")+mk_erro(h.s));
                 const auto peso=mk_alocar(h.s,bytesPeso);
-                if(!peso) throw std::runtime_error(std::string("resumo compartilhado do peso da norma: ")+mk_erro(h.s));
+                if(!peso) throw std::runtime_error(std::string("shared summary of the norm weight: ")+mk_erro(h.s));
                 auto* controleNorma=reinterpret_cast<moe_grande::ControleDiagnosticoNormaHCMOE*>(controle);
                 reservaHC={reinterpret_cast<moe_grande::RegistroHCMOE*>(tabelaHC),&controleNorma->HC,
                     size_t(bytesTabelaHC),size_t(bytesControle),o.prefill_grande,{},
@@ -3451,7 +3928,7 @@ struct ReservaPrefillGrandeHIP {
                 diagnosticoRota=reinterpret_cast<uint64_t>(&controleNorma->HC.rotas);
                 const auto bytesTotais=prefill_grande::somar_bytes(prefill_grande::somar_bytes(bytesControle,bytesTabelaHC),
                     prefill_grande::somar_bytes(bytesTabelaNorma,bytesPeso));
-                std::printf("prefill_norma modo=norma_HC_camada3 reserva_pre_Engram=sim fora_arena_por_fases=sim alinhamento=256 capacidade_tokens=%u registro_HC_bytes=%zu tabela_HC_bytes_logicos=%zu tabela_HC_bytes_reservados=%llu registro_norma_bytes=%zu tabela_norma_bytes_logicos=%zu tabela_norma_bytes_reservados=%llu peso_bytes_logicos=%zu peso_bytes_reservados=%llu controle_bytes_logicos=%zu controle_bytes_reservados=%llu reserva_total_bytes=%llu kernels_diagnosticos_por_bloco=4 kernels_HC_por_bloco=2 kernels_norma_por_bloco=2 zeragens_adicionais=0 tabelas_memset_bytes=0 controle_memset_bytes_por_bloco=%zu copias_D2H_adicionais=0 controle_D2H_bytes_por_bloco=%zu cercas_adicionais=0 ramos=4 elementos_por_ramo=2560 injecao=F32_M_4 saida_QSA=F32_M_2560_compartilhada_entre_ramos peso_norma=F32_4_2560_varredura_unica_por_chamada camada=3 somente_HC_MoE=sim snapshots_HC_e_pos_cauda=preservados associacao=mesmos_vencedoresCAS_dinamicos operandos_originais=nao_certificados corrupcao_transitoria=nao_excluida perturbacao_possivel=sim neutralidade=nao_declarada\n",
+                std::printf("prefill_norm modo=norma_HC_camada3 reserve_pre_Engram=yes outside_arena_per_phases=yes alignment=256 capacity_tokens=%u record_HC_bytes=%zu table_HC_bytes_logical=%zu table_HC_bytes_reserved=%llu record_norm_bytes=%zu table_norm_bytes_logical=%zu table_norm_bytes_reserved=%llu weight_bytes_logical=%zu weight_bytes_reserved=%llu control_bytes_logical=%zu control_bytes_reserved=%llu reserve_total_bytes=%llu kernels_diagnostics_per_block=4 kernels_HC_per_block=2 kernels_norm_per_block=2 zeroings_additional=0 tables_memset_bytes=0 control_memset_bytes_per_block=%zu copies_D2H_additional=0 control_D2H_bytes_per_block=%zu fences_additional=0 branches=4 elements_per_branch=2560 injection=F32_M_4 output_QSA=F32_M_2560_shared_between_branches weight_norm=F32_4_2560_sweep_single_per_call layer=3 only_HC_MoE=yes snapshots_HC_and_post_tail=preserved association=same_vencedoresCAS_dynamic operands_original=not_certified corruption_transient=not_excluded perturbation_possible=yes neutrality=not_declared\n",
                     o.prefill_grande,sizeof(moe_grande::RegistroHCMOE),size_t(o.prefill_grande)*sizeof(moe_grande::RegistroHCMOE),
                     (unsigned long long)bytesTabelaHC,sizeof(moe_grande::RegistroNormaHCMOE),
                     size_t(o.prefill_grande)*sizeof(moe_grande::RegistroNormaHCMOE),(unsigned long long)bytesTabelaNorma,
@@ -3470,17 +3947,17 @@ struct ReservaPrefillGrandeHIP {
                     o.prefill_grande,sizeof(moe_grande::RegistroProjecaoQSAHCMOE)));
                 const auto bytesEscala=prefill_grande::alinhar_bytes(sizeof(moe_grande::RegistroEscalaProjecaoQSAHCMOE));
                 const auto controle=mk_alocar(h.s,bytesControle);
-                if(!controle) throw std::runtime_error(std::string("controle projecao_QSA_HC_camada3: ")+mk_erro(h.s));
+                if(!controle) throw std::runtime_error(std::string("projecao_QSA_HC_camada3 control: ")+mk_erro(h.s));
                 const auto tabelaHC=mk_alocar(h.s,bytesTabelaHC);
-                if(!tabelaHC) throw std::runtime_error(std::string("tabela HC do modo projeção: ")+mk_erro(h.s));
+                if(!tabelaHC) throw std::runtime_error(std::string("HC table of projection mode: ")+mk_erro(h.s));
                 const auto tabelaNorma=mk_alocar(h.s,bytesTabelaNorma);
-                if(!tabelaNorma) throw std::runtime_error(std::string("tabela da norma do modo projeção: ")+mk_erro(h.s));
+                if(!tabelaNorma) throw std::runtime_error(std::string("norm table of projection mode: ")+mk_erro(h.s));
                 const auto peso=mk_alocar(h.s,bytesPeso);
-                if(!peso) throw std::runtime_error(std::string("resumo do peso da norma no modo projeção: ")+mk_erro(h.s));
+                if(!peso) throw std::runtime_error(std::string("norm weight summary in projection mode: ")+mk_erro(h.s));
                 const auto tabelaProjecao=mk_alocar(h.s,bytesTabelaProjecao);
-                if(!tabelaProjecao) throw std::runtime_error(std::string("tabela por token da projeção QSA: ")+mk_erro(h.s));
+                if(!tabelaProjecao) throw std::runtime_error(std::string("per-token QSA projection table: ")+mk_erro(h.s));
                 const auto escala=mk_alocar(h.s,bytesEscala);
-                if(!escala) throw std::runtime_error(std::string("escala compartilhada da projeção QSA: ")+mk_erro(h.s));
+                if(!escala) throw std::runtime_error(std::string("shared QSA projection scale: ")+mk_erro(h.s));
                 auto* controleProjecao=reinterpret_cast<moe_grande::ControleDiagnosticoProjecaoQSAHCMOE*>(controle);
                 reservaHC={reinterpret_cast<moe_grande::RegistroHCMOE*>(tabelaHC),&controleProjecao->norma.HC,
                     size_t(bytesTabelaHC),size_t(bytesControle),o.prefill_grande,{},
@@ -3500,7 +3977,7 @@ struct ReservaPrefillGrandeHIP {
                         sizeof(moe_grande::RegistroNormaHCMOE)+sizeof(moe_grande::RegistroProjecaoQSAHCMOE)),
                     sizeof(moe_grande::RegistroPesoNormaHCMOE)+sizeof(moe_grande::RegistroEscalaProjecaoQSAHCMOE)+
                         sizeof(moe_grande::ControleDiagnosticoProjecaoQSAHCMOE));
-                std::printf("prefill_projecao_QSA modo=projecao_QSA_HC_camada3 reserva_pre_Engram=sim fora_arena_por_fases=sim alinhamento=256 capacidade_tokens=%u registro_HC_bytes=%zu tabela_HC_bytes_logicos=%zu tabela_HC_bytes_reservados=%llu registro_norma_bytes=%zu tabela_norma_bytes_logicos=%zu tabela_norma_bytes_reservados=%llu peso_norma_bytes_logicos=%zu peso_norma_bytes_reservados=%llu registro_projecao_bytes=%zu tabela_projecao_bytes_logicos=%zu tabela_projecao_bytes_reservados=%llu escala_bytes_logicos=%zu escala_bytes_reservados=%llu controle_bytes_logicos=%zu controle_bytes_reservados=%llu reserva_total_bytes_logicos=%llu reserva_total_bytes=%llu kernels_diagnosticos_por_bloco=5 kernels_HC_por_bloco=2 kernels_norma_por_bloco=2 kernels_projecao_por_bloco=1 zeragens_adicionais=0 tabelas_memset_bytes=0 controle_memset_bytes_por_bloco=%zu copias_D2H_adicionais=0 controle_D2H_bytes_por_bloco=%zu cercas_adicionais=0 entrada=BF16_M_24_256_combinada_com_gate escala=F32_2560_uma_varredura_por_chamada peso_INT8_resumo_NF=nao_aplicavel integridade_peso=nao_certificada camada=3 snapshots_norma_HC_pos_cauda=preservados associacao=mesmos_vencedoresCAS_dinamicos operandos_originais=nao_certificados corrupcao_transitoria=nao_excluida perturbacao_possivel=sim neutralidade=nao_declarada\n",
+                std::printf("prefill_projection_QSA modo=projecao_QSA_HC_camada3 reserve_pre_Engram=yes outside_arena_per_phases=yes alignment=256 capacity_tokens=%u record_HC_bytes=%zu table_HC_bytes_logical=%zu table_HC_bytes_reserved=%llu record_norm_bytes=%zu table_norm_bytes_logical=%zu table_norm_bytes_reserved=%llu weight_norm_bytes_logical=%zu weight_norm_bytes_reserved=%llu record_projection_bytes=%zu table_projection_bytes_logical=%zu table_projection_bytes_reserved=%llu scale_bytes_logical=%zu scale_bytes_reserved=%llu control_bytes_logical=%zu control_bytes_reserved=%llu reserve_total_bytes_logical=%llu reserve_total_bytes=%llu kernels_diagnostics_per_block=5 kernels_HC_per_block=2 kernels_norm_per_block=2 kernels_projection_per_block=1 zeroings_additional=0 tables_memset_bytes=0 control_memset_bytes_per_block=%zu copies_D2H_additional=0 control_D2H_bytes_per_block=%zu fences_additional=0 input=BF16_M_24_256_combined_with_gate scale=F32_2560_one_sweep_per_call weight_INT8_summary_NF=not_applicable integrity_weight=not_certified layer=3 snapshots_norm_HC_post_tail=preserved association=same_vencedoresCAS_dynamic operands_original=not_certified corruption_transient=not_excluded perturbation_possible=yes neutrality=not_declared\n",
                     o.prefill_grande,sizeof(moe_grande::RegistroHCMOE),size_t(o.prefill_grande)*sizeof(moe_grande::RegistroHCMOE),
                     (unsigned long long)bytesTabelaHC,sizeof(moe_grande::RegistroNormaHCMOE),
                     size_t(o.prefill_grande)*sizeof(moe_grande::RegistroNormaHCMOE),(unsigned long long)bytesTabelaNorma,
@@ -3520,7 +3997,7 @@ struct ReservaPrefillGrandeHIP {
                 const bool observarProdutores=observarAtencao || o.diagnostico_prefill_MOE=="produtores_QSA_HC_camada3";
                 if(observarAtencao) {
                     if(h.donoHCAtencao || !h.dono || !h.s)
-                        throw std::runtime_error("ownerHOST516 exige sessão forte e reserva única; reconstrução recusada");
+                        throw std::runtime_error("ownerHOST516 requires a strong session and a single reservation; rebuild refused");
                     h.donoHCAtencao=std::make_unique<moe_grande::DonoHOSTHCAtencao>(&h,reter_prefill_pendente_HOST);
                     if(observarPublicacao)
                         h.donoPublicacaoHCAtencao=std::make_unique<moe_grande::DonoHOSTPublicacaoHCAtencao>(h.donoHCAtencao.get());
@@ -3543,19 +4020,19 @@ struct ReservaPrefillGrandeHIP {
                     prefill_grande::multiplicar_bytes(o.prefill_grande,moe_grande::CABECAS_PROJECAO_QSA_MOE),
                     sizeof(moe_grande::RegistroPublicacaoLocalQSAHCMOE)));
                 const auto controle=mk_alocar(h.s,bytesControle);
-                if(!controle) throw std::runtime_error(std::string("controle de publicação local QSA: ")+mk_erro(h.s));
+                if(!controle) throw std::runtime_error(std::string("local QSA publication control: ")+mk_erro(h.s));
                 const auto tabelaHC=mk_alocar(h.s,bytesTabelaHC);
-                if(!tabelaHC) throw std::runtime_error(std::string("tabela HC do modo local QSA: ")+mk_erro(h.s));
+                if(!tabelaHC) throw std::runtime_error(std::string("HC table of local QSA mode: ")+mk_erro(h.s));
                 const auto tabelaNorma=mk_alocar(h.s,bytesTabelaNorma);
-                if(!tabelaNorma) throw std::runtime_error(std::string("tabela da norma do modo local QSA: ")+mk_erro(h.s));
+                if(!tabelaNorma) throw std::runtime_error(std::string("norm table of local QSA mode: ")+mk_erro(h.s));
                 const auto peso=mk_alocar(h.s,bytesPeso);
-                if(!peso) throw std::runtime_error(std::string("resumo do peso da norma no modo local QSA: ")+mk_erro(h.s));
+                if(!peso) throw std::runtime_error(std::string("norm weight summary in local QSA mode: ")+mk_erro(h.s));
                 const auto tabelaProjecao=mk_alocar(h.s,bytesTabelaProjecao);
-                if(!tabelaProjecao) throw std::runtime_error(std::string("tabela tardia da projeção QSA no modo local: ")+mk_erro(h.s));
+                if(!tabelaProjecao) throw std::runtime_error(std::string("late QSA projection table in local mode: ")+mk_erro(h.s));
                 const auto escala=mk_alocar(h.s,bytesEscala);
-                if(!escala) throw std::runtime_error(std::string("escala da projeção QSA no modo local: ")+mk_erro(h.s));
+                if(!escala) throw std::runtime_error(std::string("QSA projection scale in local mode: ")+mk_erro(h.s));
                 const auto tabelaLocal=mk_alocar(h.s,bytesTabelaLocal);
-                if(!tabelaLocal) throw std::runtime_error(std::string("tabela por cabeça da publicação local QSA: ")+mk_erro(h.s));
+                if(!tabelaLocal) throw std::runtime_error(std::string("per-head table of the local QSA publication: ")+mk_erro(h.s));
                 auto* controleProdutores=observarProdutores ? reinterpret_cast<moe_grande::ControleDiagnosticoProdutoresQSA*>(controle) : nullptr;
                 auto* controleFontes=observarProdutores ? &controleProdutores->fontes : observarFontes ?
                     reinterpret_cast<moe_grande::ControleDiagnosticoFontesCombinarQSAHCMOE*>(controle) : nullptr;
@@ -3585,7 +4062,7 @@ struct ReservaPrefillGrandeHIP {
                         prefill_grande::multiplicar_bytes(o.prefill_grande,moe_grande::CABECAS_PROJECAO_QSA_MOE),
                         sizeof(moe_grande::RegistroFontesCombinarQSAHCMOE)));
                     const auto tabelaFontes=mk_alocar(h.s,bytesTabelaFontes);
-                    if(!tabelaFontes) throw std::runtime_error(std::string("tabela das fontes da combinação QSA: ")+mk_erro(h.s));
+                    if(!tabelaFontes) throw std::runtime_error(std::string("QSA combination sources table: ")+mk_erro(h.s));
                     reservaHC.registrosFontesCombinarQSA=reinterpret_cast<moe_grande::RegistroFontesCombinarQSAHCMOE*>(tabelaFontes);
                     reservaHC.controleFontesCombinarQSA=controleFontes;
                     reservaHC.bytesRegistrosFontesCombinarQSA=size_t(bytesTabelaFontes);
@@ -3604,13 +4081,13 @@ struct ReservaPrefillGrandeHIP {
                         const auto bytesEntradaParcial=prefill_grande::alinhar_bytes(logicosEntradaParcial);
                         const auto bytesSaidaParcial=prefill_grande::alinhar_bytes(logicosSaidaParcial);
                         const auto projecaoEntrada=mk_alocar(h.s,bytesProjecaoEntrada);
-                        if(!projecaoEntrada) throw std::runtime_error(std::string("tabela P0/P1 produtores QSA: ")+mk_erro(h.s));
+                        if(!projecaoEntrada) throw std::runtime_error(std::string("QSA producers P0/P1 table: ")+mk_erro(h.s));
                         const auto entradaParcial=mk_alocar(h.s,bytesEntradaParcial);
-                        if(!entradaParcial) throw std::runtime_error(std::string("tabela A0 produtores QSA: ")+mk_erro(h.s));
+                        if(!entradaParcial) throw std::runtime_error(std::string("QSA producers A0 table: ")+mk_erro(h.s));
                         const auto saidaParcial=mk_alocar(h.s,bytesSaidaParcial);
-                        if(!saidaParcial) throw std::runtime_error(std::string("tabela A1 produtores QSA: ")+mk_erro(h.s));
+                        if(!saidaParcial) throw std::runtime_error(std::string("QSA producers A1 table: ")+mk_erro(h.s));
                         if(projecaoEntrada%256 || entradaParcial%256 || saidaParcial%256 || controle%256)
-                            throw std::runtime_error("reservas produtores QSA exigem alinhamento256");
+                            throw std::runtime_error("QSA producers reservations require 256 alignment");
                         reservaHC.controleProdutoresQSA=controleProdutores;
                         reservaHC.registrosProjecaoEntradaQSA=reinterpret_cast<moe_grande::RegistroProjecaoEntradaQSA*>(projecaoEntrada);
                         reservaHC.registrosEntradaParcialQSA=reinterpret_cast<moe_grande::RegistroEntradaParcialQSA*>(entradaParcial);
@@ -3639,15 +4116,15 @@ struct ReservaPrefillGrandeHIP {
                             if(totalProdutoresReservado!=(observarPublicacao ? 61229312u : 61224192u) ||
                                 totalProdutoresLogico!=(observarPublicacao ? 61228768u : 61223744u) ||
                                 bytesControle!=(observarPublicacao ? 280320u : 275200u) || bytesProjecaoEntrada!=3850240 || !h.donoHCAtencao)
-                                throw std::runtime_error("reserva516 diverge do contrato explícito519");
+                                throw std::runtime_error("reserva516 differs from the explicit contract 519");
                             if(observarPublicacao) {
                                 if(!h.donoPublicacaoHCAtencao || !reservaHC.publicacaoHCAtencao)
-                                    throw std::runtime_error("reserva535 sem destino5024bytes separado");
-                                std::printf("prefill_HC_baixo_publicacao_reserva modo=HC_baixo_publicacao_camada3 origem=1 versao=535 zeragem_explicita=sim reserva_pre_Engram=sim faixas=11 controle_bytes_logicos=275056 publicacao_offset=275056 publicacao_bytes=5024 controle_bytes_logicos_agregados=280080 controle_bytes_reservados=280320 reserva_total_bytes_logicos=61228768 reserva_total_bytes=61229312 controle_memset_bytes_por_bloco=280080 controle_D2H_bytes_por_bloco=275056 publicacao_D2H_bytes_por_bloco=5024 copias_D2H_adicionais=1 owner_HOST_bytes=275120 owner_publicacao_HOST_bytes=5056 recibo_HOST_bytes=324640 kernels_adicionais=2 cercas_adicionais=0 selecao=primeiro_NaN_CAS mascara=presenca_epilogo_nao_quietude\n");
+                                    throw std::runtime_error("reserva535 without a separate destino5024bytes");
+                                std::printf("prefill_HC_low_publication_reserve modo=HC_baixo_publicacao_camada3 origin=1 version=535 zeroing_explicit=yes reserve_pre_Engram=yes ranges=11 control_bytes_logical=275056 publication_offset=275056 publication_bytes=5024 control_bytes_logical_aggregates=280080 control_bytes_reserved=280320 reserve_total_bytes_logical=61228768 reserve_total_bytes=61229312 control_memset_bytes_per_block=280080 control_D2H_bytes_per_block=275056 publication_D2H_bytes_per_block=5024 copies_D2H_additional=1 owner_HOST_bytes=275120 owner_publication_HOST_bytes=5056 receipt_HOST_bytes=324640 kernels_additional=2 fences_additional=0 selection=first_NaN_CAS mask=presence_epilogue_not_quiescence\n");
                             }
-                            if(!observarPublicacao) std::printf("prefill_HC_atencao_reserva modo=HC_atencao_produtores_QSA_camada3 reserva_pre_Engram=sim fora_arena_por_fases=sim alinhamento=256 capacidade_tokens=2048 faixas=11 registro_atencao_bytes=336 tabela_atencao_bytes=688128 tail_offset=3162112 faixa_P0_bytes=3850240 compartilhado_bytes=208 controle_bytes_logicos=275056 controle_bytes_reservados=275200 reserva_total_bytes_logicos=61223744 reserva_total_bytes=61224192 delta_GPU_bytes=689152 owner_HOST_payload_bytes=275056 owner_HOST_metadados_bytes=64 owner_HOST_bytes=275120 recibo_HOST_bytes=324640 copia_HOST_prefixo_bytes=274176 copia_HOST_prefixo_chamadas=1 controle_memset_bytes_por_bloco=275056 controle_D2H_bytes_por_bloco=275056 tabelas_memset_bytes=0 zeragens_adicionais=0 copias_D2H_adicionais=0 cercas_adicionais=0 CAS_novos=0 kernels_novos_p0=68 kernels_novos_fora_escopo=0 kernels_historicos_por_bloco=5 kernels_atencao=1 grade_atencao=16x128 QSA_helper_kernels=194 prefixo507_preservado=sim origem=1 versao=516 operandos_originais=nao_certificados neutralidade=nao_declarada custo_temporal=nao_medido\n");
+                            if(!observarPublicacao) std::printf("prefill_HC_attention_reserve modo=HC_atencao_produtores_QSA_camada3 reserve_pre_Engram=yes outside_arena_per_phases=yes alignment=256 capacity_tokens=2048 ranges=11 record_attention_bytes=336 table_attention_bytes=688128 tail_offset=3162112 range_P0_bytes=3850240 shared_bytes=208 control_bytes_logical=275056 control_bytes_reserved=275200 reserve_total_bytes_logical=61223744 reserve_total_bytes=61224192 delta_GPU_bytes=689152 owner_HOST_payload_bytes=275056 owner_HOST_metadata_bytes=64 owner_HOST_bytes=275120 receipt_HOST_bytes=324640 copy_HOST_prefix_bytes=274176 copy_HOST_prefix_calls=1 control_memset_bytes_per_block=275056 control_D2H_bytes_per_block=275056 tables_memset_bytes=0 zeroings_additional=0 copies_D2H_additional=0 fences_additional=0 CAS_new=0 kernels_new_p0=68 kernels_new_outside_scope=0 kernels_historical_per_block=5 kernels_attention=1 grid_attention=16x128 QSA_helper_kernels=194 prefix507_preserved=yes origin=1 version=516 operands_original=not_certified neutrality=not_declared cost_temporal=not_measured\n");
                         }
-                        if(!observarAtencao) std::printf("prefill_produtores_QSA_reserva modo=produtores_QSA_HC_camada3 reserva_pre_Engram=sim fora_arena_por_fases=sim alinhamento=256 capacidade_tokens=%u tabela_HC_bytes_logicos=%zu tabela_HC_bytes_reservados=%llu tabela_norma_bytes_logicos=%zu tabela_norma_bytes_reservados=%llu peso_norma_bytes_logicos=%zu peso_norma_bytes_reservados=%llu tabela_projecao_bytes_logicos=%zu tabela_projecao_bytes_reservados=%llu escala_bytes_logicos=%zu escala_bytes_reservados=%llu tabela_local_bytes_logicos=%zu tabela_local_bytes_reservados=%llu tabela_fontes_bytes_logicos=%zu tabela_fontes_bytes_reservados=%llu registro_projecao_entrada_bytes=%zu tabela_projecao_entrada_bytes_logicos=%llu tabela_projecao_entrada_bytes_reservados=%llu registro_entrada_parcial_bytes=%zu tabela_entrada_parcial_bytes_logicos=%llu tabela_entrada_parcial_bytes_reservados=%llu registro_saida_parcial_bytes=%zu tabela_saida_parcial_bytes_logicos=%llu tabela_saida_parcial_bytes_reservados=%llu controle_bytes_logicos=%zu controle_bytes_reservados=%llu reserva_total_bytes_logicos=%llu reserva_total_bytes=%llu controle_memset_bytes_por_bloco=%zu controle_D2H_bytes_por_bloco=%zu tabelas_memset_bytes=0 zeragens_adicionais=0 copias_D2H_adicionais=0 cercas_adicionais=0 CAS_novos=0 kernels_novos_p0=67 kernels_novos_fora_escopo=0 kernels_historicos_por_bloco=5 kernels_P0=1 kernels_P1=1 kernels_KV=1 kernels_A0=32 kernels_A1=32 camada=3 p=0 M=2048 janela=64 partes=9 tilesPorParte=16 prefixo499_preservado=sim associacao=mesmos_vencedoresCAS_dinamicos capacidades=bindings_fisicos leituras_fora_p0=ausentes fontes_KV=compartilhadas_apos_preparacao operandos_originais=nao_certificados transientes=nao_excluidos neutralidade=nao_declarada custo_temporal=nao_medido\n",
+                        if(!observarAtencao) std::printf("prefill_producers_QSA_reserve modo=produtores_QSA_HC_camada3 reserve_pre_Engram=yes outside_arena_per_phases=yes alignment=256 capacity_tokens=%u table_HC_bytes_logical=%zu table_HC_bytes_reserved=%llu table_norm_bytes_logical=%zu table_norm_bytes_reserved=%llu weight_norm_bytes_logical=%zu weight_norm_bytes_reserved=%llu table_projection_bytes_logical=%zu table_projection_bytes_reserved=%llu scale_bytes_logical=%zu scale_bytes_reserved=%llu table_local_bytes_logical=%zu table_local_bytes_reserved=%llu table_sources_bytes_logical=%zu table_sources_bytes_reserved=%llu record_projection_input_bytes=%zu table_projection_input_bytes_logical=%llu table_projection_input_bytes_reserved=%llu record_input_partial_bytes=%zu table_input_partial_bytes_logical=%llu table_input_partial_bytes_reserved=%llu record_output_partial_bytes=%zu table_output_partial_bytes_logical=%llu table_output_partial_bytes_reserved=%llu control_bytes_logical=%zu control_bytes_reserved=%llu reserve_total_bytes_logical=%llu reserve_total_bytes=%llu control_memset_bytes_per_block=%zu control_D2H_bytes_per_block=%zu tables_memset_bytes=0 zeroings_additional=0 copies_D2H_additional=0 fences_additional=0 CAS_new=0 kernels_new_p0=67 kernels_new_outside_scope=0 kernels_historical_per_block=5 kernels_P0=1 kernels_P1=1 kernels_KV=1 kernels_A0=32 kernels_A1=32 layer=3 p=0 M=2048 window=64 parts=9 tilesPorParte=16 prefix499_preserved=yes association=same_vencedoresCAS_dynamic capabilities=bindings_physical reads_outside_p0=absent sources_KV=shared_after_preparation operands_original=not_certified transient=not_excluded neutrality=not_declared cost_temporal=not_measured\n",
                             o.prefill_grande,size_t(o.prefill_grande)*sizeof(moe_grande::RegistroHCMOE),(unsigned long long)bytesTabelaHC,
                             size_t(o.prefill_grande)*sizeof(moe_grande::RegistroNormaHCMOE),(unsigned long long)bytesTabelaNorma,
                             sizeof(moe_grande::RegistroPesoNormaHCMOE),(unsigned long long)bytesPeso,
@@ -3661,14 +4138,14 @@ struct ReservaPrefillGrandeHIP {
                             sizeof(moe_grande::ControleDiagnosticoProdutoresQSA),(unsigned long long)bytesControle,
                             (unsigned long long)totalProdutoresLogico,(unsigned long long)totalProdutoresReservado,
                             sizeof(moe_grande::ControleDiagnosticoProdutoresQSA),sizeof(moe_grande::ControleDiagnosticoProdutoresQSA));
-                    } else std::printf("prefill_fontes_combinar_QSA modo=fontes_combinar_QSA_HC_camada3 reserva_pre_Engram=sim fora_arena_por_fases=sim alinhamento=256 capacidade_tokens=%u partes_capacidade=9 tilesPorParte=16 janela=64 registro_fontes_bytes=%zu tabela_fontes_bytes_logicos=%zu tabela_fontes_bytes_reservados=%llu tabela_HC_bytes=%llu tabela_norma_bytes=%llu peso_norma_bytes=%llu tabela_projecao_bytes=%llu escala_bytes=%llu tabela_local_bytes=%llu controle_bytes_logicos=%zu controle_bytes_reservados=%llu reserva_total_bytes_logicos=%llu reserva_total_bytes=%llu controle_memset_bytes_por_bloco=%zu controle_D2H_bytes_por_bloco=%zu tabelas_memset_bytes=0 zeragens_adicionais=0 copias_D2H_adicionais=0 cercas_adicionais=0 kernels_diagnosticos_por_bloco=5 lancamentos_novos_fontes=0 combinacoes_observadas_M2048=32 grade=24_por_linhas_janela threads_CTA=256 barreiras_CTA_extras=2_por_CTA_uma_antes_uma_depois scratch_LDS_adicional_bytes=4 varredura_fontes=thread0_sequencial partes_inativas_lidas=nao pares_mp_lp=bits_crus numeradores_gate=classes_inteiras reducoes_FP_diagnosticas=0 pos=pesos_ativos_e8parcelas_LDS denfinal_recalculado=nao primitiva_QSA=inalterada contrato_device_invalido=estado3_saida_CTA_uniforme_sem_trap erro_original_MOE=preservado associacao=mesmos_vencedoresCAS_dinamicos conclusao_global_combinacao=nao_certificada operandos_originais=nao_certificados perturbacao_possivel=sim neutralidade=nao_declarada custo_temporal=nao_medido espera_device_zero=nao_declarada\n",
+                    } else std::printf("prefill_sources_combine_QSA modo=fontes_combinar_QSA_HC_camada3 reserve_pre_Engram=yes outside_arena_per_phases=yes alignment=256 capacity_tokens=%u parts_capacity=9 tilesPorParte=16 window=64 record_sources_bytes=%zu table_sources_bytes_logical=%zu table_sources_bytes_reserved=%llu table_HC_bytes=%llu table_norm_bytes=%llu weight_norm_bytes=%llu table_projection_bytes=%llu scale_bytes=%llu table_local_bytes=%llu control_bytes_logical=%zu control_bytes_reserved=%llu reserve_total_bytes_logical=%llu reserve_total_bytes=%llu control_memset_bytes_per_block=%zu control_D2H_bytes_per_block=%zu tables_memset_bytes=0 zeroings_additional=0 copies_D2H_additional=0 fences_additional=0 kernels_diagnostics_per_block=5 launches_new_sources=0 combinations_observed_M2048=32 grid=24_per_rows_window threads_CTA=256 barriers_CTA_extras=2_per_CTA_one_before_one_after scratch_LDS_additional_bytes=4 sweep_sources=thread0_sequential parts_inactive_read=no pairs_mp_lp=bits_raw numerators_gate=classes_full reductions_FP_diagnostic=0 pos=weights_active_e8parcelas_LDS denfinal_recomputed=no primitive_QSA=unchanged contract_device_invalid=state3_output_CTA_uniform_without_trap error_original_MOE=preserved association=same_vencedoresCAS_dynamic completion_global_combination=not_certified operands_original=not_certified perturbation_possible=yes neutrality=not_declared cost_temporal=not_measured wait_device_zero=not_declared\n",
                         o.prefill_grande,sizeof(moe_grande::RegistroFontesCombinarQSAHCMOE),size_t(o.prefill_grande)*dimensoes_modelo::ATENCAO_CABECAS_Q*sizeof(moe_grande::RegistroFontesCombinarQSAHCMOE),
                         (unsigned long long)bytesTabelaFontes,(unsigned long long)bytesTabelaHC,(unsigned long long)bytesTabelaNorma,
                         (unsigned long long)bytesPeso,(unsigned long long)bytesTabelaProjecao,(unsigned long long)bytesEscala,
                         (unsigned long long)bytesTabelaLocal,sizeof(moe_grande::ControleDiagnosticoFontesCombinarQSAHCMOE),
                         (unsigned long long)bytesControle,(unsigned long long)totalLogico,(unsigned long long)totalReservado,
                         sizeof(moe_grande::ControleDiagnosticoFontesCombinarQSAHCMOE),sizeof(moe_grande::ControleDiagnosticoFontesCombinarQSAHCMOE));
-                } else std::printf("prefill_publicacao_local_QSA modo=publicacao_local_QSA_HC_camada3 reserva_pre_Engram=sim fora_arena_por_fases=sim alinhamento=256 capacidade_tokens=%u tabela_HC_bytes_logicos=%zu tabela_HC_bytes_reservados=%llu tabela_norma_bytes_logicos=%zu tabela_norma_bytes_reservados=%llu peso_norma_bytes_logicos=%zu peso_norma_bytes_reservados=%llu tabela_projecao_bytes_logicos=%zu tabela_projecao_bytes_reservados=%llu escala_bytes_logicos=%zu escala_bytes_reservados=%llu registro_local_bytes=%zu tabela_local_bytes_logicos=%zu tabela_local_bytes_reservados=%llu controle_bytes_logicos=%zu controle_bytes_reservados=%llu reserva_total_bytes_logicos=%llu reserva_total_bytes=%llu kernels_diagnosticos_por_bloco=5 lancamentos_novos_publicacao_local=0 combinacoes_observadas_M2048=32 grade=24_por_linhas_janela threads_CTA=256 barreiras_CTA_extras=1_por_CTA varredura_local=thread0_256_BF16 espera_device_zero=nao_declarada zeragens_adicionais=0 tabelas_memset_bytes=0 controle_memset_bytes_por_bloco=%zu copias_D2H_adicionais=0 controle_D2H_bytes_por_bloco=%zu cercas_adicionais=0 primitiva_QSA=inalterada gate_parciais_capturados=nao conclusao_global_combinacao=nao_certificada snapshots_tardio_norma_HC_rota=preservados associacao=mesmos_vencedoresCAS_dinamicos perturbacao_possivel=sim neutralidade=nao_declarada\n",
+                } else std::printf("prefill_publication_local_QSA modo=publicacao_local_QSA_HC_camada3 reserve_pre_Engram=yes outside_arena_per_phases=yes alignment=256 capacity_tokens=%u table_HC_bytes_logical=%zu table_HC_bytes_reserved=%llu table_norm_bytes_logical=%zu table_norm_bytes_reserved=%llu weight_norm_bytes_logical=%zu weight_norm_bytes_reserved=%llu table_projection_bytes_logical=%zu table_projection_bytes_reserved=%llu scale_bytes_logical=%zu scale_bytes_reserved=%llu record_local_bytes=%zu table_local_bytes_logical=%zu table_local_bytes_reserved=%llu control_bytes_logical=%zu control_bytes_reserved=%llu reserve_total_bytes_logical=%llu reserve_total_bytes=%llu kernels_diagnostics_per_block=5 launches_new_publication_local=0 combinations_observed_M2048=32 grid=24_per_rows_window threads_CTA=256 barriers_CTA_extras=1_per_CTA sweep_local=thread0_256_BF16 wait_device_zero=not_declared zeroings_additional=0 tables_memset_bytes=0 control_memset_bytes_per_block=%zu copies_D2H_additional=0 control_D2H_bytes_per_block=%zu fences_additional=0 primitive_QSA=unchanged gate_partial_captured=no completion_global_combination=not_certified snapshots_late_norm_HC_route=preserved association=same_vencedoresCAS_dynamic perturbation_possible=yes neutrality=not_declared\n",
                     o.prefill_grande,size_t(o.prefill_grande)*sizeof(moe_grande::RegistroHCMOE),(unsigned long long)bytesTabelaHC,
                     size_t(o.prefill_grande)*sizeof(moe_grande::RegistroNormaHCMOE),(unsigned long long)bytesTabelaNorma,
                     sizeof(moe_grande::RegistroPesoNormaHCMOE),(unsigned long long)bytesPeso,
@@ -3680,25 +4157,25 @@ struct ReservaPrefillGrandeHIP {
                     sizeof(moe_grande::ControleDiagnosticoPublicacaoLocalQSAHCMOE),sizeof(moe_grande::ControleDiagnosticoPublicacaoLocalQSAHCMOE));
             }
             if(o.perfil_prefill=="reserva")
-                std::printf("perfil_prefill modo=reserva instrumentado=sim benchmark_producao=nao eventos=486 bytes_driver=opacos_consulta_HIP registros_eventos=desligados coleta_eventos=desligada recibo_explicito=sim tempos=nao_coletados cobertura_temporal=ausente eventos_globais_existentes=preservados\n");
+                std::printf("perfil_prefill modo=reserva instrumented=yes benchmark_production=no events=486 bytes_driver=opaque_query_HIP records_events=off collection_events=off receipt_explicit=yes times=not_collected coverage_temporal=absent events_global_existing=preserved\n");
             else if(o.perfil_prefill=="subetapas_amostradas_HOST_E3")
-                std::printf("perfil_prefill modo=subetapas_amostradas_HOST_E3 plano=GDN0_QSA3_46 instrumentado=sim benchmark_producao=nao eventos=486 registros_previos_por_bloco=433 registros_cadeia_por_bloco=46 intervalos_esperados_por_bloco=45 etapas_HOST_esperadas=485 subfronteiras_HOST_esperadas=24 internos_por_bloco=42 agregados_por_bloco=3 cobertura=subetapas_GDN0_QSA3_42_internos_3_agregados temporizacao_eventos=habilitada flags_eventos=hipEventDefault eventos_globais_existentes=preservados conclusao_exigida=recibo_MOE coleta=Query_ElapsedTime_apos_cerca_MOE escopo=intervalo_stream_HIP_nao_computacao_ativa NPU_device_ms=ausente DMA_isolada_ms=ausente\n");
+                std::printf("perfil_prefill modo=subetapas_amostradas_HOST_E3 plan=GDN0_QSA3_46 instrumented=yes benchmark_production=no events=486 records_previous_per_block=433 records_chain_per_block=46 intervals_expected_per_block=45 stages_HOST_expected=485 subboundaries_HOST_expected=24 internal_per_block=42 aggregates_per_block=3 coverage=substages_GDN0_QSA3_42_internal_3_aggregates timing_events=enabled flags_events=hipEventDefault events_global_existing=preserved completion_required=receipt_MOE collection=Query_ElapsedTime_after_fence_MOE scope=interval_stream_HIP_not_computation_active NPU_device_ms=absent DMA_isolated_ms=absent\n");
             else if(o.perfil_prefill=="etapas_amostradas" || o.perfil_prefill=="etapas_amostradas_HOST_E3")
-                std::printf("perfil_prefill modo=etapas_amostradas instrumentado=sim benchmark_producao=nao eventos=486 bytes_driver=opacos_consulta_HIP registros_previos_por_bloco=433 registros_cadeia_por_bloco=53 intervalos_esperados_por_bloco=52 etapas_HOST_esperadas=485 cobertura=recortes_amostrados_52 temporizacao_eventos=habilitada flags_eventos=hipEventDefault eventos_globais_existentes=preservados conclusao_exigida=recibo_MOE coleta=Query_ElapsedTime_apos_cerca_MOE ausentes=Engram_previo,draft,decode,contadores_fisicos,NPU_isolada lacunas_HOST=incluidas transferencias=incluidas_sem_garantia_de_cercamento_fisico\n");
+                std::printf("perfil_prefill modo=etapas_amostradas instrumented=yes benchmark_production=no events=486 bytes_driver=opaque_query_HIP records_previous_per_block=433 records_chain_per_block=53 intervals_expected_per_block=52 stages_HOST_expected=485 coverage=slices_sampled_52 timing_events=enabled flags_events=hipEventDefault events_global_existing=preserved completion_required=receipt_MOE collection=Query_ElapsedTime_after_fence_MOE absent=Engram_previous,draft,decode,counters_physical,NPU_isolated gaps_HOST=included transfers=included_without_guarantee_of_fencing_physical\n");
             else if(o.perfil_prefill=="registros_faixa_previa")
-                std::printf("perfil_prefill modo=registros_faixa_previa instrumentado=sim benchmark_producao=nao eventos=486 bytes_driver=opacos_consulta_HIP registros_previstos_por_bloco=486 posicionamento=antes_programas_relogio_HOST_e_antecipacao_Engram registros_intercalados=0 evento_final_cadeia_gravado=0 tabela_etapas=desligada coleta_eventos=desligada recibo_explicito=sim cerca_Engram=existente_posterior_nao_libera_pendencia conclusao_exigida=recibo_MOE tempos=nao_coletados cobertura_temporal=ausente eventos_globais_existentes=preservados temporizacao_eventos=desabilitada flags_eventos=hipEventDisableTiming recursos_driver=opacos_nao_equiparados\n");
+                std::printf("perfil_prefill modo=registros_faixa_previa instrumented=yes benchmark_production=no events=486 bytes_driver=opaque_query_HIP records_planned_per_block=486 placement=before_programs_clock_HOST_and_anticipation_Engram records_interleaved=0 event_final_chain_recorded=0 table_stages=off collection_events=off receipt_explicit=yes fence_Engram=existing_next_not_releases_pending completion_required=receipt_MOE times=not_collected coverage_temporal=absent events_global_existing=preserved timing_events=disabled flags_events=hipEventDisableTiming resources_driver=opaque_not_matched\n");
             else if(o.perfil_prefill=="registros_sem_temporizacao")
-                std::printf("perfil_prefill modo=registros_sem_temporizacao instrumentado=sim benchmark_producao=nao eventos=486 bytes_driver=opacos_consulta_HIP registros_previstos_por_bloco=486 tabela_etapas=desligada coleta_eventos=desligada recibo_explicito=sim tempos=nao_coletados cobertura_temporal=ausente eventos_globais_existentes=preservados temporizacao_eventos=desabilitada flags_eventos=hipEventDisableTiming recursos_driver=opacos_nao_equiparados\n");
+                std::printf("perfil_prefill modo=registros_sem_temporizacao instrumented=yes benchmark_production=no events=486 bytes_driver=opaque_query_HIP records_planned_per_block=486 table_stages=off collection_events=off receipt_explicit=yes times=not_collected coverage_temporal=absent events_global_existing=preserved timing_events=disabled flags_events=hipEventDisableTiming resources_driver=opaque_not_matched\n");
             else if(o.perfil_prefill=="registros")
-                std::printf("perfil_prefill modo=registros instrumentado=sim benchmark_producao=nao eventos=486 bytes_driver=opacos_consulta_HIP registros_previstos_por_bloco=486 tabela_etapas=desligada coleta_eventos=desligada recibo_explicito=sim tempos=nao_coletados cobertura_temporal=ausente eventos_globais_existentes=preservados\n");
+                std::printf("perfil_prefill modo=registros instrumented=yes benchmark_production=no events=486 bytes_driver=opaque_query_HIP records_planned_per_block=486 table_stages=off collection_events=off receipt_explicit=yes times=not_collected coverage_temporal=absent events_global_existing=preserved\n");
             else
-                std::printf("perfil_prefill modo=etapas instrumentado=sim benchmark_producao=nao eventos=486 bytes_driver=opacos_consulta_HIP cobertura=rota_externa_48camadas ausentes=Engram_previo,draft,decode,contadores_fisicos,NPU_isolada lacunas_HOST=incluidas transferencias=incluidas_sem_garantia_de_cercamento_fisico\n");
+                std::printf("perfil_prefill modo=etapas instrumented=yes benchmark_production=no events=486 bytes_driver=opaque_query_HIP coverage=route_external_48layers absent=Engram_previous,draft,decode,counters_physical,NPU_isolated gaps_HOST=included transfers=included_without_guarantee_of_fencing_physical\n");
             if((o.perfil_prefill=="etapas_amostradas_HOST_E3" || o.perfil_prefill=="subetapas_amostradas_HOST_E3"))
                 std::printf("perfil_HOST_E3 habilitado=1 capacidade_por_bloco=%zu eventos_HIP_adicionais=0 impressao_caminho_quente=nao exportacao=apos_retorno_normal_MOE_e_join_E3 escopo=paredes_HOST_nao_device\n",
                     prefill_grande::TelemetriaHOSTPrefill::CAPACIDADE);
             registrar_memoria_GPU(h,"perfil_prefill_eventos_reais_antes_Engram");
         }
-        std::printf("serve reserva_prefill_grande_antes_engram=%llu logits_bytes=%llu maximo=%u\n",
+        std::printf("serve reserve_prefill_grande_before_engram=%llu logits_bytes=%llu max=%u\n",
             (unsigned long long)bytes,
             (unsigned long long)(logits ? prefill_grande::alinhar_bytes(static_cast<unsigned long long>(dimensoes_modelo::VOCABULARIO)*4) : 0),
             o.prefill_grande);
@@ -3722,7 +4199,7 @@ struct ReservaPrefillGrandeHIP {
      */
     void reservar_residuos_draft(Host& h,const std::vector<uint32_t>& totais,uint32_t capacidade,uint32_t limite) {
         if(!residuosDraftEstacionado.empty() || !capacidade)
-            throw std::runtime_error("reserva dos draft-prefill estacionados repetida ou sem capacidade");
+            throw std::runtime_error("parked draft-prefill reservation repeated or without capacity");
         uint32_t estacionaveis=0;
         for(const uint32_t total:totais) {
             const uint32_t blocos=total/capacidade+(total%capacidade ? 1u : 0u);
@@ -3732,12 +4209,12 @@ struct ReservaPrefillGrandeHIP {
         bytesResiduoDraft=prefill_grande::alinhar_bytes(uint64_t(capacidade)*dimensoes_modelo::HC_LARGURA*sizeof(float));
         for(uint32_t i=0;i<bancos;++i) {
             const auto endereco=mk_alocar(h.s,bytesResiduoDraft);
-            if(!endereco) throw std::runtime_error(std::string("banco do draft-prefill estacionado: ")+mk_erro(h.s));
+            if(!endereco) throw std::runtime_error(std::string("parked draft-prefill bank: ")+mk_erro(h.s));
             residuosDraftEstacionado.push_back(endereco);
         }
-        std::printf("serve reserva_draft_estacionado_antes_engram=%llu bancos=%u bytes_por_banco=%llu estacionaveis=%u teto=%s drenagem_ao_encher=%s\n",
+        std::printf("serve reserve_draft_parked_before_engram=%llu bancos=%u bytes_per_bank=%llu parkable=%u cap=%s drain_on_fill=%s\n",
             (unsigned long long)(bytesResiduoDraft*bancos),bancos,(unsigned long long)bytesResiduoDraft,estacionaveis,
-            limite==UINT32_MAX ? "sem" : std::to_string(limite).c_str(),bancos<estacionaveis ? "sim" : "nao");
+            limite==UINT32_MAX ? "none" : std::to_string(limite).c_str(),bancos<estacionaveis ? "yes" : "no");
         std::fflush(stdout);
     }
     /**
@@ -3753,12 +4230,12 @@ struct ReservaPrefillGrandeHIP {
     ~ReservaPrefillGrandeHIP() {
         for(auto evento:{inicio,fim,eventoCarimbo}) if(evento) {
             const auto erro=hipEventDestroy(evento);
-            if(erro!=hipSuccess) std::fprintf(stderr,"prefill evento liberar falhou: %s\n",hipGetErrorString(erro));
+            if(erro!=hipSuccess) std::fprintf(stderr,"prefill event release failed: %s\n",hipGetErrorString(erro));
         }
         if(carimbosHOST) {
             const auto sincronia=hipDeviceSynchronize();
             const auto erro=sincronia==hipSuccess ? hipHostFree(carimbosHOST) : sincronia;
-            if(erro!=hipSuccess) std::fprintf(stderr,"prefill carimbos liberar falhou: %s\n",hipGetErrorString(erro));
+            if(erro!=hipSuccess) std::fprintf(stderr,"prefill stamps release failed: %s\n",hipGetErrorString(erro));
         }
     }
     ReservaPrefillGrandeHIP(const ReservaPrefillGrandeHIP&)=delete;
@@ -3781,6 +4258,7 @@ struct ReservaPrefillGrandeHIP {
  *   pesosBUnico com pesosBMontagem), em vez do primeiro bloco NPU do processo. Mesmo kernel preparar_B_W8_E3, mesmos
  *   argumentos, mesmo BO: bits iguais.
  */
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
 void preencher_pesos_B_montagem_E3(prefill_grande::npu::PoliticaPrefillE3& politica,const Plano& plano) {
     namespace npu=prefill_grande::npu;
     politica.pesosBImutaveisLista.clear();
@@ -3790,14 +4268,14 @@ void preencher_pesos_B_montagem_E3(prefill_grande::npu::PoliticaPrefillE3& polit
                              const std::string& sufixo,uint64_t n_linhas,uint64_t k_colunas) {
         const auto& divisao=politica.divisoes[size_t(proj)];
         if(!divisao.presente || divisao.canaisGPU<=0 || divisao.canaisGPU>=int(n_linhas))
-            throw std::runtime_error("B na montagem E3 sem divisão válida para camada "+std::to_string(camada));
+            throw std::runtime_error("B in the E3 assembly without a valid split for layer "+std::to_string(camada));
         const std::string nome_binding=prefixo_prefill_grande(camada)+sufixo;
         const auto& peso=plano.bancos.at(plano.exigir(banco_do_binding(nome_binding)));
         if(peso.classe!="peso" || peso.dtype!="I8" ||
            peso.forma!=forma_texto({n_linhas,k_colunas}) ||
            !peso.endereco || peso.endereco%256)
-            throw std::runtime_error("B na montagem E3: banco "+nome_binding+
-                                     " fora do contrato INT8 (dtype="+peso.dtype+"; MXFP4 recusado na NPU)");
+            throw std::runtime_error("B in the E3 assembly: bank "+nome_binding+
+                                     " outside the INT8 contract (dtype="+peso.dtype+"; MXFP4 refused on the NPU)");
         cadeia_NPU_E3::PesosBImutaveisE3 item{
             reinterpret_cast<const int8_t*>(peso.endereco),
             divisao.canaisGPU,
@@ -3831,9 +4309,10 @@ void preencher_pesos_B_montagem_E3(prefill_grande::npu::PoliticaPrefillE3& polit
         }
     }
     if(politica.pesosBImutaveisLista.empty())
-        throw std::runtime_error("B na montagem E3: nenhum par (camada, operador) denso selecionado");
+        throw std::runtime_error("B in the E3 assembly: no dense (layer, operator) pair selected");
     politica.pesosBImutaveis=politica.pesosBImutaveisLista.front();
 }
+#endif
 
 /**
  * Cria coordenador E3 com donos reais e o registra antes da montagem.
@@ -3851,9 +4330,14 @@ void preencher_pesos_B_montagem_E3(prefill_grande::npu::PoliticaPrefillE3& polit
  */
 std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3(Host& h,const Opcoes& o,
     const Plano& plano,const ReservaPrefillGrandeHIP& reserva) {
+#if !(defined(_WIN32) || defined(MK395_COM_NPU_E3))
+    (void)h;(void)plano;(void)reserva;
+    if(o.prefill_NPU.empty()) return nullptr;
+    throw std::runtime_error("prefill_NPU unavailable in this build without XRT/NPU; use the GPU_declarada route (--no-npu)");
+#else
     namespace npu=prefill_grande::npu;
     if(o.prefill_NPU.empty()) return nullptr;
-    if(!h.dono || !reserva.extrasE3) throw std::runtime_error("prefill_NPU sem dono forte da sessão ou reserva E3");
+    if(!h.dono || !reserva.extrasE3) throw std::runtime_error("prefill_NPU without a strong session owner or E3 reservation");
     auto politica=politica_prefill_E3(o);
     preencher_pesos_B_montagem_E3(politica,plano);
     h.opsPorBlocoE3=std::max<uint32_t>(1u,npu::operacoes_densas_por_bloco_E3(politica));
@@ -3880,7 +4364,7 @@ std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3
         h.operadorReciboE3=opsDesc.empty() ? "nenhum" : opsDesc;
     }
     if(!o.prefill_NPU_fontes.empty())  // só registro: nada confere o valor contra os artefatos
-        std::printf("prefill_NPU registro_fontes=%s diretorio=%s\n",o.prefill_NPU_fontes.c_str(),
+        std::printf("prefill_NPU record_sources=%s directory=%s\n",o.prefill_NPU_fontes.c_str(),
                     o.prefill_NPU_diretorio.c_str());
     std::vector<cadeia_NPU_E3::DonoAlocacaoE3> alocacoes{
         {h.dono,reinterpret_cast<const void*>(reserva.arena),size_t(reserva.bytes)},
@@ -3901,6 +4385,7 @@ std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3
         throw;
     }
     return plug;
+#endif  // defined(_WIN32) || defined(MK395_COM_NPU_E3)
 }
 
 /** @llmdoc Cabeçalho de uma requisição da sessão aberta: `requisicao <total> [reaproveitar=<n> [fnv=<hex>]]`. */
@@ -3924,8 +4409,8 @@ struct CabecalhoRequisicao {
  *   (ASCII). */
 std::string ler_cabecalho_requisicao(const std::string& linha,uint32_t contexto,CabecalhoRequisicao& cabecalho) {
     if(linha.rfind("requisicao ",0)!=0)
-        return "entre requisicoes da sessao aberta so o cabecalho requisicao <total> e aceito";
-    static const std::string sintaxe="cabecalho requisicao fora da sintaxe requisicao <total> [reaproveitar=<n> [fnv=<hex>]]";
+        return "between requests of the open session only the header requisicao <total> is accepted";
+    static const std::string sintaxe="requisicao header outside the syntax requisicao <total> [reaproveitar=<n> [fnv=<hex>]]";
     std::istringstream partes(linha.substr(11));
     std::string campoTotal,campoReaproveitar,campoFNV,sobra;
     partes>>campoTotal>>campoReaproveitar>>campoFNV>>sobra;
@@ -3940,11 +4425,11 @@ std::string ler_cabecalho_requisicao(const std::string& linha,uint32_t contexto,
     if(!campoReaproveitar.empty()) reconstruida+=" "+campoReaproveitar;
     if(!campoFNV.empty()) reconstruida+=" "+campoFNV;
     if(!decimal(campoTotal,total) || !sobra.empty() || linha!=reconstruida) return sintaxe;
-    if(!total || total>=contexto) return "total da requisicao fora de 1 a contexto-1";
+    if(!total || total>=contexto) return "request total outside 1 to contexto-1";
     if(!campoReaproveitar.empty()) {
         if(campoReaproveitar.rfind("reaproveitar=",0)!=0 || !decimal(campoReaproveitar.substr(13),reaproveitar))
             return sintaxe;
-        if(reaproveitar>=total) return "reaproveitar da requisicao fora de 0 a total-1";
+        if(reaproveitar>=total) return "request reaproveitar outside 0 to total-1";
     }
     if(!campoFNV.empty()) {
         const std::string hexa=campoFNV.rfind("fnv=",0)==0 ? campoFNV.substr(4) : std::string{};
@@ -3952,8 +4437,8 @@ std::string ler_cabecalho_requisicao(const std::string& linha,uint32_t contexto,
             return sintaxe;
         fnv=std::stoull(hexa,nullptr,16);
     }
-    if(reaproveitar && campoFNV.empty()) return "reaproveitar maior que zero exige fnv=<hex> dos ids do prefixo";
-    if(!reaproveitar && !campoFNV.empty()) return "fnv so com reaproveitar maior que zero";
+    if(reaproveitar && campoFNV.empty()) return "reaproveitar greater than zero requires fnv=<hex> of the prefix ids";
+    if(!reaproveitar && !campoFNV.empty()) return "fnv only with reaproveitar greater than zero";
     cabecalho.total=uint32_t(total);
     cabecalho.reaproveitar=uint32_t(reaproveitar);
     cabecalho.fnv=fnv;
@@ -4042,13 +4527,13 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
     prefill_grande::npu::CoordenadorPrefillE3* plug,bool sessaoAberta=false,uint32_t contexto=0,
     const std::vector<uint32_t>& bases={},bool prefixoSessao=false) {
     if(sessaoAberta ? (!totais.empty() || !contexto) : totais.empty())
-        throw std::runtime_error("texto sem requisição admitida, ou sessão aberta com totais no argv ou sem contexto");
+        throw std::runtime_error("text without an admitted request, or open session with totals in argv or without a context");
     const bool reaproveitarLote=!bases.empty();               ///< KVPREFIXO pelo lote textual (linha `retomar`)
     const bool reaproveitar=reaproveitarLote || prefixoSessao;  ///< KVPREFIXO ligado (lote ou sessão aberta)
     if(reaproveitarLote && (sessaoAberta || bases.size()!=totais.size() || !executor || bases.front()))
-        throw std::runtime_error("prefixo reaproveitado exige uma base por requisição, executor grande e base 0 na primeira");
+        throw std::runtime_error("reused prefix requires one base per request, the large executor and base 0 in the first");
     if(prefixoSessao && (!sessaoAberta || !executor))
-        throw std::runtime_error("prefixo reaproveitado na sessão exige sessão aberta e executor grande");
+        throw std::runtime_error("reused prefix in the session requires an open session and the large executor");
     size_t requisicao=0;
     uint32_t consumidos=0;
     bool terminou=false;
@@ -4079,7 +4564,7 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
         emRequisicao=false;
         consumidos=0;baseSessao=0;fnvSessao=0;totalSessao=0;
         idsRequisicao.clear();
-        std::fprintf(stderr,"sessao_aberta requisicao=%zu estado=recusada_na_primeira_linha\n",requisicao);
+        std::fprintf(stderr,"sessao_aberta request=%zu state=rejected_in_first_row\n",requisicao);
         std::fflush(stderr);
     };
     bool draftAdiado=false;  ///< a linha anterior respondeu sem o draft-prefill, que o atender desta linha conclui
@@ -4091,7 +4576,7 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
         const uint64_t chegadaLinha=instante_HOST_ns();
         if(!linha.empty() && linha.back()=='\r') linha.pop_back();
         if(recusada) {
-            responder_recusa(protocolo,"troca encerrada pela recusa da primeira linha; feche a entrada");
+            responder_recusa(protocolo,"exchange closed by the rejection of the first line; close the input");
             continue;
         }
         if(!emRequisicao) {
@@ -4100,20 +4585,20 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
             std::string motivo=ler_cabecalho_requisicao(linha,contexto,cabecalho);
             if(motivo.empty() && cabecalho.reaproveitar) {
                 // KVPREFIXO: base e fnv conferidos contra o prefixo guardado antes de qualquer mudança de estado.
-                if(!prefixoSessao) motivo="reaproveitamento do KV do prefixo indisponivel nesta troca (reaproveitar=0)";
+                if(!prefixoSessao) motivo="prefix KV reuse unavailable in this exchange (reaproveitar=0)";
                 else if constexpr (requires { laco.posicao_prefixo_guardado(); laco.fnv_prefixo_guardado(); }) {
                     if(cabecalho.reaproveitar!=uint32_t(laco.posicao_prefixo_guardado()))
                         motivo="reaproveitar="+std::to_string(cabecalho.reaproveitar)+
-                               " fora do prefixo guardado ("+std::to_string(laco.posicao_prefixo_guardado())+")";
+                               " outside the saved prefix ("+std::to_string(laco.posicao_prefixo_guardado())+")";
                     else if(cabecalho.fnv!=laco.fnv_prefixo_guardado())
-                        motivo="fnv dos ids do prefixo diferente do prefixo guardado";
+                        motivo="prefix ids fnv differs from the saved prefix";
                 } else {
-                    motivo="laco sem reaproveitamento do prefixo";
+                    motivo="loop without prefix reuse";
                 }
             }
             if(!motivo.empty()) {
                 responder_recusa(protocolo,motivo);
-                std::fprintf(stderr,"sessao_aberta requisicao=%zu estado=cabecalho_recusado\n",requisicao);
+                std::fprintf(stderr,"sessao_aberta request=%zu state=header_rejected\n",requisicao);
                 std::fflush(stderr);
                 continue;
             }
@@ -4122,7 +4607,7 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
                 catch(const std::invalid_argument& e) {
                     // Só a forma do pedido (capacidade do plano NPU): o plug não mudou nada.
                     responder_recusa(protocolo,e.what());
-                    std::fprintf(stderr,"sessao_aberta requisicao=%zu estado=cabecalho_recusado_pelo_plug\n",requisicao);
+                    std::fprintf(stderr,"sessao_aberta request=%zu state=header_rejected_by_plug\n",requisicao);
                     std::fflush(stderr);
                     continue;
                 }
@@ -4134,14 +4619,14 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
             idsRequisicao.clear();
             emRequisicao=true;
             if(std::fprintf(protocolo,"requisicao %zu\n",requisicao)<0 || std::fflush(protocolo))
-                throw std::runtime_error("protocolo textual fechado");
-            std::fprintf(stderr,"sessao_aberta requisicao=%zu total=%u base=%u estado=aberta\n",requisicao,totalSessao,
+                throw std::runtime_error("text protocol closed");
+            std::fprintf(stderr,"sessao_aberta request=%zu total=%u base=%u state=open\n",requisicao,totalSessao,
                          baseSessao);
             std::fflush(stderr);
             continue;
         }
         const bool linhaBloco=linha.rfind("bloco ",0)==0;
-        if(terminou) throw std::runtime_error("texto após o último fim do plano textual");
+        if(terminou) throw std::runtime_error("text after the last fim of the text plan");
         // KVPREFIXO no lote: a requisição com base > 0 abre pela linha `retomar <base> <fnv hexadecimal>`, antes de
         // qualquer outra; ela não passa pelo laço textual (não é bloco, passo nem fim) e responde `retomado <base>`.
         if(reaproveitarLote && (aguardandoRetomada || linha.rfind("retomar ",0)==0)) {
@@ -4149,16 +4634,16 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
             char sobra=0;
             if(!aguardandoRetomada || linha.rfind("retomar ",0)!=0 ||
                std::sscanf(linha.c_str(),"retomar %llu %llx %c",&base,&fnv,&sobra)!=2 || base!=baseDe(requisicao))
-                throw std::runtime_error("requisição com prefixo reaproveitado exige `retomar "+
-                    std::to_string(baseDe(requisicao))+" <fnv>` como primeira linha");
+                throw std::runtime_error("request with a reused prefix requires `retomar "+
+                    std::to_string(baseDe(requisicao))+" <fnv>` as the first line");
             if constexpr (requires { laco.retomar_prefixo(int32_t{},uint64_t{}); laco.ids_prefixo_guardado(); }) {
                 laco.retomar_prefixo(int32_t(base),uint64_t(fnv));
                 idsRequisicao=laco.ids_prefixo_guardado();
             } else {
-                throw std::runtime_error("laço sem reaproveitamento do prefixo");
+                throw std::runtime_error("loop without prefix reuse");
             }
             if(std::fprintf(protocolo,"retomado %llu\n",base)<0 || std::fflush(protocolo))
-                throw std::runtime_error("protocolo textual fechado");
+                throw std::runtime_error("text protocol closed");
             aguardandoRetomada=false;
             continue;
         }
@@ -4184,7 +4669,7 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
         int64_t posicaoBloco=-1;
         try {
             if(linha=="fim") {
-                if(consumidos!=totalPrompt) throw std::runtime_error("fim textual antes de consumir o prompt");
+                if(consumidos!=totalPrompt) throw std::runtime_error("text fim before consuming the prompt");
                 if(executor) executor->conferir_fim_lote();
                 if(plug && sessaoAberta) plug->concluir_requisicao_sessao(requisicao);
                 else if(plug && totais.size()==1) plug->conferir_prefixo_consumido();
@@ -4194,60 +4679,60 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
                 }
             } else if(consumidos<totalPrompt) {
                 if(consumidos<prefixo) {
-                    if(linha.rfind("bloco ",0)!=0) throw std::runtime_error("prefixo textual exige bloco2048");
+                    if(linha.rfind("bloco ",0)!=0) throw std::runtime_error("text prefix requires bloco2048");
                     std::istringstream partes(linha.substr(6));
                     int64_t posicao=-1,token=-1;
                     if(!(partes>>posicao) || posicao!=consumidos)
-                        throw std::runtime_error("posição do prefixo textual fora do plano");
+                        throw std::runtime_error("text prefix position outside the plan");
                     for(;;) {
                         partes>>std::ws;
                         if(partes.eof()) break;
                         if(!(partes>>token) || token<0 || token>INT32_MAX || ++avancar>linhaPrefixo)
-                            throw std::runtime_error("bloco textual inválido");
+                            throw std::runtime_error("invalid text block");
                         tokensBloco.push_back(token);
                     }
                     if(avancar!=linhaPrefixo)
-                        throw std::runtime_error("bloco textual não contém os "+std::to_string(linhaPrefixo)+" tokens do plano");
+                        throw std::runtime_error("text bloco does not contain the "+std::to_string(linhaPrefixo)+" tokens of the plan");
                     // Nas linhas do M8B o primeiro comando NPU é o do sub-bloco de 2048 na mesma posição; a linha
                     // final de um pedaço pode ter só a cauda (menos de 2048), que fica fora do plano NPU.
                     if(plug && linhaPrefixo>=2048) plug->validar_identidade_bloco(requisicao,2048,posicao);
                     posicaoBloco=posicao;
                 } else if(linha.rfind("bloco ",0)==0) {
-                    if(!executor || consumidos!=prefixo) throw std::runtime_error("cauda em bloco exige executor externo e prefixo completo");
+                    if(!executor || consumidos!=prefixo) throw std::runtime_error("block tail requires an external executor and a complete prefix");
                     std::istringstream partes(linha.substr(6));
                     int64_t posicao=-1,token=-1;
                     if(!(partes>>posicao) || posicao!=consumidos)
-                        throw std::runtime_error("posição da cauda textual fora do plano");
+                        throw std::runtime_error("text tail position outside the plan");
                     for(;;) {
                         partes>>std::ws;
                         if(partes.eof()) break;
                         if(!(partes>>token) || token<0 || token>INT32_MAX || ++avancar>totalPrompt-prefixo)
-                            throw std::runtime_error("bloco de cauda textual inválido");
+                            throw std::runtime_error("invalid text tail block");
                         tokensBloco.push_back(token);
                     }
-                    if(avancar!=totalPrompt-prefixo) throw std::runtime_error("bloco de cauda não contém o resto do prompt");
+                    if(avancar!=totalPrompt-prefixo) throw std::runtime_error("tail block does not contain the rest of the prompt");
                     posicaoBloco=posicao;
                 } else {
                     const auto pedido=ler_pedido(linha);
-                    if(pedido.posicao!=int32_t(consumidos)) throw std::runtime_error("cauda textual fora da ordem");
+                    if(pedido.posicao!=int32_t(consumidos)) throw std::runtime_error("text tail out of order");
                     avancar=1;
                 }
             } else if(linha.rfind("bloco ",0)==0 && continuacaoGPU) {
-                if(!executor) throw std::runtime_error("continuação textual exige executor externo");
+                if(!executor) throw std::runtime_error("text continuation requires an external executor");
                 std::istringstream partes(linha.substr(6));
                 int64_t posicao=-1,token=-1;
                 uint32_t tokens=0;
                 if(!(partes>>posicao) || posicao<int64_t(totalPrompt))
-                    throw std::runtime_error("continuação textual antes do fim do prompt");
+                    throw std::runtime_error("text continuation before the end of the prompt");
                 for(;;) {
                     partes>>std::ws;
                     if(partes.eof()) break;
                     if(!(partes>>token) || token<0 || token>INT32_MAX || ++tokens>=2048)
-                        throw std::runtime_error("continuação textual inválida ou com M2048 (fora do plano NPU)");
+                        throw std::runtime_error("invalid text continuation or with M2048 (outside the NPU plan)");
                 }
-                if(!tokens) throw std::runtime_error("continuação textual sem tokens");
+                if(!tokens) throw std::runtime_error("text continuation without tokens");
             } else if(linha.rfind("bloco ",0)==0 || linha.rfind("forcar ",0)==0) {
-                throw std::runtime_error("geração textual exige passo ou mtp, sem novo prompt/replay forçado");
+                throw std::runtime_error("text generation requires passo or mtp, without a new prompt/forced replay");
             }
             // Na primeira linha, a forma do executor grande (validar_linha_M8B e plug E3 inclusive) é conferida aqui,
             // antes do carimbo GPU da chegada; o atender repete a mesma conferência.
@@ -4272,7 +4757,7 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
                     retomadaNestaLinha=true;
                 }
             } else {
-                throw std::runtime_error("laço sem reaproveitamento do prefixo");
+                throw std::runtime_error("loop without prefix reuse");
             }
         }
         /**
@@ -4282,7 +4767,7 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
          */
         const auto recusaDoLaco=[&] {
             if(retomadaNestaLinha)
-                throw std::runtime_error("recusa do laço depois da retomada do prefixo guardado");
+                throw std::runtime_error("loop refusal after resuming the saved prefix");
             if(sessaoAberta) cancelarRequisicaoSessao();
             else recusada=true;
         };
@@ -4302,7 +4787,7 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
                 continue;
             }
             if(std::fprintf(protocolo,"%s\n",resposta.c_str())<0 || std::fflush(protocolo))
-                throw std::runtime_error("protocolo textual fechado");
+                throw std::runtime_error("text protocol closed");
             respostaLinha=instante_HOST_ns();
         } else {
             std::istringstream pedido(linha+"\n");
@@ -4320,11 +4805,11 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
         // Carimbos do condutor (TTFT → primeiro mtp): todo bloco, as 4 primeiras linhas depois do prompt e o fim.
         if(linhaBloco || linha=="fim" || (linhaDepoisDoPrompt && linhasDepoisDoPrompt<4)) {
             const char* tipo=linhaBloco ? "bloco" : linha=="fim" ? "fim" : linha.rfind("mtp ",0)==0 ? "mtp" : "outra";
-            if(std::fprintf(stderr,"carimbo_condutor requisicao=%zu tipo=%s consumidos_antes=%u depois_do_prompt=%u chegada_HOST_ns=%llu resposta_HOST_ns=%llu volta_HOST_ns=%llu escopo=resposta_0_sem_carimbo_do_laco\n",
+            if(std::fprintf(stderr,"stamp_conductor request=%zu type=%s consumed_before=%u after_prompt=%u arrival_HOST_ns=%llu response_HOST_ns=%llu roundtrip_HOST_ns=%llu scope=response_0_without_stamp_of_loop\n",
                     requisicao,tipo,consumidos,linhaDepoisDoPrompt ? linhasDepoisDoPrompt+1 : 0u,
                     (unsigned long long)chegadaLinha,(unsigned long long)respostaLinha,
                     (unsigned long long)instante_HOST_ns())<0)
-                throw std::runtime_error("carimbo do condutor não publicável");
+                throw std::runtime_error("conductor stamp cannot be published");
         }
         if(linhaDepoisDoPrompt) ++linhasDepoisDoPrompt;
         // A primeira linha aceita pode reescrever as páginas do prefixo anterior.
@@ -4340,14 +4825,14 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
                 laco.guardar_prefixo(int32_t(consumidos),
                     std::vector<int32_t>(idsRequisicao.begin(),idsRequisicao.begin()+guarda));
             } else {
-                throw std::runtime_error("laço sem reaproveitamento do prefixo");
+                throw std::runtime_error("loop without prefix reuse");
             }
         }
         if(linha=="fim") {
             linhasDepoisDoPrompt=0;
             idsRequisicao.clear();
             if(sessaoAberta) {
-                std::fprintf(stderr,"sessao_aberta requisicao=%zu total=%u base=%u estado=concluida\n",requisicao,
+                std::fprintf(stderr,"sessao_aberta request=%zu total=%u base=%u state=completed\n",requisicao,
                              totalSessao,baseSessao);
                 std::fflush(stderr);
                 emRequisicao=false;totalSessao=0;baseSessao=0;fnvSessao=0;consumidos=0;++requisicao;
@@ -4357,16 +4842,16 @@ LacoServe::Contagem rodar_serve_texto(Laco& laco,std::istream& entrada,std::FILE
                 aguardandoRetomada=consumidos>0;
                 if(reaproveitarLote && !terminou && !consumidos) {
                     if constexpr (requires { laco.invalidar_prefixo(); }) laco.invalidar_prefixo();
-                    else throw std::runtime_error("laço sem reaproveitamento do prefixo");
+                    else throw std::runtime_error("loop without prefix reuse");
                 }
             }
         }
     }
     if(!entrada.eof() || entrada.bad() || (sessaoAberta ? emRequisicao : (!terminou && !recusada)))
-        throw std::runtime_error("EOF textual sem o último fim confirmado ou leitura inválida");
+        throw std::runtime_error("text EOF without the last fim confirmed or invalid read");
     if(sessaoAberta) {
         if(plug) plug->conferir_sessao_consumida();
-        std::fprintf(stderr,"sessao_aberta requisicoes=%zu estado=encerrada_pelo_EOF\n",requisicao);
+        std::fprintf(stderr,"sessao_aberta requests=%zu state=closed_by_EOF\n",requisicao);
         std::fflush(stderr);
     }
     contagem.recusada=recusada;
@@ -4414,15 +4899,15 @@ public:
             if(l.categoria!="estado") continue;
             if(cache_QSA(l.nome)) { ++caches; continue; }
             const uint64_t vivo=enderecos.at(l.buffer);
-            if(!vivo || !l.bytes) throw std::runtime_error("estado do prefixo guardado sem endereço: "+l.nome);
+            if(!vivo || !l.bytes) throw std::runtime_error("saved prefix state without an address: "+l.nome);
             const uint64_t bytes=prefill_grande::alinhar_bytes(l.bytes);
             const uint64_t banco=mk_alocar(h.s,bytes);
-            if(!banco) throw std::runtime_error("banco do prefixo guardado "+l.nome+": "+mk_erro(h.s));
+            if(!banco) throw std::runtime_error("saved prefix bank "+l.nome+": "+mk_erro(h.s));
             copias_.push_back({vivo,banco,l.bytes,l.nome});
             bytesBanco_+=bytes;
         }
-        if(copias_.empty() || !caches) throw std::runtime_error("prefixo guardado sem estados de recorrência ou sem caches QSA no alvo");
-        std::printf("serve reserva_prefixo_guardado_antes_engram=%llu estados=%zu caches_QSA_fora=%zu\n",
+        if(copias_.empty() || !caches) throw std::runtime_error("saved prefix without recurrence states or without QSA caches in the target");
+        std::printf("serve reserve_prefix_saved_before_engram=%llu states=%zu caches_QSA_outside=%zu\n",
             (unsigned long long)bytesBanco_,copias_.size(),caches);
         std::fflush(stdout);
     }
@@ -4445,7 +4930,7 @@ public:
      * @llmdoc Sincroniza, enfileira as cópias banco → estado no fluxo nulo e sincroniza uma vez depois da última.
      */
     void restaurar() override {
-        if(!guardado_) throw std::runtime_error("restauração do prefixo sem banco guardado");
+        if(!guardado_) throw std::runtime_error("prefix restore without a saved bank");
         HIPW(hipDeviceSynchronize());
         for(const auto& c:copias_)
             HIPW(hipMemcpyAsync(reinterpret_cast<void*>(c.vivo),reinterpret_cast<const void*>(c.banco),size_t(c.bytes),
@@ -4454,998 +4939,23 @@ public:
     }
 };
 
-/**
- * Executa MTP sobre quatro capturas fixas, com pesos únicos e estado target compartilhado M1/M4.
- * @param h dono HOST dos recursos e da fronteira E3
- * @param o receita admitida antes da criação dos recursos
- * @param plano pesos reais carregados
- * @param cfg configuração do checkpoint
- * @param protocolo transporte de respostas do chamador
- * @return int zero após fechamento comprovado
- * @throws std::exception erro de admissão, execução, protocolo ou fechamento
- * @llmdoc O publicador só recebe aliases conferidos de buffers do verify. Temporários nunca são compartilhados
- *   pelo nome entre target/draft. O nível quente é único e alocado depois de todos os demais bancos; a conta usa
- *   memória física medida; na DLL, a linha MEMORIA_TROCA etapa=motor_apos_nivel_quente registra o dxcore local e
- *   não local com todas as reservas da troca feitas. Capturas só começam após as tabelas publicadas pelo LacoServeMTP e pelos adaptadores do
- *   re-draft, e acontecem todas antes do pronto (fora do replay histórico A16, que captura no primeiro uso).
- *   Com cabeça draft inteira, formas de re-draft e sem perfil amostrado, o decode MTP vai em lote
- *   (LoteDecodeMTPHIP, linha `serve decode_mtp modo=lote`); o lote pendente é concluído depois do protocolo.
- *   FALHA-E3-DPU: uma exceção do laço (ou da conclusão do lote decode) sai antes na linha `FALHA-SERVE-HOST`
- *   (relatar_falha_serve_HOST) e só então desenrola até a FronteiraLotePrefill.
- */
-int servir_mtp(Host& h,const Opcoes& o,const Plano& plano,const json::Valor& cfg,std::FILE* protocolo) {
-    struct Programa {
-        std::vector<Ligacao> ls;
-        std::vector<char> raw;
-        std::vector<VinculoGPU> vs;
-        std::vector<uint64_t> end;
-    };
-    auto carregar=[&](const std::string& programa,const std::string& manifesto) {
-        Programa p;const auto man=ler_manifesto(manifesto);
-        p.raw=ler_mkg1(programa,man.size());p.ls=ligar_programa(plano,man);
-        p.end.resize(p.ls.size());p.vs.resize(p.ls.size());return p;
-    };
-    Programa p1=carregar(o.programa,o.manifesto),p4=carregar(o.programa_mtp,o.manifesto_mtp),
-             referenciaDraft=carregar(o.programa_draft,o.manifesto_draft),
-             pd=o.draft_cabeca=="podada" ? carregar(o.programa_draft_sem_cabeca,o.manifesto_draft_sem_cabeca) : std::move(referenciaDraft),
-             pp=carregar(o.programa_publicar,o.manifesto_publicar);
-    if(o.draft_cabeca=="podada") {
-        for(const auto& l:pd.ls) if(l.categoria=="peso" && l.nome.rfind("global.lm_head.",0)==0)
-            throw std::runtime_error("programa draft podado ainda contém bancos da cabeça completa");
-        size_t estadosPreservados=0;
-        for(const auto& l:referenciaDraft.ls) if(l.categoria=="estado") {
-            const auto par=std::find_if(pd.ls.begin(),pd.ls.end(),[&](const Ligacao& d){return d.nome==l.nome;});
-            if(par==pd.ls.end() || par->categoria!="estado" || par->tipo!=l.tipo ||
-               par->elementos!=l.elementos || par->bytes!=l.bytes || par->imutavel!=l.imutavel ||
-               par->proprio!=l.proprio)
-                throw std::runtime_error("draft sem cabeça não preserva estado da referência: "+l.nome);
-            ++estadosPreservados;
-        }
-        // @llmdoc O conjunto completo inclui scratch MoE; os quatro caches QSA são conferidos separadamente após alocar.
-        if(!estadosPreservados || estadosPreservados!=size_t(std::count_if(pd.ls.begin(),pd.ls.end(),
-            [](const Ligacao& l){return l.categoria=="estado";})))
-            throw std::runtime_error("draft sem cabeça não preserva o conjunto completo de estados");
-    }
-    // draft-passo-m1x3 (opcional): as três passadas do draft num programa, estados aliasados aos do draft M1 abaixo.
-    std::unique_ptr<Programa> pd3;
-    if(!o.programa_draft3.empty()) pd3=std::make_unique<Programa>(carregar(o.programa_draft3,o.manifesto_draft3));
-    // REDRAFT-FUNDIDO (opcional): draft-passo-m1x3-r<k>, o re-draft M=k e os três drafts num lançamento, k = 1..3.
-    std::map<uint32_t,Programa> pd3Redraft;
-    if(!o.programa_draft3_redraft.empty()) for(uint32_t k=1;k<=3;++k) {
-        const auto base=std::filesystem::path(o.programa_draft3_redraft)/("draft-passo-m1x3-r"+std::to_string(k));
-        pd3Redraft.emplace(k,carregar(base.string()+".mkg1",base.string()+".tsv"));
-    }
-    const auto b1=achar_buffers_serve(p1.ls,1),b4=achar_buffers_serve(p4.ls,4);
-    std::map<uint32_t,Programa> programasRedraft;
-    if(!o.redraft_diretorio.empty()) {
-        const uint32_t maximo=o.prefill_grande ? 8 : 3;
-        std::vector<uint32_t> formas;
-        for(uint32_t m=1;m<=maximo;++m) formas.push_back(m);
-        formas.insert(formas.end(),o.draft_prefill_formas.begin(),o.draft_prefill_formas.end());
-        // As formas largas (draft_prefill_formas) seguem o mesmo caminho das M1..M8: estados aliasados aos do draft
-        // M1, adaptador AdaptadorDraftPrefillHIP e captura antecipada; só o planejador do bloco as usa.
-        for(const auto m:formas) {
-            const auto base=std::filesystem::path(o.redraft_diretorio)/("redraft-m"+std::to_string(m));
-            programasRedraft.emplace(m,carregar(base.string()+".mkg1",base.string()+".tsv"));
-        }
-    }
-    std::map<uint32_t,Programa> prefills;
-    std::vector<Programa*> alvos{&p1,&p4};
-    if(!o.prefill_grande) for(const auto& [m,arquivo]:o.programas_prefill) {
-        auto [it,inserido]=prefills.emplace(m,carregar(arquivo,o.manifestos_prefill.at(m)));
-        if(!inserido) throw std::runtime_error("forma de prefill repetida");
-        const auto b=achar_buffers_serve(it->second.ls);
-        if(b.M!=m || cap_do_programa(it->second.ls)!=cap_do_programa(p1.ls) ||
-           !b.engram() || b.slots_engram()!=b1.slots_engram() || b.estados.size()!=b1.estados.size())
-            throw std::runtime_error("forma prefill incompatível com target MTP");
-        for(const auto* e:b.estados) {
-            const auto par=std::find_if(b1.estados.begin(),b1.estados.end(),[&](const Ligacao* l){ return l->nome==e->nome; });
-            if(par==b1.estados.end() || (*par)->tipo!=e->tipo || (*par)->elementos!=e->elementos ||
-               (*par)->bytes!=e->bytes || (*par)->imutavel!=e->imutavel)
-                throw std::runtime_error("estado prefill/MTP divergente: "+e->nome);
-        }
-        alvos.push_back(&it->second);
-    }
-    if(!b1.engram() || !b4.engram() || b1.slots_engram()!=b4.slots_engram())
-        throw std::runtime_error("MTP exige Engram completo e mesmo S nas duas formas target");
-    const uint64_t S=b1.slots_engram();
-    if(o.quente_linhas && o.quente_linhas!=S) throw std::runtime_error("quente_linhas diferente do programa MTP");
-    const int32_t cap=int32_t(cap_resolvido(o,p1.ls));
-    if(cap<8 || cap_do_programa(p4.ls)!=cap) throw std::runtime_error("CAP M1/M4 incompatível");
-    // Todo estado target M4 deve ter exatamente o mesmo dtype e número de elementos no M1, e vice-versa.
-    std::map<std::string,const Ligacao*> estados1,estados4;
-    for(const auto& l:p1.ls) if(l.categoria=="estado") estados1.emplace(l.nome,&l);
-    for(const auto& l:p4.ls) if(l.categoria=="estado") estados4.emplace(l.nome,&l);
-    if(estados1.size()!=estados4.size()) throw std::runtime_error("conjunto de estados target M1/M4 diferente");
-    for(const auto& [nome,l]:estados1) {
-        const auto it=estados4.find(nome);
-        if(it==estados4.end() || it->second->tipo!=l->tipo || it->second->elementos!=l->elementos)
-            throw std::runtime_error("estado target incompatível: "+nome);
-    }
-    struct Estado { uint64_t endereco,elementos;uint32_t tipo; };
-    std::map<std::string,Estado> estados;
-    uint64_t bytes_proprios=0;
-    auto alocar=[&](Programa& p,bool alvo) {
-        for(const auto& l:p.ls) {
-            if(l.nome=="global.engram.nivel_quente") continue;
-            uint64_t endereco=0;
-            if(!l.proprio) endereco=plano.bancos.at(size_t(l.banco_plano)).endereco;
-            else if(alvo && l.categoria=="estado" && estados.count(l.nome)) endereco=estados.at(l.nome).endereco;
-            else {
-                const uint64_t bytes=(l.bytes+255)/256*256;
-                endereco=mk_alocar(h.s,bytes);
-                if(!endereco) throw std::runtime_error("alocação MTP "+l.nome+": "+mk_erro(h.s));
-                HIPW(hipMemset(reinterpret_cast<void*>(endereco),0,size_t(bytes)));bytes_proprios+=bytes;
-                if(alvo && l.categoria=="estado") estados.emplace(l.nome,Estado{endereco,l.elementos,l.tipo});
-            }
-            if(!endereco) throw std::runtime_error("binding MTP sem banco: "+l.nome);
-            p.end[l.buffer]=endereco;p.vs[l.buffer]={endereco,l.elementos,l.tipo,l.imutavel?1u:0u};
-        }
-    };
-    for(auto* p:alvos) alocar(*p,true);
-    alocar(pd,false);
-    if(o.draft_cabeca=="podada") {
-        std::printf("draft sem_cabeca_vinculada caches_QSA=4 estados_totais=%zu bancos_proprios=sim\n",
-            size_t(std::count_if(pd.ls.begin(),pd.ls.end(),[](const Ligacao& l){return l.categoria=="estado";})));
-        std::fflush(stdout);
-    }
-    for(auto& [m,p]:programasRedraft) {
-        (void)m;
-        uint32_t estadosCompartilhados=0;
-        for(const auto& l:p.ls) {
-            uint64_t endereco=0;
-            if(l.categoria=="estado") {
-                const auto par=std::find_if(pd.ls.begin(),pd.ls.end(),[&](const Ligacao& d){return d.nome==l.nome;});
-                if(par==pd.ls.end() || par->categoria!="estado" || par->tipo!=l.tipo ||
-                   par->elementos!=l.elementos || par->bytes!=l.bytes || par->imutavel!=l.imutavel)
-                    throw std::runtime_error("estado redraft sem par exato no draft M1: "+l.nome);
-                endereco=pd.end.at(par->buffer);++estadosCompartilhados;
-            } else if(!l.proprio) endereco=plano.bancos.at(size_t(l.banco_plano)).endereco;
-            else {
-                const auto bytes=prefill_grande::alinhar_bytes(l.bytes);
-                endereco=mk_alocar(h.s,bytes);
-                if(!endereco) throw std::runtime_error("alocação redraft "+l.nome+": "+mk_erro(h.s));
-                HIPW(hipMemset(reinterpret_cast<void*>(endereco),0,size_t(bytes)));bytes_proprios+=bytes;
-            }
-            if(!endereco) throw std::runtime_error("binding redraft sem banco: "+l.nome);
-            p.end[l.buffer]=endereco;p.vs[l.buffer]={endereco,l.elementos,l.tipo,l.imutavel?1u:0u};
-        }
-        if(estadosCompartilhados!=4) throw std::runtime_error("redraft não compartilha exatamente quatro caches QSA");
-    }
-    // Drafts unidos: todo estado (os quatro caches QSA e o TRAB do MoE) é o mesmo banco do draft M1; entradas e
-    // temporários são próprios; pesos vêm do plano de carga.
-    if(pd3) {
-        size_t estadosCompartilhados=0;
-        for(const auto& l:pd3->ls) {
-            uint64_t endereco=0;
-            if(l.categoria=="estado") {
-                const auto par=std::find_if(pd.ls.begin(),pd.ls.end(),[&](const Ligacao& d){return d.nome==l.nome;});
-                if(par==pd.ls.end() || par->categoria!="estado" || par->tipo!=l.tipo ||
-                   par->elementos!=l.elementos || par->bytes!=l.bytes || par->imutavel!=l.imutavel)
-                    throw std::runtime_error("estado dos drafts unidos sem par exato no draft M1: "+l.nome);
-                endereco=pd.end.at(par->buffer);++estadosCompartilhados;
-            } else if(!l.proprio) endereco=plano.bancos.at(size_t(l.banco_plano)).endereco;
-            else {
-                const auto bytes=prefill_grande::alinhar_bytes(l.bytes);
-                endereco=mk_alocar(h.s,bytes);
-                if(!endereco) throw std::runtime_error("alocação dos drafts unidos "+l.nome+": "+mk_erro(h.s));
-                HIPW(hipMemset(reinterpret_cast<void*>(endereco),0,size_t(bytes)));bytes_proprios+=bytes;
-            }
-            if(!endereco) throw std::runtime_error("binding dos drafts unidos sem banco: "+l.nome);
-            pd3->end[l.buffer]=endereco;pd3->vs[l.buffer]={endereco,l.elementos,l.tipo,l.imutavel?1u:0u};
-        }
-        if(estadosCompartilhados!=size_t(std::count_if(pd.ls.begin(),pd.ls.end(),
-                                                         [](const Ligacao& l){return l.categoria=="estado";})))
-            throw std::runtime_error("drafts unidos não compartilham o conjunto de estados do draft M1");
-    }
-    // REDRAFT-FUNDIDO: como os drafts unidos (estados do draft M1, pesos do plano, entradas e temporários próprios),
-    // menos o resíduo do re-draft e o hidden da âncora, que são as linhas 0..k−1 e k do hidden do verify (o mesmo
-    // endereço de onde o re-draft avulso e os drafts unidos copiam hoje, intacto até o verify seguinte): dois bindings
-    // readonly sem cópia.
-    if(!pd3Redraft.empty()) {
-        const auto hv=std::find_if(p4.ls.begin(),p4.ls.end(),[](const Ligacao& l) {
-            return l.nome=="global.hyper_connection_mixer.hyper_input";
-        });
-        if(hv==p4.ls.end() || hv->tipo!=1 || hv->elementos!=4ull*REDRAFT_LARGURA_HIDDEN)
-            throw std::runtime_error("verify sem o hidden F32[4,10240] que o re-draft fundido lê");
-        const uint64_t hiddenVerify=p4.end.at(hv->buffer);
-        const uint64_t bytesLinha=uint64_t(REDRAFT_LARGURA_HIDDEN)*sizeof(float);
-        // CABECA-PODADA-DRAFT: os bancos global.draft.cabeca_podada.{peso,escala,mapa} dos -r<k> são os do
-        // draft-passo-m1x3 (mesmo nome, categoria, tipo e N), preenchidos uma vez na carga e, com draft_selecao_texto,
-        // na cauda de cada requisição: o lançamento fundido usa a mesma cópia compacta que os drafts unidos avulsos.
-        const auto podadaPd3=[&](const std::string& nome)->const Ligacao* {
-            if(!pd3) return nullptr;
-            const auto it=std::find_if(pd3->ls.begin(),pd3->ls.end(),[&](const Ligacao& d){return d.nome==nome;});
-            return it==pd3->ls.end() ? nullptr : &*it;
-        };
-        const size_t podadosPd3=size_t(podadaPd3("global.draft.cabeca_podada.peso")!=nullptr)+
-            size_t(podadaPd3("global.draft.cabeca_podada.escala")!=nullptr)+size_t(podadaPd3("global.draft.cabeca_podada.mapa")!=nullptr);
-        for(auto& [k,p]:pd3Redraft) {
-            size_t estadosCompartilhados=0,linhasVerify=0,podados=0;
-            for(const auto& l:p.ls) {
-                uint64_t endereco=0;
-                if(l.categoria=="estado") {
-                    const auto par=std::find_if(pd.ls.begin(),pd.ls.end(),[&](const Ligacao& d){return d.nome==l.nome;});
-                    if(par==pd.ls.end() || par->categoria!="estado" || par->tipo!=l.tipo ||
-                       par->elementos!=l.elementos || par->bytes!=l.bytes || par->imutavel!=l.imutavel)
-                        throw std::runtime_error("estado dos drafts unidos com re-draft sem par exato no draft M1: "+l.nome);
-                    endereco=pd.end.at(par->buffer);++estadosCompartilhados;
-                } else if(l.nome.rfind("global.draft.cabeca_podada.",0)==0) {
-                    const Ligacao* par=podadaPd3(l.nome);
-                    if(!par || par->categoria!=l.categoria || par->tipo!=l.tipo || par->elementos!=l.elementos ||
-                       par->bytes!=l.bytes || par->imutavel!=l.imutavel)
-                        throw std::runtime_error("cabeça podada dos drafts unidos com re-draft sem par exato no draft-passo-m1x3: "+l.nome);
-                    endereco=pd3->end.at(par->buffer);++podados;
-                } else if(l.nome=="global.redraft.hyper_input" || l.nome=="global.hyper_connection_mixer.hyper_input") {
-                    const bool residuo=l.nome=="global.redraft.hyper_input";
-                    if(l.categoria!="entrada" || !l.imutavel || l.tipo!=1 ||
-                       l.elementos!=(residuo ? uint64_t(k) : 1ull)*REDRAFT_LARGURA_HIDDEN)
-                        throw std::runtime_error("binding de linha do verify fora do contrato: "+l.nome);
-                    endereco=hiddenVerify+(residuo ? 0 : uint64_t(k)*bytesLinha);++linhasVerify;
-                } else if(!l.proprio) endereco=plano.bancos.at(size_t(l.banco_plano)).endereco;
-                else {
-                    const auto bytes=prefill_grande::alinhar_bytes(l.bytes);
-                    endereco=mk_alocar(h.s,bytes);
-                    if(!endereco) throw std::runtime_error("alocação dos drafts unidos com re-draft "+l.nome+": "+mk_erro(h.s));
-                    HIPW(hipMemset(reinterpret_cast<void*>(endereco),0,size_t(bytes)));bytes_proprios+=bytes;
-                }
-                if(!endereco) throw std::runtime_error("binding dos drafts unidos com re-draft sem banco: "+l.nome);
-                p.end[l.buffer]=endereco;p.vs[l.buffer]={endereco,l.elementos,l.tipo,l.imutavel?1u:0u};
-            }
-            if(linhasVerify!=2 || estadosCompartilhados!=size_t(std::count_if(pd.ls.begin(),pd.ls.end(),
-                                                                [](const Ligacao& l){return l.categoria=="estado";})))
-                throw std::runtime_error("drafts unidos com re-draft sem as linhas do verify ou sem os estados do draft M1");
-            if(podados!=podadosPd3 || (podados && podados!=3))
-                throw std::runtime_error("drafts unidos com re-draft e draft-passo-m1x3 com cabeças diferentes (inteira x podada): regerar os -r<k> sobre o programa podado");
-        }
-    }
-    // O publicador não aloca nenhum estado/temporário: uma view do verify, com dtype/shape exatos.
-    uint32_t bonus_publicacao=UINT32_MAX;
-    for(const auto& l:pp.ls) {
-        const auto it=std::find_if(p4.ls.begin(),p4.ls.end(),[&](const Ligacao& v){return v.nome==l.nome;});
-        if(it==p4.ls.end() || it->tipo!=l.tipo || it->elementos!=l.elementos || l.categoria=="peso")
-            throw std::runtime_error("publicador sem buffer compatível do verify: "+l.nome);
-        const uint64_t endereco=p4.end[it->buffer];
-        if(!endereco) throw std::runtime_error("publicador aponta para buffer não alocado: "+l.nome);
-        pp.end[l.buffer]=endereco;pp.vs[l.buffer]={endereco,l.elementos,l.tipo,l.imutavel?1u:0u};
-        if(l.nome=="mtp.num_bonus") bonus_publicacao=l.buffer;
-    }
-    if(bonus_publicacao==UINT32_MAX) throw std::runtime_error("publicador sem mtp.num_bonus");
-    size_t zeros_bytes=0;
-    for(const auto* p:{&p1,&p4,&pd,&pp}) for(const auto& l:p->ls) if(l.categoria=="estado")
-        zeros_bytes=std::max<size_t>(zeros_bytes,size_t((l.bytes+255)/256*256));
-    const void* zeros=zeros_bytes ? reinterpret_cast<const void*>(h.copiar(nullptr,zeros_bytes)) : nullptr;
-    HIPW(hipDeviceSynchronize());
-    ReservaPrefillGrandeHIP reservaGrande(h,o);
-    const auto plugE3=criar_plug_prefill_E3(h,o,plano,reservaGrande);
-    // Com prefill_M8B=sim em linha única não há bloco intermediário para estacionar (o draft da parte M8B, quando a
-    // linha tem resto, é concluído antes do resto, que reusa a arena). Com prefill_pedaco_M8B cada pedaço que não é o
-    // último estaciona o seu draft num banco de capacidade_tokens_prefill linhas, como os blocos de 2048 da B3, até o
-    // teto prefill_estacionamento_bancos.
-    // Na sessão aberta o tamanho do prompt só chega no cabeçalho: os bancos cobrem o maior prompt admissível
-    // (contexto − 1), até o mesmo teto, reservados uma vez e reusados por todas as requisições da sessão.
-    if(o.prefill_grande && texto_interativo(o) &&
-       (!o.prefill_M8B_maximo || o.prefill_pedaco_M8B))
-        reservaGrande.reservar_residuos_draft(h,o.prefill_sessao_aberta ? std::vector<uint32_t>{o.contexto-1} :
-            o.prefill_prompt_tokens,capacidade_tokens_prefill(o),o.prefill_estacionamento_bancos);
-    const bool usarDraftBloco=o.prefill_grande && !o.redraft_diretorio.empty();
-    ReservaDraftPrefillBlocoHIP reservaDraftBloco;
-    if(usarDraftBloco)
-        reservaDraftBloco.reservar(h.s,capacidade_tokens_prefill(o),LoteDraftPrefillHIP::segmentos_lote(
-            capacidade_tokens_prefill(o),reservaGrande.residuosDraftEstacionado.size()));
-    // KVPREFIXO: banco do prefixo guardado, antes do Engram, só com o reaproveitamento ligado (lista ou sessão).
-    std::unique_ptr<GuardaPrefixoHIP> guardaPrefixo;
-    if(prefixo_reaproveitado_ligado(o)) guardaPrefixo=std::make_unique<GuardaPrefixoHIP>(h,p1.ls,p1.end);
-    std::unique_ptr<CabecaDraftHIP> cabecaDraft;
-    if(o.draft_cabeca=="podada") {
-        const auto alocarCompacto=[&](uint64_t bytes) {
-            const auto alinhados=prefill_grande::alinhar_bytes(bytes);
-            const auto endereco=mk_alocar(h.s,alinhados);
-            if(!endereco) throw std::runtime_error(std::string("banco compacto draft: ")+mk_erro(h.s));
-            bytes_proprios+=alinhados;return endereco;
-        };
-        cabecaDraft=std::make_unique<CabecaDraftHIP>(o.draft_selecao,alocarCompacto,o.prefill_blocos);
-        const auto& peso=plano.bancos.at(plano.exigir("global.lm_head.peso"));
-        const auto& escala=plano.bancos.at(plano.exigir("global.lm_head.escala"));
-        if(peso.dtype!="I8" || peso.forma!=forma_texto({dimensoes_modelo::VOCABULARIO,dimensoes_modelo::OCULTO}) ||
-           peso.bytes<uint64_t(dimensoes_modelo::VOCABULARIO)*dimensoes_modelo::OCULTO ||
-           escala.dtype!="F32_ESCALA" || escala.forma!=forma_texto({dimensoes_modelo::VOCABULARIO}) ||
-           escala.bytes<uint64_t(dimensoes_modelo::VOCABULARIO)*4)
-            throw std::runtime_error("bancos completos da cabeça draft fora do contrato INT8 por canal");
-        try { cabecaDraft->preparar_com_pesos(peso.endereco,escala.endereco); }
-        catch(...) {
-            std::fprintf(stderr,"draft preparo falhou pendente=%u sessao_preservada=sim\n",
-                cabecaDraft->tem_trabalho_pendente()?1u:0u);
-            throw;
-        }
-        std::printf("draft cabeca=podada tokens=32768 SHA256=%s alvo_cabeca=inteira manifesto_registro=%s\n",
-            cabecaDraft->SHA256_selecao().c_str(),
-            o.draft_selecao_manifesto.empty() ? "-" : o.draft_selecao_manifesto.c_str());std::fflush(stdout);
-    }
-    // CABECA-PODADA-DRAFT: draft-passo-m1x3 com a cabeça dos três drafts na cópia compacta de N linhas (CORPO 61 nas
-    // faixas 448/384 e ARGMAX de PARTES parciais com o ID original; N = 32768, 36992, 49152, 65536 ou 69760). Os três
-    // bancos são entradas próprias do programa, já alocadas e zeradas no laço dos drafts unidos; recebem aqui o mapa e
-    // as linhas/escalas copiadas bit a bit da lm_head completa (sem requantizar), sem releitura nem conferência. Com draft_selecao_texto=sim (N = 36992 ou 69760), as CAUDA_TEXTO = 4224 linhas
-    // depois da seleção de N − 4224 (32768 ou 65536, borda de faixa) são a cauda guiada pelo texto: na carga, cópias do
-    // maior ID da seleção; em cada requisição, refeitas por cabecaTexto no primeiro mtp
-    // (LacoServeMTP::registrar_cabeca_texto).
-    std::function<void(const std::vector<int32_t>&)> cabecaTexto;
-    if(pd3) {
-        const auto ligacao3=[&](const char* nome)->const Ligacao* {
-            const auto it=std::find_if(pd3->ls.begin(),pd3->ls.end(),[&](const Ligacao& l){return l.nome==nome;});
-            return it==pd3->ls.end() ? nullptr : &*it;
-        };
-        const Ligacao* pesoPodado=ligacao3("global.draft.cabeca_podada.peso");
-        const Ligacao* escalaPodada=ligacao3("global.draft.cabeca_podada.escala");
-        const Ligacao* mapaPodado=ligacao3("global.draft.cabeca_podada.mapa");
-        const bool podada3=pesoPodado || escalaPodada || mapaPodado;
-        if(podada3!=!o.draft_selecao.empty())
-            throw std::runtime_error("draft-passo-m1x3 com cabeça podada exige draft_selecao, e draft_selecao exige o programa podado");
-        if(podada3) {
-            const uint64_t N=mapaPodado ? mapaPodado->elementos : 0,J=::megakernel::draft_podado::VOCABULARIO_PODADO;
-            const uint64_t partes=N==32768 ? 80 : N==36992 ? 91 : N==49152 ? 120 : N==65536 ? 160 : N==69760 ? 171 : 0;
-            constexpr uint64_t CAUDA_TEXTO=4224;
-            const bool formaTexto=N==36992 || N==69760;
-            if(!pesoPodado || !escalaPodada || !mapaPodado || !partes ||
-               pesoPodado->categoria!="entrada" || pesoPodado->tipo!=3 || pesoPodado->elementos!=N*dimensoes_modelo::OCULTO ||
-               escalaPodada->categoria!="entrada" || escalaPodada->tipo!=1 || escalaPodada->elementos!=N ||
-               mapaPodado->categoria!="entrada" || mapaPodado->tipo!=4)
-                throw std::runtime_error("bancos da cabeça podada do draft-passo-m1x3 fora do contrato (entrada INT8/F32/I32, N da tabela)");
-            if(o.draft_selecao_texto!=formaTexto)
-                throw std::runtime_error("draft_selecao_texto=sim vale só (e é obrigatório) com a cabeça podada de 36992 ou 69760 linhas");
-            const auto selecao=carregar_selecao_cabeca_draft(o.draft_selecao,o.draft_selecao_texto ? N-CAUDA_TEXTO : N);
-            const auto& peso=plano.bancos.at(plano.exigir("global.lm_head.peso"));
-            const auto& escala=plano.bancos.at(plano.exigir("global.lm_head.escala"));
-            if(peso.dtype!="I8" || peso.forma!=forma_texto({dimensoes_modelo::VOCABULARIO,dimensoes_modelo::OCULTO}) ||
-               peso.bytes<uint64_t(dimensoes_modelo::VOCABULARIO)*dimensoes_modelo::OCULTO ||
-               escala.dtype!="F32_ESCALA" || escala.forma!=forma_texto({dimensoes_modelo::VOCABULARIO}) ||
-               escala.bytes<uint64_t(dimensoes_modelo::VOCABULARIO)*4)
-                throw std::runtime_error("bancos completos da cabeça draft fora do contrato INT8 por canal");
-            const uint64_t pesoDestino=pd3->end.at(pesoPodado->buffer),escalaDestino=pd3->end.at(escalaPodada->buffer),
-                           mapaDestino=pd3->end.at(mapaPodado->buffer);
-            const uint64_t divergencias=mk_alocar(h.s,256);
-            if(!divergencias) throw std::runtime_error(std::string("contadores da cabeça podada: ")+mk_erro(h.s));
-            bytes_proprios+=256;
-            const uint64_t pesoCompleto=peso.endereco,escalaCompleta=escala.endereco;
-            // Janela de J = 32768 linhas a partir de `primeira` (preparar_pesos de cabeca_podada.h copia exatamente J
-            // linhas pelo mapa): com janelas em 0, J, ... e a última em N − J, toda linha é copiada; a sobreposição
-            // regrava os mesmos bytes. Espera o fim; a cópia não é relida nem conferida.
-            const auto compactar=[=](uint64_t primeira) {
-                HIPW(hipDeviceSynchronize());
-                const auto* mapa=reinterpret_cast<const int32_t*>(mapaDestino)+primeira;
-                hipLaunchKernelGGL(::megakernel::draft_podado::preparar_pesos,dim3(80),dim3(256),0,nullptr,
-                    reinterpret_cast<const uint8_t*>(pesoCompleto),reinterpret_cast<const float*>(escalaCompleta),mapa,
-                    reinterpret_cast<uint8_t*>(pesoDestino)+primeira*dimensoes_modelo::OCULTO,
-                    reinterpret_cast<float*>(escalaDestino)+primeira);
-                HIPW(hipGetLastError());
-                HIPW(hipDeviceSynchronize());
-            };
-            std::vector<int32_t> mapa(selecao.ids);
-            mapa.resize(N,selecao.ids.back());
-            HIPW(hipMemcpy(reinterpret_cast<void*>(mapaDestino),mapa.data(),N*4,hipMemcpyHostToDevice));
-            for(uint64_t b=0;b<N;b+=J) compactar(std::min(b,N-J));
-            std::printf("draft cabeca=podada3 tokens=%llu faixas=%llu selecao=%zu cauda_texto=%llu SHA256=%s alvo_cabeca=inteira manifesto_registro=%s\n",
-                (unsigned long long)N,(unsigned long long)partes,selecao.ids.size(),(unsigned long long)(N-selecao.ids.size()),
-                selecao.SHA256.c_str(),o.draft_selecao_manifesto.empty() ? "-" : o.draft_selecao_manifesto.c_str());
-            std::fflush(stdout);
-            if(o.draft_selecao_texto) {
-                constexpr int64_t VOCABULARIO_LOGICO=248077;
-                const std::vector<int32_t> base(selecao.ids);
-                cabecaTexto=montar_cauda_texto_podada({pesoCompleto,escalaCompleta,pesoDestino,escalaDestino,mapaDestino,
-                                                       divergencias},base,N-base.size(),base.size(),VOCABULARIO_LOGICO,
-                                                      false);
-            }
-        }
-    }
-    uint64_t minimo_engram=std::max<uint64_t>(64,uint64_t(o.prefill_grande)*ENGRAM_CABECAS);
-    for(const auto& [m,p]:prefills) { (void)p;minimo_engram=std::max(minimo_engram,uint64_t(m)*ENGRAM_CABECAS); }
-    // Memória com KV, arena e bancos já reservados, logo antes da sondagem do nível quente: sem esta fronteira, uma
-    // recusa da sondagem não deixa nenhuma medida entre a reserva dos bancos e a falha.
-    marcar_memoria_troca("motor_antes_nivel_quente");
-    const auto conta=engram::dimensionar_nivel_quente(2ull<<30,S,minimo_engram);
-    const uint64_t quente_end=mk_alocar(h.s,(conta.bytes+255)/256*256);
-    if(!quente_end) throw std::runtime_error(std::string("nível quente MTP: ")+mk_erro(h.s));
-    HIPW(hipMemset(reinterpret_cast<void*>(quente_end),0,size_t((conta.bytes+255)/256*256)));
-    for(auto* p:alvos) for(const auto& l:p->ls) if(l.nome=="global.engram.nivel_quente") {
-        p->end[l.buffer]=quente_end;p->vs[l.buffer]={quente_end,l.elementos,l.tipo,1};
-    }
-    const engram::TabelaPLE tabela(o.pesos);
-    engram::NivelQuente quente(S,tabela.linhas(),reinterpret_cast<uint8_t*>(quente_end),1,true);
-    const auto livre_apos_nivel=registrar_memoria_GPU(h,"MTP_apos_NivelQuente");
-    // MEMORIA262K: dxcore local e não local com todas as reservas da troca feitas (KV, arena, bancos, nível quente),
-    // antes da prontidão; só sincroniza e consulta, como as demais fronteiras MEMORIA_TROCA.
-    marcar_memoria_troca("motor_apos_nivel_quente");
-    if(livre_apos_nivel<(2ull<<30)) {
-        const auto sondado=engram::sondar_memoria_livre(2ull<<30,2ull<<30);
-        std::printf("MEMORIA reserva_sondada_bytes=%llu criterio=alocabilidade_nao_residencia\n",(unsigned long long)sondado);
-        std::fflush(stdout);
-    }
-    const float escala=tabela.escala();
-    for(auto* p:alvos) for(const auto& l:p->ls) if(l.nome=="global.engram.escala")
-        mk(mk_escrever(h.s,p->end[l.buffer],&escala,4),h.s,"escala Engram MTP");
-    const int64_t vocab=cfg["vocab_size"].inteiro(),eos=cfg["eos_token_id"].inteiro();
-    constexpr bool conferirZeragem=false;
-    ExecutorHIP e1(h,p1.raw,p1.vs,p1.ls,p1.end,&tabela,&quente,eos,o.modo_serve,zeros,zeros_bytes,conferirZeragem),
-                e4(h,p4.raw,p4.vs,p4.ls,p4.end,&tabela,&quente,eos,o.modo_serve,zeros,zeros_bytes,conferirZeragem),
-                ed(h,pd.raw,pd.vs,pd.ls,pd.end,nullptr,nullptr,eos,o.modo_serve,zeros,zeros_bytes,conferirZeragem),
-                ep(h,pp.raw,pp.vs,pp.ls,pp.end,nullptr,nullptr,eos,o.modo_serve,zeros,zeros_bytes,conferirZeragem);
-    if(cabecaDraft) {
-        const auto exigirEntradaCabeca=[&](const char* nome,uint32_t tipo,uint64_t elementos) {
-            const auto it=std::find_if(pd.ls.begin(),pd.ls.end(),[&](const Ligacao& l){return l.nome==nome;});
-            if(it==pd.ls.end() || it->tipo!=tipo || it->elementos!=elementos || it->categoria=="peso")
-                throw std::runtime_error(std::string("binding da cabeça draft externa incompatível: ")+nome);
-            return pd.end.at(it->buffer);
-        };
-        const auto ativacao=exigirEntradaCabeca("global.draft.d1.mtp.hyper_connection_mixer.mix.saida",2,
-                                                dimensoes_modelo::OCULTO);
-        const auto saida=exigirEntradaCabeca("global.draft.d1",4,1);
-        ed.configurar_cabeca_draft([&,ativacao,saida] {
-            try { return cabecaDraft->executar(ativacao,saida); }
-            catch(...) {
-                std::fprintf(stderr,"draft cabeca falhou pendente=%u sessao_preservada=sim\n",
-                    cabecaDraft->tem_trabalho_pendente()?1u:0u);
-                throw;
-            }
-        });
-    }
-    e4.configurar_publicacao(ep,bonus_publicacao);
-    if(o.series) e1.imprimir_passos="target_m1";  // prefill e transições M1 do laço MTP
-    if(!o.despejo.empty()) {
-        e1.pedir_despejo(o.despejo+"/m1",o.despejar,o.despejo_de,o.despejo_ate);
-        e4.pedir_despejo(o.despejo+"/m4",o.despejar,o.despejo_de,o.despejo_ate);
-    }
-    LacoServeMTP laco(p1.ls,e1,p4.ls,e4,pd.ls,ed,int32_t(o.contexto),cap,vocab,eos);
-    std::unique_ptr<ExecutorHIP> ed3;
-    if(pd3) {
-        ed3=std::make_unique<ExecutorHIP>(h,pd3->raw,pd3->vs,pd3->ls,pd3->end,nullptr,nullptr,eos,o.modo_serve,zeros,zeros_bytes,
-                                          conferirZeragem);
-        laco.registrar_drafts_unidos(pd3->ls,*ed3);
-    }
-    if(cabecaTexto) laco.registrar_cabeca_texto(cabecaTexto);
-    std::map<uint32_t,std::unique_ptr<ExecutorHIP>> executoresPrefixo;
-    std::map<uint32_t,std::unique_ptr<AdaptadorDraftPrefillHIP<ExecutorHIP>>> adaptadoresPrefill;
-    std::map<uint32_t,std::unique_ptr<AdaptadorRedraftMTP<ExecutorHIP>>> adaptadoresRedraft;
-    std::map<uint32_t,ExecutorDraftPrefillMTP*> vistasPrefill;
-    std::map<uint32_t,ExecutorRedraftMTP*> vistasRedraft;
-    PaginasQSA paginasDraft;paginasDraft.preparar(int32_t(o.contexto));
-    const auto tabelaDraft=paginasDraft.tabela_programa((uint64_t(o.contexto)+15)/16,int32_t(o.contexto)-1);
-    for(auto& [m,p]:programasRedraft) {
-        auto executor=std::make_unique<ExecutorHIP>(h,p.raw,p.vs,p.ls,p.end,nullptr,nullptr,eos,o.modo_serve,zeros,zeros_bytes,
-                                                    conferirZeragem);
-        auto* dispositivo=executor.get();
-        executoresPrefixo.emplace(m,std::move(executor));
-        if(m<=3) {
-            auto adaptador=std::make_unique<AdaptadorRedraftMTP<ExecutorHIP>>(p.ls,*dispositivo,m,tabelaDraft,vocab);
-            vistasRedraft.emplace(m,adaptador.get());adaptadoresRedraft.emplace(m,std::move(adaptador));
-        }
-        if(o.prefill_grande) {
-            auto adaptador=std::make_unique<AdaptadorDraftPrefillHIP<ExecutorHIP>>(p.ls,*dispositivo,p.end,pd.ls,pd.end,m,tabelaDraft,vocab);
-            vistasPrefill.emplace(m,adaptador.get());adaptadoresPrefill.emplace(m,std::move(adaptador));
-        }
-    }
-    if(!vistasRedraft.empty()) laco.registrar_redraft(vistasRedraft);
-    std::map<uint32_t,std::unique_ptr<ExecutorHIP>> executoresUnidosRedraft;
-    for(auto& [k,p]:pd3Redraft) {
-        auto ex=std::make_unique<ExecutorHIP>(h,p.raw,p.vs,p.ls,p.end,nullptr,nullptr,eos,o.modo_serve,zeros,zeros_bytes,
-                                              conferirZeragem);
-        laco.registrar_drafts_unidos_redraft(k,p.ls,*ex);
-        executoresUnidosRedraft.emplace(k,std::move(ex));
-    }
-    std::unique_ptr<ExecutorPrefillGrandeHIP> executorGrande;
-    std::unique_ptr<LoteDraftPrefillHIP> loteDraft;
-    std::unique_ptr<ExecutorDraftPrefillBlocoHIP> draftBloco;  ///< DRAFT-PREFILL-BLOCO, vivo durante o laço
-    if(o.prefill_grande) {
-        const bool carimbosGpuEfetivo=(h.perfilPrefill!=nullptr);
-        executorGrande=std::make_unique<ExecutorPrefillGrandeHIP>(plano,p1.ls,p1.end,tabela,quente,
-            reservaGrande.arena,reservaGrande.bytes,o.prefill_grande,o.contexto,o.prefill_blocos,o.prefill_blocos,
-            reinterpret_cast<float*>(reservaGrande.logits),reservaGrande.inicio,reservaGrande.fim,eos,o.prefill_CPU,
-            o.prefill_CPU_modo=="serial" ? soma_cpu::ModoCalculoNgram::SERIAL_CHAMADOR : soma_cpu::ModoCalculoNgram::WORKER_ANTECIPADO,
-            h.perfilPrefill,reinterpret_cast<moe_grande::ControleDiagnosticoMOE*>(reservaGrande.diagnosticoRota),
-            true,  // paredes HOST por fase (perfil_HOST_E3) em todo bloco: alimentam engram_espera_ms do servidor
-            reservaGrande.reservaHC,h.donoHCAtencao.get(),h.donoPublicacaoHCAtencao.get());
-        if(carimbosGpuEfetivo)
-            executorGrande->configurar_carimbos(reservaGrande.eventoCarimbo,reservaGrande.carimbosHOST,
-                reservaGrande.carimbosDispositivo,reservaGrande.nsPorTiqueGPU);
-        executorGrande->registrar_plug_E3(plugE3.get());
-        if(o.prefill_M8B_maximo) executorGrande->configurar_M8B(o.prefill_M8B_maximo);
-        executorGrande->configurar_tokens_fixados(reservaGrande.tokensFixados,capacidade_tokens_prefill(o));
-        {
-            ControlesGDN controlesLigacao;
-            controlesLigacao.preparar(p1.ls,1,cap_do_programa(p1.ls));
-            executorGrande->preparar_ligacao_reaproveitada(controlesLigacao,tabelaDraft);
-        }
-        if(!o.despejo.empty()) executorGrande->configurar_despejo(o.despejo+"/prefill_grande",o.despejar,o.despejo_de,o.despejo_ate);
-        if(!o.despejo_residuo_prefill.empty()) executorGrande->configurar_despejo_residuo(o.despejo_residuo_prefill);
-        laco.registrar_prefill_grande(*executorGrande,vistasPrefill);
-        if(!reservaGrande.residuosDraftEstacionado.empty())
-            laco.registrar_residuos_draft_estacionado(reservaGrande.residuosDraftEstacionado,reservaGrande.bytesResiduoDraft);
-        if(guardaPrefixo) laco.registrar_guarda_prefixo(*guardaPrefixo);
-        loteDraft=std::make_unique<LoteDraftPrefillHIP>(h,o.prefill_grande,LoteDraftPrefillHIP::segmentos_lote(
-            capacidade_tokens_prefill(o),reservaGrande.residuosDraftEstacionado.size()));
-        laco.registrar_lote_draft_prefill(*loteDraft);
-        std::printf("serve draft_prefill modo=lote\n");
-        if(usarDraftBloco) {
-            const auto& redraft1=programasRedraft.at(1);
-            draftBloco=std::make_unique<ExecutorDraftPrefillBlocoHIP>(
-                resolver_draft_prefill_bloco(redraft1.ls,redraft1.end,plano.gdn_mxfp4_modo==5 || plano.gdn_mxfp4_modo==6),
-                reservaDraftBloco.orcamento,reservaDraftBloco.arena,reservaDraftBloco.orcamento.bytes,
-                reservaDraftBloco.inicio,reservaDraftBloco.fim,
-                reservaDraftBloco.stagingTokens,reservaDraftBloco.stagingAnteriores);
-            laco.registrar_draft_prefill_bloco(*draftBloco);
-            std::printf("serve draft_prefill caminho=bloco linhas=%u blocos=%u\n",
-                reservaDraftBloco.orcamento.linhas,reservaDraftBloco.orcamento.blocos);
-        }
-        std::fflush(stdout);
-    }
-    // Decode MTP em lote (drafts encadeados, verify com a publicação, re-draft adiado). A cabeça draft externa, o
-    // perfil395 amostrado e o diagnóstico MOE exigem o executar síncrono, e sem as formas de re-draft não há lote do
-    // passo: nesses casos o decode segue síncrono por lançamento, por configuração.
-    const bool decodeEmLote=!cabecaDraft && !vistasRedraft.empty();
-    std::unique_ptr<LoteDecodeMTPHIP> loteDecode;
-    if(decodeEmLote) {
-        loteDecode=std::make_unique<LoteDecodeMTPHIP>(h);
-        laco.registrar_lote_decode(*loteDecode);
-    }
-    std::printf("serve decode_mtp modo=%s drafts_unidos=%d\n",decodeEmLote ? "lote" : "sincrono",decodeEmLote && ed3 ? 1 : 0);
-    std::fflush(stdout);
-    std::map<uint32_t,std::unique_ptr<ExecutorHIP>> executores_prefill;
-    for(auto& [m,p]:prefills) {
-        auto ex=std::make_unique<ExecutorHIP>(h,p.raw,p.vs,p.ls,p.end,&tabela,&quente,eos,o.modo_serve,zeros,zeros_bytes,
-                                              conferirZeragem);
-        if(o.series) ex->imprimir_passos="prefill_m"+std::to_string(m);
-        if(!o.despejo.empty()) ex->pedir_despejo(o.despejo+"/prefill_m"+std::to_string(m),o.despejar,o.despejo_de,o.despejo_ate);
-        laco.registrar_prefill(p.ls,*ex);
-        executores_prefill.emplace(m,std::move(ex));
-    }
-    // Captura antecipada: todas as formas do serve capturam aqui, fora da primeira requisição.
-    if(o.gdn_mxfp4 || plano.mtp_moe_mxfp4)
-        throw std::runtime_error("gdn_mxfp4/mtp_moe_mxfp4 no modo MTP exige serve_lote");
-    {
-        laco.publicar_tabelas();
-        const auto c0=std::chrono::steady_clock::now();
-        size_t capturas=0;
-        for(auto* ex:{&e1,&e4,&ed,&ep}) { ex->capturar();++capturas; }
-        if(ed3) { ed3->capturar();++capturas; }
-        for(auto& [k,ex]:executoresUnidosRedraft) { (void)k;ex->capturar();++capturas; }
-        for(auto& [m,ex]:executoresPrefixo) { (void)m;ex->capturar();++capturas; }
-        for(auto& [m,ex]:executores_prefill) { (void)m;ex->capturar();++capturas; }
-        std::printf("serve MTP capturas_antecipadas=%zu tempo=%.1fms\n",capturas,
-                    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-c0).count());
-        std::fflush(stdout);
-    }
-    std::printf("serve MTP pronto k=3 prefill_formas=%zu prefill_grande=%u redraft_formas=%zu cabeca_draft=%s proprios_sem_quente=%llu %s cap=%d\n",prefills.size(),
-                o.prefill_grande,programasRedraft.size(),o.draft_cabeca.c_str(),(unsigned long long)bytes_proprios,conta.resumo().c_str(),cap);
-    std::fflush(stdout);
-    std::ifstream arquivo_pedidos;
-    std::istringstream protocoloCongelado(o.protocoloPrefill);
-    std::istream* entrada=&std::cin;
-    if(!o.prefill_lote.empty() || o.prefill_total_tokens || o.prefill_NPU_tokens) entrada=&protocoloCongelado;
-    else if(!o.pedidos.empty()) {
-        arquivo_pedidos.open(o.pedidos);
-        if(!arquivo_pedidos) throw std::runtime_error("arquivo de pedidos ilegível: "+o.pedidos);
-        entrada=&arquivo_pedidos;
-    }
-    FronteiraLotePrefill fronteiraTexto(texto_interativo(o) ? &h.donoE3 : nullptr);
-    // FALHA-E3-DPU: a causa sai no stderr antes de o desenrolar chegar ao destrutor de fronteiraTexto, que espera o
-    // dono E3 com prazo (relatar_falha_serve_HOST), e fica registrada nela para o relato do prazo esgotado; o laço, a
-    // ordem e o relançamento da exceção são os mesmos.
-    const auto n=[&] {
-        try {
-            const auto contagem=texto_interativo(o) ?
-                rodar_serve_texto(laco,*entrada,protocolo,o.prefill_prompt_tokens,o.prefill_continuacao_GPU,
-                                  executorGrande.get(),plugE3.get(),o.prefill_sessao_aberta,o.contexto,
-                                  o.prefill_prefixo_reaproveitado,o.prefill_prefixo_sessao) :
-                laco.rodar(*entrada,protocolo);
-            laco.concluir_lote_decode();
-            return contagem;
-        } catch(...) {
-            relatar_falha_serve_HOST(texto_interativo(o) ? "texto" : "rodar",std::current_exception());
-            fronteiraTexto.registrar_falha(std::current_exception());
-            throw;
-        }
-    }();
-    if(!entrada->eof() || entrada->bad()) throw std::runtime_error("falha de leitura do protocolo MTP");
-    h.trocaRecusada=n.recusada;
-    concluir_E3_HOST(h);
-    std::printf("RESULTADO serve_mtp ok entradas_comprometidas=%llu requisicoes=%llu\n",
-                (unsigned long long)n.passos,(unsigned long long)n.requisicoes);
-    const char* nomes[]={"target_m1","verify_m4","draft_m1","publicar_ple"};size_t i=0;
-    for(const auto* ex:{&e1,&e4,&ed,&ep}) {
-        std::printf("MTP %s lancamentos=%llu captura=%.3fms hipEvent %s | parede %s\n",nomes[i++],
-                    (unsigned long long)ex->lancamentos,ex->captura_ms,ex->ms.resumo("ms").c_str(),ex->parede.resumo("ms").c_str());
-    }
-    // Drafts unidos só lançam no lote (enfileirar_execucao não alimenta as séries): a contagem prova o uso da forma.
-    if(ed3) std::printf("MTP drafts_unidos lancamentos=%llu captura=%.3fms\n",(unsigned long long)ed3->lancamentos,ed3->captura_ms);
-    for(const auto& [k,ex]:executoresUnidosRedraft)
-        std::printf("MTP drafts_unidos_redraft k=%u lancamentos=%llu captura=%.3fms\n",k,(unsigned long long)ex->lancamentos,
-                    ex->captura_ms);
-    // Prefixos M1..M3: re-draft avulso e janelas do draft-prefill juntos (o mesmo executor serve aos dois).
-    for(const auto& [m,ex]:executoresPrefixo)
-        if(m<=3) std::printf("MTP prefixo m=%u lancamentos=%llu\n",m,(unsigned long long)ex->lancamentos);
-    if(o.series) {
-        i=0;
-        for(const auto* ex:{&e1,&e4,&ed,&ep}) imprimir_series(nomes[i++],*ex);
-        for(const auto& [m,ex]:executores_prefill) imprimir_series(("prefill_m"+std::to_string(m)).c_str(),*ex);
-    }
-    return 0;
-}
-
 #include "servir_lote_justaposto.h"
 
 /**
- * modo=serve depois da carga: liga o programa, abre o Engram e atende o protocolo até o fim do stdin.
+ * Entrada do `modo=serve`: despacha diretamente para `servir_mtp_lote` com formas sintetizadas em memória.
  *
  * @param h host (sessão, bancos de peso carregados)
- * @param o opções
+ * @param o opções validadas (`serve_lote` obrigatório)
  * @param plano plano com os bancos de peso
- * @param cfg text_config (vocabulário e EOS do n-gram)
- * @param protocolo fluxo do protocolo (separar_protocolo)
- * @return int 0 = fim do stdin
- * @throws std::runtime_error: os do ligar_programa, achar_buffers_serve, Engram, LacoServe e ExecutorHIP
- * @llmdoc O nível quente usa o banco do vínculo, alocado por último pelo ligar_bancos com o S do programa (que tem de
- *   caber em (memória livre − 2 GiB) / 160), nunca abaixo de 16·M; o CAP da GDN é o do programa; a escala F32 é o BF16 exato da tabela. As linhas de
- *   diagnóstico vão para o stderr (o descritor 1 já é ele). O modo do programa estático (o.modo_serve) vai para o
- *   ExecutorHIP, que o aplica na captura do primeiro passo. Todos os bancos privados das formas, os estados
- *   compartilhados e a origem zerada já estão alocados antes da conta do nível quente. O consumo real do driver
- *   é observado pelo dimensionamento, sem substituir bytes reais por uma reserva nominal dos manifestos.
- *   No controle comum GPU/NPU e na intervenção E3 legada do serve simples, uma
- *   parede steady_clock abrange o primeiro atendimento até o retorno do último
- *   bloco do prompt, inclusive entreblocos. Carga/montagem ficam antes; os15M1
- *   seguintes ficam depois. Não há soma de tempos. Lote com despejos seletivos
- *   declara tomada funcional, não clean; o controle A/B215 continua sem despejos.
- *   Com serve_lote=<N>, o serve MTP em lote justaposto (servir_mtp_lote, servir_lote_justaposto.h).
+ * @param cfg `text_config` do checkpoint
+ * @param protocolo fluxo do protocolo (`separar_protocolo`)
+ * @return int `0` no fim limpo do protocolo
+ * @throws std::runtime_error falhas de alocação, HIP ou protocolo
+ * @llmdoc Todos os modelos Qwen operam exclusivamente em `servir_mtp_lote` sobre executores nativos `hipGraph_t`
+ *   e formas sintetizadas em memória (`estado_vaga_qwen_hip.h`), sem `.mkg1`/`.tsv`.
  */
 int servir(Host& h,const Opcoes& o,const Plano& plano,const json::Valor& cfg,std::FILE* protocolo) {
-    if(o.serve_lote) return servir_mtp_lote(h,o,plano,cfg,protocolo);
-    if(!o.programa_mtp.empty()) return servir_mtp(h,o,plano,cfg,protocolo);
-    const auto man=ler_manifesto(o.manifesto);
-    const auto mkg1=ler_mkg1(o.programa,man.size());
-    const auto ls=ligar_programa(plano,man);
-    const BuffersServe bs=achar_buffers_serve(ls);
-    if(bs.M!=1) throw std::runtime_error("programa principal do serve exige a forma decode M1");
-    const uint32_t cap=cap_resolvido(o,ls);
-    // O gather Engram do MKG1 lê o nível quente inteiro com a quantidade fixada na emissão (S·160 do manifesto, gerador
-    // --engram-slots) e a admissão exige quantidade = elementos do vínculo: o S é o do programa, conferido contra a
-    // memória livre − 2 GiB pela mesma conta (dimensionar_nivel_quente recusa S acima dela).
-    const uint64_t s_programa=bs.engram() ? bs.slots_engram() : 0;
-    if(o.quente_linhas && s_programa && o.quente_linhas!=s_programa)
-        throw std::runtime_error("quente_linhas="+std::to_string(o.quente_linhas)+" diferente do S do programa ("+
-                                 std::to_string(s_programa)+"); gere o programa com --engram-slots");
-    // Origem zerada do zerar da abertura (cópia device→device, ExecutorHIP::zerar): do tamanho do maior estado, alocada
-    // antes do nível quente para entrar na conta da memória livre dele.
-    size_t zeros_bytes=0;
-    for(const auto* e:bs.estados) zeros_bytes=std::max<size_t>(zeros_bytes,size_t((e->bytes+255)/256*256));
-    const void* zeros=zeros_bytes ? reinterpret_cast<const void*>(h.copiar(nullptr,zeros_bytes)) : nullptr;
-    HIPW(hipDeviceSynchronize());
-    std::map<uint32_t,std::pair<std::vector<char>,std::vector<Ligacao>>> prefills_reservados;
-    uint64_t reserva_prefill=0,minimo_engram=uint64_t(ENGRAM_CABECAS)*bs.M;
-    if(!o.prefill_grande) for(const auto& [m,arquivo]:o.programas_prefill) {
-        const auto manifesto=ler_manifesto(o.manifestos_prefill.at(m));
-        auto programa=ler_mkg1(arquivo,manifesto.size());
-        auto ligacoes=ligar_programa(plano,manifesto);
-        const auto b=achar_buffers_serve(ligacoes);
-        if(b.M!=m || b.slots_engram()!=s_programa || b.engram()!=bs.engram() ||
-           cap_resolvido(o,ligacoes)!=cap || b.estados.size()!=bs.estados.size())
-            throw std::runtime_error("forma prefill incompatível antes da reserva");
-        std::map<std::string,bool> nomes_estados;
-        for(const auto* e:b.estados) {
-            const auto it=std::find_if(bs.estados.begin(),bs.estados.end(),[&](const Ligacao* l){return l->nome==e->nome;});
-            if(it==bs.estados.end() || !nomes_estados.emplace(e->nome,true).second || (*it)->tipo!=e->tipo ||
-               (*it)->elementos!=e->elementos || (*it)->bytes!=e->bytes || (*it)->imutavel!=e->imutavel)
-                throw std::runtime_error("estado de prefill incompatível: "+e->nome);
-        }
-        // Estados já são os bancos do decode; reserva só das entradas/temporários privados, sem duplicar KV/GDN.
-        for(const auto& l:ligacoes) if(l.proprio && l.categoria!="estado" && l.nome!="global.engram.nivel_quente") {
-            if(l.bytes>UINT64_MAX-255 || reserva_prefill>UINT64_MAX-((l.bytes+255)/256*256))
-                throw std::runtime_error("reserva do prefill excede U64");
-            reserva_prefill+=(l.bytes+255)/256*256;
-        }
-        minimo_engram=std::max(minimo_engram,uint64_t(m)*ENGRAM_CABECAS);
-        prefills_reservados.emplace(m,std::make_pair(std::move(programa),std::move(ligacoes)));
-    }
-    std::printf("serve reserva_prefill_antes_engram=%llu estados_compartilhados=%zu S_solicitado=%llu\n",
-                (unsigned long long)reserva_prefill,bs.estados.size(),(unsigned long long)s_programa);
-    std::vector<VinculoGPU> vs;std::vector<uint64_t> enderecos;
-    engram::ContaNivelQuente conta;
-    uint64_t proprios=ligar_bancos(h,plano,ls,vs,enderecos,bs.engram_quente,s_programa ? s_programa : o.quente_linhas,
-                                   minimo_engram,&conta,nullptr,0,bs.engram());
-    struct FormaPrefill {
-        std::vector<char> programa;
-        std::vector<Ligacao> ligacoes;
-        std::vector<VinculoGPU> vinculos;
-        std::vector<uint64_t> enderecos;
-        std::unique_ptr<ExecutorHIP> executor;
-        std::unique_ptr<LacoServe> laco;
-        uint64_t bytes_proprios=0;
-    };
-    std::map<std::string,std::pair<Ligacao,uint64_t>> estados;
-    for(const auto* e:bs.estados)
-        if(!estados.emplace(e->nome,std::make_pair(*e,enderecos[e->buffer])).second)
-            throw std::runtime_error("estado repetido: "+e->nome);
-    std::map<uint32_t,std::unique_ptr<FormaPrefill>> formas;
-    uint64_t prefill_alocado=0;
-    for(auto& [m,reservado]:prefills_reservados) {
-        auto f=std::make_unique<FormaPrefill>();
-        f->programa=std::move(reservado.first);
-        f->ligacoes=std::move(reservado.second);
-        const auto b=achar_buffers_serve(f->ligacoes);
-        f->bytes_proprios=ligar_bancos(h,plano,f->ligacoes,f->vinculos,f->enderecos,b.engram_quente,0,0,nullptr,
-                                       &estados,0,b.engram());
-        prefill_alocado+=f->bytes_proprios;
-        formas.emplace(m,std::move(f));
-    }
-    if(prefill_alocado!=reserva_prefill) throw std::runtime_error("bancos privados do prefill diferem do inventário");
-    ReservaPrefillGrandeHIP reservaGrande(h,o);
-    const auto plugE3=criar_plug_prefill_E3(h,o,plano,reservaGrande);
-    if(o.prefill_grande) minimo_engram=std::max(minimo_engram,uint64_t(o.prefill_grande)*ENGRAM_CABECAS);
-    if(bs.engram()) {
-        registrar_memoria_GPU(h,"M1_antes_dimensionar_Engram");
-        conta=engram::dimensionar_nivel_quente(2ull<<30,s_programa ? s_programa : o.quente_linhas,minimo_engram);
-        registrar_memoria_GPU(h,"M1_apos_dimensionar_Engram");
-        proprios+=ligar_nivel_quente(h,*bs.engram_quente,conta,vs,enderecos);
-        const uint64_t endereco_quente=enderecos[bs.engram_quente->buffer];
-        for(auto& [m,f]:formas) {
-            (void)m;
-            const auto b=achar_buffers_serve(f->ligacoes);
-            f->enderecos[b.engram_quente->buffer]=endereco_quente;
-            f->vinculos[b.engram_quente->buffer]={endereco_quente,conta.bytes,b.engram_quente->tipo,
-                                                b.engram_quente->imutavel ? 1u : 0u};
-            std::printf("serve alias_engram M=%u endereco=%llu bytes=%llu estados_compartilhados=%zu\n",m,
-                        (unsigned long long)endereco_quente,(unsigned long long)conta.bytes,estados.size());
-        }
-    }
-    const int64_t vocab=cfg["vocab_size"].inteiro(),eos=cfg["eos_token_id"].inteiro();
-    std::unique_ptr<engram::TabelaPLE> tabela;
-    std::unique_ptr<engram::NivelQuente> quente;
-    if(bs.engram()) {
-        tabela=std::make_unique<engram::TabelaPLE>(o.pesos);
-        registrar_memoria_GPU(h,"M1_antes_construir_NivelQuente");
-        std::printf("MEMORIA host_antes_NivelQuente %s\n",memoria_host().c_str());std::fflush(stdout);
-        quente=std::make_unique<engram::NivelQuente>(conta.linhas,tabela->linhas(),
-                                                     reinterpret_cast<uint8_t*>(enderecos[bs.engram_quente->buffer]),
-                                                     1,true);
-        const uint64_t livre_apos_nivel=registrar_memoria_GPU(h,"M1_apos_construir_NivelQuente");
-        std::printf("MEMORIA host_apos_NivelQuente %s\n",memoria_host().c_str());std::fflush(stdout);
-        if(livre_apos_nivel<(2ull<<30)) {
-            const uint64_t sondado=engram::sondar_memoria_livre(2ull<<30,2ull<<30);
-            std::printf("MEMORIA reserva_sondada_bytes=%llu criterio=alocabilidade_nao_residencia\n",(unsigned long long)sondado);
-            registrar_memoria_GPU(h,"M1_apos_sondar_reserva");
-        }
-        const float escala=tabela->escala();
-        mk(mk_escrever(h.s,enderecos[bs.engram_escala->buffer],&escala,4),h.s,"mk_escrever(escala do Engram)");
-    }
-    size_t livre=0,total=0;HIPW(hipMemGetInfo(&livre,&total));
-    std::printf("serve programa_bytes=%zu buffers=%zu proprios=%.3fGB controles_gdn=%zu comprimentos=%zu tabelas_qsa=%zu estados=%zu "
-                "engram=%s slots=%llu vocabulario=%lld eos_ple=%lld contexto=%u cap=%u memoria_livre=%.2fGiB %s\n",
-                mkg1.size(),ls.size(),proprios/1e9,size_t(std::count_if(ls.begin(),ls.end(),[](const Ligacao& l){ return termina_com(l.nome,".controle"); })),
-                bs.comprimentos.size(),bs.tabelas.size(),bs.estados.size(),bs.engram() ? "sim" : "nao",
-                (unsigned long long)conta.linhas,(long long)vocab,(long long)eos,o.contexto,cap,livre/1073741824.0,
-                memoria_host().c_str());
-    std::fflush(stdout);
-    std::string diretorio_despejo=o.despejo;
-    if((!o.pedidos.empty() || !o.prefill_lote.empty()) && !o.despejo.empty()) {
-        if(std::filesystem::exists(o.despejo))
-            throw std::runtime_error("diretório de despejo da prova já existe: "+o.despejo);
-        diretorio_despejo=(std::filesystem::path(o.despejo)/"requisicao-0000").string();
-    }
-    ExecutorHIP ex(h,mkg1,vs,ls,enderecos,tabela.get(),quente.get(),eos,o.modo_serve,zeros,zeros_bytes);
-    if(o.series) ex.imprimir_passos="m1";
-    if(!o.despejo.empty()) {
-        const size_t n=ex.pedir_despejo(diretorio_despejo,o.despejar,o.despejo_de,o.despejo_ate);
-        if(!o.prefill_lote.empty()) {
-            const int32_t total=int32_t(o.casosPrefillLote.front().tokens);
-            ex.selecionar_faixa_despejo(total,total+14);
-        }
-        std::printf("despejo dir=%s buffers=%zu posicoes=%d-%d\n",diretorio_despejo.c_str(),n,o.despejo_de,o.despejo_ate);
-        std::fflush(stdout);
-    }
-    LacoServe laco(ls,ex,int32_t(o.contexto),int32_t(cap),vocab,eos);
-    laco.configurar_gdn_mxfp4(o.gdn_mxfp4!=0);
-    if(o.gdn_mxfp4 && (!o.prefill_grande || !o.programas_prefill.empty() || !o.pedidos.empty() || !o.prefill_lote.empty()))
-        throw std::runtime_error("gdn_mxfp4=sim no serve sem MTP exige prefill_grande sem programas_prefill, pedidos nem prefill_lote");
-    std::unique_ptr<ExecutorPrefillGrandeHIP> executorGrande;
-    if(o.prefill_grande) {
-        if(!tabela || !quente) throw std::runtime_error("prefill grande exige Engram real da sessão");
-        executorGrande=std::make_unique<ExecutorPrefillGrandeHIP>(plano,ls,enderecos,*tabela,*quente,
-            reservaGrande.arena,reservaGrande.bytes,o.prefill_grande,o.contexto,o.prefill_blocos,o.prefill_blocos,
-            reinterpret_cast<float*>(reservaGrande.logits),reservaGrande.inicio,reservaGrande.fim,eos,o.prefill_CPU,
-            o.prefill_CPU_modo=="serial" ? soma_cpu::ModoCalculoNgram::SERIAL_CHAMADOR : soma_cpu::ModoCalculoNgram::WORKER_ANTECIPADO,
-            h.perfilPrefill,reinterpret_cast<moe_grande::ControleDiagnosticoMOE*>(reservaGrande.diagnosticoRota),
-            (o.perfil_prefill=="etapas_amostradas_HOST_E3" || o.perfil_prefill=="subetapas_amostradas_HOST_E3"),
-            reservaGrande.reservaHC,h.donoHCAtencao.get(),h.donoPublicacaoHCAtencao.get());
-        executorGrande->registrar_plug_E3(plugE3.get());
-        if(o.prefill_M8B_maximo) executorGrande->configurar_M8B(o.prefill_M8B_maximo);
-        executorGrande->configurar_tokens_fixados(reservaGrande.tokensFixados,capacidade_tokens_prefill(o));
-        if(!o.despejo.empty()) {
-            executorGrande->configurar_despejo(o.despejo+"/prefill_grande",o.despejar,o.despejo_de,o.despejo_ate);
-            if(!o.prefill_lote.empty()) executorGrande->selecionar_logits_finais_lote(o.casosPrefillLote.front().tokens);
-        }
-        if(!o.despejo_residuo_prefill.empty()) executorGrande->configurar_despejo_residuo(o.despejo_residuo_prefill);
-        laco.registrar_prefill_grande(*executorGrande);
-        laco.configurar_gdn_mxfp4(o.gdn_mxfp4!=0);
-        std::printf("serve rota_prefill=estatica_externa capacidade=%u CPU_logico=%u grade=%u\n",
-            o.prefill_grande,o.prefill_CPU,o.prefill_blocos);std::fflush(stdout);
-    }
-    const FronteiraLotePrefill fronteiraLote((!o.prefill_lote.empty() || !o.prefill_prompt_tokens.empty()) ? &h.donoE3 : nullptr);
-    if(o.programas_prefill.empty() && o.pedidos.empty() && o.prefill_lote.empty()) {
-        const auto n=!o.prefill_prompt_tokens.empty() ?
-            rodar_serve_texto(laco,std::cin,protocolo,o.prefill_prompt_tokens,false,executorGrande.get(),plugE3.get()) :
-            laco.rodar(std::cin,protocolo);
-        h.trocaRecusada=n.recusada;
-        concluir_E3_HOST(h);
-        std::printf("RESULTADO serve ok passos=%llu requisicoes=%llu lancamentos=%llu engram_faltas=%llu engram_acertos=%llu "
-                    "despejados=%llu captura=%.1fms tempo_hipEvent %s | parede_replay %s | sobra_replay %s | engram %s | "
-                    "escritas %s | leitura_argmax %s | passo_host %s\n",(unsigned long long)n.passos,
-                    (unsigned long long)n.requisicoes,(unsigned long long)ex.lancamentos,(unsigned long long)ex.faltas,
-                    (unsigned long long)ex.acertos,(unsigned long long)ex.despejados,ex.captura_ms,ex.ms.resumo("ms").c_str(),
-                    ex.parede.resumo("ms").c_str(),ex.sobra_replay.resumo("ms").c_str(),ex.engram.resumo("ms").c_str(),
-                    ex.escritas.resumo("ms").c_str(),ex.leitura.resumo("ms").c_str(),ex.passo_host.resumo("ms").c_str());
-        return 0;
-    }
-    // Os bancos das formas já estão residentes antes do Engram; só os executores são construídos aqui.
-    for(auto& [m,f]:formas) {
-        const auto b=achar_buffers_serve(f->ligacoes);
-        if(b.engram()) {
-            const float escala=tabela->escala();
-            mk(mk_escrever(h.s,f->enderecos[b.engram_escala->buffer],&escala,4),h.s,"mk_escrever(escala do Engram, prefill)");
-        }
-        f->executor=std::make_unique<ExecutorHIP>(h,f->programa,f->vinculos,f->ligacoes,f->enderecos,tabela.get(),
-                                                  quente.get(),eos,o.modo_serve,zeros,zeros_bytes);
-        if(!o.despejo.empty()) f->executor->pedir_despejo(diretorio_despejo,o.despejar,o.despejo_de,o.despejo_ate);
-        f->laco=std::make_unique<LacoServe>(f->ligacoes,*f->executor,int32_t(o.contexto),int32_t(cap),vocab,eos);
-        HIPW(hipMemGetInfo(&livre,&total));
-        std::printf("serve prefill M=%u programa_bytes=%zu proprios=%llu memoria_livre=%.2fGiB estados_compartilhados=%zu\n",
-                    m,f->programa.size(),(unsigned long long)f->bytes_proprios,livre/1073741824.0,estados.size());
-    }
-    std::fflush(stdout);
-    // `pedidos` troca só a origem das linhas; roteamento, laços e conta são os mesmos do stdin.
-    std::ifstream arquivo_pedidos;
-    std::istringstream protocoloCongelado(o.protocoloPrefill);
-    std::istream* entrada=&std::cin;
-    if(!o.prefill_lote.empty() || o.prefill_total_tokens || o.prefill_NPU_tokens) entrada=&protocoloCongelado;
-    else if(!o.pedidos.empty()) {
-        arquivo_pedidos.open(o.pedidos);
-        if(!arquivo_pedidos) throw std::runtime_error("arquivo de pedidos ilegível: "+o.pedidos);
-        entrada=&arquivo_pedidos;
-    }
-    LacoServe* ativo=&laco;
-    uint64_t requisicao=0;
-    bool novo_diretorio=false;
-    uint32_t totalPrefill=o.prefill_total_tokens ? o.prefill_total_tokens : o.prefill_NPU_tokens;
-    std::chrono::steady_clock::time_point inicioPrefill{};  ///< parede única, nunca soma de pedidos
-    uint32_t blocosPrefill=0;  ///< atendimentos reais do prompt, sem os passos M1
-    std::string linha;
-    while(std::getline(*entrada,linha)) {
-        if(!o.prefill_lote.empty()) {
-            if(requisicao>=o.casosPrefillLote.size()) throw std::runtime_error("protocolo após último fim do lote");
-            totalPrefill=o.casosPrefillLote[size_t(requisicao)].tokens;
-        }
-        if(!linha.empty() && linha.back()=='\r') linha.pop_back();
-        LacoServe* destino=&laco;
-        int64_t posicao=0;
-        uint32_t tokens=1;
-        if(linha=="fim") destino=ativo;
-        else if(linha.rfind("bloco ",0)==0) {
-            std::istringstream partes(linha.substr(6));
-            tokens=0;
-            if(!(partes>>posicao)) throw std::runtime_error("bloco sem posição");
-            for(;;) {
-                partes>>std::ws;
-                if(partes.eof()) break;
-                int64_t token=-1;
-                if(!(partes>>token) || token<0 || token>=vocab || token>INT32_MAX ||
-                   ++tokens>(o.prefill_grande ? o.prefill_grande : 64))
-                    throw std::runtime_error("token do bloco inválido ou acima da capacidade reservada");
-            }
-            if(!o.prefill_grande) {
-                if(tokens!=1 && !formas.count(tokens)) throw std::runtime_error("forma do bloco ausente: M="+std::to_string(tokens));
-                if(tokens!=1) destino=formas.at(tokens)->laco.get();
-            }
-        } else {
-            const auto pedido=ler_pedido(linha);
-            posicao=pedido.posicao;
-            if(pedido.token>=vocab) throw std::runtime_error("token fora do vocabulário");
-        }
-        if(linha!="fim" && (posicao<0 || posicao>=o.contexto || int64_t(tokens)>int64_t(o.contexto)-posicao))
-            throw std::runtime_error("pedido além do contexto reservado");
-        if(!o.prefill_lote.empty() && linha.rfind("bloco ",0)==0) {
-            if(!plugE3) throw std::runtime_error("lote sem coordenador NPU explícito");
-            plugE3->validar_identidade_bloco(requisicao,tokens,posicao);
-        }
-        if(novo_diretorio && linha!="fim" && (!o.pedidos.empty() || !o.prefill_lote.empty()) && !o.despejo.empty()) {
-            char nome[64];std::snprintf(nome,sizeof nome,"requisicao-%04llu",(unsigned long long)requisicao);
-            diretorio_despejo=(std::filesystem::path(o.despejo)/nome).string();
-            if(!std::filesystem::create_directory(diretorio_despejo))
-                throw std::runtime_error("diretório da requisição já existe: "+diretorio_despejo);
-            ex.mudar_diretorio_despejo(diretorio_despejo);
-            if(!o.prefill_lote.empty()) {
-                ex.selecionar_faixa_despejo(int32_t(totalPrefill),int32_t(totalPrefill)+14);
-                if(!executorGrande) throw std::runtime_error("despejo lote sem executor externo");
-                executorGrande->selecionar_logits_finais_lote(totalPrefill);
-            }
-            for(auto& [m,f]:formas) { (void)m;f->executor->mudar_diretorio_despejo(diretorio_despejo); }
-            novo_diretorio=false;
-        }
-        const bool blocoPrefill=totalPrefill && linha.rfind("bloco ",0)==0;
-        const bool ultimoBlocoPrefill=blocoPrefill && uint64_t(posicao)+tokens==totalPrefill;
-        const auto inicio_pedido=std::chrono::steady_clock::now();
-        if(blocoPrefill && !blocosPrefill) inicioPrefill=inicio_pedido;
-        if(linha=="fim" && !o.prefill_lote.empty()) {
-            if(!executorGrande || !plugE3 || blocosPrefill!=totalPrefill/2048)
-                throw std::runtime_error("fim lote sem executor ou prompt inteiro concluído");
-            executorGrande->conferir_fim_lote();
-            plugE3->concluir_requisicao_lote(requisicao);
-        }
-        if(destino!=ativo) destino->continuar_de(*ativo);
-        const std::string resposta=destino->atender(linha);
-        std::chrono::steady_clock::time_point retornoUltimoBloco{};
-        if(ultimoBlocoPrefill) retornoUltimoBloco=std::chrono::steady_clock::now();
-        const double parede_pedido=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-inicio_pedido).count();
-        if(blocoPrefill) {
-            ++blocosPrefill;
-            if(ultimoBlocoPrefill) {
-                // @llmdoc Uma diferença de dois instantes reais: inclui entreblocos,
-                // logs/respostas intermediários, sem inferência GPU ou soma de parciais.
-                const double paredeTotal=std::chrono::duration<double,std::milli>(retornoUltimoBloco-inicioPrefill).count();
-                if(!o.prefill_lote.empty())
-                    std::fprintf(stderr,"prefill_total tokens_prompt=%u blocos=%u parede_ms=%.6f NPU=1 argmax_final=%s requisicao=%llu caso=%s%s\n",
-                        totalPrefill,blocosPrefill,paredeTotal,resposta.substr(7).c_str(),
-                        (unsigned long long)requisicao,o.casosPrefillLote[size_t(requisicao)].identificador.c_str(),
-                        o.despejo.empty() ? "" : " despejos=incluidos finalidade=funcional_nao_clean");
-                else if(o.prefill_total_tokens)
-                    std::fprintf(stderr,"prefill_total tokens_prompt=%u blocos=%u parede_ms=%.6f NPU=%u argmax_final=%s\n",
-                        totalPrefill,blocosPrefill,paredeTotal,unsigned(!o.prefill_NPU.empty()),resposta.substr(7).c_str());
-                if(o.prefill_NPU_tokens)
-                    std::fprintf(stderr,"prefill_NPU_total tokens_prompt=%u blocos=%u parede_ms=%.6f argmax_final=%s despejos=%s\n",
-                        totalPrefill,blocosPrefill,paredeTotal,resposta.substr(7).c_str(),
-                        o.despejo.empty() ? "desligados" : "incluidos");
-                std::fflush(stderr);
-            }
-        }
-        ativo=destino;
-        if((!o.pedidos.empty() || !o.prefill_lote.empty()) && linha!="fim")
-            std::printf("serve pedido requisicao=%llu posicao=%lld tokens=%u argmax=%s parede_ms=%.6f\n",
-                        (unsigned long long)requisicao,(long long)posicao,tokens,resposta.substr(7).c_str(),parede_pedido);
-        if(linha=="fim") {
-            ++requisicao;novo_diretorio=true;
-            if(!o.prefill_lote.empty()) blocosPrefill=0;
-        }
-        if(std::fprintf(protocolo,"%s\n",resposta.c_str())<0 || std::fflush(protocolo))
-            throw std::runtime_error("saída do protocolo fechada");
-    }
-    if(!entrada->eof() || entrada->bad()) throw std::runtime_error("falha de leitura do protocolo do serve");
-    if(!o.prefill_lote.empty()) {
-        if(requisicao!=o.casosPrefillLote.size() || !plugE3)
-            throw std::runtime_error("lote terminou sem todos os fins previstos");
-        plugE3->conferir_lote_consumido();
-    }
-    for(const auto& [m,f]:formas) {
-        const auto& e=*f->executor;
-        std::printf("RESULTADO prefill M=%u lancamentos=%llu captura=%.1fms tempo_hipEvent %s | passo_host %s\n",
-                    m,(unsigned long long)e.lancamentos,e.captura_ms,e.ms.resumo("ms").c_str(),e.passo_host.resumo("ms").c_str());
-    }
-    const auto n=ativo->contagem();
-    uint64_t lancamentos=ex.lancamentos,faltas=ex.faltas,acertos=ex.acertos,despejados=ex.despejados;
-    double capturas_ms=ex.captura_ms;
-    for(const auto& [m,f]:formas) {
-        (void)m;
-        lancamentos+=f->executor->lancamentos;faltas+=f->executor->faltas;acertos+=f->executor->acertos;
-        despejados+=f->executor->despejados;capturas_ms+=f->executor->captura_ms;
-    }
-    concluir_E3_HOST(h);
-    std::printf("RESULTADO serve ok passos=%llu requisicoes=%llu lancamentos=%llu engram_faltas=%llu engram_acertos=%llu "
-                "despejados=%llu capturas_total=%.1fms decode_captura=%.1fms decode_tempo_hipEvent %s | decode_parede_replay %s | "
-                "decode_sobra_replay %s | decode_engram %s | decode_escritas %s | decode_leitura_argmax %s | decode_passo_host %s\n",
-                (unsigned long long)n.passos,(unsigned long long)n.requisicoes,(unsigned long long)lancamentos,
-                (unsigned long long)faltas,(unsigned long long)acertos,(unsigned long long)despejados,capturas_ms,ex.captura_ms,
-                ex.ms.resumo("ms").c_str(),ex.parede.resumo("ms").c_str(),ex.sobra_replay.resumo("ms").c_str(),
-                ex.engram.resumo("ms").c_str(),ex.escritas.resumo("ms").c_str(),ex.leitura.resumo("ms").c_str(),
-                ex.passo_host.resumo("ms").c_str());
-    if(o.series) {
-        imprimir_series("m1",ex);
-        for(const auto& [m,f]:formas) imprimir_series(("prefill_m"+std::to_string(m)).c_str(),*f->executor);
-    }
-    return 0;
+    return servir_mtp_lote(h,o,plano,cfg,protocolo);
 }
 }  // namespace
 
@@ -5464,7 +4974,7 @@ int servir(Host& h,const Opcoes& o,const Plano& plano,const json::Valor& cfg,std
  *   espera dele, nos catches e em todo fechamento explícito (fronteira, concluir_E3_HOST, montagem do prefill_lote),
  *   vai até PRAZO_FRONTEIRA_E3 (20 s); com o impedimento de pé, sai `FALHA-FRONTEIRA-E3 origem=<ponto>` e o processo
  *   (na DLL, o residente inteiro) termina por std::_Exit com o código 70, sem rodar destrutor nenhum. Saída do SO
- *   nunca é fence: ela só torna a falha explícita para a recuperação pela unificada. A retenção da pendência HIP sem
+ *   nunca é fence: ela só torna a falha explícita para a recuperação. A retenção da pendência HIP sem
  *   cerca (reter_prefill_pendente_HOST, só com perfil_prefill ou diagnostico_prefill_MOE, que o serve_lote recusa)
  *   continua sem prazo, inclusive sem run XRT.
  *   O protocolo é separado antes da leitura das opções: toda recusa (do ler_opcoes ou a daqui) sai no stderr da
@@ -5477,22 +4987,33 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
         // Antes da leitura das opções, do mk_criar (a sessão imprime no stdout) e da recusa abaixo: toda linha RESULTADO
         // do catch, inclusive a de opção recusada pelo ler_opcoes, vai ao stderr da captura, nunca ao canal do protocolo.
         std::FILE* protocolo=separar_protocolo();
+#if !defined(_WIN32)
+        struct FecharProtocoloPosix {
+            std::FILE* f;
+            ~FecharProtocoloPosix() { if(f) { std::fflush(f); std::fclose(f); } }
+        } protocolo_guarda{protocolo};
+#endif
         const Opcoes o=ler_opcoes(argc,argv);
         if(o.modo!="serve" || o.so_carga || !o.amostra.empty() || !o.carregar)
-            throw std::runtime_error("motor residente: só modo=serve com programa e carga, sem so_carga nem amostra");
+            throw std::runtime_error("resident engine: only modo=serve with programa and load, without so_carga or sample");
         marcar_memoria_troca("motor_inicio");
         if(!o.prefill_lote.empty()) {
-            std::fprintf(stderr,"LOTE prefill plano_admitido_antes_HIP=sim requisicoes=%zu comandos=%u pesos_cargas=1 bancos_reusados=sim residencia_fisica_nao_prometida=sim fonte=%s\n",
-                o.casosPrefillLote.size(),prefill_grande::npu::comandos_plano_E3(politica_prefill_E3(o)),o.prefill_lote.c_str());
+#if defined(_WIN32) || defined(MK395_COM_NPU_E3)
+            const unsigned cmdsE3=prefill_grande::npu::comandos_plano_E3(politica_prefill_E3(o));
+#else
+            const unsigned cmdsE3=0u;
+#endif
+            std::fprintf(stderr,"BATCH prefill plan_admitted_before_HIP=yes requests=%zu commands=%u weights_loads=1 banks_reused=yes residency_physical_not_promised=yes source=%s\n",
+                o.casosPrefillLote.size(),cmdsE3,o.prefill_lote.c_str());
             std::fflush(stderr);
         }
         if(o.prefill_total_tokens) {
-            std::fprintf(stderr,"CONTROLE prefill_total plano=blocos2048 tokens=%u blocos=%u NPU=%u requisicoes=1 protocolo_integral_admitido=sim fonte=%s\n",
+            std::fprintf(stderr,"CONTROL prefill_total plan=blocks2048 tokens=%u blocks=%u NPU=%u requests=1 protocol_integral_admitted=yes source=%s\n",
                 o.prefill_total_tokens,o.prefill_total_tokens/2048,unsigned(!o.prefill_NPU.empty()),o.pedidos.c_str());
             std::fflush(stderr);
         }
         if(o.prefill_NPU_tokens) {
-            std::fprintf(stderr,"INTERVENCAO NPU plano=blocos2048 camada=0 operador=entrada_GDN tokens=%u comandos=%u requisicoes=1 protocolo_integral_admitido=sim numerica_multibloco=pendente fonte=%s\n",
+            std::fprintf(stderr,"INTERVENTION NPU plan=blocks2048 layer=0 operator=input_GDN tokens=%u commands=%u requests=1 protocol_integral_admitted=yes numeric_multiblock=pending source=%s\n",
                 o.prefill_NPU_tokens, o.prefill_NPU_tokens/2048, o.pedidos.c_str());
             std::fflush(stderr);
         }
@@ -5502,30 +5023,22 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
         int coop=0,khz=0;
         HIPW(hipDeviceGetAttribute(&coop,hipDeviceAttributeCooperativeLaunch,0));
         HIPW(hipDeviceGetAttribute(&khz,hipDeviceAttributeWallClockRate,0));
-        if(khz<=0) throw std::runtime_error("wallclock sem frequência");
+        if(khz<=0) throw std::runtime_error("wallclock without a frequency");
         size_t livre0=0,total=0;HIPW(hipMemGetInfo(&livre0,&total));
-        std::printf("dispositivo=%s arch=%s multiProcessorCount=%d warpSize=%d cooperativo=%d wallclock_khz=%d "
-                    "memoria_livre=%.2fGiB total=%.2fGiB\n",prop.name,prop.gcnArchName,prop.multiProcessorCount,prop.warpSize,
+        std::printf("device=%s arch=%s multiProcessorCount=%d warpSize=%d cooperative=%d wallclock_khz=%d "
+                    "memory_free=%.2fGiB total=%.2fGiB\n",prop.name,prop.gcnArchName,prop.multiProcessorCount,prop.warpSize,
                     coop,khz,livre0/1073741824.0,total/1073741824.0);
-        h.s=mk_criar(o.hsaco.c_str());
+        h.s=mk_criar();
         if(!h.s) throw std::runtime_error(std::string("mk_criar: ")+(mk_erro(nullptr) ? mk_erro(nullptr) : "?"));
         if(o.serve_lote || !o.prefill_NPU.empty() || o.perfil_prefill!="desligado")
             h.dono=std::shared_ptr<void>(h.s,[](void* sessao) { destruir_sessao_verificada(sessao); });
-        mk(mk_configurar_grid_operacional(h.s,o.grid),h.s,"mk_configurar_grid_operacional");
-        if(!o.programas_prefill.empty()) {
-            // O prefill M64 passa do padrão legado de 100.000 tarefas: ativa o teto já admitido pelo parser (D-R32-2),
-            // como o pré-voo de CPU; as arenas continuam dimensionadas pelo programa real.
-            const uint32_t limite=mk_limite_tarefas();
-            mk(mk_configurar_limite_tarefas(h.s,limite),h.s,"mk_configurar_limite_tarefas(prefill)");
-            std::printf("serve limite_tarefas=%u (prefill)\n",limite);
-        }
 
         // 1. Plano (cabeçalhos dos shards + config) e alocação dos bancos (peso e estado; a PLE n-gram e a torre visual
         //    ficam fora: F1/F8).
         const auto p0=std::chrono::steady_clock::now();
         const json::Valor cfg=ler_config(o.config);
         Plano plano=montar_plano(o.cabecalhos,cfg,o.contexto,o.lote,o.m,o.gdn_mxfp4);
-        std::printf("plano bancos=%zu tensores_gpu=%zu tensores_fora=%llu ple_fora_da_gpu=%.2fGB tempo=%.0fms\n",plano.bancos.size(),
+        std::printf("plan bancos=%zu tensors_gpu=%zu tensors_outside=%llu ple_outside_gpu=%.2fGB time=%.0fms\n",plano.bancos.size(),
                     plano.tensores.size(),(unsigned long long)plano.fora_tensores,plano.fora_bytes/1e9,
                     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-p0).count());
         const uint64_t fora=plano.fora_bytes;
@@ -5585,7 +5098,7 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
         {   // Item 4.1 do mapa: tipo do ponteiro do hipMalloc no WDDM (o empréstimo do ATOM exige hipMemoryTypeDevice).
             hipPointerAttribute_t at{};
             HIPW(hipPointerGetAttributes(&at,reinterpret_cast<const void*>(h.bancos[0].endereco)));
-            std::printf("ponteiro_banco tipo=%d (device=%d) device=%d gerenciado=%d\n",int(at.type),int(hipMemoryTypeDevice),
+            std::printf("pointer_bank type=%d (device=%d) device=%d managed=%d\n",int(at.type),int(hipMemoryTypeDevice),
                         at.device,int(at.isManaged));
         }
         for(auto& [k,v]:por_dtype) std::printf("bancos %s n=%llu bytes=%llu (%.3f GB)\n",k.c_str(),(unsigned long long)v.first,
@@ -5595,13 +5108,13 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
         for(size_t i=0;i<do_plano.size();++i) plano.bancos[do_plano[i]].endereco=h.bancos[i].endereco;
         const auto r=carregar_pesos(plano,o.pesos);
         std::printf("carga shards=%llu tensores=%llu (int8=%llu mxfp4=%llu bruto=%llu) ausentes=%llu sem_banco=%llu lidos=%.3fGB "
-                    "gpu=%.3fGB tempo=%.1fs (%.2f GB/s lidos)\n",(unsigned long long)r.shards,(unsigned long long)r.tensores,
+                    "gpu=%.3fGB tempo=%.1fs (%.2f GB/s read)\n",(unsigned long long)r.shards,(unsigned long long)r.tensores,
                     (unsigned long long)r.int8,(unsigned long long)r.mxfp4,(unsigned long long)r.bruto,
                     (unsigned long long)r.tensores_ausentes,(unsigned long long)r.tensores_sem_banco,r.bytes_lidos/1e9,
                     r.bytes_gpu/1e9,r.segundos,r.segundos>0 ? r.bytes_lidos/1e9/r.segundos : 0.0);
         // O serve só liga programa sobre os pesos todos lidos: shard que falta é erro.
-        if(r.tensores_ausentes) throw std::runtime_error("carga: "+std::to_string(r.tensores_ausentes)+
-                                                         " tensores em shards ausentes ou truncados em "+o.pesos);
+        if(r.tensores_ausentes) throw std::runtime_error("load: "+std::to_string(r.tensores_ausentes)+
+                                                         " tensors in missing or truncated shards in "+o.pesos);
         if(o.mxfp4_delta_e8m0) {
             for(size_t bi=0;bi<h.bancos.size();++bi) {
                 if(!temp_moe_brutos.ptrs[bi]) continue;
@@ -5629,8 +5142,8 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
             }
         }
         size_t livre2=0;HIPW(hipMemGetInfo(&livre2,&total));
-        std::printf("RESULTADO carga bancos_peso=%zu bancos_bytes=%llu (%.3f GB) memoria_livre_depois_da_carga=%.2fGiB "
-                    "de %.2fGiB %s tempo_total=%.1fs\n",h.bancos.size(),(unsigned long long)total_bytes,total_bytes/1e9,
+        std::printf("RESULTADO load bancos_peso=%zu bancos_bytes=%llu (%.3f GB) memoria_livre_depois_da_carga=%.2fGiB "
+                    "of %.2fGiB %s tempo_total=%.1fs\n",h.bancos.size(),(unsigned long long)total_bytes,total_bytes/1e9,
                     livre2/1073741824.0,total/1073741824.0,memoria_host().c_str(),
                     std::chrono::duration<double>(std::chrono::steady_clock::now()-t_inicio).count());
         std::fflush(stdout);
@@ -5648,16 +5161,20 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
         std::printf("FIM ok falhas=0\n");
         return rc;
     } catch(const std::exception& e) {
-        std::printf("RESULTADO host falhou excecao: %s\n",e.what());
+        std::printf("RESULTADO host failed with exception: %s\n",e.what());
         std::fflush(stdout);
         if(h.perfilPrefill) h.perfilPrefill->reter_se_pendente();
-        (void)encerrar_E3_com_prazo(h.donoE3,"catch_main",std::current_exception(),&std::_Exit);
+        const auto fechado=encerrar_E3_com_prazo(h.donoE3,"catch_main",std::current_exception(),&std::_Exit);
+        g_e3_fechado_limpo=static_cast<bool>(fechado) && !fechado->impedimento && !fechado->houve_impedimento &&
+            fechado->capacidades_retidas==0 && fechado->fatais==0;
         return 2;
     } catch(...) {
-        std::printf("RESULTADO host falhou excecao_nao_padrao=sim\n");
+        std::printf("RESULTADO host failed excecao_nao_padrao=sim\n");
         std::fflush(stdout);
         if(h.perfilPrefill) h.perfilPrefill->reter_se_pendente();
-        (void)encerrar_E3_com_prazo(h.donoE3,"catch_main",std::current_exception(),&std::_Exit);
+        const auto fechado=encerrar_E3_com_prazo(h.donoE3,"catch_main",std::current_exception(),&std::_Exit);
+        g_e3_fechado_limpo=static_cast<bool>(fechado) && !fechado->impedimento && !fechado->houve_impedimento &&
+            fechado->capacidades_retidas==0 && fechado->fatais==0;
         return 2;
     }
 }
@@ -5680,31 +5197,41 @@ int executar_motor(int argc,char** argv,const InterfaceMotor& residentes) {
  */
 extern "C" MK395_EXPORTAR int mk395_motor_executar(const InterfaceMotor* residentes) {
     if(!residentes || residentes->argc<2 || !residentes->argv) {
-        std::fprintf(stderr,"RESULTADO motor recusou interface: nula ou sem argumentos argc=%d\n",
+        std::fprintf(stderr,"RESULTADO engine rejected interface: null or without arguments argc=%d\n",
                      residentes ? residentes->argc : -1);
         fechar_CRT_da_troca();
         return 2;
     }
     std::string relato;
     if(!descritores_da_troca(*residentes,relato)) {
-        std::fprintf(stderr,"RESULTADO motor recusou descritores: %s\n",relato.c_str());
+        std::fprintf(stderr,"RESULTADO engine rejected descriptors: %s\n",relato.c_str());
         fechar_CRT_da_troca();
         return 2;
     }
+    codigo_destruicao_sessao=0;
+    erro_destruicao_sessao.clear();
+    g_e3_fechado_limpo=true;
     int rc=executar_motor(residentes->argc,residentes->argv,*residentes);
     marcar_memoria_troca("motor_apos_host");  // Host e todos os locais do motor já destruídos
     // O módulo hiprtc do Engram (gravação do passo) é um static da DLL que só guarda o handle: sem o hipModuleUnload
     // cada troca deixaria um módulo carregado no runtime HIP do residente.
+    bool gpu_integra=true;
     try {
+        const hipError_t p=hipPeekAtLastError();
+        if(p!=hipSuccess) throw std::runtime_error(std::string("HIP error pending after host teardown: ")+hipGetErrorString(p));
         const hipError_t s=hipDeviceSynchronize();
-        if(s!=hipSuccess) throw std::runtime_error(std::string("hipDeviceSynchronize antes do descarregamento: ")+hipGetErrorString(s));
+        if(s!=hipSuccess) throw std::runtime_error(std::string("hipDeviceSynchronize before unloading: ")+hipGetErrorString(s));
         const bool havia=megakernel::engram::descarregar_gravar_passo();
         std::printf("MEMORIA_TROCA modulo_engram_descarregado=%d\n",havia ? 1 : 0);
     } catch(const std::exception& e) {
-        std::fprintf(stderr,"RESULTADO motor falhou ao descarregar módulos: %s\n",e.what());
+        std::fprintf(stderr,"RESULTADO engine failed to unload modules: %s\n",e.what());
+        gpu_integra=false;
         rc=2;
     }
+    // Só classifica como erro puramente de host (sem contaminar residente) quando GPU, sessão e E3 fecharam limpos.
+    if(rc!=0 && gpu_integra && codigo_destruicao_sessao==0 && g_e3_fechado_limpo) rc=CODIGO_ERRO_HOST_LIMPO;
     marcar_memoria_troca("motor_apos_modulos");
     fechar_CRT_da_troca();
     return rc;
 }
+#endif

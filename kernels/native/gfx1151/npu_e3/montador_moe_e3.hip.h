@@ -48,7 +48,7 @@ namespace cadeia_NPU_E3 {
 inline Forma forma_MoE_E3(int linhas, int reducao) {
   if (linhas <= 0 || linhas > 32768 || linhas % 256 ||
       (reducao != dimensoes_modelo::OCULTO && reducao != dimensoes_modelo::MOE_INTERMEDIARIO))
-    throw std::invalid_argument("linhas ou projeção MoE E3 fora do contrato");
+    throw std::invalid_argument("E3 MoE rows or projection outside the contract");
   const int saida_util = (reducao == dimensoes_modelo::OCULTO)
       ? dimensoes_modelo::MOE_INTERMEDIARIO : dimensoes_modelo::OCULTO;
   const int colunas = ((saida_util + 1023) / 1024) * 1024;
@@ -74,7 +74,7 @@ inline std::string nome_metadados_MoE(const Forma &forma) {
 inline void validar_linhas_MoE_E3(const std::vector<int> &linhas) {
   for (size_t i = 0; i < linhas.size(); ++i) {
     forma_MoE_E3(linhas[i], dimensoes_modelo::OCULTO);
-    if (i && linhas[i] <= linhas[i - 1]) throw std::invalid_argument("linhas MoE E3 não estritamente crescentes");
+    if (i && linhas[i] <= linhas[i - 1]) throw std::invalid_argument("E3 MoE rows not strictly increasing");
   }
 }
 
@@ -86,7 +86,7 @@ inline void validar_linhas_MoE_E3(const std::vector<int> &linhas) {
  *   (todas as 128 formas M256 custariam 33,9 GiB); padding de linhas até 2x,
  *   zerado no reunido. Outro conjunto é escolha explícita da receita. */
 inline std::vector<int> linhas_MoE_padrao_E3(size_t Mmax) {
-  if (!Mmax || Mmax > 32768) throw std::invalid_argument("Mmax MoE E3 fora do contrato");
+  if (!Mmax || Mmax > 32768) throw std::invalid_argument("MoE E3 Mmax outside the contract");
   std::vector<int> linhas{256};
   while (static_cast<size_t>(linhas.back()) < Mmax) linhas.push_back(linhas.back() * 2);
   return linhas;
@@ -101,7 +101,7 @@ inline std::vector<int> linhas_MoE_padrao_E3(size_t Mmax) {
 inline int linhas_MoE_E3(const std::vector<int> &linhas, size_t quantidade) {
   for (const int candidata : linhas)
     if (quantidade && static_cast<size_t>(candidata) >= quantidade) return candidata;
-  throw std::invalid_argument("nenhuma forma MoE E3 declarada comporta " + std::to_string(quantidade) + " linhas");
+  throw std::invalid_argument("no declared E3 MoE shape fits " + std::to_string(quantidade) + " lines");
 }
 
 /** Elementos BF16 que o pipeline reserva para o X reunido.
@@ -144,14 +144,14 @@ inline size_t bytes_extras_MoE_E3(const std::vector<int> &linhas, size_t Mmax) {
  * @llmdoc Deriva todos os K de dimensoes_modelo::*, mantendo exatamente os ladrilhos medidos. */
 inline Forma selecionar_forma_densa_E3(int M, int reducao, int canais_NPU) {
   if (M <= 0 || M > 32768 || canais_NPU <= 0)
-    throw std::invalid_argument("dimensão da densa E3 fora do contrato");
+    throw std::invalid_argument("E3 dense dimension outside the contract");
   Forma forma{};
   if (reducao == dimensoes_modelo::OCULTO)
     forma = {(M + 255) / 256 * 256, reducao, (canais_NPU + 1023) / 1024 * 1024, 64, 16, 128, 0};
   else if (reducao == dimensoes_modelo::SAIDA_MISTURADOR)
     forma = {(M + 1023) / 1024 * 1024, reducao, (canais_NPU + 511) / 512 * 512, 256, 32, 64, 1};
   else
-    throw std::invalid_argument("K da densa E3 sem forma medida: " + std::to_string(reducao));
+    throw std::invalid_argument("K of dense E3 without measured shape: " + std::to_string(reducao));
   validar_forma(forma);
   return forma;
 }
@@ -195,7 +195,7 @@ inline std::array<Forma, 3> formas_densas_E3(int M, const std::array<int, 3> &ca
   for (size_t i = 0; i < formas.size(); ++i) {
     const auto &p = PROJECOES_DENSAS_E3[i];
     if (canais_GPU[i] <= 0 || canais_GPU[i] >= p.N)
-      throw std::invalid_argument(std::string("divisão densa E3 inválida em ") + p.nome);
+      throw std::invalid_argument(std::string("invalid E3 dense split at ") + p.nome);
     formas[i] = selecionar_forma_densa_E3(M, p.K, p.N - canais_GPU[i]);
   }
   return formas;
@@ -295,7 +295,7 @@ inline void recusar_alias_escrita_E3(const std::vector<RegiaoUsoE3> &regioes) {
       const auto a = reinterpret_cast<uintptr_t>(regioes[i].ponteiro);
       const auto b = reinterpret_cast<uintptr_t>(regioes[j].ponteiro);
       if (a < b + regioes[j].bytes && b < a + regioes[i].bytes)
-        throw std::invalid_argument("região escrita E3 sobreposta a outra região da operação");
+        throw std::invalid_argument("E3 written region overlaps another region of the operation");
     }
 }
 
@@ -311,7 +311,7 @@ inline void recusar_alias_escrita_E3(const std::vector<RegiaoUsoE3> &regioes) {
 inline std::vector<LeaseRegiaoE3> montar_leases_MoE_E3(const std::vector<DonoAlocacaoE3> &alocacoes,
     const uint32_t *CSR, const f3moe::BancoExperts &pesos, const TrabalhoMoE &areas) {
   if (!areas.M || areas.M > 32768 || !areas.capacidade_reunido)
-    throw std::invalid_argument("M ou capacidade do reunido E3 fora do contrato");
+    throw std::invalid_argument("E3 gathered M or capacity outside the contract");
   const size_t M = areas.M;
   std::vector<RegiaoUsoE3> regioes{
       {CSR, (dimensoes_modelo::MOE_LINHAS_ROTEADOR + 1) * sizeof(uint32_t), false},
@@ -364,16 +364,16 @@ inline size_t validar_assinatura_programa_E3(const xrt::xclbin::kernel &kernel) 
   const auto quantidade = kernel.get_num_args();
   if (kernel.get_name() != "MLIR_AIE" || kernel.get_type() != xrt::xclbin::kernel::kernel_type::dpu ||
       (quantidade != 6 && quantidade != 8))
-    throw std::invalid_argument("kernel ou quantidade de argumentos E3 incompatível");
+    throw std::invalid_argument("incompatible E3 kernel or argument count");
   const auto argumentos = kernel.get_args();
-  if (argumentos.size() != quantidade) throw std::invalid_argument("metadados E3 com argumentos incompletos");
+  if (argumentos.size() != quantidade) throw std::invalid_argument("E3 metadata with incomplete arguments");
   for (size_t indice = 0; indice < quantidade; ++indice) {
     const auto &recebido = argumentos[indice];
     const auto &esperado = ARGUMENTOS_ASSINATURA_E3[indice];
     if (recebido.get_index() != indice || recebido.get_name() != esperado.nome ||
         recebido.get_host_type() != esperado.tipo || recebido.get_size() != esperado.bytes ||
         recebido.get_offset() != esperado.deslocamento)
-      throw std::invalid_argument("assinatura E3 divergente no argumento " + std::to_string(indice));
+      throw std::invalid_argument("E3 signature mismatch in argument " + std::to_string(indice));
   }
   return quantidade;
 }
@@ -414,11 +414,11 @@ class SessaoE3 final : public ControleSessaoE3 {
       grafo.exigir_escopo();
       if (artefato.instrucoes.empty() || artefato.instrucoes.size() % 4 ||
           artefato.instrucoes.size() / 4 > std::numeric_limits<uint32_t>::max())
-        throw std::invalid_argument("tamanho de instruções E3 inválido");
+        throw std::invalid_argument("invalid E3 instruction size");
       binario = std::make_unique<xrt::xclbin>(std::string_view(
           reinterpret_cast<const char *>(artefato.binario.data()), artefato.binario.size()));
       const auto kernels = binario->get_kernels();
-      if (kernels.size() != 1) throw std::invalid_argument("xclbin E3 exige kernel único");
+      if (kernels.size() != 1) throw std::invalid_argument("E3 xclbin requires a single kernel");
       quantidade_argumentos = validar_assinatura_programa_E3(kernels[0]);
       dispositivo.register_xclbin(*binario);
       contexto = std::make_unique<xrt::hw_context>(dispositivo, binario->get_uuid());
@@ -426,7 +426,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       if (quantidade_argumentos == 8) {
         const int grupo_A = kernel->group_id(3);
         if (grupo_A < 0 || kernel->group_id(6) != grupo_A || kernel->group_id(7) != grupo_A)
-          throw std::invalid_argument("slots extras ABI8 E3 sem grupo compatível com alias de A");
+          throw std::invalid_argument("extra E3 ABI8 slots without a group compatible with A alias");
       }
       instrucoes = std::make_unique<xrt::bo>(dispositivo, artefato.instrucoes.size(),
           XCL_BO_FLAGS_CACHEABLE, kernel->group_id(1));
@@ -603,8 +603,8 @@ class SessaoE3 final : public ControleSessaoE3 {
         operador_padrao = operador;
         return instancia.emprestar(*base, grafo);
       }
-      throw ErroIntegracao("slot de peso B E3 ausente para camada=" + std::to_string(camada) +
-                           " operador=" + std::to_string(operador));
+      throw ErroIntegracao("E3 B weight slot missing for layer=" + std::to_string(camada) +
+                           " operator=" + std::to_string(operador));
     }
 
     /** Fecha todos os runs dependentes, depois BOs B adicionais, BOs da instância padrão e base, nesta ordem.
@@ -649,9 +649,9 @@ class SessaoE3 final : public ControleSessaoE3 {
                          config.pesosBUnico, config.esperaLoteAssincrona, config.diagnostico),
         configuracao(std::move(config)) {
     if (configuracao.linhas_MoE.empty() && configuracao.formas_densas.empty())
-      throw std::invalid_argument("sessão E3 sem formas declaradas");
+      throw std::invalid_argument("E3 session without declared shapes");
     if (bytes_BO_sessao_E3(configuracao) > configuracao.orcamento_bytes_BO)
-      throw std::invalid_argument("BOs das formas E3 declaradas excedem o orçamento da sessão");
+      throw std::invalid_argument("BOs of the declared E3 shapes exceed the session budget");
   }
 
   /** Destrói apenas depois de fechar e comprovar sessão vazia.
@@ -676,7 +676,7 @@ class SessaoE3 final : public ControleSessaoE3 {
       if (f.linhas < atual.linhas || (f.linhas == atual.linhas && f.colunas < atual.colunas)) escolhida = i;
     }
     if (escolhida == densos.size() || M <= 0 || canais_NPU <= 0)
-      throw std::invalid_argument("nenhuma forma densa E3 declarada comporta M=" + std::to_string(M) +
+      throw std::invalid_argument("no declared E3 dense shape fits M=" + std::to_string(M) +
                                   " K=" + std::to_string(reducao) + " canais=" + std::to_string(canais_NPU));
     return escolhida;
   }
@@ -693,9 +693,9 @@ class SessaoE3 final : public ControleSessaoE3 {
   void executar_CSR_corpo(const uint32_t *CSR, const f3moe::BancoExperts &pesos, const TrabalhoMoE &areas) {
     recusar_execucao_por_lifetime_E3();
     fixar_dispositivo_HIP();
-    if (trios.empty()) throw std::logic_error("sessão E3 sem formas MoE declaradas");
+    if (trios.empty()) throw std::logic_error("E3 session without declared MoE shapes");
     if (!CSR || !areas.erros || !areas.M || areas.M > 32768)
-      throw std::invalid_argument("CSR/estado MoE ausente ou dimensão inválida");
+      throw std::invalid_argument("MoE CSR/state missing or invalid dimension");
     exigir_lease(CSR, (dimensoes_modelo::MOE_LINHAS_ROTEADOR + 1) * sizeof(uint32_t));
     exigir_lease(areas.erros, sizeof(unsigned));
     if (areas.latch_produtor) exigir_lease(areas.latch_produtor, sizeof(uint32_t));
@@ -705,17 +705,17 @@ class SessaoE3 final : public ControleSessaoE3 {
     if (areas.latch_produtor) copiar_para_host(&palavras.latch_produtor, areas.latch_produtor, sizeof(uint32_t));
     iniciar_GPU(0);
     verificar_orquestracao_HIP(hipMemsetAsync(areas.erros, 0, sizeof(unsigned), obter_fluxo(0)));
-    if (esperar_lote(areas.erros)) throw std::logic_error("palavra de erro E3 não zerada");
+    if (esperar_lote(areas.erros)) throw std::logic_error("E3 error word not zeroed");
     if (areas.latch_produtor && palavras.latch_produtor)
-      throw std::runtime_error("produtor da CSR sinalizou erro " + std::to_string(palavras.latch_produtor));
+      throw std::runtime_error("CSR producer signaled error " + std::to_string(palavras.latch_produtor));
     const auto &d = palavras.deslocamentos;
     if (d[0] != 0 || d[dimensoes_modelo::MOE_LINHAS_ROTEADOR] != areas.M * dimensoes_modelo::MOE_PARCELAS ||
         d[dimensoes_modelo::MOE_LINHAS_ROTEADOR] - d[dimensoes_modelo::MOE_INDICE_COMPARTILHADO] != areas.M)
-      throw std::invalid_argument("CSR MoE não corresponde a11M/shared512");
+      throw std::invalid_argument("MoE CSR does not match a11M/shared512");
     std::vector<EspecialistaE3> especialistas;
     for (unsigned e = 0; e < dimensoes_modelo::MOE_LINHAS_ROTEADOR; ++e) {
       if (d[e] > d[e + 1] || d[e + 1] - d[e] > areas.M)
-        throw std::invalid_argument("CSR MoE não monotônica ou expert maior que M");
+        throw std::invalid_argument("MoE CSR not monotonic or expert greater than M");
       const size_t quantidade = d[e + 1] - d[e];
       if (!quantidade) continue;
       const int linhas = linhas_MoE_E3(configuracao.linhas_MoE, quantidade);
@@ -769,7 +769,7 @@ class SessaoE3 final : public ControleSessaoE3 {
   EstadoOperacaoE3 entregar_trabalhador(hipStream_t fluxo_pipeline, std::function<EstadoOperacaoE3()> operacao) {
     std::lock_guard<std::mutex> trava(mutex_trabalhador);
     if (!trabalhador.joinable() || tarefa_pronta || tarefa_ocupada)
-      throw std::logic_error("trabalhador E3 ausente ou com operação não aguardada");
+      throw std::logic_error("E3 worker missing or with operation not awaited");
     if (!gravar_entrada(fluxo_pipeline)) return obter_estado();
     tarefa = std::move(operacao);
     tarefa_pronta = tarefa_ocupada = true;
@@ -792,7 +792,7 @@ public:
       std::shared_ptr<const AdmissaoNormalEntradaE3> permissao = {}) {
     exigir_admissao_normal_E3(permissao.get());
     if (!config.linhas_MoE.empty() || config.formas_densas.empty())
-      throw std::invalid_argument("sessão E3 densa exige ao menos uma forma densa declarada e nenhum MoE");
+      throw std::invalid_argument("dense E3 session requires at least one declared dense shape and no MoE");
     return new SessaoE3(std::move(config), std::move(permissao));
   }
 
@@ -846,8 +846,8 @@ public:
         }
       }
       if (bytes_artefatos > configuracao.orcamento_bytes_BO)
-        throw std::invalid_argument("BOs dos artefatos E3 (" + std::to_string(bytes_artefatos) +
-                                    " bytes) não cabem no orçamento reservado (" +
+        throw std::invalid_argument("BOs of the E3 artifacts (" + std::to_string(bytes_artefatos) +
+                                    " bytes) do not fit in the reserved budget (" +
                                     std::to_string(configuracao.orcamento_bytes_BO) + " bytes)");
       verificar_orquestracao_HIP(hipGetDevice(&dispositivo_HIP));
       dispositivo = std::make_unique<xrt::device>(0);
@@ -899,7 +899,7 @@ public:
           total_bytes_B += bytes_B;
         }
         if (lista_B.size() > 1) {
-          std::fprintf(stderr, "serve NPU_E3 preparo_B=montagem_unica entradas=%zu bytes=%zu\n",
+          std::fprintf(stderr, "serve NPU_E3 setup_B=assembly_single inputs=%zu bytes=%zu\n",
                        obter_controle_B_unico().quantidade_entradas(), total_bytes_B);
           std::fflush(stderr);
         }
@@ -952,8 +952,8 @@ public:
     return executar_escopo(false, std::move(leases), [&] {
       (void)obter_admissao_normal();
       if (M != LINHAS_BLOCO_E3) {
-        throw ErroIntegracao("operação densa E3 exige M=" + std::to_string(LINHAS_BLOCO_E3) +
-                             ", obtido=" + std::to_string(M));
+        throw ErroIntegracao("E3 dense operation requires M=" + std::to_string(LINHAS_BLOCO_E3) +
+                             ", obtained=" + std::to_string(M));
       }
       validar_geometria_densa_modelo_E3(M, reducao, n_total - canais_NPU, canais_NPU);
       fixar_dispositivo_HIP();
@@ -982,7 +982,7 @@ public:
   void iniciar_trabalhador() {
     (void)obter_admissao_normal();
     std::lock_guard<std::mutex> trava(mutex_trabalhador);
-    if (!obter_montada() || trabalhador.joinable()) throw std::logic_error("trabalhador E3 sem sessão montada ou já ativo");
+    if (!obter_montada() || trabalhador.joinable()) throw std::logic_error("E3 worker without mounted session or already active");
     parar_trabalhador = false;
     trabalhador = std::thread([this] { laco_trabalhador(); });
     ++criacoes_trabalhador;
@@ -1047,7 +1047,7 @@ public:
     EstadoOperacaoE3 estado_tarefa;
     {
       std::unique_lock<std::mutex> trava(mutex_trabalhador);
-      if (!tarefa_ocupada) throw std::logic_error("nenhuma operação E3 entregue ao trabalhador");
+      if (!tarefa_ocupada) throw std::logic_error("no E3 operation delivered to the worker");
       sinal_trabalhador.wait(trava, [this] { return tarefa_concluida; });
       tarefa_ocupada = tarefa_concluida = false;
       estado_tarefa = resultado_tarefa;
@@ -1079,7 +1079,7 @@ public:
    * @llmdoc Não faz join, sincronização ou recuperação; exige o join executado
    *   pelo coordenador no caminho normal antes de delegar ao controle existente. */
   void coletar_sonda_GPU_normal() {
-    if (trabalhador.joinable()) throw std::logic_error("sonda GPU E3 antes do join normal");
+    if (trabalhador.joinable()) throw std::logic_error("E3 GPU probe before the normal join");
     ControleSessaoE3::coletar_sonda_GPU_normal();
   }
 
@@ -1132,7 +1132,7 @@ struct TerminoSessaoE3 {
  *   coordenador mantém o ponteiro e os donos externos vivos. FALHA_LIBERACAO
  *   conserva o restante; nova chamada explícita é permitida. */
 inline TerminoSessaoE3 encerrar_sessao_E3(SessaoE3 *&sessao) {
-  if (!sessao) throw std::invalid_argument("término E3 sem capacidade");
+  if (!sessao) throw std::invalid_argument("E3 termination without capacity");
   TerminoSessaoE3 termino{DesfechoFechamentoE3::RETIDA_COM_USUARIO, sessao->obter_resultado(),
       sessao->obter_estado()};
   if (sessao->fechar() && sessao->destruir_vazia()) {
@@ -1171,7 +1171,7 @@ inline SituacaoRetencaoE3 classificar_retencao_E3(const SessaoE3 &sessao) {
       return sessao.obter_falha_fatal() ? SituacaoRetencaoE3::INDETERMINADO_FATAL : SituacaoRetencaoE3::INDETERMINADO_DRENAVEL;
     case EstadoOperacaoE3::QUIESCENTE_COM_FALHA: return SituacaoRetencaoE3::QUIESCENTE_COM_FALHA;
     case EstadoOperacaoE3::FALHA_LIBERACAO: return SituacaoRetencaoE3::FALHA_LIBERACAO;
-    default: throw std::logic_error("sessão E3 neste estado não é retida: encerrar pelo caminho normal");
+    default: throw std::logic_error("E3 session in this state is not retained: close via the normal path");
   }
 }
 
@@ -1206,10 +1206,10 @@ public:
    * @llmdoc A admissão já está invalidada pela falha; o trabalhador ocioso é
    *   encerrado com join antes da transferência. Leases e alocações ficam vivos. */
   uint64_t reter(SessaoE3 *&sessao) {
-    if (!sessao) throw std::logic_error("retenção E3 sem capacidade");
+    if (!sessao) throw std::logic_error("E3 retention without capacity");
     classificar_retencao_E3(*sessao);
     if (!sessao->encerrar_trabalhador())
-      throw std::logic_error("retenção E3 com operação não aguardada no trabalhador");
+      throw std::logic_error("E3 retention with operation not awaited in the worker");
     std::lock_guard<std::mutex> trava(mutex);
     entradas.push_back({proximo, sessao});
     sessao = nullptr;
@@ -1249,7 +1249,7 @@ public:
     std::lock_guard<std::mutex> trava(mutex);
     size_t posicao = 0;
     while (posicao < entradas.size() && entradas[posicao].identificador != identificador) ++posicao;
-    if (posicao == entradas.size()) throw std::invalid_argument("retenção E3 desconhecida");
+    if (posicao == entradas.size()) throw std::invalid_argument("unknown E3 retention");
     SessaoE3 *&sessao = entradas[posicao].sessao;
     const auto situacao = classificar_retencao_E3(*sessao);
     if (situacao == SituacaoRetencaoE3::INDETERMINADO_FATAL)
@@ -1297,7 +1297,7 @@ public:
    * @throws std::logic_error este handle ainda refere uma retenção
    * @llmdoc Recusa sobrescrever retenção viva, para ela não ficar sem handle. */
   SessaoRetidaE3 &operator=(SessaoRetidaE3 &&outro) {
-    if (identificador) throw std::logic_error("handle E3 ainda refere retenção viva");
+    if (identificador) throw std::logic_error("E3 handle still refers to a live retention");
     identificador = std::exchange(outro.identificador, 0);
     return *this;
   }
@@ -1312,10 +1312,10 @@ public:
    * @throws std::logic_error handle vazio ou retenção ausente
    * @llmdoc Não chama driver. */
   InformacaoRetencaoE3 consultar() const {
-    if (!identificador) throw std::logic_error("handle E3 vazio");
+    if (!identificador) throw std::logic_error("empty E3 handle");
     for (auto &informacao : registro_retencao_E3().listar())
       if (informacao.identificador == identificador) return informacao;
-    throw std::logic_error("retenção E3 ausente do registro");
+    throw std::logic_error("E3 retention missing from registry");
   }
 
   /** Nova tentativa explícita de encerramento.
@@ -1323,7 +1323,7 @@ public:
    * @throws std::logic_error handle vazio
    * @llmdoc Delegada ao registro; fatal não muda. */
   TerminoSessaoE3 tentar_encerrar() {
-    if (!identificador) throw std::logic_error("handle E3 vazio");
+    if (!identificador) throw std::logic_error("empty E3 handle");
     auto termino = registro_retencao_E3().tentar_encerrar(identificador);
     if (termino.desfecho == DesfechoFechamentoE3::DESTRUIDA) identificador = 0;
     return termino;

@@ -893,7 +893,7 @@ __device__ void executar_qsa(const ConfigRuntime& c,const TarefaGPU& t,float* pa
             constexpr uint32_t qk_fatia=64;
             MK_LDS_FOLHA(uint16_t,qk_keys,1552,2*16*qk_fatia);MK_LDS_FOLHA(uint16_t,qk_query,5648,256);
             // V/P reutiliza o tile de K: 16 canais x BN<=64 por wave (BN 32/64 pela bridge).
-            static_assert(16*64<=16*qk_fatia,"tile PV cabe na fatia K");
+            static_assert(16*64<=16*qk_fatia,"PV tile fits in the K slice");
             MK_LDS_FOLHA(uint16_t,pv_prob,6160,64);
             MK_LDS_FOLHA(float,pv_saida,6288,256);
             for (uint32_t j=threadIdx.x;j<256;j+=blockDim.x) {

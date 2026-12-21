@@ -45,11 +45,11 @@ namespace mxfp4_delta_e8m0 {
  */
 inline bool interpretar_delta_e8m0_texto(const char* valor, const char* origem) {
     if (!valor || valor[0] == '\0') {
-        throw std::invalid_argument(std::string(origem) + " exige sim|nao|1|0 (recebido vazio)");
+        throw std::invalid_argument(std::string(origem) + " requires sim|nao|1|0 (received empty)");
     }
     if (std::strcmp(valor, "1") == 0 || std::strcmp(valor, "sim") == 0) return true;
     if (std::strcmp(valor, "0") == 0 || std::strcmp(valor, "nao") == 0) return false;
-    throw std::invalid_argument(std::string(origem) + " aceita somente sim|nao|1|0: " + valor);
+    throw std::invalid_argument(std::string(origem) + " accepts only sim|nao|1|0: " + valor);
 }
 
 /**
@@ -87,7 +87,7 @@ struct alignas(16) CabecalhoBancoDeltaE8M0 {
     uint32_t num_superblocos;  ///< ceil(bytes_brutos / 256)
     uint32_t bytes_fluxo_exc;  ///< tamanho em bytes (múltiplo de 4) da seção fluxo_exc
 };
-static_assert(sizeof(CabecalhoBancoDeltaE8M0) == 16u, "CabecalhoBancoDeltaE8M0 deve ter exatos 16 bytes");
+static_assert(sizeof(CabecalhoBancoDeltaE8M0) == 16u, "CabecalhoBancoDeltaE8M0 must have exactly 16 bytes");
 
 #if defined(__HIP_DEVICE_COMPILE__)
 using PtrConstU64DeltaE8M0 = const uint64_t __attribute__((address_space(4))) *;
@@ -398,8 +398,8 @@ __device__ __forceinline__ uint32_t ler_escala_onda32_delta_e8m0(const uint8_t* 
  */
 template <uint32_t NUM_SB, int T>
 struct PrefetchOnda32DeltaE8M0 {
-    static_assert(T >= 1 && T <= 10, "T deve estar em 1..10");
-    static_assert(NUM_SB >= 1u, "NUM_SB deve ser >= 1");
+    static_assert(T >= 1 && T <= 10, "T must be in 1..10");
+    static_assert(NUM_SB >= 1u, "NUM_SB must be >= 1");
     uint32_t hi0;
     uint32_t hi1;
     uint32_t b0[T];
@@ -814,12 +814,12 @@ inline BancoComprimidoDeltaE8M0 comprimir_um_banco_moe_delta_e8m0_hip(const uint
         }
     };
     if (!bruto_ptr || bytes_brutos == 0u) {
-        throw std::runtime_error("Delta-E8M0: banco bruto nulo ou vazio: " + nome_banco);
+        throw std::runtime_error("Delta-E8M0: raw bank null or empty: " + nome_banco);
     }
     const uint32_t num_sb = contar_superblocos_delta_e8m0(bytes_brutos);
     if (num_sb != NUM_SB) {
-        throw std::runtime_error("Delta-E8M0: num_sb=" + std::to_string(num_sb) + " difere de NUM_SB=" +
-                                 std::to_string(NUM_SB) + " em " + nome_banco);
+        throw std::runtime_error("Delta-E8M0: num_sb=" + std::to_string(num_sb) + " differs from NUM_SB=" +
+                                 std::to_string(NUM_SB) + " in " + nome_banco);
     }
 
     uint32_t* hi_dev = nullptr;
@@ -839,7 +839,7 @@ inline BancoComprimidoDeltaE8M0 comprimir_um_banco_moe_delta_e8m0_hip(const uint
         checar_hip(hipMalloc(reinterpret_cast<void**>(&bexc_dev), size_t(num_sb) * sizeof(uint32_t)), "alloc bexc");
         checar_hip(hipMalloc(reinterpret_cast<void**>(&off_dev), size_t(num_sb) * sizeof(uint32_t)), "alloc off");
         checar_hip(hipMalloc(reinterpret_cast<void**>(&err_dev), sizeof(uint32_t)), "alloc err");
-        checar_hip(hipMemsetAsync(err_dev, 0, sizeof(uint32_t), nullptr), "zerar err");
+        checar_hip(hipMemsetAsync(err_dev, 0, sizeof(uint32_t), nullptr), "zero err");
 
         const uint32_t blocos = (num_sb + 7u) / 8u;
         hipLaunchKernelGGL(analisar_superblocos_delta_e8m0_kernel, dim3(blocos), dim3(256u), 0, nullptr,
@@ -856,16 +856,16 @@ inline BancoComprimidoDeltaE8M0 comprimir_um_banco_moe_delta_e8m0_hip(const uint
             acum += bexc_host[s];
         }
         if (acum > UINT32_MAX) {
-            throw std::runtime_error("Delta-E8M0: fluxo_exc excedeu 4 GiB em " + nome_banco);
+            throw std::runtime_error("Delta-E8M0: fluxo_exc exceeded 4 GiB in " + nome_banco);
         }
         const uint32_t bytes_fluxo_exc = uint32_t(acum);
         const size_t bytes_c = calcular_bytes_banco_delta_e8m0(num_sb, bytes_fluxo_exc);
         if (bytes_c > UINT32_MAX) {
-            throw std::runtime_error("Delta-E8M0: banco comprimido excedeu 4 GiB em " + nome_banco);
+            throw std::runtime_error("Delta-E8M0: compressed bank exceeded 4 GiB in " + nome_banco);
         }
         const size_t bytes_alinhados = ((bytes_c + 255u) / 256u) * 256u;
         checar_hip(hipMalloc(reinterpret_cast<void**>(&dst_dev), bytes_alinhados), "alloc dst");
-        checar_hip(hipMemsetAsync(dst_dev, 0, bytes_alinhados, nullptr), "zerar dst");
+        checar_hip(hipMemsetAsync(dst_dev, 0, bytes_alinhados, nullptr), "zero dst");
         checar_hip(hipMemcpyAsync(off_dev, off_host.data(), size_t(num_sb) * sizeof(uint32_t), hipMemcpyHostToDevice,
                                   nullptr),
                    "H2D off");
@@ -876,17 +876,17 @@ inline BancoComprimidoDeltaE8M0 comprimir_um_banco_moe_delta_e8m0_hip(const uint
 
         hipLaunchKernelGGL(verificar_roundtrip_delta_e8m0_kernel, dim3(num_sb), dim3(256u), 0, nullptr,
                            bruto_ptr, dst_dev, bytes_brutos, err_dev);
-        checar_hip(hipGetLastError(), "roundtrip visao");
+        checar_hip(hipGetLastError(), "roundtrip view");
 
         hipLaunchKernelGGL((verificar_roundtrip_fixo_delta_e8m0_kernel<NUM_SB>), dim3(num_sb), dim3(256u), 0, nullptr,
                            bruto_ptr, dst_dev, bytes_brutos, err_dev);
-        checar_hip(hipGetLastError(), "roundtrip fixo");
+        checar_hip(hipGetLastError(), "roundtrip fixed");
 
         uint32_t erros = 0u;
         checar_hip(hipMemcpy(&erros, err_dev, sizeof(uint32_t), hipMemcpyDeviceToHost), "D2H err");
         if (erros != 0u) {
-            throw std::runtime_error("Delta-E8M0: falha de roundtrip (" + std::to_string(erros) +
-                                     " divergências) em " + nome_banco);
+            throw std::runtime_error("Delta-E8M0: roundtrip failure (" + std::to_string(erros) +
+                                     " mismatches) in " + nome_banco);
         }
         limpar_temp();
         return BancoComprimidoDeltaE8M0{dst_dev, uint32_t(bytes_c), bytes_alinhados};

@@ -143,7 +143,7 @@ class MotorSimulado(Motor):
         mtp_aceitacao: float = 0.69,
         tokens_resposta: tuple[int, int] = (40, 220),
         erro_fase: str | None = None,
-        erro_mensagem: str = "erro injetado no motor simulado",
+        erro_mensagem: str = "error injected into the simulated engine",
         resposta_fixa: str | None = None,
         raciocinio_padrao: bool = False,
     ) -> None:
@@ -169,15 +169,15 @@ class MotorSimulado(Motor):
         @llmdoc Os parâmetros viram opções de `criar_motor("simulado", ...)`.
         """
         if resposta_fixa is not None and (not isinstance(resposta_fixa, str) or not resposta_fixa):
-            raise ValueError("resposta_fixa precisa ser texto não vazio")
+            raise ValueError("resposta_fixa must be a non-empty string")
         if taxa_prefill <= 0 or taxa_decode <= 0:
             raise ValueError("taxa_prefill e taxa_decode precisam ser positivas")
         if escala_tempo < 0:
-            raise ValueError("escala_tempo não pode ser negativa")
+            raise ValueError("escala_tempo cannot be negative")
         if not 0 <= variacao_decode < 1:
-            raise ValueError("variacao_decode precisa estar em [0, 1)")
+            raise ValueError("variacao_decode must be in [0, 1)")
         if tokens_resposta[0] < 1 or tokens_resposta[1] < tokens_resposta[0]:
-            raise ValueError("tokens_resposta precisa ser (mínimo >= 1, máximo >= mínimo)")
+            raise ValueError("tokens_resposta must be (minimum >= 1, maximum >= minimum)")
         self._validar_fase_erro(erro_fase)
         self.taxa_prefill = float(taxa_prefill)
         self.taxa_decode = float(taxa_decode)
@@ -208,9 +208,9 @@ class MotorSimulado(Motor):
         @llmdoc Usado pelo construtor e por `falhar_proxima`.
         """
         if fase is not None and fase not in FASES_ERRO:
-            raise ValueError(f"fase de erro desconhecida: {fase!r} (use {FASES_ERRO})")
+            raise ValueError(f"unknown error phase: {fase!r} (use {FASES_ERRO})")
 
-    def falhar_proxima(self, fase: str = "inicio", mensagem: str = "erro injetado no motor simulado") -> None:
+    def falhar_proxima(self, fase: str = "inicio", mensagem: str = "error injected into the simulated engine") -> None:
         """Injeta um erro só na próxima requisição.
 
         @param fase "inicio" (antes do evento inicio), "lendo" (no meio do prefill) ou "gerando" (no meio do decode).
@@ -343,27 +343,27 @@ class MotorSimulado(Motor):
         @llmdoc `_gerar_ocupado` converte a exceção em evento `erro`; o motor nunca deixa a exceção escapar.
         """
         if not isinstance(pedido, dict):
-            raise ValueError("pedido precisa ser um objeto")
+            raise ValueError("request must be an object")
         mensagens = pedido.get("mensagens")
         if not isinstance(mensagens, list) or not mensagens:
-            raise ValueError("pedido sem mensagens")
+            raise ValueError("request without messages")
         exigir_texto(mensagens, self.descricao_motor)
         for mensagem in mensagens:
             if not isinstance(mensagem, dict) or mensagem.get("papel") not in PAPEIS:
-                raise ValueError(f"mensagem com papel inválido (use {PAPEIS})")
+                raise ValueError(f"message with an invalid role (use {PAPEIS})")
             if not isinstance(mensagem.get("conteudo"), str):
-                raise ValueError("mensagem sem conteudo de texto")
+                raise ValueError("message without text content")
         validar_historico(mensagens)
         max_tokens = pedido.get("max_tokens")
         if max_tokens is not None and (not isinstance(max_tokens, int) or isinstance(max_tokens, bool)
                                        or max_tokens < 1):
-            raise ValueError("max_tokens precisa ser inteiro positivo")
+            raise ValueError("max_tokens must be a positive integer")
         parar = pedido.get("parar") or []
         if not isinstance(parar, list) or not all(isinstance(p, str) and p for p in parar):
-            raise ValueError("parar precisa ser lista de textos não vazios")
+            raise ValueError("parar must be a list of non-empty strings")
         sistema = pedido.get("sistema") or ""
         if not isinstance(sistema, str):
-            raise ValueError("sistema precisa ser texto")
+            raise ValueError("sistema must be a string")
         return preparar_ferramentas(pedido)
 
     def _erro(self, mensagem: str) -> dict:

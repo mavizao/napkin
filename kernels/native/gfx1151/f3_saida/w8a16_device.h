@@ -79,7 +79,7 @@ __device__ __forceinline__ float dot2(meio2 a, meio2 x, float c) { return __buil
  */
 template <int D>
 __device__ __forceinline__ float trocar_xor(float v) {
-    static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16, "xor de wave32");
+    static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16, "wave32 xor");
     const int i = __float_as_int(v);
     if constexpr (D < 16)
         return __int_as_float(__builtin_amdgcn_mov_dpp(i, 0x160 + D, 0xf, 0xf, false));
@@ -114,7 +114,7 @@ __device__ __forceinline__ float trocar_xor_d(float v, int d) {
  */
 template <int V>
 __device__ __forceinline__ void reduzir_borboleta(float (&v)[V], int lane) {
-    static_assert(V >= 1 && V <= 32 && (V & (V - 1)) == 0, "V potência de 2 até 32");
+    static_assert(V >= 1 && V <= 32 && (V & (V - 1)) == 0, "V power of 2 up to 32");
     int n = V;
 #pragma unroll
     for (int o = 16; o >= 1; o >>= 1) {
@@ -242,7 +242,7 @@ __device__ __forceinline__ T ler_coerente(const T* p) {
 template <int M, int K, int SUB>
 __device__ __forceinline__ void carregar_ativacao_linhas(const uint16_t* __restrict__ x, uint32_t* const (&xs)[M],
                                                          float* soma, float* norma, float* red) {
-    static_assert(SUB == 16 || SUB == 32, "fatia de 16 (INT8) ou 32 (planos) k");
+    static_assert(SUB == 16 || SUB == 32, "slice of 16 (INT8) or 32 (planes) k");
     const int t = threadIdx.x, nt = blockDim.x;
     float s[M], q[M];
 #pragma unroll
@@ -351,7 +351,7 @@ __device__ __forceinline__ void unidade_int8_linhas(const uint8_t* __restrict__ 
                                                     int lane, float (&acc)[RU * M]) {
     constexpr int FPL = K / 16;          // fatias por linha
     constexpr int NC = RU * FPL;         // fatias por unidade
-    static_assert(K % 16 == 0 && NC % ONDA == 0, "unidade precisa cobrir cargas inteiras da wave");
+    static_assert(K % 16 == 0 && NC % ONDA == 0, "unit must cover whole wave loads");
     constexpr int NL = NC / ONDA;
     uint4 qv[NL];
 #pragma unroll
@@ -414,7 +414,7 @@ __device__ __forceinline__ void unidade_int8_global_bf16(const uint8_t* __restri
                                                          int lane, float (&acc)[RU * M]) {
     constexpr int FPL = K / 16;          // fatias de 16 elementos por linha
     constexpr int NC = RU * FPL;         // fatias por unidade
-    static_assert(K % 16 == 0 && NC % ONDA == 0, "unidade precisa cobrir cargas inteiras da wave");
+    static_assert(K % 16 == 0 && NC % ONDA == 0, "unit must cover whole wave loads");
     constexpr int NL = NC / ONDA;
     const uint4* wv = reinterpret_cast<const uint4*>(w);
 #pragma unroll
@@ -481,7 +481,7 @@ __device__ __forceinline__ void unidade_int8_global_bf16_vagas(const uint8_t* __
                                                                float (&acc)[M_PAD]) {
     constexpr int FPL = K / 16;
     static_assert(K % 512 == 0 && FPL % ONDA == 0 && V * M_VAGA <= M_PAD,
-                  "unidade_int8_global_bf16_vagas: K múltiplo de 512 e V*M_VAGA <= M_PAD");
+                  "unidade_int8_global_bf16_vagas: K multiple of 512 and V*M_VAGA <= M_PAD");
     constexpr int NL = FPL / ONDA;
     const uint4* wv = reinterpret_cast<const uint4*>(w);
 #pragma unroll
@@ -553,7 +553,7 @@ __device__ __forceinline__ void unidade_planos(const uint8_t* __restrict__ alto,
                                                const uint32_t* xs, int lane, float (&acc)[RU * M]) {
     constexpr int FPL = K / 32;
     constexpr int NC = RU * FPL;
-    static_assert(K % 32 == 0 && NC % ONDA == 0, "unidade precisa cobrir cargas inteiras da wave");
+    static_assert(K % 32 == 0 && NC % ONDA == 0, "unit must cover whole wave loads");
     constexpr int NL = NC / ONDA;
     uint4 av[NL], bv[EXATO ? NL : 1];
 #pragma unroll
@@ -712,7 +712,7 @@ template <int KT, int PASSO_U4>
 __device__ __forceinline__ void carregar_fatia_bf16_para_f16_lds(const uint16_t* __restrict__ x, int m_real,
                                                                  int k_total, int k0, uint4 (*dst)[PASSO_U4]) {
     constexpr int U4_FATIA = KT / 8;
-    static_assert(KT % 16 == 0 && PASSO_U4 >= U4_FATIA, "fatia KT múltipla de 16 e PASSO_U4 suficiente");
+    static_assert(KT % 16 == 0 && PASSO_U4 >= U4_FATIA, "KT slice multiple of 16 and sufficient PASSO_U4");
     for (int idx = int(threadIdx.x); idx < 16 * U4_FATIA; idx += int(blockDim.x)) {
         const int m = idx / U4_FATIA;
         const int q = idx - m * U4_FATIA;
@@ -755,7 +755,7 @@ __device__ __forceinline__ void carregar_fatia_bf16_vagas_para_f16_lds(const uin
     constexpr int U4_FATIA = KT / 8;
     constexpr int M_REAL = 4 * V;
     static_assert(V >= 2 && V <= 4 && KT % 16 == 0 && PASSO_U4 >= U4_FATIA,
-                  "fatia por vagas exige V em 2..4, KT múltiplo de 16 e PASSO_U4 suficiente");
+                  "slot-based slice requires V in 2..4, KT multiple of 16 and sufficient PASSO_U4");
     for (int idx = int(threadIdx.x); idx < 16 * U4_FATIA; idx += int(blockDim.x)) {
         const int m = idx / U4_FATIA;
         const int q = idx - m * U4_FATIA;
@@ -798,7 +798,7 @@ __device__ __forceinline__ void carregar_fatia_bf16_vagas_para_f16_lds(const uin
 template <int KT, int PASSO_U4>
 __device__ __forceinline__ void wmma_f16_fatia_w8a16(const uint8_t* w_linha, int k0, const uint4 (*x_lds)[PASSO_U4],
                                                      int lane, real8& acc) {
-    static_assert(KT % 32 == 0, "fatia WMMA exige KT múltiplo de 32");
+    static_assert(KT % 32 == 0, "WMMA slice requires KT multiple of 32");
     const int metade = lane >> 4;
     const int tok = lane & 15;
     const uint4* w_ptr = reinterpret_cast<const uint4*>(w_linha + size_t(k0) + size_t(metade) * 16u);

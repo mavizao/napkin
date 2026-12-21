@@ -114,7 +114,7 @@ def ler_proc(pid: int, nome: str) -> bytes | None:
     except (FileNotFoundError, ProcessLookupError):
         return None
     except OSError as erro:
-        raise ErroSonda("%s do PID %d ilegível: %s" % (nome, pid, erro)) from None
+        raise ErroSonda("%s of PID %d unreadable: %s" % (nome, pid, erro)) from None
 
 
 def argumentos_processo(pid: int) -> list[str] | None:
@@ -232,11 +232,11 @@ def motivo_rodada_gpu_pendente(raiz_tmp: str | os.PathLike = "/tmp",
     """
     raiz = Path(raiz_tmp)
     if (raiz / PEDIDO_BANCADA).exists():
-        return "pedido manual da bancada (%s)" % (raiz / PEDIDO_BANCADA)
+        return "manual bench request (%s)" % (raiz / PEDIDO_BANCADA)
     for marca in sorted(raiz.glob(PREFIXO_ESPERANDO + "*")):
         sufixo = marca.name[len(PREFIXO_ESPERANDO):]
         if sufixo.isdecimal() and argumentos_processo(int(sufixo)) is not None:
-            return "admissão com GPU esperando as travas (PID %s)" % sufixo
+            return "GPU admission waiting for the locks (PID %s)" % sufixo
     vivas = rodadas_vivas(pasta_fila)
     for pid, rodada in vivas.items():
         argumentos = argumentos_processo(pid)
@@ -247,7 +247,7 @@ def motivo_rodada_gpu_pendente(raiz_tmp: str | os.PathLike = "/tmp",
             continue
         if marca_cliente_valida(raiz / (PREFIXO_CLIENTE_HTTP + str(pid)), rodada):
             continue
-        return "rodada da fila da GPU à frente (%s, PID %d)" % (rodada.rotulo, pid)
+        return "GPU queue run ahead (%s, PID %d)" % (rodada.rotulo, pid)
     return None
 
 
@@ -265,7 +265,7 @@ def caminho_no_wsl(caminho_windows: str) -> str:
             resto = caminho_windows[len(prefixo):].split("\\", 1)
             if len(resto) == 2 and resto[1]:
                 return "/" + resto[1].replace("\\", "/")
-    raise ValueError("caminho fora do WSL: %r" % caminho_windows)
+    raise ValueError("path outside WSL: %r" % caminho_windows)
 
 
 class SondaFilaGPU:
@@ -303,16 +303,16 @@ class SondaFilaGPU:
         @llmdoc Não consulta nada na construção.
         """
         if isinstance(prazo_s, bool) or not isinstance(prazo_s, (int, float)) or not math.isfinite(prazo_s) or prazo_s <= 0.0:
-            raise ValueError("prazo_s da sonda deve ser finito e > 0.0")
+            raise ValueError("probe prazo_s must be finite and > 0.0")
         if type(tentativas) is not int or tentativas < 1:
-            raise ValueError("tentativas da sonda deve ser inteiro >= 1")
+            raise ValueError("probe tentativas must be an integer >= 1")
         if (isinstance(espera_entre_tentativas_s, bool)
                 or not isinstance(espera_entre_tentativas_s, (int, float))
                 or not math.isfinite(espera_entre_tentativas_s)
                 or espera_entre_tentativas_s < 0.0):
-            raise ValueError("espera_entre_tentativas_s deve ser finito e >= 0.0")
+            raise ValueError("espera_entre_tentativas_s must be finite and >= 0.0")
         if modo not in ("processo", "persistente"):
-            raise ValueError("modo da sonda deve ser 'processo' ou 'persistente'")
+            raise ValueError("probe mode must be 'processo' or 'persistente'")
         self.raiz_tmp, self.pasta_fila, self.prazo_s = raiz_tmp, pasta_fila, float(prazo_s)
         self.tentativas = tentativas
         self.espera_entre_tentativas_s = float(espera_entre_tentativas_s)
@@ -368,8 +368,8 @@ class SondaFilaGPU:
                 pass
         if not self._encerrar_processo(processo):
             self.ajudantes_abandonados += 1
-            self.ultimo_abandono = ("ajudante persistente da sonda (PID %s) continua vivo depois de terminate e kill; "
-                                    "abandonado com o stdout aberto" % processo.pid)
+            self.ultimo_abandono = ("persistent probe helper (PID %s) still alive after terminate and kill; "
+                                    "abandoned with stdout open" % processo.pid)
             return
         if processo.stdout is not None:
             try:
@@ -385,7 +385,7 @@ class SondaFilaGPU:
         @llmdoc Chamado no início de cada consulta, de cada tentativa e logo depois de criar o ajudante persistente.
         """
         if self._fechada.is_set():
-            raise ErroSondaFechada("sonda da fila fechada: nenhuma consulta depois de fechar()")
+            raise ErroSondaFechada("queue probe closed: no query after fechar()")
 
     def _esperar_entre_tentativas(self, tentativa: int) -> None:
         """Espera entre duas tentativas, interrompida por `fechar()`.
@@ -406,7 +406,7 @@ class SondaFilaGPU:
         @return ErroSonda ErroSondaAposRetentativas com mais de uma tentativa feita; ErroSonda simples com uma só.
         @llmdoc Com `tentativas == 1` nada foi relido, então o erro segue simples e o chamador faz a releitura dele.
         """
-        mensagem = "%s falhou após %d tentativas: %s" % (origem, self.tentativas, ultimo_erro)
+        mensagem = "%s failed after %d attempts: %s" % (origem, self.tentativas, ultimo_erro)
         if self.tentativas > 1:
             return ErroSondaAposRetentativas(mensagem)
         return ErroSonda(mensagem)
@@ -433,7 +433,7 @@ class SondaFilaGPU:
             except OSError:
                 pass
         if not self._trava.acquire(timeout=PRAZO_FECHAR_S):
-            self.ultimo_abandono = ("fechar() sem a trava da sonda em %.1f s: a consulta em curso fecha o ajudante"
+            self.ultimo_abandono = ("fechar() without the probe lock in %.1f s: the query in progress closes the helper"
                                     % PRAZO_FECHAR_S)
             return
         try:
@@ -453,12 +453,12 @@ class SondaFilaGPU:
         try:
             dados = json.loads(bruto.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as erro:
-            raise ErroSonda("sonda pelo wsl.exe com saída fora do contrato: %r" % bruto[-300:]) from erro
+            raise ErroSonda("probe through wsl.exe with output outside the contract: %r" % bruto[-300:]) from erro
         if not isinstance(dados, dict) or "motivo" not in dados:
-            raise ErroSonda("sonda pelo wsl.exe com saída fora do contrato: %r" % bruto[-300:])
+            raise ErroSonda("probe through wsl.exe with output outside the contract: %r" % bruto[-300:])
         motivo = dados["motivo"]
         if motivo is not None and not isinstance(motivo, str):
-            raise ErroSonda("sonda pelo wsl.exe devolveu motivo que não é texto: %r" % motivo)
+            raise ErroSonda("probe through wsl.exe returned a reason that is not a string: %r" % motivo)
         return motivo
 
     def _ler_linha_com_prazo(self, fluxo) -> bytes:
@@ -531,20 +531,20 @@ class SondaFilaGPU:
                     self._processo_persistente.stdin.flush()
                     linha = self._ler_linha_com_prazo(self._processo_persistente.stdout)
                     if not linha:
-                        raise OSError("EOF do ajudante persistente da sonda")
+                        raise OSError("EOF from the persistent probe helper")
                     try:
                         dados = json.loads(linha.decode("utf-8"))
                     except ValueError as erro:
-                        raise ErroSonda("sonda persistente com saída fora do contrato: %r" % linha[-300:]) from erro
+                        raise ErroSonda("persistent probe with output outside the contract: %r" % linha[-300:]) from erro
                     if not isinstance(dados, dict):
-                        raise ErroSonda("sonda persistente com JSON fora do contrato: %r" % (dados,))
+                        raise ErroSonda("persistent probe with JSON outside the contract: %r" % (dados,))
                     if "erro_sonda" in dados:
                         raise ErroSonda("ErroSonda no ajudante persistente: %s" % dados["erro_sonda"])
                     if "motivo" not in dados:
-                        raise ErroSonda("sonda persistente sem chave motivo: %r" % (dados,))
+                        raise ErroSonda("persistent probe without the motivo key: %r" % (dados,))
                     motivo = dados["motivo"]
                     if motivo is not None and not isinstance(motivo, str):
-                        raise ErroSonda("sonda pelo wsl.exe devolveu motivo que não é texto: %r" % motivo)
+                        raise ErroSonda("probe through wsl.exe returned a reason that is not a string: %r" % motivo)
                     return motivo
                 except ErroSonda:
                     self._fechar_sem_trava()
@@ -555,7 +555,7 @@ class SondaFilaGPU:
                     ultimo_erro = "%s: %s" % (type(erro).__name__, erro)
                     self.ultimo_erro_transitorio = ultimo_erro
                     self._esperar_entre_tentativas(tentativa)
-        raise self._erro_tentativas_esgotadas("sonda persistente pelo wsl.exe", ultimo_erro)
+        raise self._erro_tentativas_esgotadas("persistent probe through wsl.exe", ultimo_erro)
 
     def __call__(self) -> str | None:
         """Consulta os sinais.
@@ -571,7 +571,7 @@ class SondaFilaGPU:
         try:
             roteiro = caminho_no_wsl(os.path.abspath(__file__))
         except ValueError as erro:
-            raise ErroSonda("sonda pelo wsl.exe falhou: ValueError: %s" % erro) from None
+            raise ErroSonda("probe through wsl.exe failed: ValueError: %s" % erro) from None
         if self.modo == "persistente":
             return self._consultar_persistente(roteiro)
         ultimo_erro = ""
@@ -590,15 +590,15 @@ class SondaFilaGPU:
                 continue
             if feito.returncode == 2:
                 # Código 2 indica ErroSonda real dentro do Linux (ex.: /proc ilegível) — fail-closed imediato
-                raise ErroSonda("sonda pelo wsl.exe saiu com 2: %r" % feito.stderr[-300:])
+                raise ErroSonda("probe through wsl.exe exited with 2: %r" % feito.stderr[-300:])
             if feito.returncode != 0:
                 self.falhas_transitorias += 1
-                ultimo_erro = "saiu com %d: %r" % (feito.returncode, feito.stderr[-300:])
+                ultimo_erro = "exited with %d: %r" % (feito.returncode, feito.stderr[-300:])
                 self.ultimo_erro_transitorio = ultimo_erro
                 self._esperar_entre_tentativas(tentativa)
                 continue
             return self._decodificar_saida(feito.stdout)
-        raise self._erro_tentativas_esgotadas("sonda pelo wsl.exe", ultimo_erro)
+        raise self._erro_tentativas_esgotadas("probe through wsl.exe", ultimo_erro)
 
 
 def principal(argumentos: list[str]) -> int:

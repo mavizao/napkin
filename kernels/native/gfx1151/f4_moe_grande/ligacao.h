@@ -60,7 +60,7 @@ static_assert(PASSO_TRABALHO_ROTEADOR == candidato::BYTES_TRABALHO &&
               DESLOCAMENTO_LOGITS_ROTEADOR == candidato::BYTES_CONTADOR &&
               TOKENS_POR_LADRILHO_ROTEADOR == candidato::M_MAXIMO &&
               ROTEADOS == ::roteador::EXPERTS && OCULTO == ::roteador::OCULTO,
-              "Vista e orçamento devem acompanhar o trabalho do roteador F3");
+              "View and budget must follow the F3 router work");
 
 /** DestinoHOST516 estável, pertencente ao Host externo, nunca à pilha do recibo.
  * @llmdoc 64bytes de metadados antecedem275056bytes de payload. Construído uma
@@ -80,7 +80,7 @@ struct DonoHOSTHCAtencao {
      * @llmdoc Não chamaHIP nem constrói payloadtemporário; make_unique inicializa
      * diretamente este objeto noheap antes da primeira cadeia. */
     DonoHOSTHCAtencao(void* dono, void (*reter)(void*)) : donoHOST(dono), reterDono(reter) {
-        if (!dono || !reter) throw std::invalid_argument("ownerHOST516 sem pai ou retentor real");
+        if (!dono || !reter) throw std::invalid_argument("ownerHOST516 without real parent or retainer");
     }
     DonoHOSTHCAtencao(const DonoHOSTHCAtencao&)=delete;
     DonoHOSTHCAtencao& operator=(const DonoHOSTHCAtencao&)=delete;
@@ -105,7 +105,7 @@ struct DonoHOSTHCAtencao {
     void iniciar(const IdentidadeHCMOE& identidade, hipStream_t fluxoAtual) {
         if (pendenteFonte || leitores || !identidade.chamada || identidade.chamada<=chamada ||
             capacidadeDestino!=sizeof(ControleDiagnosticoHCAtencao))
-            throw std::runtime_error("ownerHOST516 indisponível para nova chamada");
+            throw std::runtime_error("ownerHOST516 unavailable for a new call");
         chamada=identidade.chamada; fluxo=fluxoAtual; pendenteFonte=1;
         estadoD2H=0; cercaComprovada=0; estado=1; retornoHIPD2H=0;
     }
@@ -117,9 +117,9 @@ static_assert(offsetof(DonoHOSTHCAtencao,dados)==64 &&
     offsetof(DonoHOSTHCAtencao,estadoD2H)==44 && offsetof(DonoHOSTHCAtencao,cercaComprovada)==48 &&
     offsetof(DonoHOSTHCAtencao,leitores)==52 && offsetof(DonoHOSTHCAtencao,estado)==56 &&
     offsetof(DonoHOSTHCAtencao,retornoHIPD2H)==60 && alignof(DonoHOSTHCAtencao)==8,
-    "ownerHOST516 externo sem payload automático");
+    "external ownerHOST516 without automatic payload");
 static_assert(dimensoes_modelo::MODELO_ID != 1 || sizeof(DonoHOSTHCAtencao)==275120,
-    "extensão ABI64 Qwen3.8 de DonoHOSTHCAtencao");
+    "Qwen3.8 ABI64 extension of DonoHOSTHCAtencao");
 /** Destino535 pequeno pré-Engram, subordinado à retenção do owner516 externo.
  * @llmdoc Dados5024bytes mais32bytes de metadados; destrói antes do pai516.
  * A pendência516 cobre ambas asD2H até a mesma cerca. EstadoD2H2 significa
@@ -136,7 +136,7 @@ struct DonoHOSTPublicacaoHCAtencao {
      * @throws std::invalid_argument pai ausente
      * @llmdoc Não submeteHIP ou materializa agregado intermediário. */
     explicit DonoHOSTPublicacaoHCAtencao(DonoHOSTHCAtencao* pai) : donoAtencao(pai) {
-        if (!pai) throw std::invalid_argument("owner535 sem pai516 estável");
+        if (!pai) throw std::invalid_argument("owner535 without stable pai516");
     }
     DonoHOSTPublicacaoHCAtencao(const DonoHOSTPublicacaoHCAtencao&)=delete;
     DonoHOSTPublicacaoHCAtencao& operator=(const DonoHOSTPublicacaoHCAtencao&)=delete;
@@ -146,7 +146,7 @@ struct DonoHOSTPublicacaoHCAtencao {
      * @llmdoc Não limpa/reconstrói o payload comHIPpendente. */
     void iniciar() {
         if (!donoAtencao->pendenteFonte || donoAtencao->leitores || donoAtencao->chamada<=chamada)
-            throw std::runtime_error("owner535 sem nova chamada516 armada");
+            throw std::runtime_error("owner535 without a new armed chamada516");
         chamada=donoAtencao->chamada; fluxo=donoAtencao->fluxo;
         estadoD2H=0; retornoHIPD2H=0;
     }
@@ -158,7 +158,7 @@ struct DonoHOSTPublicacaoHCAtencao {
 };
 static_assert(offsetof(DonoHOSTPublicacaoHCAtencao,dados)==32 &&
     sizeof(DonoHOSTPublicacaoHCAtencao)==5056 && alignof(DonoHOSTPublicacaoHCAtencao)==8,
-    "destino535 separado preserva owner516 e recibo515");
+    "separate destino535 preserves owner516 and recibo515");
 /** Guarda de leituraHOST após conclusão, sem possuir o destino ou chamarHIP.
  * @llmdoc Exceções de formatação também encerram o leitor antes da retenção. */
 struct LeituraHCAtencao {
@@ -170,7 +170,7 @@ struct LeituraHCAtencao {
      * @llmdoc A cadeia é serial; nenhum leitor atravessa reuso ou outra thread. */
     explicit LeituraHCAtencao(DonoHOSTHCAtencao& proprietario) : dono(proprietario) {
         if (dono.pendenteFonte || !dono.cercaComprovada || dono.estadoD2H!=2 || dono.leitores)
-            throw std::runtime_error("leituraHOST516 sem cerca e transporte válidos");
+            throw std::runtime_error("leituraHOST516 without valid fence and transport");
         ++dono.leitores;
     }
     LeituraHCAtencao(const LeituraHCAtencao&)=delete;
@@ -190,7 +190,7 @@ struct LeituraHCAtencao {
  * @llmdoc Não limpa nem ignora erro de lançamento.
  */
 inline void exigir_HIP(hipError_t erro) {
-    if(erro != hipSuccess) throw std::runtime_error(std::string("MoE grande: ")+hipGetErrorString(erro));
+    if(erro != hipSuccess) throw std::runtime_error(std::string("Large MoE: ")+hipGetErrorString(erro));
 }
 
 /**
@@ -203,7 +203,7 @@ inline void exigir_HIP(hipError_t erro) {
  */
 inline void exigir_ponteiro(const void* ponteiro, size_t alinhamento) {
     if(!ponteiro || (reinterpret_cast<uintptr_t>(ponteiro)&(alinhamento-1)))
-        throw std::invalid_argument("MoE grande: ponteiro nulo ou desalinhado");
+        throw std::invalid_argument("Large MoE: null or misaligned pointer");
 }
 
 /**
@@ -255,7 +255,7 @@ static_assert(TAMANHO_BLOCO / 32 == ONDAS_LINHAS_PREFILL * ONDAS_TOKENS_PREFILL 
               MACRO_GRUPOS_TOKENS_PREFILL % GRUPOS_TOKENS_LADRILHO_PREFILL == 0 &&
               ROTEADOS % LINHAS_BLOCO_PREFILL == 0 && GRUPOS_LINHAS_PREFILL % GRUPOS_FAIXA_PREFILL == 0 &&
               ACUMULADORES_PREFILL == 64 && OCULTO % (32 * 8) == 0 && CARGAS_LINHA_PREFILL >= 1,
-              "projeção do prefill: ondas 2x2 de 8x8, ladrilho de 64 tokens inteiro em grupos e macro-blocos, faixas inteiras");
+              "prefill projection: 2x2 waves of 8x8, whole 64-token tile in groups and macro-blocks, whole ranges");
 
 /**
  * Grupos de tokens de 16 de todos os ladrilhos (o último ladrilho também conta 4 grupos).
@@ -356,7 +356,7 @@ constexpr uint32_t QUADRAS_ELEMENTO_VAZAO = ACUMULADORES_PREFILL / 4;
 /** Grupos de ordem no fonte por elemento: cada grupo junta 2 quadras (8 fmaf) e 2 extensões do elemento seguinte. */
 constexpr uint32_t GRUPOS_ELEMENTO_VAZAO = 8;
 static_assert(QUADRAS_ELEMENTO_VAZAO == 2 * GRUPOS_ELEMENTO_VAZAO && VALORES_ELEMENTO_VAZAO == 2 * GRUPOS_ELEMENTO_VAZAO,
-              "roteador-vazao: 2 quadras e 2 extensões por grupo");
+              "router-throughput: 2 quads and 2 extensions per group");
 
 /**
  * Valor v (0..15) do elemento i da metade, estendido a FP32: v < 8 é a linha de peso v, v ≥ 8 é o token v − 8.
@@ -610,7 +610,7 @@ static __global__ __launch_bounds__(TAMANHO_BLOCO, ONDAS_SIMD_ROTEADOR_PREFILL) 
 /** Tokens por CTA da cauda por onda: um por onda; divide 64, então o grupo nunca cruza ladrilhos. */
 constexpr uint32_t TOKENS_GRUPO_CAUDA = TAMANHO_BLOCO / 32;
 static_assert(TOKENS_GRUPO_CAUDA == candidato::ONDAS && 64 % TOKENS_GRUPO_CAUDA == 0,
-              "cauda por onda: um token por onda da CTA, grupos inteiros dentro do ladrilho");
+              "per-wave tail: one token per CTA wave, whole groups inside the tile");
 
 /**
  * Interface F3 de um grupo de tokens que começa no token global `token0`, dentro de um ladrilho.
@@ -657,7 +657,7 @@ inline void enfileirar_roteador(Roteador r, hipStream_t fluxo) {
     exigir_ponteiro(r.x,16); exigir_ponteiro(r.matriz,16); exigir_ponteiro(r.matriz_compartilhada,16);
     exigir_ponteiro(r.indices,4); exigir_ponteiro(r.pesos,4); exigir_ponteiro(r.compartilhado,4);
     exigir_ponteiro(r.trabalho,16);
-    if(r.bytes_trabalho < o.trabalho_roteador) throw std::invalid_argument("MoE grande: trabalho do roteador insuficiente");
+    if(r.bytes_trabalho < o.trabalho_roteador) throw std::invalid_argument("Large MoE: insufficient router work");
     hipLaunchKernelGGL(projetar_roteador,dim3(blocos_projecao_prefill(r.tokens)),dim3(TAMANHO_BLOCO),0,fluxo,r);
     exigir_HIP(hipGetLastError());
     const uint32_t grupos = (r.tokens+TOKENS_GRUPO_CAUDA-1)/TOKENS_GRUPO_CAUDA;
@@ -685,14 +685,14 @@ inline void conferir_vista_HC(const VistaHCMOE& vista, const ControleDiagnostico
         if (!base || vista.bytesControle!=BYTES_CONTROLE_PUBLICACAO_HC_ATENCAO_RESERVADOS ||
             BYTES_CONTROLE_PUBLICACAO_HC_ATENCAO_RESERVADOS>UINTPTR_MAX-base ||
             reinterpret_cast<uintptr_t>(vista.publicacaoHCAtencao)!=base+DESLOCAMENTO_PUBLICACAO_HC_ATENCAO)
-            throw std::invalid_argument("vista535 fora dos5024bytes contratados do controle516");
+            throw std::invalid_argument("vista535 outside the contracted 5024 bytes of controle516");
         exigir_ponteiro(vista.publicacaoHCAtencao,8);
     }
     if (!vista.controleHCAtencao && (vista.registrosHCAtencao || vista.bytesRegistrosHCAtencao ||
         vista.capacidadesPesosHCAtencao.norma || vista.capacidadesPesosHCAtencao.escalaBaixo ||
         vista.capacidadesPesosHCAtencao.escalaCima || vista.capacidadesPesosHCAtencao.bytesNorma ||
         vista.capacidadesPesosHCAtencao.bytesEscalaBaixo || vista.capacidadesPesosHCAtencao.bytesEscalaCima))
-        throw std::invalid_argument("vista516 parcial sem modo explícito");
+        throw std::invalid_argument("partial vista516 without explicit mode");
     if (vista.controleHCAtencao) {
         const uintptr_t base=reinterpret_cast<uintptr_t>(vista.registrosProjecaoEntradaQSA);
         if (!vista.controleProdutoresQSA || &vista.controleHCAtencao->produtores!=vista.controleProdutoresQSA ||
@@ -702,50 +702,50 @@ inline void conferir_vista_HC(const VistaHCMOE& vista, const ControleDiagnostico
             vista.bytesRegistrosHCAtencao!=BYTES_TABELA_HC_ATENCAO ||
             BYTES_FAIXA_P0_HC_ATENCAO>UINTPTR_MAX-base ||
             reinterpret_cast<uintptr_t>(vista.registrosHCAtencao)!=base+DESLOCAMENTO_TABELA_HC_ATENCAO)
-            throw std::invalid_argument("vista516 sem prefixo507 ou tail integral contido na faixaP0");
+            throw std::invalid_argument("vista516 without prefixo507 or full tail contained in faixaP0");
         exigir_ponteiro(vista.controleHCAtencao,256); exigir_ponteiro(vista.registrosHCAtencao,256);
     }
     if (!vista.controleProdutoresQSA && (vista.registrosProjecaoEntradaQSA || vista.registrosEntradaParcialQSA ||
         vista.registrosSaidaParcialQSA || vista.bytesProjecaoEntradaQSA || vista.bytesEntradaParcialQSA || vista.bytesSaidaParcialQSA ||
         vista.capacidadesFisicasQSA.cacheK || vista.capacidadesFisicasQSA.cacheV || vista.capacidadesFisicasQSA.tabela ||
         vista.capacidadesFisicasQSA.bytesCacheK || vista.capacidadesFisicasQSA.bytesCacheV || vista.capacidadesFisicasQSA.bytesTabela))
-        throw std::invalid_argument("vista507 parcial sem modo produtores explícito");
+        throw std::invalid_argument("partial vista507 without explicit produtores mode");
     if (vista.controleProdutoresQSA) {
         if (!vista.controleFontesCombinarQSA || &vista.controleProdutoresQSA->fontes != vista.controleFontesCombinarQSA || tokens != 2048 ||
             vista.bytesControle < sizeof(ControleDiagnosticoProdutoresQSA) ||
             vista.bytesProjecaoEntradaQSA < size_t(2048) * sizeof(RegistroProjecaoEntradaQSA) ||
             vista.bytesEntradaParcialQSA < size_t(2048) * sizeof(RegistroEntradaParcialQSA) ||
             vista.bytesSaidaParcialQSA < size_t(2048) * sizeof(RegistroSaidaParcialQSA))
-            throw std::invalid_argument("produtores507 sem prefixo499 ou tabelas integrais");
+            throw std::invalid_argument("produtores507 without prefixo499 or full tables");
         exigir_ponteiro(vista.registrosProjecaoEntradaQSA,256);
         exigir_ponteiro(vista.registrosEntradaParcialQSA,256);
         exigir_ponteiro(vista.registrosSaidaParcialQSA,256);
     }
     if (!vista.controleFontesCombinarQSA && (vista.registrosFontesCombinarQSA || vista.bytesRegistrosFontesCombinarQSA))
-        throw std::invalid_argument("vista das fontes da combinação QSA parcial sem modo explícito");
+        throw std::invalid_argument("partial QSA combination sources view without explicit mode");
     if (vista.controleFontesCombinarQSA && (!vista.controlePublicacaoLocalQSA ||
         &vista.controleFontesCombinarQSA->publicacao != vista.controlePublicacaoLocalQSA || tokens != 2048))
-        throw std::invalid_argument("fontes da combinação QSA exigem prefixo local completo e M2048");
+        throw std::invalid_argument("QSA combination sources require full local prefix and M2048");
     if (!vista.controlePublicacaoLocalQSA && (vista.registrosPublicacaoLocalQSA || vista.bytesRegistrosPublicacaoLocalQSA))
-        throw std::invalid_argument("vista da publicação local QSA parcial sem modo explícito");
+        throw std::invalid_argument("partial QSA local publication view without explicit mode");
     if (vista.controlePublicacaoLocalQSA && (!vista.controleProjecaoQSA ||
         &vista.controlePublicacaoLocalQSA->projecao != vista.controleProjecaoQSA))
-        throw std::invalid_argument("controle da publicação local QSA sem prefixo projeção correspondente");
+        throw std::invalid_argument("QSA local publication control without matching projection prefix");
     if (!vista.controleProjecaoQSA && (vista.registrosProjecaoQSA || vista.escalaProjecaoQSA ||
         vista.bytesRegistrosProjecaoQSA || vista.bytesEscalaProjecaoQSA))
-        throw std::invalid_argument("vista da projeção QSA parcial sem modo explícito");
+        throw std::invalid_argument("partial QSA projection view without explicit mode");
     if (vista.controleProjecaoQSA && (!vista.controleNorma || &vista.controleProjecaoQSA->norma != vista.controleNorma))
-        throw std::invalid_argument("controle da projeção QSA sem prefixo norma correspondente");
+        throw std::invalid_argument("QSA projection control without matching norm prefix");
     if (!vista.controleNorma && (vista.registrosNorma || vista.pesoNorma ||
         vista.bytesRegistrosNorma || vista.bytesPesoNorma))
-        throw std::invalid_argument("vista da norma parcial sem modo explícito");
+        throw std::invalid_argument("partial norm view without explicit mode");
     if (vista.controleNorma && (!vista.controle || &vista.controleNorma->HC != vista.controle))
-        throw std::invalid_argument("controle da norma não contém o prefixo HC contratado");
+        throw std::invalid_argument("norm control does not contain the contracted HC prefix");
     if (!vista.controle) {
         const auto& id = vista.identidade;
         if (vista.registros || vista.bytesRegistros || vista.bytesControle || vista.capacidade ||
             id.chamada || id.requisicao || id.posicao || id.contextoAnterior || id.contextoUltimo || id.tokens || id.camada)
-            throw std::invalid_argument("vista HC parcial sem controle explícito");
+            throw std::invalid_argument("partial HC view without explicit control");
         return;
     }
     exigir_ponteiro(vista.controle,256); exigir_ponteiro(vista.registros,256);
@@ -755,32 +755,32 @@ inline void conferir_vista_HC(const VistaHCMOE& vista, const ControleDiagnostico
         vista.identidade.posicao < 0 || vista.identidade.posicao > 32768 - int64_t(tokens) ||
         vista.bytesRegistros < size_t(vista.capacidade) * sizeof(RegistroHCMOE) ||
         vista.bytesControle < sizeof(ControleDiagnosticoHCMOE))
-        throw std::invalid_argument("vista HC sem capacidade ou identidade da chamada");
+        throw std::invalid_argument("HC view without capacity or call identity");
     if (vista.controleNorma) {
         exigir_ponteiro(vista.registrosNorma,256); exigir_ponteiro(vista.pesoNorma,256);
         if (vista.bytesRegistrosNorma < size_t(vista.capacidade) * sizeof(RegistroNormaHCMOE) ||
             vista.bytesPesoNorma < sizeof(RegistroPesoNormaHCMOE) ||
             vista.bytesControle < sizeof(ControleDiagnosticoNormaHCMOE))
-            throw std::invalid_argument("vista da norma sem capacidade integral contratada");
+            throw std::invalid_argument("norm view without full contracted capacity");
     }
     if (vista.controleProjecaoQSA) {
         exigir_ponteiro(vista.registrosProjecaoQSA,256); exigir_ponteiro(vista.escalaProjecaoQSA,256);
         if (vista.bytesRegistrosProjecaoQSA < size_t(vista.capacidade) * sizeof(RegistroProjecaoQSAHCMOE) ||
             vista.bytesEscalaProjecaoQSA < sizeof(RegistroEscalaProjecaoQSAHCMOE) ||
             vista.bytesControle < sizeof(ControleDiagnosticoProjecaoQSAHCMOE))
-            throw std::invalid_argument("vista da projeção QSA sem capacidade integral contratada");
+            throw std::invalid_argument("QSA projection view without full contracted capacity");
     }
     if (vista.controlePublicacaoLocalQSA) {
         exigir_ponteiro(vista.registrosPublicacaoLocalQSA,256);
         if (vista.bytesRegistrosPublicacaoLocalQSA < size_t(vista.capacidade) * CABECAS_PROJECAO_QSA_MOE * sizeof(RegistroPublicacaoLocalQSAHCMOE) ||
             vista.bytesControle < sizeof(ControleDiagnosticoPublicacaoLocalQSAHCMOE))
-            throw std::invalid_argument("vista da publicação local QSA sem capacidade integral contratada");
+            throw std::invalid_argument("QSA local publication view without full contracted capacity");
     }
     if (vista.controleFontesCombinarQSA) {
         exigir_ponteiro(vista.registrosFontesCombinarQSA,256);
         if (vista.bytesRegistrosFontesCombinarQSA < size_t(vista.capacidade) * CABECAS_PROJECAO_QSA_MOE * sizeof(RegistroFontesCombinarQSAHCMOE) ||
             vista.bytesControle < sizeof(ControleDiagnosticoFontesCombinarQSAHCMOE))
-            throw std::invalid_argument("vista das fontes da combinação QSA sem capacidade integral");
+            throw std::invalid_argument("QSA combination sources view without full capacity");
     }
     struct Faixa { const void* ponteiro; size_t bytes; };
     const Faixa faixas[]{{vista.registros,vista.bytesRegistros}, {vista.controle,vista.bytesControle},
@@ -795,11 +795,11 @@ inline void conferir_vista_HC(const VistaHCMOE& vista, const ControleDiagnostico
     for (uint32_t indice = 0; indice < quantidade; ++indice) {
         const uintptr_t inicio = reinterpret_cast<uintptr_t>(faixas[indice].ponteiro);
         if (faixas[indice].bytes > UINTPTR_MAX - inicio)
-            throw std::invalid_argument("reserva diagnóstica HC/norma excede endereço representável");
+            throw std::invalid_argument("HC/norm diagnostic reservation exceeds representable address");
         for (uint32_t anterior = 0; anterior < indice; ++anterior) {
             const uintptr_t outro = reinterpret_cast<uintptr_t>(faixas[anterior].ponteiro);
             if (inicio < outro + faixas[anterior].bytes && outro < inicio + faixas[indice].bytes)
-                throw std::invalid_argument("reservas diagnósticas HC/norma sobrepostas");
+                throw std::invalid_argument("overlapping HC/norm diagnostic reservations");
         }
     }
 }
@@ -817,7 +817,7 @@ inline void conferir_disjuncao_HC(const VistaHCMOE& vista, const void* ponteiro,
     if (!vista.controle) return;
     const uintptr_t inicio = reinterpret_cast<uintptr_t>(ponteiro);
     if (!inicio || !bytes || bytes > UINTPTR_MAX - inicio)
-        throw std::invalid_argument("intervalo do produto inválido para bracket HC");
+        throw std::invalid_argument("invalid product interval for HC bracket");
     struct Faixa { const void* ponteiro; size_t bytes; };
     const Faixa faixas[]{{vista.registros,vista.bytesRegistros}, {vista.controle,vista.bytesControle},
         {vista.registrosNorma,vista.bytesRegistrosNorma}, {vista.pesoNorma,vista.bytesPesoNorma},
@@ -831,7 +831,7 @@ inline void conferir_disjuncao_HC(const VistaHCMOE& vista, const void* ponteiro,
     for (uint32_t indice = 0; indice < quantidade; ++indice) {
         const uintptr_t outro = reinterpret_cast<uintptr_t>(faixas[indice].ponteiro);
         if (inicio < outro + faixas[indice].bytes && outro < inicio + bytes)
-            throw std::invalid_argument("reserva HC/norma sobrepõe banco do produto");
+            throw std::invalid_argument("HC/norm reservation overlaps product bank");
     }
 }
 
@@ -846,7 +846,7 @@ inline void conferir_capacidades_produtores_QSA(const VistaHCMOE& vista, const C
     const uint64_t valores[]{capacidades.entrada,capacidades.escala,capacidades.projecao,capacidades.Q,
         capacidades.IDs,capacidades.contagens,capacidades.parciaisO,capacidades.parciaisML};
     if (!vista.controleProdutoresQSA) {
-        for (auto bytes : valores) if (bytes) throw std::invalid_argument("capacidades507 sem modo explícito");
+        for (auto bytes : valores) if (bytes) throw std::invalid_argument("capacidades507 without explicit mode");
         return;
     }
     conferir_vista_HC(vista,&vista.controle->rotas,vista.identidade.tokens);
@@ -857,22 +857,22 @@ inline void conferir_capacidades_produtores_QSA(const VistaHCMOE& vista, const C
         64ull*dimensoes_modelo::ATENCAO_CABECAS_KV*9*dimensoes_modelo::ATENCAO_Q_POR_KV*2*4};
     for (uint32_t indice=0;indice<8;++indice)
         if (valores[indice]<minimos[indice] || valores[indice]>SIZE_MAX)
-            throw std::invalid_argument("capacidade507 da arena insuficiente ou não representável");
+            throw std::invalid_argument("arena capacidade507 insufficient or not representable");
     const auto& fisicas = vista.capacidadesFisicasQSA;
     exigir_ponteiro(fisicas.cacheK,16); exigir_ponteiro(fisicas.cacheV,16); exigir_ponteiro(fisicas.tabela,4);
     const void* ponteiros[]{fisicas.cacheK,fisicas.cacheV,fisicas.tabela};
     const uint64_t bytes[]{fisicas.bytesCacheK,fisicas.bytesCacheV,fisicas.bytesTabela};
     if (bytes[0]%2 || bytes[1]%2 || bytes[2]%4 || bytes[0]<1024 || bytes[1]<1024 || bytes[2]<4)
-        throw std::invalid_argument("capacidades físicas507 sem tipos/extensões reais");
+        throw std::invalid_argument("physical507 capacities without real types/extents");
     for (uint32_t indice=0;indice<3;++indice) {
         const auto inicio=reinterpret_cast<uintptr_t>(ponteiros[indice]);
         if (bytes[indice]>SIZE_MAX || bytes[indice]>UINTPTR_MAX-inicio)
-            throw std::invalid_argument("intervalo físico507 excede endereço representável");
+            throw std::invalid_argument("physical507 interval exceeds representable address");
         conferir_disjuncao_HC(vista,ponteiros[indice],size_t(bytes[indice]));
         for (uint32_t anterior=0;anterior<indice;++anterior) {
             const auto outro=reinterpret_cast<uintptr_t>(ponteiros[anterior]);
             if (inicio<outro+bytes[anterior] && outro<inicio+bytes[indice])
-                throw std::invalid_argument("fontes físicas507 sobrepostas");
+                throw std::invalid_argument("overlapping physical507 sources");
         }
     }
 }
@@ -892,7 +892,7 @@ inline void conferir_capacidades_produtores_QSA(const VistaHCMOE& vista, const C
 inline void iniciar(Agrupamento a, hipStream_t fluxo) {
     exigir_ponteiro(a.erro,4);
     if (a.diagnostico && a.erro != &a.diagnostico->erro)
-        throw std::invalid_argument("controle diagnóstico MoE não contém o latch selecionado");
+        throw std::invalid_argument("MoE diagnostic control does not contain the selected latch");
     conferir_vista_HC(a.fronteiraHC, a.diagnostico, a.fronteiraHC.identidade.tokens);
     const size_t bytesControle = a.fronteiraHC.publicacaoHCAtencao ? BYTES_CONTROLE_PUBLICACAO_HC_ATENCAO :
         a.fronteiraHC.controleHCAtencao ? sizeof(ControleDiagnosticoHCAtencao) :
@@ -920,7 +920,7 @@ inline void conferir_fronteira_roteador(const Entrada& e, const Agrupamento& a) 
     conferir_vista_HC(a.fronteiraHC, a.diagnostico, e.tokens);
     if (!a.diagnostico) {
         if (vista.entrada || vista.trabalho || vista.bytesEntrada || vista.bytesTrabalho || vista.tokens || vista.camada)
-            throw std::invalid_argument("vista do roteador exige diagnóstico MoE explícito");
+            throw std::invalid_argument("router view requires explicit MoE diagnostic");
         return;
     }
     const auto o = orcar(e.tokens);
@@ -928,11 +928,11 @@ inline void conferir_fronteira_roteador(const Entrada& e, const Agrupamento& a) 
     if (vista.entrada != e.x || vista.tokens != e.tokens || vista.camada != a.camadaDiagnostico ||
         vista.camada >= dimensoes_modelo::CAMADAS || vista.bytesEntrada < o.x || vista.bytesTrabalho < o.trabalho_roteador ||
         a.erro != &a.diagnostico->erro)
-        throw std::invalid_argument("vista do roteador sem capacidade ou identidade correspondente à CSR");
+        throw std::invalid_argument("router view without capacity or identity matching the CSR");
     const uintptr_t inicio = reinterpret_cast<uintptr_t>(vista.trabalho);
     if (vista.bytesTrabalho > UINTPTR_MAX - inicio ||
         vista.bytesEntrada > UINTPTR_MAX - reinterpret_cast<uintptr_t>(vista.entrada))
-        throw std::invalid_argument("intervalo da vista do roteador excede endereço representável");
+        throw std::invalid_argument("router view interval exceeds representable address");
     struct Faixa { const void* ponteiro; size_t bytes; };
     const Faixa faixas[]{
         {e.x,o.x}, {e.indices,o.indices}, {e.pesos,o.pesos}, {e.compartilhado,o.compartilhado},
@@ -950,7 +950,7 @@ inline void conferir_fronteira_roteador(const Entrada& e, const Agrupamento& a) 
         if (faixa.ponteiro != a.diagnostico) conferir_disjuncao_HC(a.fronteiraHC, faixa.ponteiro, faixa.bytes);
         const uintptr_t outro = reinterpret_cast<uintptr_t>(faixa.ponteiro);
         if (!outro || faixa.bytes > UINTPTR_MAX - outro || (inicio < outro + faixa.bytes && outro < fim))
-            throw std::invalid_argument("logits diagnósticos sobrepõem entrada, controle ou escrita CSR");
+            throw std::invalid_argument("diagnostic logits overlap input, control or CSR write");
     }
 }
 
@@ -965,7 +965,7 @@ inline void conferir_fronteira_roteador(const Entrada& e, const Agrupamento& a) 
 inline Dimensoes exigir_agrupamento(const Entrada& e, const Agrupamento& a) {
     const Dimensoes d = dimensionar(e.tokens);
     if(a.capacidade_faixas < d.capacidade_faixas)
-        throw std::invalid_argument("MoE grande: grade ou capacidade de faixas invalida");
+        throw std::invalid_argument("Large MoE: invalid grid or range capacity");
     exigir_ponteiro(e.x,16); exigir_ponteiro(e.indices,4); exigir_ponteiro(e.pesos,4); exigir_ponteiro(e.compartilhado,4);
     exigir_ponteiro(a.contagens,4); exigir_ponteiro(a.prefixos,4); exigir_ponteiro(a.totais,4);
     exigir_ponteiro(a.deslocamentos,4); exigir_ponteiro(a.tokens,4); exigir_ponteiro(a.coeficientes,4);
@@ -984,7 +984,7 @@ inline Dimensoes exigir_agrupamento(const Entrada& e, const Agrupamento& a) {
  * @llmdoc Cobre porta/expansão, redução e combinação.
  */
 inline void exigir_aritmetica(const Bancos& b, const Saidas& s, uint32_t blocos) {
-    if(blocos == 0) throw std::invalid_argument("MoE grande: grade ou capacidade de faixas invalida");
+    if(blocos == 0) throw std::invalid_argument("Large MoE: invalid grid or range capacity");
     const uint32_t alin_esc = b.escala_delta_e8m0 ? 16u : 1u;
     exigir_ponteiro(b.porta,16); exigir_ponteiro(b.escala_porta,alin_esc); exigir_ponteiro(b.expansao,16);
     exigir_ponteiro(b.escala_expansao,alin_esc); exigir_ponteiro(b.reducao,16); exigir_ponteiro(b.escala_reducao,alin_esc);
@@ -1010,7 +1010,7 @@ inline void exigir_acumulador_reducao(const Entrada& e, const Agrupamento& a, co
     exigir_ponteiro(s.acumulador, 4);
     if(s.acumulador == s.parcelas) return;
     if(s.acumulador != s.saida)
-        throw std::invalid_argument("MoE grande: acumulador da redução fora das parcelas e da saída");
+        throw std::invalid_argument("Large MoE: reduction accumulator outside the partials and the output");
     const Orcamento o = orcar(e.tokens);
     const uintptr_t inicio = reinterpret_cast<uintptr_t>(s.saida), fim = inicio + o.saida;
     const struct { const void* ponteiro; size_t bytes; } lidas[] = {
@@ -1021,7 +1021,7 @@ inline void exigir_acumulador_reducao(const Entrada& e, const Agrupamento& a, co
     for(const auto& area : lidas) {
         const uintptr_t outro = reinterpret_cast<uintptr_t>(area.ponteiro);
         if(inicio < outro + area.bytes && outro < fim)
-            throw std::invalid_argument("MoE grande: acumulador na saída sobrepõe uma área da redução");
+            throw std::invalid_argument("Large MoE: accumulator in the output overlaps a reduction area");
     }
 }
 
@@ -1065,7 +1065,7 @@ inline void enfileirar_agrupamento(Entrada e, Agrupamento a, hipStream_t fluxo) 
 inline void enfileirar_agrupamento_segmentos(Entrada e, Agrupamento a, hipStream_t fluxo, uint32_t tokensSegmento) {
     const Dimensoes d = exigir_agrupamento(e,a);
     if(a.capacidade_faixas < capacidade_faixas_segmentos(e.tokens, tokensSegmento))
-        throw std::invalid_argument("MoE grande: capacidade de faixas menor que a da CSR por segmentos");
+        throw std::invalid_argument("Large MoE: range capacity smaller than the segmented CSR's");
     if (a.diagnostico) hipLaunchKernelGGL(contar_rotas,dim3(d.grupos),dim3(TAMANHO_BLOCO),0,fluxo,e,a);
     else hipLaunchKernelGGL(contar_rotas_sem_diagnostico,dim3(d.grupos),dim3(TAMANHO_BLOCO),0,fluxo,e,a);
     exigir_HIP(hipGetLastError());
@@ -1091,10 +1091,10 @@ constexpr uint32_t GRANULO_VGPR = 24;
 constexpr uint32_t VGPRS_MAXIMOS_POR_ONDA = 256;
 /** LDS de um WGP em modo WGP: 64 KiB por CU. */
 constexpr uint32_t BYTES_LDS_POR_WGP = CUS_POR_WGP * 64 * 1024;
-static_assert(MK_ALVO_CUS_PRODUTO % CUS_POR_WGP == 0, "CUs do produto em WGPs inteiros");
+static_assert(MK_ALVO_CUS_PRODUTO % CUS_POR_WGP == 0, "Product CUs in whole WGPs");
 static_assert(TAMANHO_BLOCO % 32 == 0 && TAMANHO_BLOCO_REDUCAO % 32 == 0 && TAMANHO_BLOCO_PORTA % 32 == 0 &&
     TAMANHO_BLOCO_PORTA / 32 <= SIMDS_POR_WGP * ONDAS_MAXIMAS_POR_SIMD &&
-    TAMANHO_BLOCO_REDUCAO / 32 <= SIMDS_POR_WGP * ONDAS_MAXIMAS_POR_SIMD, "CTA de ondas wave32 inteiras");
+    TAMANHO_BLOCO_REDUCAO / 32 <= SIMDS_POR_WGP * ONDAS_MAXIMAS_POR_SIMD, "CTA of whole wave32 waves");
 
 /**
  * CTAs de um kernel que cabem ao mesmo tempo num WGP.
@@ -1111,13 +1111,13 @@ static_assert(TAMANHO_BLOCO % 32 == 0 && TAMANHO_BLOCO_REDUCAO % 32 == 0 && TAMA
  */
 inline uint32_t blocos_residentes_por_WGP(uint32_t VGPRs, uint32_t bytesLDS, uint32_t ondasPorCTA) {
     if(VGPRs == 0 || VGPRs > VGPRS_MAXIMOS_POR_ONDA || bytesLDS > BYTES_LDS_POR_WGP || ondasPorCTA == 0)
-        throw std::runtime_error("MoE grande: recursos do kernel fora do alvo gfx1151");
+        throw std::runtime_error("Large MoE: kernel resources outside the gfx1151 target");
     const uint32_t alocados = (VGPRs + GRANULO_VGPR - 1) / GRANULO_VGPR * GRANULO_VGPR;
     const uint32_t ondasPorSIMD = std::min(ONDAS_MAXIMAS_POR_SIMD, VGPRS_POR_SIMD / alocados);
     const uint32_t porVGPR = SIMDS_POR_WGP * ondasPorSIMD / ondasPorCTA;
     const uint32_t porLDS = bytesLDS ? BYTES_LDS_POR_WGP / bytesLDS : porVGPR;
     const uint32_t blocos = std::min(porVGPR, porLDS);
-    if(blocos == 0) throw std::runtime_error("MoE grande: nenhuma CTA residente por WGP");
+    if(blocos == 0) throw std::runtime_error("Large MoE: no resident CTA per WGP");
     return blocos;
 }
 
@@ -1135,7 +1135,7 @@ inline uint32_t grade_residente(Kernel kernel, uint32_t threads) {
     hipFuncAttributes atributos{};
     exigir_HIP(hipFuncGetAttributes(&atributos, reinterpret_cast<const void*>(kernel)));
     if(atributos.numRegs <= 0 || atributos.maxThreadsPerBlock < int(threads))
-        throw std::runtime_error("MoE grande: atributos do kernel fora do contrato");
+        throw std::runtime_error("Large MoE: kernel attributes outside the contract");
     return WGPS * blocos_residentes_por_WGP(uint32_t(atributos.numRegs), uint32_t(atributos.sharedSizeBytes),
         threads / 32);
 }
@@ -1247,7 +1247,7 @@ inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, 
  * @llmdoc Comum aos caminhos GPU e NPU E3; ordem de soma inalterada.
  */
 inline void enfileirar_combinacao_parcelas(Entrada e, Agrupamento a, Saidas s, hipStream_t fluxo, uint32_t blocos) {
-    if(blocos == 0) throw std::invalid_argument("MoE grande: grade ou capacidade de faixas invalida");
+    if(blocos == 0) throw std::invalid_argument("Large MoE: invalid grid or range capacity");
     exigir_ponteiro(a.linhas,4); exigir_ponteiro(a.erro,4); exigir_ponteiro(s.parcelas,4); exigir_ponteiro(s.saida,4);
     hipLaunchKernelGGL(combinar_parcelas,dim3(blocos),dim3(TAMANHO_BLOCO),0,fluxo,e,a,s); exigir_HIP(hipGetLastError());
 }
@@ -1404,7 +1404,7 @@ struct ReciboConclusaoMOE {
 };
 static_assert(dimensoes_modelo::MODELO_ID != 1 ||
     offsetof(ReciboConclusaoMOE,diagnosticoProdutoresQSA)==50464 && sizeof(ReciboConclusaoMOE)==324640,
-    "destino HOST507 independente e extensão total explícita no ABI64");
+    "independent HOST507 destination and explicit total extent in ABI64");
 
 /**
  * Confere os metadados inteiros de um resumo produzido na GPU.
@@ -1720,14 +1720,14 @@ inline void concluir(Agrupamento a, hipStream_t fluxo, ReciboConclusaoMOE* recib
         (donoPublicacao && (!donoHCAtencao || donoPublicacao->donoAtencao!=donoHCAtencao ||
             donoPublicacao->chamada!=a.fronteiraHC.identidade.chamada || donoPublicacao->fluxo!=fluxo ||
             donoPublicacao->estadoD2H)))
-        throw std::invalid_argument("conclusão535 sem destino separado da mesma chamada516");
+        throw std::invalid_argument("completion535 without a separate destination from the same chamada516");
     if (bool(a.fronteiraHC.controleHCAtencao)!=bool(donoHCAtencao) ||
         (donoHCAtencao && (!recibo || !donoHCAtencao->pendenteFonte || donoHCAtencao->leitores ||
             donoHCAtencao->chamada!=a.fronteiraHC.identidade.chamada || donoHCAtencao->fluxo!=fluxo ||
             donoHCAtencao->capacidadeDestino!=sizeof(ControleDiagnosticoHCAtencao))))
-        throw std::invalid_argument("conclusão516 sem destinoHOST estável da mesma chamada/fluxo");
+        throw std::invalid_argument("completion516 without stable destinoHOST of the same call/stream");
     if (a.diagnostico && (!recibo || a.erro != &a.diagnostico->erro))
-        throw std::invalid_argument("diagnóstico MoE exige recibo HOST protegido e latch correspondente");
+        throw std::invalid_argument("MoE diagnostic requires protected HOST receipt and matching latch");
     conferir_vista_HC(a.fronteiraHC, a.diagnostico, a.fronteiraHC.identidade.tokens);
     if (recibo) {
         std::destroy_at(recibo);
@@ -1861,15 +1861,15 @@ inline void concluir(Agrupamento a, hipStream_t fluxo, ReciboConclusaoMOE* recib
             }
         }
     }
-    if(erro) throw std::runtime_error("MoE grande: dados invalidos, codigo "+std::to_string(erro));
+    if(erro) throw std::runtime_error("Large MoE: invalid data, code "+std::to_string(erro));
     if (recibo && recibo->produtoresQSASolicitados && recibo->identidadeHC.posicao==0 &&
         (recibo->diagnosticoProdutoresQSA.errosContrato || recibo->bitsProdutoresQSAIncompletos))
-        throw std::runtime_error("produtores QSA inconclusivos: contrato inválido ou payload incompleto");
+        throw std::runtime_error("QSA producers inconclusive: invalid contract or incomplete payload");
     if (recibo && recibo->fontesCombinarQSASolicitadas &&
         (recibo->diagnosticoFontesCombinarQSA.errosContrato || recibo->bitsFontesCombinarQSAIncompletos))
-        throw std::runtime_error("fontes da combinação QSA inconclusivas: contrato inválido ou payload incompleto");
+        throw std::runtime_error("QSA combination sources inconclusive: invalid contract or incomplete payload");
     if (a.diagnostico && recibo->bitsTestemunhosIncompletos)
-        throw std::runtime_error("diagnóstico MoE inconclusivo: testemunhos ausentes ou inconsistentes, classes "+
+        throw std::runtime_error("inconclusive MoE diagnostic: witnesses missing or inconsistent, classes "+
             std::to_string(recibo->bitsTestemunhosIncompletos));
 }
 } // namespace moe_grande

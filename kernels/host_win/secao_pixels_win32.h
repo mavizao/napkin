@@ -12,7 +12,7 @@
  */
 #pragma once
 #if !defined(_WIN32)
-#error "secao_pixels_win32.h: só Windows"
+#error "secao_pixels_win32.h: Windows only"
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -49,10 +49,10 @@ public:
      */
     void abrir(const std::wstring& largo,const std::string& nome) {
         secao_=OpenFileMappingW(FILE_MAP_READ,FALSE,largo.c_str());
-        if(!secao_) throw std::runtime_error("seção de pixels ausente: "+nome+" (erro "+std::to_string(GetLastError())+")");
+        if(!secao_) throw std::runtime_error("pixel section missing: "+nome+" (error "+std::to_string(GetLastError())+")");
         vista_=MapViewOfFile(secao_,FILE_MAP_READ,0,0,0);
         if(!vista_)
-            throw std::runtime_error("vista da seção de pixels recusada: "+nome+" (erro "+std::to_string(GetLastError())+")");
+            throw std::runtime_error("pixel section view refused: "+nome+" (error "+std::to_string(GetLastError())+")");
     }
     /** @return const char* início da vista */
     const char* dados() const noexcept { return static_cast<const char*>(vista_); }
@@ -65,10 +65,10 @@ public:
  *   ficam numa guarda (VistaSecaoPixels) aberta antes de alocar o vetor, então nenhuma saída os deixa abertos.
  */
 std::vector<uint16_t> ler_secao_pixels(const std::string& nome,uint64_t deslocamento,uint64_t bytes) {
-    if(nome.empty() || bytes==0 || bytes%2) throw std::runtime_error("seção de pixels com nome vazio ou tamanho ímpar");
+    if(nome.empty() || bytes==0 || bytes%2) throw std::runtime_error("pixel section with an empty name or an odd size");
     std::wstring largo;
     for(const char c:nome) {
-        if(static_cast<unsigned char>(c)>127) throw std::runtime_error("nome da seção de pixels fora de ASCII");
+        if(static_cast<unsigned char>(c)>127) throw std::runtime_error("pixel section name outside ASCII");
         largo.push_back(wchar_t(c));
     }
     VistaSecaoPixels vista;
@@ -76,7 +76,7 @@ std::vector<uint16_t> ler_secao_pixels(const std::string& nome,uint64_t deslocam
     MEMORY_BASIC_INFORMATION regiao{};
     const bool consultada=VirtualQuery(vista.dados(),&regiao,sizeof regiao)==sizeof regiao;
     if(!consultada || deslocamento>regiao.RegionSize || bytes>regiao.RegionSize-deslocamento)
-        throw std::runtime_error("imagem fora da seção de pixels "+nome);
+        throw std::runtime_error("image outside pixel section "+nome);
     std::vector<uint16_t> valores(size_t(bytes/2));
     std::memcpy(valores.data(),vista.dados()+deslocamento,size_t(bytes));
     return valores;

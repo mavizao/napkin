@@ -29,6 +29,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .plataforma import (eh_windows, identidade_processo_posix, pid_vivo_posix, terminar_processo_posix)
+
 TASKLIST_WIN = r"C:\Windows\System32\tasklist.exe"
 """Lista de processos do Windows, usada para saber se um PID ainda existe."""
 
@@ -78,22 +80,27 @@ def gravar_texto_atomico(destino: Path, conteudo: str) -> None:
 
 
 def _transporte():
-    """Transporte Win32 do servidor HTTP.
+    """Transporte do residente adequado à plataforma (`TransporteWin32` no Windows, `TransportePOSIX` no Linux).
 
-    @return TransporteWin32 Instância nova.
-    @llmdoc Importado aqui para o módulo carregar fora do Windows (o `doctor` e os testes não usam o transporte).
+    @return TransporteWin32 | TransportePOSIX Instância nova.
+    @llmdoc Importado sob demanda para manter leve o carregamento do módulo.
     """
-    from .server.motor.real import TransporteWin32
-    return TransporteWin32()
+    if eh_windows():
+        from .server.motor.real import TransporteWin32
+        return TransporteWin32()
+    from .server.motor.real import TransportePOSIX
+    return TransportePOSIX()
 
 
 def obter_identidade_pid(pid: int) -> dict:
-    """Lê o par `{PID, criacao_FILETIME}` de um processo Windows via `TransporteWin32`.
+    """Lê o par `{PID, criacao_FILETIME}` de um processo (FILETIME no Windows; starttime de `/proc` no POSIX).
 
     @param pid PID do processo do residente.
     @return dict Dicionário `{"PID": int, "criacao_FILETIME": int}`.
     @llmdoc Garante identidade única do residente no `compartilhado.json` (o PID sozinho pode ser reciclado).
     """
+    if not eh_windows():
+        return identidade_processo_posix(pid)
     tr = _transporte()
     proc = tr._api.OpenProcess(tr.PROCESSO_CONSULTA_LIMITADA, False, pid)
     if not proc:
@@ -131,12 +138,14 @@ def comando_controle_residente(controle: str, identidade: dict, payload: dict, p
 
 
 def pid_listado(pid: int) -> bool:
-    """Diz se um PID aparece na lista de processos do Windows.
+    """Diz se um PID está ativo no sistema operacional atual.
 
     @param pid PID procurado.
     @return bool Verdadeiro com o processo vivo.
-    @llmdoc `tasklist /FI "PID eq N"` com `stdin=DEVNULL` (não bloqueia em sessões WSL2/Windows).
+    @llmdoc Windows: `tasklist /FI "PID eq N"` com `stdin=DEVNULL`. Linux/POSIX: `/proc/<pid>/stat` (ignora zumbi).
     """
+    if not eh_windows():
+        return pid_vivo_posix(pid)
     saida = subprocess.check_output([TASKLIST_WIN, "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
                                     stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
     return any(len(p := [c.strip('"') for c in linha.split('","')]) > 1 and p[1] == str(int(pid))
@@ -144,16 +153,17 @@ def pid_listado(pid: int) -> bool:
 
 
 def terminar_pid_verificado(pid: int, filetime_esperado: int) -> None:
-    """Termina um processo Windows verificando estritamente seu par `(PID, criacao_FILETIME)` via `HANDLE` Win32.
+    """Termina um processo verificando estritamente sua identidade `(PID, criacao_FILETIME/starttime)`.
 
     @param pid PID do processo a encerrar.
-    @param filetime_esperado `criacao_FILETIME` capturado para o mesmo processo antes da chamada.
+    @param filetime_esperado Identidade temporal capturada para o mesmo processo antes da chamada.
     @return None
-    @throws RuntimeError Se o `(PID, criacao_FILETIME)` do `HANDLE` divergir ou `TerminateProcess` falhar com o processo
-            ainda vivo.
-    @llmdoc Impede encerrar processo errado caso o Windows tenha reciclado o número de PID. Processo que já não abre
-            (saiu) não é erro.
+    @throws RuntimeError Se a identidade divergir (PID reciclado) ou o término falhar com o processo ainda vivo.
+    @llmdoc Impede encerrar processo errado caso o SO tenha reciclado o PID. Processo que já saiu não é erro.
     """
+    if not eh_windows():
+        terminar_processo_posix(pid, filetime_esperado)
+        return
     tr = _transporte()
     acesso = tr.PROCESSO_CONSULTA_LIMITADA | 0x0001
     proc = tr._api.OpenProcess(acesso, False, int(pid))
@@ -246,11 +256,24 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
     log.parent.mkdir(parents=True, exist_ok=True)
     inicio = time.perf_counter()
     with open(log, "wb") as arq_log:
-        processo = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=arq_log, stderr=subprocess.STDOUT,
-                                    env=ambiente, creationflags=creationflags, close_fds=True)
+        opcoes_popen: dict = dict(stdin=subprocess.DEVNULL, stdout=arq_log, stderr=subprocess.STDOUT,
+                                  env=ambiente, close_fds=True)
+        if eh_windows():
+            opcoes_popen["creationflags"] = creationflags
+        else:
+            opcoes_popen["start_new_session"] = True
+        processo = subprocess.Popen(argv, **opcoes_popen)
     identidade: dict | None = None
     try:
-        identidade = obter_identidade_pid(processo.pid)
+        try:
+            identidade = obter_identidade_pid(processo.pid)
+        except (OSError, ProcessLookupError):
+            try:
+                processo.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            cauda = log.read_text(encoding="utf-8", errors="replace")[-2500:]
+            raise RuntimeError(f"the resident exited prematurely ({processo.returncode}):\n{cauda}") from None
         limite = time.monotonic() + prazo_s
         while time.monotonic() < limite:
             if processo.poll() is not None:
@@ -297,13 +320,22 @@ def opcoes_argv(argv: list[str]) -> dict[str, str]:
 
 
 def pastas_rocm_runtime() -> list[str]:
-    """Pastas com as DLLs de runtime do ROCm SDK deste ambiente (`amdhip64`, `hiprtc`).
+    """Pastas com as bibliotecas de runtime do ROCm deste ambiente (`amdhip64`, `hiprtc`).
 
-    @return list[str] `_rocm_sdk_core\\bin` e, se existir, `_rocm_sdk_libraries\\bin`.
-    @throws SystemExit Sem o ROCm SDK no ambiente.
-    @llmdoc O residente carrega o HIP do SDK com que foi compilado; o `xrt_coreutil.dll` vem do driver da NPU
-            (`System32`). Não toca no pacote devel (que o `rocm-sdk` expandiria).
+    @return list[str] No Windows, `_rocm_sdk_core\\bin` e `_rocm_sdk_libraries\\bin`; no Linux, `$ROCM_PATH/lib` ou
+            `/opt/rocm/lib` quando existentes.
+    @throws SystemExit No Windows, sem o ROCm SDK no ambiente.
+    @llmdoc O residente carrega o HIP do SDK com que foi compilado. No Linux o `rpath` do binário já aponta para o
+            ROCm, mas expor `LD_LIBRARY_PATH` garante a localização de `libhiprtc.so` no `dlopen`.
     """
+    if not eh_windows():
+        pastas = []
+        for cand in (os.environ.get("ROCM_PATH", "").strip(), "/opt/rocm"):
+            if cand:
+                lib = Path(cand) / "lib"
+                if lib.is_dir() and str(lib) not in pastas:
+                    pastas.append(str(lib))
+        return pastas
     pastas = []
     for pacote in ("_rocm_sdk_core", "_rocm_sdk_libraries"):
         espec = importlib.util.find_spec(pacote)
@@ -338,7 +370,7 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
                     gdn_mxfp4: int, primeiro_plano: bool) -> int:
     """Sobe o residente de `napkin resident`, grava o registro e o deixa em segundo plano (ou até o Ctrl+C).
 
-    @param argv Argv do residente (de `argv_residente`), com `controle=`, `pesos=`, `hsaco=` e `contexto=`.
+    @param argv Argv do residente (de `argv_residente`), com `controle=`, `pesos=` e `contexto=`.
     @param modelo Entrada do catálogo do modelo carregado.
     @param pasta_dados Pasta `dados\\residente` (registro e logs).
     @param motor_dll DLL do motor do mesmo build (`kernels\\<id>\\napkin-engine.dll`), gravada no registro.
@@ -363,7 +395,12 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
     opcoes = opcoes_argv(argv)
     controle = opcoes["controle"]
     ambiente = os.environ.copy()
-    ambiente["PATH"] = os.pathsep.join(pastas_rocm_runtime() + [ambiente.get("PATH", "")])
+    rocm_dirs = pastas_rocm_runtime()
+    if eh_windows():
+        ambiente["PATH"] = os.pathsep.join(rocm_dirs + [ambiente.get("PATH", "")])
+    elif rocm_dirs:
+        atual_ld = ambiente.get("LD_LIBRARY_PATH", "")
+        ambiente["LD_LIBRARY_PATH"] = os.pathsep.join(rocm_dirs + ([atual_ld] if atual_ld else []))
     ambiente["GPU_RESOURCE_CACHE_SIZE"] = "0"
     log = pasta_dados / f"resident-{datetime.datetime.now():%Y%m%d-%H%M%S}.log"
     print(f"Loading {modelo['name']} on the GPU (log: {log}) ...", flush=True)
@@ -376,7 +413,7 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
     conteudo = {
         "controle": controle,
         "identidade_servidor_controle": vivo.identidade,
-        "contrato_carga": {"pesos": opcoes["pesos"], "hsaco": opcoes["hsaco"], "contexto": opcoes["contexto"]},
+        "contrato_carga": {"pesos": opcoes["pesos"], "contexto": opcoes["contexto"]},
         "ambiente_diagnostico": {"GPU_RESOURCE_CACHE_SIZE": "0", "MK395_GDN_MXFP4": str(gdn_mxfp4)},
         "comando_residente": argv,
         "residente_exe": argv[0],

@@ -71,8 +71,8 @@ inline constexpr long long PIXELS_MAXIMOS_IMAGEM = 16777216;
 /** @llmdoc Teto de patches por imagem: o max_pixels do processador dividido pela área do patch (65.536). */
 inline constexpr long long PATCHES_MAXIMOS_IMAGEM = PIXELS_MAXIMOS_IMAGEM / (LADO_PATCH * LADO_PATCH);
 
-static_assert(DIM_CABECA * CABECAS == OCULTO_TORRE, "cabeças da torre não cobrem o oculto");
-static_assert(DIM_CABECA_WMMA % 16 == 0 && DIM_CABECA_WMMA >= DIM_CABECA, "cabeça preenchida fora do WMMA");
-static_assert(TENSORES == 333, "a torre tem 333 tensores");
+static_assert(DIM_CABECA * CABECAS == OCULTO_TORRE, "tower heads do not cover the hidden");
+static_assert(DIM_CABECA_WMMA % 16 == 0 && DIM_CABECA_WMMA >= DIM_CABECA, "filled head outside the WMMA");
+static_assert(TENSORES == 333, "the tower has 333 tensors");
 
 }  // namespace megakernel::torre_visao

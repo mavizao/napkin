@@ -79,10 +79,10 @@ inline PlanoRedraftMTP preparar_redraft_mtp(const std::vector<int64_t>& entradas
     if(entradas.size()!=4 || residuos_alvo.size()!=4*REDRAFT_LARGURA_HIDDEN ||
        comprometidos<1 || comprometidos>4 || posicao<1 || contexto_maximo<1 ||
        int64_t(posicao)+4>contexto_maximo || vocabulario<=0)
-        throw std::runtime_error("re-draft fora da forma target M4/contexto");
+        throw std::runtime_error("re-draft outside the M4 target shape/context");
     for(const auto token:entradas)
         if(token<0 || token>=vocabulario || token>INT32_MAX)
-            throw std::runtime_error("token de re-draft fora do vocabulário/I32");
+            throw std::runtime_error("re-draft token outside the vocabulary/I32");
     PlanoRedraftMTP plano;
     const size_t quantidade=size_t(comprometidos-1);
     plano.tokens.reserve(quantidade);plano.comprimentos.reserve(quantidade);
@@ -146,7 +146,7 @@ struct ExecutorRedraftMTP {
      */
     virtual void enfileirar(const int32_t* tokens,const int32_t* comprimentos,uint64_t residuos,uint32_t quantidade) {
         (void)tokens;(void)comprimentos;(void)residuos;(void)quantidade;
-        throw std::runtime_error("executor de re-draft sem enfileiramento em lote");
+        throw std::runtime_error("re-draft executor without batch enqueueing");
     }
 };
 
@@ -184,16 +184,16 @@ public:
                        const std::vector<int32_t>& tabela,int64_t vocabulario)
         :executor_(executor),linhas_(linhas),capacidade_(uint64_t(tabela.size())*16),vocabulario_(vocabulario) {
         if(!forma_draft_prefill_valida(linhas) || tabela.empty() || vocabulario<=0 || vocabulario>INT32_MAX)
-            throw std::runtime_error("forma/tabela/vocabulário de re-draft inválidos");
-        for(const auto pagina:tabela) if(pagina<0) throw std::runtime_error("página negativa no re-draft");
+            throw std::runtime_error("invalid re-draft shape/table/vocabulary");
+        for(const auto pagina:tabela) if(pagina<0) throw std::runtime_error("negative page in the re-draft");
         const auto exigir=[&](const char* nome,uint32_t tipo,uint64_t elementos) {
             uint32_t id=0;bool achou=false;
             for(const auto& ligacao:ligacoes) if(ligacao.nome==nome) {
                 if(achou || ligacao.tipo!=tipo || ligacao.elementos!=elementos || ligacao.categoria!="entrada")
-                    throw std::runtime_error("binding de re-draft incoerente: "+std::string(nome));
+                    throw std::runtime_error("inconsistent re-draft binding: "+std::string(nome));
                 id=ligacao.buffer;achou=true;
             }
-            if(!achou) throw std::runtime_error("binding de re-draft ausente: "+std::string(nome));
+            if(!achou) throw std::runtime_error("missing re-draft binding: "+std::string(nome));
             return id;
         };
         tokens_=exigir("global.argmax",4,linhas);
@@ -208,10 +208,10 @@ public:
         for(const auto& ligacao:ligacoes) if(ligacao.categoria=="estado") {
             const auto esperado=estados.find(ligacao.nome);
             if(esperado==estados.end() || ligacao.tipo!=2 || ligacao.elementos!=esperado->second)
-                throw std::runtime_error("estado duplicado ou fora do contrato QSA de re-draft");
+                throw std::runtime_error("state duplicated or outside the re-draft QSA contract");
             estados.erase(esperado);
         }
-        if(!estados.empty()) throw std::runtime_error("re-draft sem os quatro caches QSA");
+        if(!estados.empty()) throw std::runtime_error("re-draft without the four QSA caches");
         executor_.escrever(tabela_,tabela.data(),tabela.size()*sizeof(int32_t));
     }
     /**
@@ -223,7 +223,7 @@ public:
      */
     void executar(const PlanoRedraftMTP& plano) override {
         if(plano.residuos.size()!=uint64_t(linhas_)*REDRAFT_LARGURA_HIDDEN)
-            throw std::runtime_error("forma exata dos resíduos de re-draft divergente");
+            throw std::runtime_error("mismatched exact shape of the re-draft residuals");
         executar_com_transporte(plano.tokens,plano.comprimentos,[&](uint32_t buffer,uint64_t bytes) {
             executor_.escrever(buffer,plano.residuos.data(),bytes);
         });
@@ -234,7 +234,7 @@ public:
      *   antes iam pelo stream nulo do lote; os bytes gravados e o programa são os mesmos.
      */
     void enfileirar(const int32_t* tokens,const int32_t* comprimentos,uint64_t residuos,uint32_t quantidade) override {
-        if(!residuos) throw std::runtime_error("re-draft enfileirado sem resíduos");
+        if(!residuos) throw std::runtime_error("queued re-draft without residuals");
         enfileirar_com_copia(tokens,comprimentos,quantidade,residuos);
     }
     /**
@@ -253,7 +253,7 @@ public:
     void executar_com_transporte(const std::vector<int32_t>& tokens,
                                 const std::vector<int32_t>& comprimentos,Transporte transportar) {
         if(tokens.size()!=linhas_ || comprimentos.size()!=linhas_)
-            throw std::runtime_error("forma exata do adaptador re-draft divergente");
+            throw std::runtime_error("mismatched exact shape of the re-draft adapter");
         conferir_entradas(tokens.data(),comprimentos.data());
         executor_.escrever(tokens_,tokens.data(),linhas_*sizeof(int32_t));
         transportar(residuos_,uint64_t(linhas_)*REDRAFT_LARGURA_HIDDEN*sizeof(float));
@@ -276,7 +276,7 @@ public:
     void enfileirar_com_transporte(const int32_t* tokens,const int32_t* comprimentos,uint32_t quantidade,
                                   Transporte transportar) {
         if(!tokens || !comprimentos || quantidade!=linhas_)
-            throw std::runtime_error("forma exata do adaptador re-draft divergente");
+            throw std::runtime_error("mismatched exact shape of the re-draft adapter");
         conferir_entradas(tokens,comprimentos);
         executor_.enfileirar_escrita(tokens_,tokens,linhas_*sizeof(int32_t));
         transportar(residuos_,uint64_t(linhas_)*REDRAFT_LARGURA_HIDDEN*sizeof(float));
@@ -303,7 +303,7 @@ public:
      */
     void enfileirar_com_copia(const int32_t* tokens,const int32_t* comprimentos,uint32_t quantidade,uint64_t origem) {
         if(!tokens || !comprimentos || quantidade!=linhas_ || !origem)
-            throw std::runtime_error("forma exata do adaptador re-draft divergente");
+            throw std::runtime_error("mismatched exact shape of the re-draft adapter");
         conferir_entradas(tokens,comprimentos);
         const auto bytes=uint32_t(linhas_*sizeof(int32_t));
         const CopiaDispositivoMTP copia{residuos_,origem,uint64_t(linhas_)*REDRAFT_LARGURA_HIDDEN*sizeof(float)};
@@ -333,7 +333,7 @@ private:
             if(tokens[j]<0 || tokens[j]>=vocabulario_ || comprimentos[j]<0 ||
                uint64_t(comprimentos[j])+1>=capacidade_ ||
                (j && int64_t(comprimentos[j])!=int64_t(comprimentos[j-1])+1))
-                throw std::runtime_error("re-draft fora da capacidade ou ordem causal");
+                throw std::runtime_error("re-draft outside the capacity or causal order");
     }
 };
 
@@ -349,13 +349,13 @@ private:
  */
 inline ExecutorRedraftMTP& conferir_redraft_mtp(const int32_t* tokens,const int32_t* comprimentos,size_t quantidade,
                                               const std::map<uint32_t,ExecutorRedraftMTP*>& executores) {
-    if(!quantidade || quantidade>3 || !tokens || !comprimentos) throw std::runtime_error("lote de re-draft inconsistente");
+    if(!quantidade || quantidade>3 || !tokens || !comprimentos) throw std::runtime_error("inconsistent re-draft batch");
     for(size_t j=0;j<quantidade;++j)
         if(tokens[j]<0 || comprimentos[j]<1 ||
            (j && int64_t(comprimentos[j])!=int64_t(comprimentos[j-1])+1))
-            throw std::runtime_error("entradas de re-draft não causais");
+            throw std::runtime_error("non-causal re-draft inputs");
     const auto it=executores.find(uint32_t(quantidade));
-    if(it==executores.end() || !it->second) throw std::runtime_error("executor de re-draft de forma exata ausente");
+    if(it==executores.end() || !it->second) throw std::runtime_error("exact-shape re-draft executor missing");
     return *it->second;
 }
 
@@ -372,7 +372,7 @@ inline void executar_redraft_mtp(const PlanoRedraftMTP& plano,
     const size_t quantidade=plano.tokens.size();
     if(quantidade>3 || plano.comprimentos.size()!=quantidade ||
        plano.residuos.size()!=quantidade*REDRAFT_LARGURA_HIDDEN)
-        throw std::runtime_error("lote de re-draft inconsistente");
+        throw std::runtime_error("inconsistent re-draft batch");
     if(!quantidade) return;
     conferir_redraft_mtp(plano.tokens.data(),plano.comprimentos.data(),quantidade,executores).executar(plano);
 }

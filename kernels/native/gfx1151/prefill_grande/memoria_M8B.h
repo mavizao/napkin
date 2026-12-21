@@ -76,7 +76,7 @@ inline void conferir_particao_M8B(const ParticaoPrefillM8B& particao) {
         particao.linhasUltimo <= RESTO_MAXIMO_M8B || particao.linhasUltimo > LINHAS_SUBBLOCO_M8B ||
         particao.resto > RESTO_MAXIMO_M8B ||
         uint64_t(particao.subblocos - 1) * LINHAS_SUBBLOCO_M8B + particao.linhasUltimo != particao.tokens)
-        throw std::invalid_argument("partição M8B incoerente ou sem mais de 2048 tokens");
+        throw std::invalid_argument("M8B partition incoherent or without more than 2048 tokens");
 }
 
 /**
@@ -88,7 +88,7 @@ inline void conferir_particao_M8B(const ParticaoPrefillM8B& particao) {
  * @llmdoc A primeira linha do sub-bloco k é 2048·k em todos os bancos persistentes.
  */
 inline uint32_t linhas_subbloco_M8B(const ParticaoPrefillM8B& particao, uint32_t k) {
-    if (k >= particao.subblocos) throw std::invalid_argument("sub-bloco M8B fora da partição");
+    if (k >= particao.subblocos) throw std::invalid_argument("M8B sub-block outside the partition");
     return k + 1 == particao.subblocos ? particao.linhasUltimo : LINHAS_SUBBLOCO_M8B;
 }
 
@@ -180,7 +180,7 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
     };
     const uint32_t todas = (1u << uint32_t(F::TOTAL)) - 1;
     const auto temporarios = [&](uint32_t m) {
-        if (m > capacidadeTokens) throw std::runtime_error("sub-bloco M8B maior que o contexto reservado");
+        if (m > capacidadeTokens) throw std::runtime_error("M8B sub-block larger than the reserved context");
         return planejar_temporarios(prefill_recorrencias::montar_contrato_bloco(m, capacidadeTokens - m,
             capacidadeTokens, janela, partes, tilesPorParte), blocosCabeca);
     };
@@ -195,7 +195,7 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
     plano.capacidadeFaixas = moe_grande::capacidade_faixas_segmentos(particao.tokens, LINHAS_SUBBLOCO_M8B);
     const auto registrar = [&](BancoM8B banco, const char* nome, uint64_t bytes, uint32_t vivos) {
         if (plano.vidas.size() != uint32_t(banco) || !bytes || !vivos)
-            throw std::runtime_error(std::string("banco M8B vazio ou fora de ordem: ") + nome);
+            throw std::runtime_error(std::string("M8B bank empty or out of order: ") + nome);
         plano.vidas.push_back({nome, bytes, 0, vivos, false});
     };
     registrar(BancoM8B::RESIDUO_A, "RESIDUO_A_N", multiplicar_bytes(n, dimensoes_modelo::HC_LARGURA * 4), todas);
@@ -276,7 +276,7 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
     frente.deslocamento = inicioMoE;
     parcelas.deslocamento = alinhar_bytes(somar_bytes(inicioMoE, frente.bytes));
     if (parcelas.deslocamento != somar_bytes(inicioMoE, frente.bytes) || parcelas.deslocamento < fimPasso)
-        throw std::runtime_error("plano M8B: parcelas do MoE fora do fim da frente ou sobre bancos do passo");
+        throw std::runtime_error("M8B plan: MoE terms outside the end of the front or over step banks");
     for (uint32_t id = 0; id < plano.vidas.size(); ++id) {
         const auto& banco = plano.vidas[id];
         plano.bancos[id] = {banco.deslocamento, banco.bytes};
@@ -301,7 +301,7 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
  */
 inline void conferir_arena_M8B(const PlanoMemoriaM8B& plano, uint64_t endereco, uint64_t capacidade) {
     if (!endereco || endereco % 256 || capacidade < plano.bytes || plano.vidas.size() != uint32_t(BancoM8B::TOTAL))
-        throw std::runtime_error("arena M8B ausente, desalinhada ou curta");
+        throw std::runtime_error("M8B arena missing, misaligned or short");
     (void)somar_bytes(endereco, plano.bytes);
     PlanoMemoriaPorFases conferencia;
     conferencia.comum.tokens = plano.particao.tokens;
@@ -321,7 +321,7 @@ inline void conferir_arena_M8B(const PlanoMemoriaM8B& plano, uint64_t endereco, 
  */
 inline uint64_t endereco_M8B(const PlanoMemoriaM8B& plano, uint64_t endereco, BancoM8B banco) {
     const auto indice = uint32_t(banco);
-    if (indice >= plano.bancos.size()) throw std::runtime_error("banco M8B inválido");
+    if (indice >= plano.bancos.size()) throw std::runtime_error("invalid M8B bank");
     return somar_bytes(endereco, plano.bancos[indice].deslocamento);
 }
 
@@ -340,7 +340,7 @@ inline uint64_t endereco_M8B(const PlanoMemoriaM8B& plano, uint64_t endereco, Ba
  */
 inline uint64_t bytes_arena_prefill_M8B(uint32_t maximo, uint32_t contexto, uint32_t blocosCabeca) {
     conferir_quantidade_prefill(maximo);
-    if (maximo > contexto) throw std::runtime_error("prefill M8B maior que o contexto reservado");
+    if (maximo > contexto) throw std::runtime_error("M8B prefill larger than the reserved context");
     if (maximo <= LINHAS_SUBBLOCO_M8B) return 0;
     struct ContaAnterior { uint32_t maximo, contexto, grade; uint64_t bytes; bool pronta; };
     static thread_local ContaAnterior anterior{};

@@ -10,7 +10,7 @@
  */
 #pragma once
 #ifndef _WIN32
-#error "Metadados E3 requerem Windows nativo"
+#error "E3 metadata requires native Windows"
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -42,13 +42,13 @@ struct ArtefatoE3 {
  * @llmdoc Somente I/O, sem executar o conteúdo nem comparar o tamanho com valor declarado. */
 inline std::vector<uint8_t> ler_arquivo_E3(const std::filesystem::path &caminho) {
   std::ifstream arquivo(caminho, std::ios::binary | std::ios::ate);
-  if (!arquivo) throw std::runtime_error("não abriu " + caminho.string());
+  if (!arquivo) throw std::runtime_error("did not open " + caminho.string());
   const auto tamanho = arquivo.tellg();
-  if (tamanho <= 0) throw std::runtime_error("arquivo vazio ou ilegível: " + caminho.string());
+  if (tamanho <= 0) throw std::runtime_error("empty or unreadable file: " + caminho.string());
   std::vector<uint8_t> bytes(static_cast<size_t>(tamanho));
   arquivo.seekg(0);
   if (!arquivo.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
-    throw std::runtime_error("leitura incompleta: " + caminho.string());
+    throw std::runtime_error("incomplete read: " + caminho.string());
   return bytes;
 }
 
@@ -61,7 +61,7 @@ inline std::vector<uint8_t> ler_arquivo_E3(const std::filesystem::path &caminho)
 inline void exigir_campo_E3(std::istream &entrada, const char *esperada) {
   std::string recebida;
   if (!(entrada >> recebida) || recebida != esperada)
-    throw std::runtime_error(std::string("campo E3 inválido: esperado ") + esperada);
+    throw std::runtime_error(std::string("invalid E3 field: expected ") + esperada);
 }
 
 /** Carrega os metadados e os binários de uma forma.
@@ -78,7 +78,7 @@ inline void exigir_campo_E3(std::istream &entrada, const char *esperada) {
  */
 inline ArtefatoE3 carregar_artefato_E3(const std::filesystem::path &caminho) {
   std::ifstream entrada(caminho);
-  if (!entrada) throw std::runtime_error("não abriu metadados: " + caminho.string());
+  if (!entrada) throw std::runtime_error("did not open metadata: " + caminho.string());
   ArtefatoE3 artefato{};
   int versao = 0, fatia_K = 0;
   std::string modo, passos_L2, binario, instrucoes, SHA_binario, SHA_instrucoes;
@@ -100,17 +100,17 @@ inline ArtefatoE3 carregar_artefato_E3(const std::filesystem::path &caminho) {
     exigir_campo_E3(entrada, "IR_HOST"); entrada >> std::quoted(IR_HOST) >> bytes_IR_HOST >> SHA_IR_HOST;
   }
   exigir_campo_E3(entrada, "fim");
-  if (!entrada) throw std::runtime_error("metadados E3 ilegíveis: " + caminho.string());
+  if (!entrada) throw std::runtime_error("unreadable E3 metadata: " + caminho.string());
   entrada >> std::ws;
-  if (!entrada.eof()) throw std::runtime_error("metadados E3 contêm sufixo não reconhecido");
+  if (!entrada.eof()) throw std::runtime_error("E3 metadata contains unrecognized suffix");
   if (passos_L2 == "r") artefato.forma.passos_L2 = 0;
   else if (!passos_L2.empty() && passos_L2.find_first_not_of("0123456789") == std::string::npos && passos_L2.size() <= 4)
     artefato.forma.passos_L2 = std::stoi(passos_L2);
-  else throw std::invalid_argument("passos_L2 dos metadados E3 inválido");
+  else throw std::invalid_argument("invalid E3 metadata passos_L2");
   validar_forma(artefato.forma);
   if (fatia_K != 128)  // indice_A/indice_B (cadeia_e3.hip.h) gravam A e B em passos de K = 128
-    throw std::invalid_argument("forma E3 fisicamente impossível: fatia de K " + std::to_string(fatia_K) +
-                                " e o leiaute do host só grava passos de 128");
+    throw std::invalid_argument("physically impossible E3 shape: K slice " + std::to_string(fatia_K) +
+                                " and the host layout only writes steps of 128");
   artefato.binario = ler_arquivo_E3(std::filesystem::u8path(binario));
   artefato.instrucoes = ler_arquivo_E3(std::filesystem::u8path(instrucoes));
   return artefato;

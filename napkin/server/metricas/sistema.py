@@ -117,7 +117,7 @@ def traduzir_contadores(caminhos: list[str]) -> tuple[list[str], dict]:
         for caminho in caminhos:
             achado = re.match(r"^\\([^\\(]+)(?:\((.*)\))?\\([^\\]+)$", caminho)
             if not achado:
-                raise OSError(f"caminho de contador inválido: {caminho}")
+                raise OSError(f"invalid counter path: {caminho}")
             contador = ctypes.c_void_p()
             rc = pdh.PdhAddEnglishCounterW(consulta, caminho, None, ctypes.byref(contador))
             if rc != 0:
@@ -248,7 +248,7 @@ def interpretar_linha(descritores: list[Optional[dict]], adaptadores: dict, camp
             coluna dela trouxe valor. `ram_usada_gb` exige o total vindo de fora (sai daqui `ram_disponivel_gb`).
     """
     if len(campos) != len(descritores) + 1:
-        raise ValueError(f"linha com {len(campos)} campos para cabeçalho de {len(descritores) + 1}")
+        raise ValueError(f"row with {len(campos)} fields for a header of {len(descritores) + 1}")
     gpu, npu = adaptadores.get("gpu"), adaptadores.get("npu")
     motores: dict[tuple[str, int], float] = {}
     familias: dict[str, float] = {}
@@ -541,37 +541,73 @@ def ram_total_windows_gb() -> float:
     estado = Estado()
     estado.dwLength = ctypes.sizeof(Estado)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(estado)):
-        raise OSError("GlobalMemoryStatusEx falhou")
+        raise OSError("GlobalMemoryStatusEx failed")
     return estado.ullTotalPhys / GIB
 
 
 class LeitorProcLinux:
-    """CPU e RAM pelo /proc fora do Windows.
+    """CPU, RAM e telemetria GPU `amdgpu`/hwmon no Linux (`/proc` + `/sys/class/drm`).
 
-    @llmdoc No WSL mede a máquina virtual, não o Windows; serve só para os testes com o motor simulado.
+    @llmdoc No Linux bare-metal com `amdgpu`, também lê uso da GPU, VRAM/GTT, temperatura e potência via sysfs/hwmon;
+            no WSL sem `/sys/class/drm/card*/device` amdgpu, devolve apenas CPU e RAM.
     """
 
-    def __init__(self, raiz: str = "/proc"):
-        """Guarda a raiz do procfs.
+    def __init__(self, raiz: str = "/proc", raiz_sys: str = "/sys"):
+        """Guarda as raízes do procfs e sysfs.
 
-        @param raiz diretório do procfs (parâmetro para teste).
+        @param raiz Diretório do procfs (parâmetro para teste).
+        @param raiz_sys Diretório do sysfs (parâmetro para teste).
         @return None
         @llmdoc A primeira leitura de CPU só fixa a referência.
         """
         self.raiz = raiz
+        self.raiz_sys = raiz_sys
         self._anterior: Optional[tuple[int, int]] = None
+        self._dev_gpu = self._localizar_gpu_amd()
+
+    def _localizar_gpu_amd(self) -> Optional[Path]:
+        """Localiza o diretório `device/` DRM de uma GPU AMD (`vendor == 0x1002`).
+
+        @return Path | None Diretório do dispositivo ou None se ausente.
+        """
+        raiz_drm = Path(self.raiz_sys) / "class" / "drm"
+        if not raiz_drm.is_dir():
+            return None
+        for entrada in sorted(raiz_drm.iterdir()):
+            if not entrada.name.startswith("card") or "-" in entrada.name:
+                continue
+            dev = entrada / "device"
+            vendor = dev / "vendor"
+            try:
+                if vendor.is_file() and vendor.read_text(encoding="ascii").strip().lower() == "0x1002":
+                    return dev
+            except OSError:
+                continue
+        return None
+
+    def _ler_int(self, caminho: Path) -> Optional[int]:
+        """Lê um inteiro de um arquivo sysfs de linha única.
+
+        @param caminho Arquivo sysfs.
+        @return int | None Valor ou None se ausente/ilegível.
+        """
+        try:
+            return int(caminho.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            return None
 
     def amostrar(self) -> dict:
-        """Lê CPU (delta de /proc/stat) e RAM (/proc/meminfo).
+        """Lê CPU (`/proc/stat`), RAM (`/proc/meminfo`) e sensores GPU `amdgpu`/hwmon quando presentes.
 
-        @return dict com `cpu_pct` (a partir da segunda leitura), `ram_total_gb` e `ram_usada_gb`.
-        @llmdoc Ocupada = total − MemAvailable.
+        @return dict Métricas disponíveis no instante.
+        @llmdoc Ocupada = total − MemAvailable. Sensores sysfs ausentes simplesmente não entram no dict.
         """
         resultado: dict[str, float] = {}
         with open(os.path.join(self.raiz, "stat"), encoding="ascii") as arquivo:
             partes = [int(x) for x in arquivo.readline().split()[1:]]
         ocioso = partes[3] + (partes[4] if len(partes) > 4 else 0)
-        total = sum(partes)
+        # No Linux, os campos 9 e 10 (guest/guest_nice) já estão incluídos em user e nice: somar apenas os 8 primeiros.
+        total = sum(partes[:8])
         if self._anterior and total > self._anterior[1]:
             resultado["cpu_pct"] = 100.0 * (1 - (ocioso - self._anterior[0]) / (total - self._anterior[1]))
         self._anterior = (ocioso, total)
@@ -579,10 +615,35 @@ class LeitorProcLinux:
         with open(os.path.join(self.raiz, "meminfo"), encoding="ascii") as arquivo:
             for linha in arquivo:
                 nome, _, resto = linha.partition(":")
-                info[nome] = int(resto.split()[0]) * 1024
+                partes_m = resto.split()
+                if partes_m and partes_m[0].isdigit():
+                    info[nome] = int(partes_m[0]) * 1024
         if "MemTotal" in info and "MemAvailable" in info:
             resultado["ram_total_gb"] = info["MemTotal"] / GIB
             resultado["ram_usada_gb"] = (info["MemTotal"] - info["MemAvailable"]) / GIB
+        if self._dev_gpu is not None:
+            busy = self._ler_int(self._dev_gpu / "gpu_busy_percent")
+            if busy is not None:
+                resultado["gpu_uso_pct"] = float(busy)
+            vram = self._ler_int(self._dev_gpu / "mem_info_vram_used")
+            if vram is not None:
+                resultado["gpu_mem_dedicada_gb"] = vram / GIB
+            gtt = self._ler_int(self._dev_gpu / "mem_info_gtt_used")
+            if gtt is not None:
+                resultado["gpu_mem_compartilhada_gb"] = gtt / GIB
+            hwmon_dir = self._dev_gpu / "hwmon"
+            if hwmon_dir.is_dir():
+                for hw in sorted(hwmon_dir.iterdir()):
+                    temp = self._ler_int(hw / "temp1_input")
+                    if temp is not None:
+                        resultado["gpu_temp_c"] = temp / 1000.0
+                    pot = self._ler_int(hw / "power1_average")
+                    if pot is None:
+                        pot = self._ler_int(hw / "power1_input")
+                    if pot is not None:
+                        resultado["potencia_w"] = pot / 1_000_000.0
+                    if "gpu_temp_c" in resultado or "potencia_w" in resultado:
+                        break
         return resultado
 
 
@@ -720,12 +781,20 @@ class ColetorSistema:
         """
         ultimos = self._ultimos
         if not NO_WINDOWS:
-            origem = {"cpu_pct": "/proc/stat (Linux; under WSL this is the VM, not Windows)",
+            origem = {"cpu_pct": "/proc/stat (Linux)",
                       "ram_usada_gb": "/proc/meminfo MemTotal − MemAvailable (Linux)",
                       "ram_total_gb": "/proc/meminfo MemTotal (Linux)"}
+            if self._proc and self._proc._dev_gpu is not None:
+                origem.update({
+                    "gpu_uso_pct": "sysfs amdgpu gpu_busy_percent (Linux)",
+                    "gpu_mem_dedicada_gb": "sysfs amdgpu mem_info_vram_used (Linux)",
+                    "gpu_mem_compartilhada_gb": "sysfs amdgpu mem_info_gtt_used (Linux)",
+                    "gpu_temp_c": "sysfs amdgpu hwmon temp1_input (Linux)",
+                    "potencia_w": "sysfs amdgpu hwmon power1_average (Linux)",
+                })
             return {nome: {"fonte": origem.get(nome, ""), "disponivel": nome in ultimos,
                            "motivo": "" if nome in ultimos else
-                           ("outside Windows: no PDH or ADL" if nome not in origem else "no sample yet")}
+                           ("outside Windows: no PDH, ADL or amdgpu sysfs sensor" if nome not in origem else "no sample yet")}
                     for nome in METRICAS_SISTEMA}
         adaptadores = self._typeperf.adaptadores if self._typeperf else {}
         erro_tp = self._typeperf.diagnostico(self.relogio()) if self._typeperf else "typeperf not started"

@@ -20,8 +20,8 @@ struct ControleGPU {
     uint32_t chegadas_grupo[4][32];
 };
 static_assert(sizeof(ControleGPU) == 640 && offsetof(ControleGPU, chegadas_grupo) == 128,
-              "ControleGPU: linha 0 e quatro linhas de chegada de 128 B");
-static_assert(offsetof(ControleGPU, erro) == 12, "ControleGPU: erro no deslocamento 12");
+              "ControleGPU: line 0 and four arrival lines of 128 B");
+static_assert(offsetof(ControleGPU, erro) == 12, "ControleGPU: error at offset 12");
 enum class ErroRuntime : uint32_t {
     NENHUM = 0, TIMEOUT_RESIDENCIA = 1, TIMEOUT_FILA = 2,
     FILA_EXCEDIDA = 3, TAREFA_REPETIDA = 4, DESCRITOR_INVALIDO = 5,
@@ -209,7 +209,7 @@ struct EntradasLoteGPU {
     CopiaLoteGPU copias[MAX_COPIAS_LOTE];
 };
 static_assert(sizeof(EntradasLoteGPU) == MAX_ESCRITAS_LOTE * 48u + MAX_COPIAS_LOTE * 32u, "EntradasLoteGPU ABI");
-static_assert(sizeof(EntradasLoteGPU) <= 1024u, "EntradasLoteGPU cabe no limite de kernarg sem spill");
+static_assert(sizeof(EntradasLoteGPU) <= 1024u, "EntradasLoteGPU fits within the kernarg limit without spill");
 
 /**
  * Entrada de dispersão para consolidar escritas pequenas do verify num único kernel (A1.3b).

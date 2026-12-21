@@ -58,12 +58,12 @@ public:
      * @llmdoc abrir_requisicao_sessao com o ordinal global: o prefixo NPU vai da base ao último múltiplo de 2048.
      */
     void abrir(uint32_t vaga,uint32_t total,uint32_t base) {
-        if(dono_) throw ErroIntegracao("abertura NPU da vaga "+std::to_string(vaga)+" com a requisição da vaga "+
-                                       std::to_string(*dono_)+" aberta");
+        if(dono_) throw ErroIntegracao("NPU opening of slot "+std::to_string(vaga)+" with the request of slot "+
+                                       std::to_string(*dono_)+" open");
         const uint64_t requisicao=coordenador_.requisicao_atual();
         coordenador_.abrir_requisicao_sessao(requisicao,total,base);
         dono_=vaga;
-        std::fprintf(stderr,"lote_NPU requisicao=%llu vaga=%u total=%u base=%u estado=aberta\n",
+        std::fprintf(stderr,"batch_NPU request=%llu slot=%u total=%u base=%u state=open\n",
                      (unsigned long long)requisicao,vaga,total,base);
         std::fflush(stderr);
     }
@@ -77,11 +77,11 @@ public:
      * @llmdoc cancelar_requisicao_sessao devolve à capacidade o prefixo do cabeçalho; o ordinal não avança.
      */
     void cancelar(uint32_t vaga) {
-        exigir_dono(vaga,"cancelamento");
+        exigir_dono(vaga,"cancellation");
         const uint64_t requisicao=coordenador_.requisicao_atual();
         coordenador_.cancelar_requisicao_sessao(requisicao);
         dono_.reset();
-        std::fprintf(stderr,"lote_NPU requisicao=%llu vaga=%u estado=cancelada\n",(unsigned long long)requisicao,vaga);
+        std::fprintf(stderr,"batch_NPU request=%llu slot=%u state=canceled\n",(unsigned long long)requisicao,vaga);
         std::fflush(stderr);
     }
 
@@ -94,11 +94,11 @@ public:
      * @llmdoc concluir_requisicao_sessao confere o consumo e a quiescência e publica `RESULTADO NPU REQUISICAO`.
      */
     void concluir(uint32_t vaga) {
-        exigir_dono(vaga,"conclusão");
+        exigir_dono(vaga,"completion");
         const uint64_t requisicao=coordenador_.requisicao_atual();
         coordenador_.concluir_requisicao_sessao(requisicao);
         dono_.reset();
-        std::fprintf(stderr,"lote_NPU requisicao=%llu vaga=%u estado=concluida\n",(unsigned long long)requisicao,vaga);
+        std::fprintf(stderr,"batch_NPU request=%llu slot=%u state=completed\n",(unsigned long long)requisicao,vaga);
         std::fflush(stderr);
     }
 
@@ -116,7 +116,7 @@ public:
      */
     void exigir_dono(uint32_t vaga,const char* operacao) const {
         if(dono_!=std::optional<uint32_t>(vaga))
-            throw ErroIntegracao(std::string(operacao)+" NPU da vaga "+std::to_string(vaga)+" sem a requisição NPU dela aberta");
+            throw ErroIntegracao(std::string(operacao)+" NPU of slot "+std::to_string(vaga)+" without its NPU request open");
     }
 
     /** @return Coordenador& coordenador compartilhado @llmdoc Sem cópia. */

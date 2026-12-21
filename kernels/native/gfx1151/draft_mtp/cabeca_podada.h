@@ -26,7 +26,7 @@
 namespace megakernel::draft_podado {
 constexpr uint32_t VOCABULARIO_PODADO=32768;
 constexpr uint32_t LARGURA_CABECA=dimensoes_modelo::OCULTO;
-static_assert(LARGURA_CABECA % 16 == 0, "A1.4: OCULTO deve ser múltiplo de 16 bytes para cópia uint4");
+static_assert(LARGURA_CABECA % 16 == 0, "A1.4: OCULTO must be a multiple of 16 bytes for uint4 copy");
 constexpr uint32_t GRUPOS16_POR_LINHA = LARGURA_CABECA / 16;
 constexpr uint32_t BASE_COMUM_ESTENDIDA = 2u * VOCABULARIO_PODADO;
 
@@ -76,15 +76,15 @@ struct BancoCabecaPodadaCompartilhada {
 inline ParticaoPodadaLote particionar_cabeca_podada(uint32_t n_total, uint32_t partes_total, uint32_t grid_base,
                                                     uint32_t largura_estreita) {
     if (!n_total || !partes_total || !grid_base || !largura_estreita)
-        throw std::runtime_error("partição da cabeça podada: parâmetros nulos");
+        throw std::runtime_error("pruned head partition: null parameters");
     const uint32_t faixas_base = (partes_total / grid_base) * grid_base;
     const uint32_t faixas_cauda = partes_total - faixas_base;
     const uint32_t linhas_cauda = faixas_cauda * largura_estreita;
     if (linhas_cauda > n_total)
-        throw std::runtime_error("partição da cabeça podada: cauda excede total de linhas");
+        throw std::runtime_error("pruned head partition: tail exceeds total rows");
     const uint32_t linhas_base = n_total - linhas_cauda;
     if (linhas_base % 64u != 0u || linhas_cauda % 64u != 0u)
-        throw std::runtime_error("partição da cabeça podada: fronteira desalinhada a 64 linhas");
+        throw std::runtime_error("pruned head partition: boundary misaligned to 64 rows");
     return ParticaoPodadaLote{linhas_base, linhas_cauda, faixas_base, faixas_cauda};
 }
 
@@ -99,10 +99,10 @@ inline ParticaoPodadaLote particionar_cabeca_podada(uint32_t n_total, uint32_t p
  */
 inline void validar_selecao(const std::vector<int32_t>& ids,uint32_t vocabulario) {
     if(ids.size()!=VOCABULARIO_PODADO || vocabulario<VOCABULARIO_PODADO || vocabulario>INT32_MAX)
-        throw std::runtime_error("seleção draft fora de 32768 IDs/vocabulário");
+        throw std::runtime_error("draft selection outside 32768 IDs/vocabulary");
     for(size_t i=0;i<ids.size();++i)
         if(ids[i]<0 || uint32_t(ids[i])>=vocabulario || (i && ids[i]<=ids[i-1]))
-            throw std::runtime_error("seleção draft fora da ordem, repetida ou inválida");
+            throw std::runtime_error("draft selection out of order, repeated or invalid");
 }
 
 /**
@@ -183,11 +183,11 @@ inline void preparar_base_comum_compartilhada(const uint4* pesos_completos, cons
                                               float* escalas_base_dst, uint32_t blocos, hipStream_t fluxo) {
     if (!pesos_completos || !escalas_completas || !ids_base || !pesos_base_dst || !escalas_base_dst || !linhas_base ||
         !blocos)
-        throw std::runtime_error("base comum compartilhada da cabeça podada: argumentos inválidos");
+        throw std::runtime_error("shared common base of the pruned head: invalid arguments");
     hipLaunchKernelGGL(preparar_pesos_faixa, dim3(blocos), dim3(256), 0, fluxo, pesos_completos, escalas_completas,
                        ids_base, linhas_base, pesos_base_dst, escalas_base_dst);
     if (hipGetLastError() != hipSuccess)
-        throw std::runtime_error("HIP recusou preparar_base_comum_compartilhada");
+        throw std::runtime_error("HIP rejected preparar_base_comum_compartilhada");
 }
 
 /**
@@ -268,14 +268,14 @@ inline void lancar_cabeca(const uint8_t* pesos,const float* escalas,const uint16
                          f3s::ResultadoCabeca* resultado,int32_t* saida,uint32_t* erro,
                          uint32_t blocos,hipStream_t fluxo) {
     if(!pesos || !escalas || !ativacao || !ids || !parciais || !ticket || !resultado || !saida || !erro ||
-       !blocos || blocos>65535) throw std::runtime_error("buffers/geometria da cabeça draft inválidos");
+       !blocos || blocos>65535) throw std::runtime_error("invalid draft head buffers/geometry");
     if(hipMemsetAsync(ticket,0,sizeof(unsigned int),fluxo)!=hipSuccess ||
        hipMemsetAsync(erro,0,sizeof(uint32_t),fluxo)!=hipSuccess)
-        throw std::runtime_error("HIP recusou zeragem da cabeça draft");
+        throw std::runtime_error("HIP rejected zeroing of the draft head");
     hipLaunchKernelGGL((f3s::cabeca_int8_topk<1,1>),dim3(blocos),dim3(f3s::CAB_BLOCO),0,fluxo,
                       pesos,escalas,ativacao,int(VOCABULARIO_PODADO),parciais,ticket,resultado,nullptr);
-    if(hipGetLastError()!=hipSuccess) throw std::runtime_error("HIP recusou cabeça draft podada");
+    if(hipGetLastError()!=hipSuccess) throw std::runtime_error("HIP rejected pruned draft head");
     hipLaunchKernelGGL(remapear_resultado,dim3(1),dim3(1),0,fluxo,resultado,ids,saida,erro);
-    if(hipGetLastError()!=hipSuccess) throw std::runtime_error("HIP recusou remapeamento draft");
+    if(hipGetLastError()!=hipSuccess) throw std::runtime_error("HIP rejected draft remapping");
 }
 }  // namespace megakernel::draft_podado

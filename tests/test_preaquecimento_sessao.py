@@ -123,14 +123,14 @@ def test_fronteira_absoluta_do_ngram():
     aquecedor.mapa, aquecedor.pedido = mapa, pedido
     tarefa = aquecedor.iniciar(tokens, [3], base=2)
     try:
-        assert recebeu.wait(2), "trabalhador não chegou ao pedido de páginas"
+        assert recebeu.wait(2), "worker did not reach the page request"
     finally:
         recibo = tarefa.encerrar()
     assert recibo["erro"] is None
     assert [(p["inicio"], p["fim"]) for p in recibo["por_pedaco"]] == [(2, 5)]
     ids = sorted({r for i in (2, 3, 4) for r in engram.ids_ngram_token(constantes, *tokens[i-2:i+1], eos=0)})
     mapa.faixas.assert_called_once_with(ids)
-    with pytest.raises(ValueError, match="sufixo"):
+    with pytest.raises(ValueError, match="suffix"):
         aquecedor.iniciar(tokens, [5], base=2)
 
 
@@ -141,8 +141,8 @@ def test_opcao_recusa_configuracao_invalida(bancada_falsa):
     @return None
     @llmdoc A configuração inválida não pode tomar a trava nem abrir troca.
     """
-    with pytest.raises(ValueError, match="booleano"):
+    with pytest.raises(ValueError, match="boolean"):
         bancada_falsa.criar_262k(base.ARGV_SESSAO_KV_262K, configuracao={"preaquecer_engram": "true"})
-    with pytest.raises(ValueError, match="sessão aberta M8B"):
+    with pytest.raises(ValueError, match="M8B open session"):
         bancada_falsa.criar_262k(configuracao={"preaquecer_engram": True})
     assert bancada_falsa.trava_livre() and not bancada_falsa.residente.trocas

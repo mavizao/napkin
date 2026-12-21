@@ -106,7 +106,7 @@ class TorreVisaoServeHIP final : public TorreVisaoServe {
      * @throws std::runtime_error linhasMax nulo
      */
     static uint64_t valores_maximos(uint32_t linhasMax) {
-        if(!linhasMax) throw std::runtime_error("torre de visão sem imagem_linhas_max");
+        if(!linhasMax) throw std::runtime_error("vision tower without imagem_linhas_max");
         return uint64_t(linhasMax)*torre_visao::PATCHES_POR_TOKEN*torre_visao::ENTRADA_PATCH;
     }
 
@@ -138,15 +138,15 @@ public:
      */
     TorreVisaoServeHIP(const std::filesystem::path& shard,uint32_t linhasMax)
         : banco_(shard),valoresMax_(valores_maximos(linhasMax)),
-          pixelsBF16_(valoresMax_*2,"hipMalloc dos pixels BF16 da torre"),
-          pixelsF32_(valoresMax_*4,"hipMalloc dos pixels F32 da torre"),executor_(banco_.pesos) {
+          pixelsBF16_(valoresMax_*2,"hipMalloc of the tower BF16 pixels"),
+          pixelsF32_(valoresMax_*4,"hipMalloc of the tower F32 pixels"),executor_(banco_.pesos) {
         const auto inicio=std::chrono::steady_clock::now();
         executor_.reservar({{1u,uint32_t(torre_visao::JUNCAO),uint32_t(torre_visao::JUNCAO)*linhasMax}});
         if(const auto pior=grade_preenchimento_maximo(linhasMax); !pior.empty()) executor_.reservar(pior);
         size_t livre=0,total=0;
-        exigir_HIP_torre(hipMemGetInfo(&livre,&total),"memória livre depois da reserva da torre");
-        std::printf("serve torre_visao banco=%llu reserva_pixels=%llu reserva_trabalho=%llu linhas_imagem=%u "
-                    "livre_GPU=%zu parede_ms=%.1f\n",(unsigned long long)banco_.pesos.bytes,
+        exigir_HIP_torre(hipMemGetInfo(&livre,&total),"free memory after the tower reservation");
+        std::printf("serve torre_visao bank=%llu reserve_pixels=%llu reserve_work=%llu rows_image=%u "
+                    "free_GPU=%zu wall_ms=%.1f\n",(unsigned long long)banco_.pesos.bytes,
                     (unsigned long long)(valoresMax_*6),(unsigned long long)executor_.bytes_trabalho(),linhasMax,livre,
                     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-inicio).count());
         std::fflush(stdout);
@@ -164,9 +164,9 @@ public:
     std::string motivo_recusa(const std::vector<std::array<uint32_t,3>>& grades) const {
         uint64_t patches=0;
         for(const auto& g:grades) patches+=uint64_t(g[0])*g[1]*g[2];
-        if(patches*torre_visao::ENTRADA_PATCH>valoresMax_) return "pixels de imagem acima da reserva da torre";
+        if(patches*torre_visao::ENTRADA_PATCH>valoresMax_) return "image pixels above the tower reservation";
         try {
-            if(!executor_.cabe(grades)) return "imagens acima da memoria reservada da torre (preenchimento da atencao)";
+            if(!executor_.cabe(grades)) return "images above the tower reserved memory (attention padding)";
         } catch(const std::exception& erro) {
             return erro.what();
         }
@@ -185,21 +185,21 @@ public:
         const auto inicio=std::chrono::steady_clock::now();
         const uint64_t valores=pixels.size();
         if(!valores || valores%torre_visao::ENTRADA_PATCH || valores>valoresMax_)
-            throw std::runtime_error("pixels da torre fora da largura do patch ou acima da reserva");
+            throw std::runtime_error("tower pixels outside the patch width or above the reservation");
         const uint32_t patches=uint32_t(valores/torre_visao::ENTRADA_PATCH);
         auto* bf16=static_cast<uint16_t*>(pixelsBF16_.ponteiro());
         auto* f32=static_cast<float*>(pixelsF32_.ponteiro());
-        exigir_HIP_torre(hipMemcpy(bf16,pixels.data(),valores*2,hipMemcpyHostToDevice),"cópia dos pixels BF16");
+        exigir_HIP_torre(hipMemcpy(bf16,pixels.data(),valores*2,hipMemcpyHostToDevice),"BF16 pixels copy");
         const uint32_t blocos=uint32_t(std::min<uint64_t>((valores+255)/256,8192));
         expandir_pixels_BF16_F32<<<blocos,256,0,nullptr>>>(bf16,f32,valores);
-        exigir_HIP_torre(hipGetLastError(),"expansão dos pixels BF16 para F32");
+        exigir_HIP_torre(hipGetLastError(),"BF16 to F32 pixels expansion");
         executor_.executar(f32,patches,grades,saida,nullptr);
-        exigir_HIP_torre(hipStreamSynchronize(nullptr),"conclusão da torre");
+        exigir_HIP_torre(hipStreamSynchronize(nullptr),"tower completion");
         const double parede=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-inicio).count();
         size_t livre=0,total=0;
-        exigir_HIP_torre(hipMemGetInfo(&livre,&total),"memória livre depois da torre");
-        std::fprintf(stderr,"torre_visao imagens=%zu patches=%u tokens=%u parede_ms=%.3f banco_bytes=%llu "
-                     "trabalho_bytes=%llu pixels_bytes=%llu livre_GPU=%zu\n",grades.size(),patches,
+        exigir_HIP_torre(hipMemGetInfo(&livre,&total),"free memory after the tower");
+        std::fprintf(stderr,"torre_visao images=%zu patches=%u tokens=%u wall_ms=%.3f bank_bytes=%llu "
+                     "work_bytes=%llu pixels_bytes=%llu free_GPU=%zu\n",grades.size(),patches,
                      patches/uint32_t(torre_visao::PATCHES_POR_TOKEN),parede,(unsigned long long)banco_.pesos.bytes,
                      (unsigned long long)executor_.bytes_trabalho(),(unsigned long long)(valoresMax_*6),livre);
         std::fflush(stderr);

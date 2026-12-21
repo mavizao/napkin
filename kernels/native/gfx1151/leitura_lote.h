@@ -25,35 +25,35 @@ constexpr uint32_t MAX_LEITURAS=100000;
 inline uint64_t validar_leituras(const LeituraGPU* leituras,uint32_t n,uint64_t destino_bytes,
         const FaixasProprias& faixas,uint64_t limite=LIMITE_PADRAO,uint32_t alinhamento=1) {
     if (!limite || destino_bytes>limite || destino_bytes>std::numeric_limits<size_t>::max())
-        throw std::runtime_error("Destino excede limite de leitura em lote");
+        throw std::runtime_error("Destination exceeds batch read limit");
     if (!alinhamento || alinhamento>16 || (alinhamento&(alinhamento-1)))
-        throw std::runtime_error("Alinhamento deve ser potência de dois em 1–16");
+        throw std::runtime_error("Alignment must be a power of two in 1-16");
     if (n>MAX_LEITURAS || (n && (!leituras || reinterpret_cast<uintptr_t>(leituras)%alignof(LeituraGPU))))
-        throw std::runtime_error("Tabela de leituras ausente/desalinhada/excessiva");
+        throw std::runtime_error("Read table missing/misaligned/excessive");
     for (auto f:faixas) if (!f.first || !f.second || f.second>UINT64_MAX-f.first)
-        throw std::runtime_error("Allocation própria inválida");
+        throw std::runtime_error("Invalid own allocation");
     uint64_t total=0;std::vector<std::pair<uint64_t,uint64_t>> destinos;destinos.reserve(n);
     for (uint32_t i=0;i<n;++i) {
         auto l=leituras[i];
         if (!l.endereco || !l.nbytes || l.nbytes>UINT64_MAX-l.endereco || l.nbytes>std::numeric_limits<size_t>::max())
-            throw std::runtime_error("Faixa GPU vazia ou com overflow");
+            throw std::runtime_error("Empty or overflowing GPU range");
         if (l.endereco%alinhamento || l.offset_destino%alinhamento || l.nbytes%alinhamento)
-            throw std::runtime_error("Leitura não respeita alinhamento declarado");
+            throw std::runtime_error("Read does not respect the declared alignment");
         if (l.offset_destino>destino_bytes || l.nbytes>destino_bytes-l.offset_destino)
-            throw std::runtime_error("Faixa fora do destino HOST");
+            throw std::runtime_error("Range outside the HOST destination");
         bool propria=false;
         for (auto f:faixas) {
             if (l.endereco>=f.first && l.endereco-f.first<=f.second && l.nbytes<=f.second-(l.endereco-f.first)) {
                 propria=true;break;
             }
         }
-        if (!propria) throw std::runtime_error("Leitura fora das alocações da sessão");
-        if (l.nbytes>limite-total) throw std::runtime_error("Total de bytes excede limite de leitura em lote");
+        if (!propria) throw std::runtime_error("Read outside the session allocations");
+        if (l.nbytes>limite-total) throw std::runtime_error("Total bytes exceed batch read limit");
         total+=l.nbytes;destinos.push_back({l.offset_destino,l.offset_destino+l.nbytes});
     }
     std::sort(destinos.begin(),destinos.end());
     for (size_t i=1;i<destinos.size();++i) if (destinos[i].first<destinos[i-1].second)
-        throw std::runtime_error("Destinos de leituras sobrepostos");
+        throw std::runtime_error("Overlapping read destinations");
     return total;
 }
 
@@ -79,7 +79,7 @@ class LeitorLote {
     }
 public:
     explicit LeitorLote(uint64_t limite=LIMITE_PADRAO):limite_(limite) {
-        if (!limite || limite>std::numeric_limits<size_t>::max()) throw std::runtime_error("Limite pinned inválido");
+        if (!limite || limite>std::numeric_limits<size_t>::max()) throw std::runtime_error("Invalid pinned limit");
     }
     LeitorLote(const LeitorLote&)=delete;
     LeitorLote& operator=(const LeitorLote&)=delete;
@@ -92,11 +92,11 @@ public:
     // Destino só é escrito depois de TODAS as cópias e sync terem sucesso.
     void ler(const LeituraGPU* leituras,uint32_t n,void* destino,uint64_t destino_bytes,
              const FaixasProprias& faixas,uint32_t alinhamento=1) {
-        if (falhou_) throw std::runtime_error("Leitor invalidado por falha ao drenar stream");
-        if (destino_bytes && !destino) throw std::runtime_error("Destino HOST nulo");
+        if (falhou_) throw std::runtime_error("Reader invalidated by failure to drain stream");
+        if (destino_bytes && !destino) throw std::runtime_error("Null HOST destination");
         // Valida pointer/count antes de copiar a tabela fornecida pelo chamador.
         if (n>MAX_LEITURAS || (n && (!leituras || reinterpret_cast<uintptr_t>(leituras)%alignof(LeituraGPU))))
-            throw std::runtime_error("Tabela de leituras ausente/desalinhada/excessiva");
+            throw std::runtime_error("Read table missing/misaligned/excessive");
         std::vector<LeituraGPU> plano;if (n) plano.assign(leituras,leituras+n);
         validar_leituras(plano.data(),n,destino_bytes,faixas,limite_,alinhamento);
         if (!n) return;
