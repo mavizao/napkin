@@ -511,7 +511,7 @@ void carregar(Residente& r) {
  * @param r residente
  * @param pedido {"comando":"motor","dll":…,"argv":[dll,chave=valor…],"erros":<stderr da captura>,"rotulo":…}
  * @param canal canal de controle (respostas `recusa`, `conectar` e `fim`)
- * @return void
+ * @return bool true se o canal de controle seguiu aberto após a resposta; false se o cliente fechou o canal ao final
  * @throws std::runtime_error: falha de preparação (pipes, arquivo, conexão) ou de SetStdHandle; quem chama
  *   responde `erro` e contamina o residente
  * @llmdoc O arquivo de stderr já existe (o medidor o cria, como no processo novo) e é aberto para escrita com
@@ -520,16 +520,18 @@ void carregar(Residente& r) {
  *   antes_troca, antes_carregar_dll, apos_motor (motor retornou, DLL carregada), apos_descarregar_dll e depois_troca;
  *   o motor escreve as fronteiras internas (MEMORIA_TROCA) no stderr da captura. O juiz faz as diferenças. Com
  *   rastrear_hip=1, "rastreio" leva os recursos HIP criados pelo motor e vivos quando ele retornou (senão null).
+ *   Se o cliente fechar o canal de controle depois de a troca já concluir limpa (`!r.contaminado`), devolve `false`
+ *   sem contaminar os pesos para que o laço principal reabra o canal em `manter_vivo=1`.
  */
-void atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) {
+bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) {
     const uint32_t troca=++r.trocas;
     const auto recusar=[&](const std::string& motivo,const std::string& extra) {
         canal.escrever("{\"etapa\":\"recusa\",\"troca\":"+std::to_string(troca)+",\"motivo\":"+texto_JSON(motivo)+extra+"}");
     };
-    if(r.contaminado) { recusar("resident contaminated: "+r.motivo,""); return; }
+    if(r.contaminado) { recusar("resident contaminated: "+r.motivo,""); return true; }
     const std::string dll=pedido["dll"].str(),erros=pedido["erros"].str(),rotulo=pedido["rotulo"].str();
     const auto& lista=pedido["argv"];
-    if(lista.tipo!=json::Valor::Tipo::LISTA || lista.lista.size()<2) { recusar("request without argv",""); return; }
+    if(lista.tipo!=json::Valor::Tipo::LISTA || lista.lista.size()<2) { recusar("request without argv",""); return true; }
     std::vector<std::string> argumentos{dll};
     for(size_t i=1;i<lista.lista.size();++i) argumentos.push_back(lista.lista[i].str());
     if(r.o.mxfp4_delta_e8m0) {
@@ -545,7 +547,7 @@ void atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
         const bool delta_efetivo=delta_motor_ligado || (!delta_motor_desligado && env_def && env_val);
         if(!tem_serve_lote || !delta_efetivo) {
             recusar("resident loaded with mxfp4_delta_e8m0=1 requires a serve_lote engine with mxfp4_delta_e8m0=sim","");
-            return;
+            return true;
         }
     }
     if(!r.npu_xrt_disponivel) {
@@ -553,7 +555,7 @@ void atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
             const auto& ag=argumentos[i];
             if(ag.rfind("prefill_NPU=",0)==0 && ag.size()>12) {
                 recusar("xrt_coreutil.dll missing in the resident (npu_xrt=0): prefill_NPU route refused before loading the DLL; use GPU_declarada (--no-npu)","");
-                return;
+                return true;
             }
         }
     }
@@ -611,10 +613,14 @@ void atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
     const hipError_t sincronizacao=hipDeviceSynchronize();
     if(sincronizacao!=hipSuccess) {  // sem medir com o dispositivo em erro
         r.contaminar(std::string("HIP error after the exchange: ")+hipGetErrorString(sincronizacao));
-        canal.escrever("{\"etapa\":\"fim\",\"troca\":"+std::to_string(troca)+",\"rotulo\":"+texto_JSON(rotulo)+
-                       ",\"codigo\":"+std::to_string(d.codigo)+",\"falha\":"+texto_JSON(d.falha)+
-                       ",\"contaminado\":true,\"motivo\":"+texto_JSON(r.motivo)+"}");
-        return;
+        try {
+            canal.escrever("{\"etapa\":\"fim\",\"troca\":"+std::to_string(troca)+",\"rotulo\":"+texto_JSON(rotulo)+
+                           ",\"codigo\":"+std::to_string(d.codigo)+",\"falha\":"+texto_JSON(d.falha)+
+                           ",\"contaminado\":true,\"motivo\":"+texto_JSON(r.motivo)+"}");
+        } catch(const std::exception&) {
+            return false;
+        }
+        return true;
     }
     medir("depois_troca");
     memoria+="]";
@@ -634,11 +640,31 @@ void atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
                   "\"s_motor\":%.3f,\"s_descarregar_dll\":%.3f",
                   d.codigo,d.executou ? "true" : "false",d.descarregado ? "true" : "false",d.s_carregar,d.s_motor,
                   d.s_descarregar);
-    canal.escrever("{\"etapa\":\"fim\",\"troca\":"+std::to_string(troca)+",\"rotulo\":"+texto_JSON(rotulo)+","+numeros+
-                   ",\"memoria\":"+memoria+",\"pronto\":"+memoria_JSON("pronto",r.pronto)+
-                   ",\"rastreio\":"+rastreio+
-                   ",\"falha\":"+texto_JSON(d.falha)+",\"contaminado\":"+(r.contaminado ? "true" : "false")+
-                   ",\"motivo\":"+texto_JSON(r.motivo)+"}");
+    const std::string resposta_fim=
+        "{\"etapa\":\"fim\",\"troca\":"+std::to_string(troca)+",\"rotulo\":"+texto_JSON(rotulo)+","+numeros+
+        ",\"memoria\":"+memoria+",\"pronto\":"+memoria_JSON("pronto",r.pronto)+
+        ",\"rastreio\":"+rastreio+
+        ",\"falha\":"+texto_JSON(d.falha)+",\"contaminado\":"+(r.contaminado ? "true" : "false")+
+        ",\"motivo\":"+texto_JSON(r.motivo)+"}";
+    if(!r.contaminado) {
+        try {
+            canal.escrever(resposta_fim);
+        } catch(const std::exception& e) {
+            // A troca já concluiu limpa (hipDeviceSynchronize OK, DLL descarregada e !r.contaminado):
+            // desconexão tardia do cliente no canal de controle (ex.: EPIPE no POSIX) não corrompe os pesos.
+            std::printf("EXCHANGE %u finished cleanly (client closed control before final reply: %s); resident weights kept\n",
+                        troca,e.what());
+            std::fflush(stdout);
+            return false;
+        }
+        return true;
+    }
+    try {
+        canal.escrever(resposta_fim);
+    } catch(const std::exception&) {
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -746,12 +772,18 @@ int main(int argc,char** argv) {
                         const json::Valor pedido=json::analisar(linha);
                         const std::string comando=pedido["comando"].str();
                         if(comando=="estado") canal->escrever(estado_JSON(r));
-                        else if(comando=="motor") atender_motor(r,pedido,*canal);
+                        else if(comando=="motor") {
+                            if(!atender_motor(r,pedido,*canal)) break;
+                        }
                         else if(comando=="encerrar") encerrar=true;
                         else throw std::runtime_error("unknown command: "+comando);
                     } catch(const std::exception& e) {
                         r.contaminar(std::string("request failed: ")+e.what());
-                        canal->escrever("{\"etapa\":\"erro\",\"motivo\":"+texto_JSON(e.what())+"}");
+                        try {
+                            canal->escrever("{\"etapa\":\"erro\",\"motivo\":"+texto_JSON(e.what())+"}");
+                        } catch(const std::exception&) {
+                            break;
+                        }
                     }
                 }
 #if !defined(_WIN32)

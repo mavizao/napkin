@@ -264,10 +264,61 @@ def localizar_ferramentas() -> Ferramentas:
     return Ferramentas(sdk=sdk, msvc=None, kit_um=None, xrt=None)
 
 
-def argv_comum_host(f: Ferramentas) -> list[str]:
+def _resolver_alvo_libamdhip64_linux(sdk: Path) -> Path | None:
+    """Verifica se `<sdk>/lib/libamdhip64.so` existe; se faltar, escolhe a `libamdhip64.so.*` versionada para o shim.
+
+    @param sdk Raiz real do ROCm SDK no Linux (ex.: `/opt/rocm` ou `_rocm_sdk_core`).
+    @return Path | None `None` quando `<sdk>/lib/libamdhip64.so` já existe e é válido; senão o alvo versionado.
+    @throws SystemExit Se `libamdhip64.so` estiver ausente/quebrado e não houver `libamdhip64.so.*` em `sdk / 'lib'`.
+    @llmdoc Função pura (sem escrita em disco), compartilhada entre `--dry-run` e `preparar_sdk_linux`.
+    """
+    lib_dir = sdk / "lib"
+    if (lib_dir / "libamdhip64.so").exists():
+        return None
+    candidatas = [p for p in lib_dir.glob("libamdhip64.so.*") if p.is_file()]
+    if not candidatas:
+        raise SystemExit(f"{lib_dir / 'libamdhip64.so'} not found and no versioned libamdhip64.so.* in {lib_dir}")
+    return min(candidatas, key=lambda p: (len(p.name.split(".")), p.name))
+
+
+def preparar_sdk_linux(sdk: Path, preparo: Path) -> Path:
+    """Garante `<sdk>/lib/libamdhip64.so` para o `--hip-link` no Linux, criando shim de symlinks se a wheel omitir.
+
+    @param sdk Raiz real do ROCm SDK no Linux (ex.: `/opt/rocm` ou `_rocm_sdk_core`).
+    @param preparo Pasta temporária do build onde o shim (se necessário) será criado e removido ao final.
+    @return Path O próprio `sdk` se `lib/libamdhip64.so` existir; senão a raiz do shim em `preparo / 'rocm-sdk-shim'`.
+    @throws SystemExit Se não existir `libamdhip64.so` nem nenhuma `libamdhip64.so.*` versionada em `sdk / 'lib'`.
+    @llmdoc A wheel Python Linux `rocm-sdk-core` empacota `libamdhip64.so.7` sem o symlink unversioned `libamdhip64.so`
+            que `clang++ --hip-link` abre diretamente sob `--rocm-path`/`--hip-path`. O shim espelha `sdk` e `sdk/lib`
+            por symlinks em `preparo` sem tocar em `site-packages` (ignorando eventual `libamdhip64.so` quebrado em
+            `sdk/lib`); `-Wl,-rpath` continua apontando para `sdk / 'lib'`.
+    """
+    alvo = _resolver_alvo_libamdhip64_linux(sdk)
+    if alvo is None:
+        return sdk
+    lib_dir = sdk / "lib"
+    shim = preparo / "rocm-sdk-shim"
+    if shim.exists():
+        shutil.rmtree(shim)
+    shim_lib = shim / "lib"
+    shim_lib.mkdir(parents=True)
+    for entrada in sdk.iterdir():
+        if entrada.name == "lib":
+            continue
+        (shim / entrada.name).symlink_to(entrada)
+    for entrada in lib_dir.iterdir():
+        if entrada.name == "libamdhip64.so":
+            continue
+        (shim_lib / entrada.name).symlink_to(entrada)
+    (shim_lib / "libamdhip64.so").symlink_to(alvo.resolve())
+    return shim
+
+
+def argv_comum_host(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
     """Início comum do argv do compilador host+HIP para a biblioteca do motor e o residente.
 
     @param f Ferramentas.
+    @param sdk_hip Raiz opcional de shim para `--hip-path`/`--rocm-path` no Linux (padrão `f.sdk`).
     @return list[str] Driver, alvo, caminhos do SDK, otimização e avisos.
     @llmdoc Windows usa `clang.exe --driver-mode=g++`; Linux usa `clang++ -x hip`.
     """
@@ -276,34 +327,38 @@ def argv_comum_host(f: Ferramentas) -> list[str]:
                 f"--hip-path={f.sdk}", f"--rocm-path={f.sdk}",
                 f"--rocm-device-lib-path={f.sdk / 'lib' / 'llvm' / 'amdgcn' / 'bitcode'}",
                 "-O3", "-Rpass-analysis=kernel-resource-usage", "-std=c++20", "-Wno-unused-command-line-argument"]
+    raiz_hip = sdk_hip or f.sdk
     return [str(f.sdk / "lib" / "llvm" / "bin" / "clang++"), "-x", "hip", f"--offload-arch={ALVO_GPU}",
-            f"--hip-path={f.sdk}", f"--rocm-path={f.sdk}",
+            f"--hip-path={raiz_hip}", f"--rocm-path={raiz_hip}",
             f"--rocm-device-lib-path={f.sdk / 'lib' / 'llvm' / 'amdgcn' / 'bitcode'}",
             "-O3", "-Rpass-analysis=kernel-resource-usage", "-std=c++20", "-Wno-unused-command-line-argument"]
 
 
-def argv_ligacao(f: Ferramentas) -> list[str]:
+def argv_ligacao(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
     """Trecho do argv com includes do HIP e ligação para o SO atual.
 
     @param f Ferramentas.
+    @param sdk_hip Raiz opcional de shim para `-L` no Linux (padrão `f.sdk`); `-Wl,-rpath` usa sempre `f.sdk / 'lib'`.
     @return list[str] Argumentos de include e de ligação.
     @llmdoc Windows usa XRT include + `lld-link.exe` com `/Brepro`; Linux Fase 1 liga contra `libamdhip64`/`libhiprtc`
-            com `-Wl,-rpath` para o ROCm sem exigir XRT.
+            com `-Wl,-rpath` apontando para o `f.sdk / 'lib'` permanente sem exigir XRT.
     """
     if eh_windows():
         return [f"-I{FONTES}", f"-I{f.sdk / 'include' / 'hipccl'}", "-idirafter", str(f.xrt / "include"),
                 "-fuse-ld=lld", f"--ld-path={f.sdk / 'lib' / 'llvm' / 'bin' / 'lld-link.exe'}", "-Wl,/Brepro",
                 f"-L{f.sdk / 'lib'}", "--hip-link"]
-    return [f"-I{FONTES}", f"-I{f.sdk / 'include'}", f"-L{f.sdk / 'lib'}", f"-Wl,-rpath,{f.sdk / 'lib'}",
+    raiz_hip = sdk_hip or f.sdk
+    return [f"-I{FONTES}", f"-I{f.sdk / 'include'}", f"-L{raiz_hip / 'lib'}", f"-Wl,-rpath,{f.sdk / 'lib'}",
             "--hip-link"]
 
 
-def argv_dll(f: Ferramentas, macros: list[str], saida: Path) -> list[str]:
+def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None) -> list[str]:
     """Argv do compilador que gera a biblioteca compartilhada do motor (`napkin-engine.dll` ou `libnapkin-engine.so`).
 
     @param f Ferramentas.
     @param macros Macros do modelo.
     @param saida Caminho da biblioteca compartilhada.
+    @param sdk_hip Raiz opcional de shim para ligação Linux (padrão `f.sdk`).
     @return list[str] Argv completo.
     @llmdoc Windows liga `xrt_coreutil.lib` com `/DELAYLOAD:xrt_coreutil.dll` e `delayimp.lib`. Linux compila com
             `-shared -fPIC -fvisibility=hidden` sem XRT (Fase 1 GPU pura), `-lcrypto` e `-lrt` (Clang não emite
@@ -315,17 +370,18 @@ def argv_dll(f: Ferramentas, macros: list[str], saida: Path) -> list[str]:
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
                 str(FONTES / "host_win" / "mk395_motor_hip.hip"), str(f.xrt / "lib" / "xrt_coreutil.lib"),
                 str(f.msvc / "delayimp.lib"), str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
-    return [*argv_comum_host(f), *argv_ligacao(f), "-shared", "-fPIC", "-fvisibility=hidden",
+    return [*argv_comum_host(f, sdk_hip), *argv_ligacao(f, sdk_hip), "-shared", "-fPIC", "-fvisibility=hidden",
             *macros, str(FONTES / "host_win" / "mk395_motor_hip.hip"),
             "-lcrypto", "-lrt", "-ldl", "-pthread", "-o", str(saida)]
 
 
-def argv_residente(f: Ferramentas, macros: list[str], saida: Path) -> list[str]:
+def argv_residente(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None) -> list[str]:
     """Argv do compilador que gera o executável do residente dos pesos (`napkin-resident.exe` ou `napkin-resident`).
 
     @param f Ferramentas.
     @param macros Macros do modelo.
     @param saida Caminho do executável.
+    @param sdk_hip Raiz opcional de shim para ligação Linux (padrão `f.sdk`).
     @return list[str] Argv completo.
     @llmdoc Não liga `xrt_coreutil` em nenhuma plataforma (carga opcional em runtime).
     """
@@ -334,7 +390,7 @@ def argv_residente(f: Ferramentas, macros: list[str], saida: Path) -> list[str]:
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
                 str(FONTES / "host_win" / "residente_pesos.hip"),
                 str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
-    return [*argv_comum_host(f), *macros, *argv_ligacao(f),
+    return [*argv_comum_host(f, sdk_hip), *macros, *argv_ligacao(f, sdk_hip),
             str(FONTES / "host_win" / "residente_pesos.hip"),
             "-ldl", "-pthread", "-o", str(saida)]
 
@@ -467,10 +523,14 @@ def build(modelo_id: str, ensaio: bool) -> int:
     f = localizar_ferramentas()
     destino = PASTA_KERNELS_PADRAO / modelo["id"]
     preparo = PASTA_KERNELS_PADRAO / f"{modelo['id']}.compilando"
-    passos = [("dll", argv_dll(f, macros, preparo / SAIDAS[0][0])),
-              ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0]))]
     if ensaio:
+        alvo_shim = None if eh_windows() else _resolver_alvo_libamdhip64_linux(f.sdk)
+        sdk_hip = (preparo / "rocm-sdk-shim") if alvo_shim is not None else None
+        passos = [("dll", argv_dll(f, macros, preparo / SAIDAS[0][0], sdk_hip)),
+                  ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip))]
         formatar = subprocess.list2cmdline if eh_windows() else shlex.join
+        if alvo_shim is not None and sdk_hip is not None:
+            print(f"shim\t{sdk_hip / 'lib' / 'libamdhip64.so'} -> {alvo_shim.resolve()}")
         for nome, argv in passos:
             print(f"{nome}\t{formatar(argv)}")
         return 0
@@ -478,6 +538,9 @@ def build(modelo_id: str, ensaio: bool) -> int:
         print(f"Removing the leftover of a previous build: {preparo}")
         shutil.rmtree(preparo)
     preparo.mkdir(parents=True)
+    sdk_hip = None if eh_windows() else preparar_sdk_linux(f.sdk, preparo)
+    passos = [("dll", argv_dll(f, macros, preparo / SAIDAS[0][0], sdk_hip)),
+              ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip))]
     argv_por_nome = dict(passos)
 
     def rodar_cadeia(cadeia: tuple[str, ...]) -> str | None:

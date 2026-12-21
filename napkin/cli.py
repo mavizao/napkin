@@ -44,6 +44,7 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
@@ -759,29 +760,69 @@ def executar_ou_mostrar(argv: list[str], exigido: Path, ausente: str, diretorio:
 
 
 def esperar_processo(processo: subprocess.Popen) -> int:
-    """Espera o processo filho sair, deixando-o encerrar sozinho no Ctrl+C.
+    """Espera o processo filho sair, deixando-o encerrar sozinho no Ctrl+C ou SIGTERM.
 
     @param processo Processo já iniciado.
     @return int Código de saída do processo.
-    @throws OSError Se o `kill` do segundo Ctrl+C falhar. O primeiro Ctrl+C só avisa e continua esperando; o
-            segundo encerra o filho à força e espera a saída dele; nenhum KeyboardInterrupt sai daqui.
+    @throws OSError Se o `kill` do segundo Ctrl+C ou SIGTERM tardio falhar. O primeiro sinal só encaminha/avisa e
+            continua esperando; o segundo encerra o filho à força e espera a saída dele; nenhum KeyboardInterrupt sai
+            daqui.
     @llmdoc O Ctrl+C do console chega também ao filho (mesmo grupo de console), que roda o próprio encerramento
-            (o `finally` do servidor fecha a troca com o residente e grava as métricas). O `subprocess.run` mataria o
-            filho 0,25 s depois. O Ctrl+Break é tratado como o Ctrl+C (sem isso, ele mataria esta CLI na hora).
+            (o `finally` do servidor fecha a troca com o residente e grava as métricas). No POSIX, quando `SIGINT` ou
+            `SIGTERM` chega só a esta CLI (ex.: `kill` ou automação), o primeiro encaminha `SIGTERM` ao filho uma única
+            vez para disparar o desligamento gracioso idempotente sem interromper o `finally`; um `SIGTERM` posterior só
+            força `kill` após carência de 2,0 s (evitando `SIGKILL` prematuro quando `timeout`/pgid entrega dois
+            `SIGTERM` seguidos). Os tratadores anteriores de `SIGTERM` e `SIGBREAK` são restaurados em `finally` ao
+            sair, evitando engolir sinais durante etapas posteriores (ex.: `executar_troca`).
     """
+    sigbreak_anterior = None
     if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, signal.default_int_handler)
-    interrupcoes = 0
-    while True:
-        try:
-            return processo.wait()
-        except KeyboardInterrupt:
-            interrupcoes += 1
-            if interrupcoes == 1:
-                print("napkin: waiting for the process to shut down (press Ctrl+C again to force it)",
-                      file=sys.stderr, flush=True)
-            else:
+        sigbreak_anterior = signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    encaminhado = False
+    primeiro_sigterm = 0.0
+    carencia_sigterm_s = 2.0
+
+    def encaminhar_termino_posix() -> None:
+        nonlocal encaminhado, primeiro_sigterm
+        if os.name != "nt" and not encaminhado and processo.poll() is None:
+            encaminhado = True
+            primeiro_sigterm = time.monotonic()
+            try:
+                processo.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+
+    def tratar_sigterm_cli(_sinal, _quadro) -> None:
+        if not encaminhado:
+            encaminhar_termino_posix()
+        elif processo.poll() is None and (time.monotonic() - primeiro_sigterm) >= carencia_sigterm_s:
+            try:
                 processo.kill()
+            except OSError:
+                pass
+
+    sigterm_anterior = None
+    instala_sigterm = os.name != "nt" and hasattr(signal, "SIGTERM")
+    if instala_sigterm:
+        sigterm_anterior = signal.signal(signal.SIGTERM, tratar_sigterm_cli)
+    interrupcoes = 0
+    try:
+        while True:
+            try:
+                return processo.wait()
+            except KeyboardInterrupt:
+                interrupcoes += 1
+                if interrupcoes == 1:
+                    encaminhar_termino_posix()
+                    print("napkin: waiting for the process to shut down (press Ctrl+C again to force it)",
+                          file=sys.stderr, flush=True)
+                else:
+                    processo.kill()
+    finally:
+        if instala_sigterm:
+            signal.signal(signal.SIGTERM, sigterm_anterior)
+        if sigbreak_anterior is not None and hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, sigbreak_anterior)
 
 
 def resident(argumentos: argparse.Namespace) -> int:

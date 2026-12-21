@@ -146,8 +146,11 @@ public:
      * @param bytes tamanho pedido (múltiplo de ALINHAMENTO_LEITURA; pode passar do fim do arquivo)
      * @param destino área alinhada com ao menos `bytes`
      * @param pedidos soma os pedidos feitos ao SO
+     * @param pedido_max teto de bytes por chamada ao SO (reduzido no WSL2 9p)
      * @return uint64_t bytes efetivamente lidos (menos que `bytes` só no fim do arquivo)
      * @throws std::runtime_error: falha de leitura do SO
+     * @llmdoc No POSIX, descarta imediatamente do page cache cada fatia lida via
+     *   `posix_fadvise(POSIX_FADV_DONTNEED)` para evitar pico de cache em VMs com pouca RAM (ex.: WSL2 23 GiB).
      */
     uint64_t ler(uint64_t desl,uint64_t bytes,uint8_t* destino,uint64_t& pedidos,
                  uint64_t pedido_max=PEDIDO_MAXIMO_LEITURA) {
@@ -170,6 +173,7 @@ public:
             if(r<0 && errno==EINTR) continue;  // sinal (ex.: pausa SIGSTOP/SIGCONT): repete o mesmo pedido
             if(r<0) throw std::runtime_error("read of shard "+nome_+": errno "+std::to_string(errno));
             lidos=uint64_t(r);
+            if(lidos>0) (void)posix_fadvise(fd_,off_t(desl+feitos),off_t(lidos),POSIX_FADV_DONTNEED);
 #endif
             ++pedidos;
             feitos+=lidos;

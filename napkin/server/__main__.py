@@ -113,8 +113,26 @@ def principal(argumentos: list[str] | None = None) -> int:
     servidor = criar_servidor(opcoes.endereco, opcoes.porta, motor, registro, tabela,
                               silencioso=opcoes.silencioso, fontes_sistema=coletor.fontes)
     coletor.iniciar()
+    sigbreak_anterior = None
     if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+        sigbreak_anterior = signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    encerramento_solicitado = threading.Event()
+    primeiro_sigterm = [0.0]
+    carencia_sigterm_s = 2.0
+    sigterm_anterior = None
+    instala_sigterm = os.name != "nt" and hasattr(signal, "SIGTERM")
+    if instala_sigterm:
+        def tratar_sigterm(_sinal, _quadro) -> None:
+            """1º SIGTERM dispara desligamento gracioso; novo SIGTERM só força via SIG_DFL após carência de 2,0 s."""
+            if not encerramento_solicitado.is_set():
+                primeiro_sigterm[0] = time.monotonic()
+                encerramento_solicitado.set()
+                threading.Thread(target=servidor.shutdown, name="napkin-sigterm-shutdown", daemon=True).start()
+            elif (time.monotonic() - primeiro_sigterm[0]) >= carencia_sigterm_s:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        sigterm_anterior = signal.signal(signal.SIGTERM, tratar_sigterm)
     troca_pedida = threading.Event()
     if os.environ.get(VARIAVEL_LANCADOR) == "1":
         def encerrar_para_troca() -> None:
@@ -125,24 +143,31 @@ def principal(argumentos: list[str] | None = None) -> int:
 
         catalogo_modelos.registrar_encerramento_para_troca(encerrar_para_troca)
     try:
-        if opcoes.motor == "real":
-            abrir_sessao_motor(motor)
-        print(f"napkin.server at http://{opcoes.endereco}:{servidor.server_address[1]}/ (engine {opcoes.motor})",
-              flush=True)
-        servidor.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
         try:
-            desligar = getattr(motor, "desligar", None)
-            if callable(desligar):
-                print("napkin.server: closing the engine session (the resident keeps the weights) ...", flush=True)
-                desligar()
+            if opcoes.motor == "real":
+                abrir_sessao_motor(motor)
+            if not encerramento_solicitado.is_set():
+                print(f"napkin.server at http://{opcoes.endereco}:{servidor.server_address[1]}/ (engine {opcoes.motor})",
+                      flush=True)
+                servidor.serve_forever()
+        except KeyboardInterrupt:
+            pass
         finally:
-            catalogo_modelos.registrar_encerramento_para_troca(None)
-            coletor.parar()
-            servidor.server_close()
-            registro.fechar()
+            try:
+                desligar = getattr(motor, "desligar", None)
+                if callable(desligar):
+                    print("napkin.server: closing the engine session (the resident keeps the weights) ...", flush=True)
+                    desligar()
+            finally:
+                catalogo_modelos.registrar_encerramento_para_troca(None)
+                coletor.parar()
+                servidor.server_close()
+                registro.fechar()
+    finally:
+        if instala_sigterm:
+            signal.signal(signal.SIGTERM, sigterm_anterior)
+        if sigbreak_anterior is not None and hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, sigbreak_anterior)
     return CODIGO_SAIDA_TROCA if troca_pedida.is_set() else 0
 
 
