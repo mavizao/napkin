@@ -5,11 +5,13 @@
  * - abrir `consolidated.safetensors.index.json` e os cabeçalhos dos 4 shards (`60.861` tensores) via `json_minimo.h`,
  *   validando cada chave com `classificar_tensor_mistral5`, exigindo dtype, shape, offsets e tamanho exatos por tensor
  *   e recusando tensores desconhecidos, duplicados ou ausentes;
- * - carregar os 29 blocos MoE (`28` do tronco + `1` de `mtp_layers.0`, `512` experts cada) em bancos zerados com
- *   máscara de presença 4-bits por expert (`w1.weight`, `w2.weight`, `w1.weight_scale`, `w2.weight_scale`), preservando
- *   os dados `MXFP4` (`U8`) intactos e comprimindo os 58 bancos de escalas `UE8M0` na GPU via `Delta-E8M0` lossless
- *   (`δ = 0`, roundtrip verificado em `comprimir_um_banco_moe_delta_e8m0_hip<196608>`) com liberação segura do bruto;
- * - carregar os 4 shards em paralelo (1 thread por shard, janelas sequenciais de 64 MiB e quantização CPU livre de
+ * - carregar os 29 blocos MoE (`28` do tronco + `1` de `mtp_layers.0`, `512` experts cada) em bancos pré-alocados com
+ *   máscara de presença 4-bits por expert (`w1.weight`, `w2.weight`, `w1.weight_scale`, `w2.weight_scale`, cobertura
+ *   100% obrigatória antes do uso), preservando os dados `MXFP4` (`U8`) intactos e comprimindo os 58 bancos de escalas
+ *   `UE8M0` na GPU via `Delta-E8M0` lossless (`δ = 0`, roundtrip verificado em
+ *   `comprimir_um_banco_moe_delta_e8m0_hip<196608>`) com liberação segura do bruto;
+ * - carregar os 4 shards em paralelo (1 thread por shard, janelas sequenciais de 64 MiB no Windows/bare-metal ou
+ *   16 MiB com `pread` + `posix_fadvise(POSIX_FADV_DONTNEED)` por fatia no POSIX/WSL2 9p, e quantização CPU livre de
  *   lock, serializando apenas alocações/cópias H2D sob mutex; sem duplicar o checkpoint em RAM) quantizando `BF16` para:
  *   - modo `NormalINT8`: `INT8` simétrico por canal (`int8_t[N, K] + float escala[N]`, imune a subnormais);
  *   - modo `FastMXFP4` (`--fast`): `MXFP4 W4A16` (`uint8_t[N, K/2] + uint8_t escala_e8m0[N, K/32]`) em `GDP L1..31`,
@@ -26,6 +28,14 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -841,6 +851,8 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
 
     try {
         // Pré-aloca as matrizes fundidas de entrada e conv1d das 32 camadas GDP (streaming em ordem arbitrária dos shards).
+        // Sem hipMemset em massa: `gdp_in_mask == 0x3Fu`, `gdp_conv_mask == 0x07u` e `exp_mask == 0x0Fu` exigem 100% de
+        // sobrescrita antes do uso, evitando enfileirar ~48 GiB de hipMemset assíncronos (timeout 30 s no WSL2 /dev/dxg).
         for (size_t gi = 0; gi < CAMADAS_GDP; ++gi) {
             auto& g = pesos.gdp[gi];
             const std::string tag = "gdp" + std::to_string(gi);
@@ -850,43 +862,53 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             if (usar_mxfp4) {
                 g.w_in_proj.formato = FormatoMatrizDensa::MXFP4Bloco32;
                 g.w_in_proj.dados = static_cast<uint8_t*>(
-                    pesos.alocar(size_t(GDP_LINHAS_IN) * (OCULTO / 2u), tag + ".in_proj.mxfp4", true));
+                    pesos.alocar(size_t(GDP_LINHAS_IN) * (OCULTO / 2u), tag + ".in_proj.mxfp4", false));
                 g.w_in_proj.escalas_e8m0 = static_cast<uint8_t*>(
-                    pesos.alocar(size_t(GDP_LINHAS_IN) * (OCULTO / 32u), tag + ".in_proj.e8m0", true));
+                    pesos.alocar(size_t(GDP_LINHAS_IN) * (OCULTO / 32u), tag + ".in_proj.e8m0", false));
             } else {
                 g.w_in_proj.formato = FormatoMatrizDensa::INT8PorCanal;
                 g.w_in_proj.dados = static_cast<uint8_t*>(
-                    pesos.alocar(size_t(GDP_LINHAS_IN) * OCULTO, tag + ".in_proj.int8", true));
+                    pesos.alocar(size_t(GDP_LINHAS_IN) * OCULTO, tag + ".in_proj.int8", false));
                 g.w_in_proj.escalas_f32 = static_cast<float*>(
-                    pesos.alocar(size_t(GDP_LINHAS_IN) * sizeof(float), tag + ".in_proj.esc", true));
+                    pesos.alocar(size_t(GDP_LINHAS_IN) * sizeof(float), tag + ".in_proj.esc", false));
             }
             g.w_beta_decay.formato = FormatoMatrizDensa::INT8PorCanal;
             g.w_beta_decay.linhas = GDP_LINHAS_BD;
             g.w_beta_decay.colunas = OCULTO;
             g.w_beta_decay.dados = static_cast<uint8_t*>(
-                pesos.alocar(size_t(GDP_LINHAS_BD) * OCULTO, tag + ".bd.int8", true));
+                pesos.alocar(size_t(GDP_LINHAS_BD) * OCULTO, tag + ".bd.int8", false));
             g.w_beta_decay.escalas_f32 = static_cast<float*>(
-                pesos.alocar(size_t(GDP_LINHAS_BD) * sizeof(float), tag + ".bd.esc", true));
+                pesos.alocar(size_t(GDP_LINHAS_BD) * sizeof(float), tag + ".bd.esc", false));
             g.qkv_conv1d = static_cast<uint16_t*>(
-                pesos.alocar(size_t(GDP_CANAIS_QKV) * GDP_CONV * sizeof(uint16_t), tag + ".qkv_conv1d", true));
+                pesos.alocar(size_t(GDP_CANAIS_QKV) * GDP_CONV * sizeof(uint16_t), tag + ".qkv_conv1d", false));
         }
 
         for (size_t m = 0; m < CAMADAS_MOE + 1; ++m) {
             PesosBlocoMoEGPU& dst = (m < CAMADAS_MOE) ? pesos.moe[m] : pesos.mtp.moe;
             const std::string tag = (m < CAMADAS_MOE) ? ("moe" + std::to_string(m)) : "mtp_moe";
             dst.w1_dados = static_cast<uint8_t*>(
-                pesos.alocar(size_t(EXPERTS) * BYTES_W1_EXP, tag + ".w1_dados", true));
+                pesos.alocar(size_t(EXPERTS) * BYTES_W1_EXP, tag + ".w1_dados", false));
             dst.w2_dados = static_cast<uint8_t*>(
-                pesos.alocar(size_t(EXPERTS) * BYTES_W2_EXP, tag + ".w2_dados", true));
+                pesos.alocar(size_t(EXPERTS) * BYTES_W2_EXP, tag + ".w2_dados", false));
             if (hipMalloc(reinterpret_cast<void**>(&esc_w1_bruto[m]), BYTES_ESC_BANCO) != hipSuccess ||
-                hipMemset(esc_w1_bruto[m], 0, BYTES_ESC_BANCO) != hipSuccess ||
-                hipMalloc(reinterpret_cast<void**>(&esc_w2_bruto[m]), BYTES_ESC_BANCO) != hipSuccess ||
-                hipMemset(esc_w2_bruto[m], 0, BYTES_ESC_BANCO) != hipSuccess) {
-                throw std::runtime_error("hipMalloc/hipMemset of raw MoE scales failed at " + tag);
+                hipMalloc(reinterpret_cast<void**>(&esc_w2_bruto[m]), BYTES_ESC_BANCO) != hipSuccess) {
+                throw std::runtime_error("hipMalloc of raw MoE scales failed at " + tag);
             }
         }
 
-        constexpr uint64_t TAM_JANELA_SEQ = 64ull << 20;
+        uint64_t tam_janela_seq = 64ull << 20;
+        uint64_t pedido_max_posix = 64ull << 20;
+#if !defined(_WIN32)
+        {
+            struct statfs stfs{};
+            constexpr unsigned long V9FS_MAGIC_WSL = 0x01021997ul;
+            if (::statfs(pasta_pesos.c_str(), &stfs) == 0 &&
+                static_cast<unsigned long>(stfs.f_type) == V9FS_MAGIC_WSL) {
+                tam_janela_seq = 16ull << 20;
+                pedido_max_posix = 2ull << 20;
+            }
+        }
+#endif
         int dev_ativo = 0;
         if (hipGetDevice(&dev_ativo) != hipSuccess) {
             throw std::runtime_error("hipGetDevice failed before parallel shard load");
@@ -894,26 +916,93 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
         std::mutex mtx_gpu;
         std::atomic<bool> cancelar{false};
 
+        /** Leitor RAII de shard: `std::ifstream` no Windows; `pread` + `posix_fadvise(DONTNEED)` no POSIX. */
+        class LeitorShardMistral5 {
+        public:
+            LeitorShardMistral5(const std::filesystem::path& caminho, uint64_t pedido_max)
+                : nome_(caminho.filename().string()), pedido_max_(pedido_max) {
+#if defined(_WIN32)
+                fs_.open(caminho, std::ios::binary | std::ios::ate);
+                if (!fs_) throw std::runtime_error("shard not found: " + caminho.string());
+                const std::streamoff off = fs_.tellg();
+                if (off < 8) throw std::runtime_error("shard smaller than 8 bytes: " + nome_);
+                tam_arq_ = uint64_t(off);
+                fs_.seekg(0, std::ios::beg);
+#else
+                fd_ = ::open(caminho.c_str(), O_RDONLY);
+                if (fd_ < 0) throw std::runtime_error("shard not found: " + caminho.string());
+                struct stat st{};
+                if (::fstat(fd_, &st) != 0 || st.st_size < 8) {
+                    ::close(fd_);
+                    fd_ = -1;
+                    throw std::runtime_error("shard smaller than 8 bytes: " + nome_);
+                }
+                tam_arq_ = uint64_t(st.st_size);
+#endif
+            }
+            LeitorShardMistral5(const LeitorShardMistral5&) = delete;
+            LeitorShardMistral5& operator=(const LeitorShardMistral5&) = delete;
+            ~LeitorShardMistral5() {
+#if !defined(_WIN32)
+                if (fd_ >= 0) {
+                    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+                    ::close(fd_);
+                }
+#endif
+            }
+            uint64_t tamanho() const noexcept { return tam_arq_; }
+            void ler_em(uint64_t pos, void* destino, size_t n, const std::string& contexto) {
+                auto* dst = static_cast<uint8_t*>(destino);
+#if defined(_WIN32)
+                fs_.clear();
+                fs_.seekg(std::streamoff(pos), std::ios::beg);
+                fs_.read(reinterpret_cast<char*>(dst), std::streamsize(n));
+                if (!fs_) throw std::runtime_error("truncated read in " + nome_ + " (" + contexto + ")");
+#else
+                size_t feitos = 0;
+                while (feitos < n) {
+                    const size_t ped = size_t(std::min<uint64_t>(pedido_max_, uint64_t(n - feitos)));
+                    const ssize_t r = ::pread(fd_, dst + feitos, ped, off_t(pos + feitos));
+                    if (r < 0) {
+                        const int e = errno;
+                        if (e == EINTR) continue;
+                        throw std::runtime_error("read error in " + nome_ + " (" + contexto + "): errno " +
+                                                 std::to_string(e));
+                    }
+                    if (r == 0) {
+                        throw std::runtime_error("truncated read in " + nome_ + " (" + contexto + ")");
+                    }
+                    (void)::posix_fadvise(fd_, off_t(pos + feitos), off_t(r), POSIX_FADV_DONTNEED);
+                    feitos += size_t(r);
+                }
+#endif
+            }
+        private:
+            std::string nome_;
+            uint64_t pedido_max_ = 64ull << 20;
+            uint64_t tam_arq_ = 0;
+#if defined(_WIN32)
+            std::ifstream fs_;
+#else
+            int fd_ = -1;
+#endif
+        };
+
         auto carregar_um_shard = [&](const std::string& nome_shard) {
             if (hipSetDevice(dev_ativo) != hipSuccess) {
                 throw std::runtime_error("hipSetDevice failed in shard worker: " + nome_shard);
             }
             const auto arq_sh = pasta_pesos / nome_shard;
-            std::ifstream fs(arq_sh, std::ios::binary | std::ios::ate);
-            if (!fs) throw std::runtime_error("shard not found: " + arq_sh.string());
-            const std::streamoff tam_arq_off = fs.tellg();
-            if (tam_arq_off < 8) throw std::runtime_error("shard smaller than 8 bytes: " + nome_shard);
-            const uint64_t tam_arq = uint64_t(tam_arq_off);
-            fs.seekg(0, std::ios::beg);
+            LeitorShardMistral5 leitor(arq_sh, pedido_max_posix);
+            const uint64_t tam_arq = leitor.tamanho();
 
             uint64_t tam_cab = 0;
-            fs.read(reinterpret_cast<char*>(&tam_cab), 8);
-            if (!fs || tam_cab == 0 || tam_cab > (64ull << 20) || 8ull + tam_cab > tam_arq) {
+            leitor.ler_em(0u, &tam_cab, 8u, "header_len");
+            if (tam_cab == 0 || tam_cab > (64ull << 20) || 8ull + tam_cab > tam_arq) {
                 throw std::runtime_error("invalid safetensors header in " + nome_shard);
             }
             std::string cab_txt(size_t(tam_cab), '\0');
-            fs.read(cab_txt.data(), std::streamsize(tam_cab));
-            if (!fs) throw std::runtime_error("truncated header read in " + nome_shard);
+            leitor.ler_em(8u, cab_txt.data(), size_t(tam_cab), "header");
             const auto cab = json::analisar(cab_txt);
             const uint64_t base_dados = 8ull + tam_cab;
             const uint64_t max_dados = tam_arq - base_dados;
@@ -947,12 +1036,12 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 }
                 itens_shard.push_back({uint64_t(ini_i), uint64_t(fim_i), k, cls});
             }
-            // Leitura 100% sequencial por deslocamento em janelas de 64 MiB (paralela entre os 4 shards).
+            // Leitura 100% sequencial por deslocamento em janelas (64 MiB NVMe / 16 MiB WSL2 9p, paralela entre shards).
             std::sort(itens_shard.begin(), itens_shard.end(),
                       [](const ItemShard& a, const ItemShard& b) { return a.ini < b.ini; });
 
             std::vector<uint8_t> janela_arq;
-            janela_arq.reserve(size_t(TAM_JANELA_SEQ));
+            janela_arq.reserve(size_t(tam_janela_seq));
             std::vector<uint8_t> buf_host;
             uint64_t jan_ini = 0u, jan_fim = 0u;
             for (const auto& it : itens_shard) {
@@ -964,23 +1053,17 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 const uint64_t ini = it.ini;
                 const size_t tam = size_t(it.fim - it.ini);
                 buf_host.resize(tam);
-                if (tam <= TAM_JANELA_SEQ) {
+                if (tam <= tam_janela_seq) {
                     if (ini < jan_ini || it.fim > jan_fim) {
-                        const uint64_t ler_tam = std::min<uint64_t>(TAM_JANELA_SEQ, max_dados - ini);
+                        const uint64_t ler_tam = std::min<uint64_t>(tam_janela_seq, max_dados - ini);
                         janela_arq.resize(size_t(ler_tam));
-                        fs.clear();
-                        fs.seekg(std::streamoff(base_dados + ini), std::ios::beg);
-                        fs.read(reinterpret_cast<char*>(janela_arq.data()), std::streamsize(ler_tam));
-                        if (!fs) throw std::runtime_error("truncated read in " + nome_shard + " (" + nome + ")");
+                        leitor.ler_em(base_dados + ini, janela_arq.data(), size_t(ler_tam), nome);
                         jan_ini = ini;
                         jan_fim = ini + ler_tam;
                     }
                     std::memcpy(buf_host.data(), janela_arq.data() + size_t(ini - jan_ini), tam);
                 } else {
-                    fs.clear();
-                    fs.seekg(std::streamoff(base_dados + ini), std::ios::beg);
-                    fs.read(reinterpret_cast<char*>(buf_host.data()), std::streamsize(tam));
-                    if (!fs) throw std::runtime_error("truncated read in " + nome_shard + " (" + nome + ")");
+                    leitor.ler_em(base_dados + ini, buf_host.data(), tam, nome);
                 }
 
                 auto gravar_densa = [&](MatrizDensaGPU& dst, uint32_t n_esp, uint32_t k_esp, bool permite_fast) {

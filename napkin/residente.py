@@ -40,8 +40,8 @@ DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 """`creationflags` de grupo próprio: o Ctrl+C do console não chega ao residente, que é encerrado pelo pipe."""
 
-PRAZO_PRONTO_S = 180.0
-"""Prazo para o residente carregar os pesos e imprimir `RESIDENTE pronto`."""
+PRAZO_PRONTO_S = 180.0 if eh_windows() else 600.0
+"""Prazo para o residente carregar os pesos e imprimir `RESIDENTE pronto` (600 s no Linux/WSL2 para 9p)."""
 
 MARCA_PRONTO = "RESIDENTE pronto "
 """Linha que o residente imprime quando os pesos estão carregados (`residente_pesos.hip`)."""
