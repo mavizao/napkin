@@ -2689,7 +2689,13 @@ class MotorReal(Motor):
         if contexto is None:
             raise ValueError("context missing: no contexto= in the argv and no contrato_carga.contexto in the registry")
         self.contexto_max = int(contexto)
-        self.mtp = all(self.opcoes.get(chave) for chave in CHAVES_MTP)
+        self.capacidade = campos.get("vagas", 1)
+        if (isinstance(self.capacidade, bool) or not isinstance(self.capacidade, int)
+                or self.capacidade not in VAGAS_ACEITAS):
+            raise ValueError("vagas accepts only %s: %r" % (", ".join(map(str, VAGAS_ACEITAS)), self.capacidade))
+        perfis = conferir_perfis_vagas(campos["perfis_vagas"]) if "perfis_vagas" in campos else None
+        eh_lote = usa_perfil_lote(self.capacidade, perfis)
+        self.mtp = eh_lote or all(self.opcoes.get(chave) for chave in CHAVES_MTP)
         if self.opcoes.get("prefill_grande") == str(BLOCO_EXTERNO):
             self.modo = "sessao_aberta" if "prefill_sessao" in self.opcoes else "troca_por_requisicao"
             self.prefill_m = BLOCO_EXTERNO
@@ -2717,18 +2723,13 @@ class MotorReal(Motor):
         # JUNCAO-KV-SESSAO: reaproveitamento do KV do prefixo só na sessão aberta (opcoes_argv_serve já exige).
         self.reaproveitar_prefixo = self.opcoes.get("prefill_prefixo_reaproveitado") == "sessao"
         self._cache_prefixo = CachePrefixoSessao()
-        self.capacidade = campos.get("vagas", 1)
-        if (isinstance(self.capacidade, bool) or not isinstance(self.capacidade, int)
-                or self.capacidade not in VAGAS_ACEITAS):
-            raise ValueError("vagas accepts only %s: %r" % (", ".join(map(str, VAGAS_ACEITAS)), self.capacidade))
-        perfis = conferir_perfis_vagas(campos["perfis_vagas"]) if "perfis_vagas" in campos else None
         self.argv_lote = self.motor_dll_lote = self.rota_lote = None
         # Tokens de imagem por requisição que a troca em lote aceita (`imagem_linhas_max=<N>`); None = sem imagem.
         self.imagem_linhas_max: int | None = None
         self.pedaco_lote = 0
         self.politica_lote_npu = POLITICA_LOTE_NPU_PADRAO
         self._opcoes_retiradas_lote = []
-        if usa_perfil_lote(self.capacidade, perfis):
+        if eh_lote:
             self._iniciar_perfil_lote(perfis)
         elif transporte is None:
             raise ValueError(
@@ -4300,7 +4301,7 @@ class MotorReal(Motor):
                             f"readiness line kv_pool_paginas={kv_pool_vivo!r} does not match requested "
                             f"lote_kv_paginas={lote_kv_pedido}"
                         )
-                elif kv_fp8_pedido and self.motor_nativo != "mistral5":
+                elif kv_fp8_pedido and getattr(self, "_motor_nativo", None) != "mistral5":
                     if kv_pool_vivo is None or kv_pool_vivo < 256:
                         raise ErroProtocoloLote(
                             f"kv_cache=fp8 requires readiness line kv_pool_paginas>=256 (got {kv_pool_vivo!r})"
