@@ -1801,7 +1801,7 @@ def pull(argumentos: argparse.Namespace) -> int:
         escolhido = modelo_por_id(argumentos.model)
         if exigencia_memoria(escolhido) is None:
             print(f"\nWarning: {escolhido['memory'].get('pending', 'memory requirement not measured yet')}")
-        elif all(m is not escolhido for *_, m in cabem):
+        elif all(m["id"] != escolhido["id"] for *_, m in cabem):
             raise SystemExit(f"{escolhido['id']} does not fit this machine; run 'napkin doctor --model {escolhido['id']}'")
         escolhidos = [escolhido]
     else:
