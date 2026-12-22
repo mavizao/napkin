@@ -837,7 +837,7 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 }
                 if(!analisar_u64_estrito(s_ini,ini) || !analisar_u64_estrito(s_t,gt) ||
                    !analisar_u64_estrito(s_h,gh) || !analisar_u64_estrito(s_w,gw) ||
-                   !analisar_hex64_estrito(s_hash,hash_u64) || hash_u64>0xFFFFFFFFull ||
+                   !analisar_hex64_estrito(s_hash,hash_u64) ||  // CRC-32 dos pixels nos 32 bits baixos
                    gt!=1ull || gh==0ull || gw==0ull ||
                    ini>=uint64_t(s.total_prompt) || gh>uint64_t(o.imagem_linhas_max) ||
                    gw>uint64_t(o.imagem_linhas_max)) {

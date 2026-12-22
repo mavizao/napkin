@@ -523,9 +523,9 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Qwen4-35B-A3B** (`Normal`, `INT8` GDN) | `4 × 131,072` | **`58.2` / `67.2`** (up to `75.8` @ `8k`) | **`70.1`** | **`79.3`** (`87.1` @ `4×65k`) | **`6.22×`** (`4/4 δ=0`) |
 | **Qwen4-35B-A3B-fast** (`--fast`, `gdn_mxfp4=3`) | `4 × 131,072` | **`52.5–71.2`** (`verify −10.7%`) | **`65.4`** (`verify −7.0%`) | **`82.9`** (`verify −4.2%`) | `4/4 δ=0` |
 
-### 12.3 Experimental Catalog Model — `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B-Preview`) at `85 W`
+### 12.3 `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B-Preview`) at `85 W`
 
-Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, `98` compiled `gfx1151` engine kernels + `4` resident kernels (`0 B/lane` spill audited on both Windows COFF and Linux ELF), Wave 4/5 decode optimizations (2-plane tile-contiguous `512 B` WMMA `lm_head` triage, fused `wide_pre+RMSNorm` / `wide_pos+out_proj`, fused GDP `w_in_proj`/`qkv_conv1d`, high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs, 1-wave32 warp-parallel top-10 router, GPU MoE expert deduplication for `M=2..4` verify, and CPU `Prompt Lookup` + hybrid `M=2 ↔ M=4` MTP), tiled WMMA `64×128×64` + grouped MoE + batched sparse DSA prefill (`512`-token macro-blocks), and the 30-layer **Pixtral WMMA Vision Tower** (`imagem_linhas_max=2048`):
+Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, `98` compiled `gfx1151` engine kernels + `4` resident kernels (`0 B/lane` spill audited on both Windows COFF and Linux ELF), Wave 4/5 decode optimizations (2-plane tile-contiguous `512 B` WMMA `lm_head` triage, fused `wide_pre+RMSNorm` / `wide_pos+out_proj`, fused GDP `w_in_proj`/`qkv_conv1d`, high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs, 1-wave32 warp-parallel top-10 router, GPU MoE expert deduplication for `M=2..4` verify, and CPU `Prompt Lookup` + hybrid `M=2 ↔ M=4` MTP), tiled WMMA `64×128×64` + per-expert WMMA MoE + batched sparse DSA prefill (`2,048`-token macro-blocks), and the 30-layer **Pixtral WMMA Vision Tower** (`imagem_linhas_max=2048`):
 
 **Unified Memory Matrix (`DXCore` & Host Private RAM — Measured in `models/engines/mistral-5-nano.json`, Pixtral 30L active):**
 
@@ -541,6 +541,8 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 | **`4 × 262,144`** | **`1M` (`1,048,576`)** | `48.56` / `50.58` | **`10.29`** | **`58.85`** | `3.18` |
 
 *(Because Mistral 5 Nano's native FP8 DSA MQA-1 KV + indexer costs only `5.73 KiB/token` across all 9 layers, `4 × 262,144` = `1M` total dedicated KV fits in **`58.85 GiB`** total DXCore in `--fast` with `contaminado=False`, leaving `~50+ GiB` free on 128 GB without requiring a shared overcommit pool. The `4×131k → 4×262k` measured delta is `2.87 GiB`, matching `512k × 5.73 KiB = 2.866 GiB`.)*
+
+*(The matrix above was measured with the `512`-token prefill arena. The `2,048`-token arena adds `449 MiB` of GPU memory, whatever the slot count: peak DXCore went from `53.29` to `53.73 GiB` at `1 × 65,536`, `--fast`.)*
 
 **4-Shard Parallel Streaming Loader (`58.9 GiB` Checkpoint, `--fast`, `Delta-E8M0` `-2.140 GiB`, `contaminado=False`):**
 
@@ -558,6 +560,16 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 | **`8,192` tokens (cold)** | `135,434.4 ms` (`60.5 tok/s`, serial 1-CU sparse) | **`27,991.0 ms` (`292.7 tok/s`)** | **`4.84×`** | Nearly flat throughput from `512` → `8,192` tokens (`321.7` → `292.7 tok/s`) |
 
 *(Precision note: `MTP M=4` vs `M=1` and `triagem=sim` vs `triagem=nao` are `100%` bit-exact `δ = 0`; WMMA `BF16` prefill vs GEMV `FP16` prefill produces semantically equivalent summaries with minor `BF16` vs `FP16` mantissa wording differences on long prompts.)*
+
+**Cold Text Prefill — `512`-Token Blocks vs Per-Expert WMMA MoE + `2,048`-Token Blocks (`--fast`, `B=1`, `85 W`, Windows 11):**
+
+| Prompt Length | v2.1.0 (`tok/s`) | Current (`tok/s`) | Speedup |
+| :--- | :---: | :---: | :---: |
+| **`512` tokens** | `317.3` | **`557.7`** | **`1.76×`** |
+| **`4,096` tokens** | `299.4` | **`887.1`** | **`2.96×`** |
+| **`8,192` tokens** | `289.8` | **`861.1`** | **`2.97×`** |
+
+*(Latent MoE `w1`/`w2` now run as WMMA `BF16` GEMMs, one work-group row per expert, instead of scalar grouped kernels; the macro-block grew from `512` to `2,048` tokens, so each expert's weights are read once for about four times more tokens; the dense GEMMs dispatch token tiles first. Same conditions as the long-context decode table below.)*
 
 **Pixtral 30L WMMA Vision Tower Validation (`128×128×64` WMMA GEMM + `BQ=64 × BKV=32` FlashAttention WMMA, `contaminado=False`):**
 
@@ -595,6 +607,36 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 | **`M=1` (`mtp=nao`)** | `29.11` | `29.07` | unchanged | `34.35 → 34.40` | `1.00` |
 
 *(Above `2,048` tokens, decode now scores the Lightning Indexer and selects the top-`2,048` positions for all `M` tokens in one batch, and runs the `FP32` attention for every token in a single `(16 heads × M)` dispatch instead of one dispatch per token. `M=1` has a single token per step, so it does not gain. Conditions: one run per regime on a single English prose prompt, `256` greedy output tokens, no concurrent build; the baseline was measured about 30 minutes earlier on the same prompt and machine. Parity: `M=1`, `M=4`, and the default regime produced identical text at `4,096` tokens; `M=1` and `M=4` also matched on prompts of `2,044–2,047` tokens, which cross the `2,048` boundary during decode; all five outputs are identical to the baseline build.)*
+
+**Decode with Split Attention (`32` Work-Groups per Token, `--fast`, `B=1`, `85 W`, Windows 11) — v2.1.0 vs Current:**
+
+| Decode Regime | Prompt | v2.1.0 (`tok/s`) | Current (`tok/s`) | Change | v2.1.0 → Current (`ms/step`) | Tokens / Step |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Default (`MTP M=2 ↔ M=4` + `Prompt Lookup`)** | `512` | `44.57` | **`49.45`** | **`+11%`** | `38.66 → 34.15` | `1.72` / `1.69` |
+| | `4,096` | `34.42` | **`49.62`** | **`+44%`** | `49.39 → 34.73` | `1.70` / `1.72` |
+| | `8,192` | `32.88` | **`48.01`** | **`+46%`** | `50.36 → 34.71` | `1.66` / `1.67` |
+| **Fixed `MTP M=4` (`depth=3`, no lookup)** | `512` | `36.23` | **`41.13`** | **`+14%`** | `56.76 → 51.67` | `2.06` / `2.12` |
+| | `4,096` | `30.18` | **`41.17`** | **`+36%`** | `69.84 → 52.94` | `2.11` / `2.18` |
+| | `8,192` | `27.34` | **`39.92`** | **`+46%`** | `71.19 → 52.79` | `1.95` / `2.11` |
+| **`M=1` (`mtp=nao`)** | `512` | `40.84` | **`50.13`** | **`+23%`** | `24.49 → 19.95` | `1.00` |
+| | `4,096` | `28.95` | **`49.34`** | **`+70%`** | `34.54 → 20.27` | `1.00` |
+| | `8,192` | `28.48` | **`49.17`** | **`+73%`** | `35.11 → 20.34` | `1.00` |
+
+*(The `FP32` attention of each token is split into `32` work-groups of `64` positions with partial softmax sums, followed by one reduction, so a single token now occupies the whole GPU. Step time no longer grows between `512` and `8,192` tokens. Conditions: one run per cell on English prose, `256` greedy output tokens, both builds in the same resident session, no concurrent build. Parity: `M=1`, `M=4`, and the default regime produced identical text at `512`, `4,096`, and `8,192` tokens, on prompts of `2,044–2,047` tokens, and with two slots running `8,192` and `8,200` tokens at once. The text differs from the v2.1.0 build because floating-point sums are taken in a different order.)*
+
+**Short-Prompt Decode and Vision (`--fast`, `B=1`, `85 W`, Windows 11) — v2.1.1 vs Current:**
+
+| Workload | Default: v2.1.1 → Current (`tok/s`) | Tokens / Step | `M=1`: v2.1.1 → Current (`tok/s`) |
+| :--- | :---: | :---: | :---: |
+| **Prose** | `50.4 → 52.0` | `1.63` | `49.5 → 50.5` |
+| **Code** | `60.7 → 61.4` | `2.23` | `49.4 → 50.6` |
+| **Repetitive JSON** | `82.0 → 81.8` | `3.43` | `49.0 → 50.4` |
+| **Repetitive code** | `81.9 → 80.5` | `3.43` | `49.1 → 50.6` |
+| **Code edit** | `70.1 → 71.9` | `2.76` | `48.0 → 50.4` |
+
+*(Mean of two runs per cell, up to `128` greedy output tokens, builds alternated in the same resident session; the runs of each cell stay within `1%`. The output text is identical between `M=1`, the default regime, and repeated runs. Short prompts gain little because the attention covers few positions. These prompts are not the ones of the Wave 4/5 table above, so compare only within this table.)*
+
+*(Vision: v2.0.0 to v2.1.1 refused every image sent to Mistral 5 Nano through the server, because the engine rejected the 64-bit content hash of the image. It is fixed: a `112×112` and a `1024×1024` red/blue image are both answered `Red left, blue right.`, and the `1,431`-token prompt of the larger one is prefilled at `858 tok/s`.)*
 
 | Operator (`M=1` Profiled w/ `hipEvent` syncs) | Pre-Wave 4 (`ms`) | Wave 4 (`ms`) | Wave 5 (`ms`) | Notes |
 | :--- | :---: | :---: | :---: | :--- |

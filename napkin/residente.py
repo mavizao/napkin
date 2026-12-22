@@ -357,20 +357,19 @@ def opcoes_argv(argv: list[str]) -> dict[str, str]:
 def pastas_rocm_runtime() -> list[str]:
     """Pastas com as bibliotecas de runtime do ROCm deste ambiente (`amdhip64`, `hiprtc`).
 
-    @return list[str] No Windows, `_rocm_sdk_core\\bin` e `_rocm_sdk_libraries\\bin`; no Linux, `$ROCM_PATH/lib` ou
-            `/opt/rocm/lib` quando existentes.
+    @return list[str] No Windows, `_rocm_sdk_core\\bin` e `_rocm_sdk_libraries\\bin`; no Linux, `$ROCM_PATH/lib`,
+            `/opt/rocm/lib` e a `lib` da wheel `_rocm_sdk_core`, quando existentes.
     @throws SystemExit No Windows, sem o ROCm SDK no ambiente.
-    @llmdoc O residente carrega o HIP do SDK com que foi compilado. No Linux o `rpath` do binário já aponta para o
-            ROCm, mas expor `LD_LIBRARY_PATH` garante a localização de `libhiprtc.so` no `dlopen`.
+    @llmdoc O residente carrega o HIP do SDK com que foi compilado. No Linux o `rpath` do binário aponta para o ROCm de
+            quem compilou; `LD_LIBRARY_PATH` com estas pastas é o que acha o HIP nos binários publicados e o
+            `libhiprtc.so` no `dlopen`.
     """
     if not eh_windows():
-        pastas = []
-        for cand in (os.environ.get("ROCM_PATH", "").strip(), "/opt/rocm"):
-            if cand:
-                lib = Path(cand) / "lib"
-                if lib.is_dir() and str(lib) not in pastas:
-                    pastas.append(str(lib))
-        return pastas
+        candidatas = [Path(c) for c in (os.environ.get("ROCM_PATH", "").strip(), "/opt/rocm") if c]
+        espec = importlib.util.find_spec("_rocm_sdk_core")
+        if espec is not None and espec.submodule_search_locations:
+            candidatas.append(Path(list(espec.submodule_search_locations)[0]))
+        return list(dict.fromkeys(str(c / "lib") for c in candidatas if (c / "lib").is_dir()))
     pastas = []
     for pacote in ("_rocm_sdk_core", "_rocm_sdk_libraries"):
         espec = importlib.util.find_spec(pacote)

@@ -1225,6 +1225,7 @@ struct EstadoVagaMistral5HIP {
     uint32_t* buf_m4_pares_u = nullptr;    ///< [40] uint32 pares `(tok << 4) | slot` empacotados
     unsigned int* buf_m4_unicos_diag = nullptr; ///< [1] uint32 acumulador diagnóstico de experts únicos no perfil
     uint16_t* buf_latente_out = nullptr;   ///< [M, 768] BF16
+    float* buf_dsa_parciais = nullptr;     ///< [M, 32, 4128] FP32 softmax parciais da atenção dividida
     uint16_t* buf_mtp_cat = nullptr;       ///< [M, 6144] BF16 (`mtp_norm_e || mtp_norm_h`)
     float* buf_logits_vocab = nullptr;     ///< [4, 262144] FP32 (modo Normal BF16 ou triagem desativada)
     float* buf_lm_sup = nullptr;           ///< [4, 16384] FP32 cotas superiores da triagem 2-planos
@@ -1368,6 +1369,8 @@ struct EstadoVagaMistral5HIP {
         buf_m4_pares_u = static_cast<uint32_t*>(alocar_z(40u * sizeof(uint32_t)));
         buf_m4_unicos_diag = static_cast<unsigned int*>(alocar_z(sizeof(unsigned int)));
         buf_latente_out = static_cast<uint16_t*>(alocar_z(M * MOE_LATENTE * sizeof(uint16_t)));
+        buf_dsa_parciais = static_cast<float*>(alocar_z(
+            M * megakernel::mistral5::DSA_PEDACOS_DECODE * megakernel::mistral5::DSA_FLOATS_PARCIAL * sizeof(float)));
         buf_mtp_cat = static_cast<uint16_t*>(alocar_z(M * 2u * OCULTO * sizeof(uint16_t)));
         buf_logits_vocab = static_cast<float*>(alocar_z(4u * size_t(VOCABULARIO) * sizeof(float)));
         buf_lm_sup = static_cast<float*>(alocar_z(4u * size_t(megakernel::mistral5::M5_CABECA_TILES) * sizeof(float)));
@@ -1458,55 +1461,55 @@ struct EstadoVagaMistral5HIP {
 };
 
 /**
- * Arena compartilhada única (`~180 MiB`, independente do número de vagas) para prefill WMMA ladrilhado em blocos
- * de até `M_PREFILL_MAX = 512` tokens no `ExecutorMistral5HIP`, reservada na abertura por `reservar_arena` quando o
+ * Arena compartilhada única (`~670 MiB`, independente do número de vagas) para prefill WMMA ladrilhado em blocos
+ * de até `M_MAX = 2048` tokens no `ExecutorMistral5HIP`, reservada na abertura por `reservar_arena` quando o
  * contexto passa de `2048` (senão, alocada na primeira chamada de prefill).
  *
- * @llmdoc Mantém `EstadoVagaMistral5HIP` compacto para decode/verify (`M <= 16`) enquanto libera blocos de até 512
- *   tokens com reuso `64×`/`128×` em GEMM WMMA e `~10×` nos experts Delta-E8M0 do Latent MoE. Os buffers `*_dsa_lote`
+ * @llmdoc Mantém `EstadoVagaMistral5HIP` compacto para decode/verify (`M <= 16`) enquanto libera blocos de até 2.048
+ *   tokens com reuso `64×`/`128×` em GEMM WMMA e `~40×` nos experts Delta-E8M0 do Latent MoE. Os buffers `*_dsa_lote`
  *   também servem o decode e o draft MTP acima de `2048` tokens; é seguro porque o motor executa uma vaga por vez e
  *   sincroniza o fluxo ao fim de cada passo.
  */
 struct ArenaPrefillMistral5HIP {
-    static constexpr uint32_t M_MAX = 512u;
+    static constexpr uint32_t M_MAX = 2048u;
     static constexpr uint32_t DSA_LOTE_MAX_M = 64u;
     static constexpr uint32_t DSA_LOTE_SCORES_FLOATS = 4u * 1024u * 1024u;  ///< 16 MiB fixos (64×64k ou 16×262k)
     bool pronta = false;
 
-    uint16_t* wide_buf = nullptr;          ///< [512, 3, 3072] BF16
-    uint16_t* x_norm = nullptr;            ///< [512, 3072] BF16
-    uint16_t* x_idx_q_norm = nullptr;      ///< [512, 3072] BF16
-    uint16_t* x_moe_norm = nullptr;        ///< [512, 3072] BF16
-    uint16_t* y_bloco = nullptr;           ///< [512, 3072] BF16
-    uint16_t* y_moe = nullptr;             ///< [512, 3072] BF16
-    uint16_t* buf_readout_passo = nullptr; ///< [512, 3072] BF16
-    uint16_t* buf_mtp_h0 = nullptr;        ///< [512, 3072] BF16
-    uint16_t* buf_gdp_in = nullptr;        ///< [512, 18432] BF16
-    uint16_t* buf_gdp_bd = nullptr;        ///< [512, 96] BF16
-    float* buf_gdp_qkv_f32 = nullptr;      ///< [512, 16896] FP32
-    uint16_t* buf_o_gdp = nullptr;         ///< [512, 1536] BF16
-    uint16_t* buf_q = nullptr;             ///< [512, 4096] BF16
-    uint16_t* buf_k = nullptr;             ///< [512, 256] BF16
-    uint16_t* buf_v = nullptr;             ///< [512, 256] BF16
-    uint16_t* buf_idx_q = nullptr;         ///< [512, 512] BF16
-    uint16_t* buf_idx_k = nullptr;         ///< [512, 128] BF16
-    uint16_t* buf_idx_w = nullptr;         ///< [512, 4] BF16
-    uint16_t* buf_ffn_inter = nullptr;     ///< [512, 12288] BF16
-    float* buf_router_logits = nullptr;    ///< [512, 512] FP32
-    int32_t* buf_expert_ids = nullptr;     ///< [512, 10] int32
-    float* buf_expert_pesos = nullptr;     ///< [512, 10] FP32
-    uint16_t* buf_latente_in = nullptr;    ///< [512, 768] BF16
-    uint16_t* buf_latente_norm = nullptr;  ///< [512, 768] BF16
-    uint16_t* buf_moe_h = nullptr;         ///< [512, 10, 4096] BF16
-    float* buf_moe_parcial_f32 = nullptr;  ///< [512, 10, 768] FP32
-    uint16_t* buf_latente_out = nullptr;   ///< [512, 768] BF16
+    uint16_t* wide_buf = nullptr;          ///< [2048, 3, 3072] BF16
+    uint16_t* x_norm = nullptr;            ///< [2048, 3072] BF16
+    uint16_t* x_idx_q_norm = nullptr;      ///< [2048, 3072] BF16
+    uint16_t* x_moe_norm = nullptr;        ///< [2048, 3072] BF16
+    uint16_t* y_bloco = nullptr;           ///< [2048, 3072] BF16
+    uint16_t* y_moe = nullptr;             ///< [2048, 3072] BF16
+    uint16_t* buf_readout_passo = nullptr; ///< [2048, 3072] BF16
+    uint16_t* buf_mtp_h0 = nullptr;        ///< [2048, 3072] BF16
+    uint16_t* buf_gdp_in = nullptr;        ///< [2048, 18432] BF16
+    uint16_t* buf_gdp_bd = nullptr;        ///< [2048, 96] BF16
+    float* buf_gdp_qkv_f32 = nullptr;      ///< [2048, 16896] FP32
+    uint16_t* buf_o_gdp = nullptr;         ///< [2048, 1536] BF16
+    uint16_t* buf_q = nullptr;             ///< [2048, 4096] BF16
+    uint16_t* buf_k = nullptr;             ///< [2048, 256] BF16
+    uint16_t* buf_v = nullptr;             ///< [2048, 256] BF16
+    uint16_t* buf_idx_q = nullptr;         ///< [2048, 512] BF16
+    uint16_t* buf_idx_k = nullptr;         ///< [2048, 128] BF16
+    uint16_t* buf_idx_w = nullptr;         ///< [2048, 4] BF16
+    uint16_t* buf_ffn_inter = nullptr;     ///< [2048, 12288] BF16
+    float* buf_router_logits = nullptr;    ///< [2048, 512] FP32
+    int32_t* buf_expert_ids = nullptr;     ///< [2048, 10] int32
+    float* buf_expert_pesos = nullptr;     ///< [2048, 10] FP32
+    uint16_t* buf_latente_in = nullptr;    ///< [2048, 768] BF16
+    uint16_t* buf_latente_norm = nullptr;  ///< [2048, 768] BF16
+    uint16_t* buf_moe_h = nullptr;         ///< [20480, 4096] BF16, um por par agrupado
+    float* buf_moe_parcial_f32 = nullptr;  ///< [2048, 10, 768] FP32
+    uint16_t* buf_latente_out = nullptr;   ///< [2048, 768] BF16
     uint32_t* buf_cnt_exp = nullptr;       ///< [512] uint32
     uint32_t* buf_off_exp = nullptr;       ///< [512] uint32
-    uint16_t* buf_pares_tok = nullptr;     ///< [5120] uint16
-    uint8_t* buf_pares_slot = nullptr;     ///< [5120] uint8
-    uint16_t* buf_mtp_cat = nullptr;       ///< [512, 6144] BF16
-    int32_t* buf_tokens_in = nullptr;      ///< [512] int32
-    int32_t* buf_visao_idx = nullptr;      ///< [512] int32
+    uint16_t* buf_pares_tok = nullptr;     ///< [20480] uint16
+    uint8_t* buf_pares_slot = nullptr;     ///< [20480] uint8
+    uint16_t* buf_mtp_cat = nullptr;       ///< [2048, 6144] BF16
+    int32_t* buf_tokens_in = nullptr;      ///< [2048] int32
+    int32_t* buf_visao_idx = nullptr;      ///< [2048] int32
     float* buf_scores_dsa_lote = nullptr;  ///< [4M] FP32 (16 MiB fixos para sub-lotes esparsos DSA)
     int32_t* buf_topk_dsa_lote = nullptr;  ///< [64, 2048] int32 (512 KiB fixos)
     std::vector<void*> alocacoes_;
@@ -1516,7 +1519,7 @@ struct ArenaPrefillMistral5HIP {
     ArenaPrefillMistral5HIP& operator=(const ArenaPrefillMistral5HIP&) = delete;
     ~ArenaPrefillMistral5HIP() { liberar(); }
 
-    /** @return void @llmdoc Aloca os buffers de prefill de 512 tokens na primeira chamada; nas seguintes não faz nada. */
+    /** @return void @llmdoc Aloca os buffers de prefill de 2.048 tokens na primeira chamada; nas seguintes não faz nada. */
     void garantir() {
         if (pronta) return;
         using namespace dimensoes_mistral5;
@@ -1800,11 +1803,43 @@ public:
     }
 
     /**
+     * Despacha a atenção MQA `16:1` do decode, verify e draft: `32` grupos por token com softmax parcial + redução.
+     *
+     * @param vaga estado da vaga (tabela de páginas, bancos KV e `buf_dsa_parciais`)
+     * @param di índice do banco KV em `vaga.dsa_*` (`0..7` para tronco, `8` para MTP)
+     * @param q [tokens, 16, 256] BF16 consultas
+     * @param indices [tokens, 2048] int32 posições selecionadas; pode ser nullptr se nenhum token passa de `2048`
+     * @param saida [tokens, 16, 256] BF16 saída da atenção
+     * @param pos_dev ponteiro device `[1]` com a posição do primeiro token (captura de grafo), ou nullptr
+     * @param pos_base posição do primeiro token quando `pos_dev == nullptr`
+     * @param tokens quantidade de tokens (`<= vaga.max_tokens_passo`)
+     * @param st fluxo HIP
+     * @return void
+     * @llmdoc Único caminho de atenção fora do prefill (denso, esparso e grafo), por isso `M=1` e verify coincidem.
+     */
+    static void lancar_atencao_dividida(const EstadoVagaMistral5HIP& vaga, int di, const uint16_t* q,
+                                        const int32_t* indices, uint16_t* saida, const uint32_t* pos_dev,
+                                        uint32_t pos_base, uint32_t tokens, hipStream_t st) {
+        using namespace megakernel::mistral5;
+        using namespace dimensoes_mistral5;
+        if (tokens > vaga.max_tokens_passo) {
+            throw std::runtime_error("ExecutorMistral5HIP::lancar_atencao_dividida: tokens exceed the slot step capacity");
+        }
+        hipLaunchKernelGGL(dsa_atender_parcial_m16, dim3(DSA_PEDACOS_DECODE, tokens), dim3(64u), 0, st,
+                           q, vaga.tabela_paginas, indices, vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di],
+                           vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di], vaga.buf_dsa_parciais, pos_dev, pos_base, tokens);
+        checar_lancamento_hip("dsa_atender_parcial_m16");
+        hipLaunchKernelGGL(dsa_atender_reduzir_m16, dim3(DSA_CABECAS_Q, tokens), dim3(256u), 0, st,
+                           vaga.buf_dsa_parciais, saida, tokens);
+        checar_lancamento_hip("dsa_atender_reduzir_m16");
+    }
+
+    /**
      * Despacha a DSA esparsa de `tokens` posições consecutivas (Lightning Indexer -> top-2048 -> atenção) em sub-lotes
      * paralelos, usando os `16 MiB` fixos de escores da arena compartilhada.
      *
-     * @tparam ATENCAO_WMMA verdadeiro no prefill (WMMA BF16, 1 grupo de trabalho por token, para blocos grandes); falso
-     *   no decode/draft (FP32, 16 grupos por token, que ocupam a GPU mesmo com `M=1`; exige `pos_base >= 2048`)
+     * @tparam ATENCAO_WMMA verdadeiro no prefill (1 grupo de trabalho por token, para blocos grandes); falso no
+     *   decode/draft (32 grupos por token, que ocupam a GPU mesmo com `M=1`)
      * @param vaga estado da vaga (somente leitura: tabela de páginas e bancos KV já gravados até `pos_base + tokens`)
      * @param di índice do banco KV em `vaga.dsa_*` (`0..7` para tronco, `8` para MTP)
      * @param q [tokens, 16, 256] BF16 consultas
@@ -1852,12 +1887,8 @@ public:
                                    saida + uint64_t(t0) * DSA_DIM_Q, pos_sub, sub_m);
                 checar_lancamento_hip("dsa_atender_mqa16_fp8_wmma_esparso_lote_m5");
             } else {
-                hipLaunchKernelGGL(dsa_atender_mqa16_fp8_m16, dim3(DSA_CABECAS_Q, sub_m), dim3(256u), 0, st,
-                                   q + uint64_t(t0) * DSA_DIM_Q, vaga.tabela_paginas,
-                                   static_cast<const int32_t*>(ar.buf_topk_dsa_lote),
-                                   vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di], vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di],
-                                   saida + uint64_t(t0) * DSA_DIM_Q, uint32_t(DSA_TOPK));
-                checar_lancamento_hip("dsa_atender_mqa16_fp8_m16(lote)");
+                lancar_atencao_dividida(vaga, di, q + uint64_t(t0) * DSA_DIM_Q, ar.buf_topk_dsa_lote,
+                                        saida + uint64_t(t0) * DSA_DIM_Q, nullptr, pos_sub, sub_m, st);
             }
             t0 += sub_m;
         }
@@ -1877,8 +1908,8 @@ public:
      * @param stream fluxo HIP
      * @return void
      * @llmdoc No modo eager a seleção é decidida por token, nunca pela rodada: comprimento `<= 2048` atende todas as
-     *   posições (bit-idêntico ao grafo) e `> 2048` atende as `2048` escolhidas em lote. A atenção é o mesmo kernel FP32
-     *   nos dois casos e em qualquer `M`, o que sustenta `δ = 0` entre `M=1` e verify `M=2..4`.
+     *   posições (bit-idêntico ao grafo) e `> 2048` atende as `2048` escolhidas em lote. A atenção é a mesma divisão em
+     *   grupos nos dois casos e em qualquer `M`, o que sustenta `δ = 0` entre `M=1` e verify `M=2..4`.
      */
     void executar_dsa_camada(const PesosCamadaDSAGPU& d, int di, const uint16_t* x_in, EstadoVagaMistral5HIP& vaga,
                              uint16_t* saida, uint32_t pos_base, const uint32_t* pos_dev,
@@ -1907,10 +1938,7 @@ public:
                                vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di], vaga.dsa_idx_k_fp8[di],
                                vaga.dsa_idx_k_esc[di], pos_dev, tokens);
             checar_lancamento_hip("dsa_preparar_fp8_dev_m16");
-            hipLaunchKernelGGL(dsa_atender_mqa16_fp8_dev_m16, dim3(DSA_CABECAS_Q, tokens), dim3(256u), 0, stream,
-                               vaga.buf_q, vaga.tabela_paginas, vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di],
-                               vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di], vaga.buf_ffn_inter, pos_dev, tokens);
-            checar_lancamento_hip("dsa_atender_mqa16_fp8_dev_m16");
+            lancar_atencao_dividida(vaga, di, vaga.buf_q, nullptr, vaga.buf_ffn_inter, pos_dev, 0u, tokens, stream);
         } else {
             hipLaunchKernelGGL(dsa_preparar_fp8_m16, dim3(tokens), dim3(256u), 0, stream,
                                vaga.buf_k, vaga.buf_v, vaga.buf_idx_k, d.idx_k_norm_w, d.idx_k_norm_b,
@@ -1921,13 +1949,9 @@ public:
 
             // Tokens com comprimento (`pos_base + t + 1`) até 2048 ficam no caminho denso; os demais vão em lote.
             const uint32_t densos = (pos_base < DSA_TOPK) ? std::min<uint32_t>(tokens, DSA_TOPK - pos_base) : 0u;
-            for (uint32_t t = 0u; t < densos; ++t) {
-                hipLaunchKernelGGL(dsa_atender_mqa16_fp8_m16, dim3(DSA_CABECAS_Q), dim3(256u), 0, stream,
-                                   vaga.buf_q + uint64_t(t) * DSA_DIM_Q, vaga.tabela_paginas,
-                                   static_cast<const int32_t*>(nullptr),
-                                   vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di], vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di],
-                                   vaga.buf_ffn_inter + uint64_t(t) * DSA_DIM_Q, pos_base + t + 1u);
-                checar_lancamento_hip("dsa_atender_mqa16_fp8_m16");
+            if (densos > 0u) {
+                lancar_atencao_dividida(vaga, di, vaga.buf_q, nullptr, vaga.buf_ffn_inter, nullptr, pos_base, densos,
+                                        stream);
             }
             if (densos < tokens) {
                 lancar_dsa_esparsa_lote<false>(vaga, di, vaga.buf_q + uint64_t(densos) * DSA_DIM_Q,
@@ -2515,7 +2539,7 @@ public:
      * @param x entrada `[tokens, m.colunas]` BF16
      * @param y_bf16 saída BF16 (ou nullptr se `y_f32 != nullptr`)
      * @param y_f32 saída FP32 (ou nullptr se `y_bf16 != nullptr`)
-     * @param tokens quantidade M de tokens (`1..512`)
+     * @param tokens quantidade M de tokens (`1..2048`)
      * @param somar 1 para acumular, 0 para sobrescrever
      * @param sqrelu 1 para aplicar `sqReLU` clamp `16.0` no epílogo
      * @param stream fluxo HIP
@@ -2524,7 +2548,7 @@ public:
     static void lancar_densa_wmma(const MatrizDensaGPU& m, const uint16_t* x, uint16_t* y_bf16, float* y_f32,
                                   uint32_t tokens, uint32_t somar, uint32_t sqrelu, hipStream_t stream) {
         using namespace megakernel::mistral5;
-        const dim3 grid((m.linhas + 127u) / 128u, (tokens + 63u) / 64u);
+        const dim3 grid((tokens + 63u) / 64u, (m.linhas + 127u) / 128u);
         if (m.formato == FormatoMatrizDensa::MXFP4Bloco32 && y_bf16 != nullptr) {
             hipLaunchKernelGGL(mistral5_gemm_mxfp4_wmma_m5, grid, dim3(256u), 0, stream,
                                x, m.dados, m.escalas_e8m0, y_bf16, tokens, m.linhas, m.colunas, somar, sqrelu);
@@ -2540,12 +2564,12 @@ public:
     }
 
     /**
-     * Executa um macro-bloco de prefill (`16..512` tokens) via GEMM WMMA `64×128×64`, Latent MoE agrupado por expert
+     * Executa um macro-bloco de prefill (`16..2048` tokens) via GEMM WMMA `64×128×64`, Latent MoE agrupado por expert
      * e atenção MQA `16:1` WMMA FP8, pulando `lm_head` em blocos intermediários (`calcular_logits = false`).
      *
      * @param vaga estado da vaga (avança `posicao_atual` e `mtp_kv_posicao` somente se concluir sem erro)
      * @param tokens_ids_host arranjo host `[n_tokens]` de IDs Tekken v15
-     * @param n_tokens quantidade de tokens no bloco (`1..512`)
+     * @param n_tokens quantidade de tokens no bloco (`1..2048`)
      * @param calcular_logits verdadeiro apenas no último bloco do prompt (retorna argmax; senão retorna `-1` omitido)
      * @param stream fluxo HIP (quando nullptr, usa `vaga.stream_exec`)
      * @param visao_idx_host opcional `[n_tokens]` índices em `vaga.buf_visao_emb` (`-1` para texto)
@@ -2716,14 +2740,16 @@ public:
                                    ar.buf_expert_ids, ar.buf_cnt_exp, ar.buf_off_exp,
                                    ar.buf_pares_tok, ar.buf_pares_slot, n_tokens);
                 checar_lancamento_hip("moe_latente_agrupar_m5");
-                hipLaunchKernelGGL(moe_latente_w1_agrupado_m5, dim3(MOE_INTERMEDIARIO / 32u, EXPERTS), dim3(256u), 0, st,
-                                   ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp, ar.buf_off_exp,
-                                   ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h, SQRELU_TANH_CLAMP);
-                checar_lancamento_hip("moe_latente_w1_agrupado_m5");
-                hipLaunchKernelGGL(moe_latente_w2_agrupado_m5, dim3(MOE_LATENTE / 8u, EXPERTS), dim3(256u), 0, st,
-                                   ar.buf_moe_h, bm.w2_dados, bm.w2_escalas, ar.buf_cnt_exp, ar.buf_off_exp,
-                                   ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_parcial_f32);
-                checar_lancamento_hip("moe_latente_w2_agrupado_m5");
+                hipLaunchKernelGGL((moe_latente_expert_wmma_m5<false>), dim3(MOE_INTERMEDIARIO / 128u, EXPERTS),
+                                   dim3(256u), 0, st, ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp,
+                                   ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h,
+                                   static_cast<float*>(nullptr), SQRELU_TANH_CLAMP);
+                checar_lancamento_hip("moe_latente_expert_wmma_m5<w1>");
+                hipLaunchKernelGGL((moe_latente_expert_wmma_m5<true>), dim3(MOE_LATENTE / 128u, EXPERTS),
+                                   dim3(256u), 0, st, ar.buf_moe_h, bm.w2_dados, bm.w2_escalas, ar.buf_cnt_exp,
+                                   ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot,
+                                   static_cast<uint16_t*>(nullptr), ar.buf_moe_parcial_f32, 0.0f);
+                checar_lancamento_hip("moe_latente_expert_wmma_m5<w2>");
                 hipLaunchKernelGGL(moe_latente_reduzir_w2_m5, dim3(3u, n_tokens), dim3(256u), 0, st,
                                    ar.buf_moe_parcial_f32, ar.buf_expert_pesos, ar.buf_latente_out, n_tokens);
                 checar_lancamento_hip("moe_latente_reduzir_w2_m5");

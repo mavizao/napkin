@@ -1267,9 +1267,11 @@ def powershell(comando: str) -> str:
     @param comando Script PowerShell.
     @return str Saída padrão sem espaços nas pontas.
     @throws RuntimeError Se o PowerShell não existir ou o comando sair com erro.
-    @llmdoc Sem perfil e com política Bypass só para este processo; não grava nada.
+    @llmdoc Sem perfil e com política Bypass só para este processo; não grava nada. No WSL2 roda o PowerShell do Windows,
+            mesmo quando o PATH do shell não inclui as pastas dele.
     """
-    executavel = shutil.which("powershell") or shutil.which("powershell.exe")
+    no_wsl = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    executavel = shutil.which("powershell") or shutil.which("powershell.exe") or shutil.which(no_wsl)
     if executavel is None:
         raise RuntimeError("PowerShell not found: NAPKIN runs on Windows 11")
     saida = subprocess.run([executavel, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", comando],
@@ -1416,15 +1418,37 @@ def conferir_npu() -> Resultado:
     return Resultado("NPU", "ok", f"driver {driver}, XRT present")
 
 
+def gpu_do_windows() -> bool:
+    """Diz se este Linux é um WSL2 que usa a GPU do Windows (`/dev/dxg`), sem driver `amdgpu` próprio (`/dev/kfd`)."""
+    return _eh_wsl() and not Path("/dev/kfd").exists()
+
+
+def ler_memoria() -> tuple[float, float] | None:
+    """Memória da GPU e RAM física, em GB, ou None quando o WSL2 não consegue perguntar ao Windows.
+
+    @return tuple[float, float] | None `(gpu, fisica)`.
+    @throws RuntimeError Falha da leitura fora do WSL2.
+    @llmdoc No WSL2 com a interoperabilidade desligada não há como saber a divisão da memória: quem chama avisa e segue,
+            em vez de recusar um modelo que pode caber.
+    """
+    try:
+        return memoria_gpu_gb(), memoria_fisica_gb()
+    except RuntimeError:
+        if gpu_do_windows():
+            return None
+        raise
+
+
 def memoria_gpu_gb() -> float:
     """Lê a memória dedicada/alocável da GPU (divisão da memória unificada).
 
-    @return float Gigabytes (`HardwareInformation.qwMemorySize` no Windows; VRAM+GTT no sysfs Linux).
-    @throws RuntimeError Se o valor não existir.
+    @return float Gigabytes (`HardwareInformation.qwMemorySize` no Windows e no WSL2; VRAM+GTT no sysfs Linux).
+    @throws RuntimeError Se o valor não existir, ou se o Windows não responder ao WSL2.
     @llmdoc No Linux em APUs unificadas soma `mem_info_vram_total` + `mem_info_gtt_total` do adaptador AMD (ou recorre
-            a 50% da RAM física se o sysfs não estiver montado).
+            a 50% da RAM física se o sysfs não estiver montado). No WSL2 a GPU é do Windows e a RAM do Linux é só a da
+            máquina virtual, então a pergunta vai ao Windows.
     """
-    if not eh_windows():
+    if not eh_windows() and not gpu_do_windows():
         for dev in sorted(Path("/sys/class/drm").glob("card*/device")):
             vendor = dev / "vendor"
             if not vendor.is_file():
@@ -1448,13 +1472,14 @@ def memoria_gpu_gb() -> float:
 def memoria_fisica_gb() -> float:
     """Lê a RAM física instalada.
 
-    @return float Gigabytes (Win32_PhysicalMemory no Windows; `/proc/meminfo` `MemTotal` + carveout UMA VRAM no Linux).
-    @throws RuntimeError Se a consulta falhar.
+    @return float Gigabytes (Win32_PhysicalMemory no Windows e no WSL2; `/proc/meminfo` `MemTotal` + carveout UMA VRAM
+            no Linux).
+    @throws RuntimeError Se a consulta falhar, ou se o Windows não responder ao WSL2.
     @llmdoc Inclui a parte reservada para a GPU: é o total da memória unificada. No Linux bare-metal em APUs AMD
             (Strix Halo), o carveout UMA da BIOS (`mem_info_vram_total`) sai de `/proc/meminfo` `MemTotal`, então
             somar `mem_info_vram_total` recupera a RAM física real instalada (ex.: 64 GiB + 64 GiB = 128 GiB).
     """
-    if not eh_windows():
+    if not eh_windows() and not gpu_do_windows():
         ram = memoria_host_total_gb()
         for dev in sorted(Path("/sys/class/drm").glob("card*/device")):
             vendor = dev / "vendor"
@@ -1510,20 +1535,23 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
     """Confere a divisão da GPU e a RAM física contra a exigência dos modelos do catálogo.
 
     @param modelo_pedido Id do modelo escolhido em `--model`, ou None para conferir contra todos.
-    @return Resultado Com modelo pedido: ok se cabe, aviso se a exigência dele ainda não foi medida (ou sob WSL2 onde
-            a RAM da VM é limitada por `.wslconfig` enquanto a VRAM da GPU vem do host WDDM via `/dev/dxg`), falha se
-            não cabe. Sem modelo pedido: ok listando os modelos medidos que cabem, aviso no WSL2 se a GPU não for
-            exposta pelo `sysfs`, falha em host nativo se nenhum cabe.
+    @return Resultado Com modelo pedido: ok se cabe, aviso se a exigência dele ainda não foi medida, falha se não cabe.
+            Sem modelo pedido: ok listando os modelos medidos que cabem, falha se nenhum cabe. Aviso no WSL2 quando o
+            Windows não responde.
     @throws SystemExit Se o modelo pedido não existir no catálogo.
-    @llmdoc A correção sugerida é a divisão da GPU que o modelo pede (Variable Graphics Memory / UMA frame buffer) ou,
-            no WSL2, aumentar `memory=` em `%USERPROFILE%\\.wslconfig` e rodar `wsl --shutdown`.
+    @llmdoc A correção sugerida é a divisão da GPU que o modelo pede (Variable Graphics Memory / UMA frame buffer). No
+            WSL2 os números são os do Windows, e a RAM da máquina virtual aparece à parte, com a dica do `.wslconfig`.
     """
-    gpu, fisica = memoria_gpu_gb(), memoria_fisica_gb()
+    dica_wsl = ("Set [wsl2] memory=96GB in %USERPROFILE%\\.wslconfig and run 'wsl --shutdown' if you need larger "
+                "host-side buffers (Engram / weight streaming).") if gpu_do_windows() else ""
+    leituras = ler_memoria()
+    if leituras is None:
+        return Resultado("Memory", "warn", f"Windows did not report the GPU split to WSL2 (VM RAM "
+                         f"{memoria_host_total_gb():.0f} GB)", dica_wsl)
+    gpu, fisica = leituras
     leitura = f"GPU {gpu:.0f} GB of {fisica:.0f} GB"
-    wsl_dxg = _eh_wsl() and not Path("/dev/kfd").exists()
-    dica_wsl = ("WSL2 exposes host GPU VRAM through /dev/dxg (WDDM) while /proc/meminfo reflects only the WSL2 VM "
-                "RAM cap. Set [wsl2] memory=96GB in %USERPROFILE%\\.wslconfig and run 'wsl --shutdown' if you need "
-                "larger host-side buffers (Engram / weight streaming).")
+    if dica_wsl:
+        leitura += f" (WSL2 VM RAM {memoria_host_total_gb():.0f} GB)"
     modelos = carregar_catalogo()
     if modelo_pedido is not None:
         modelo = modelo_por_id(modelo_pedido)
@@ -1532,25 +1560,18 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
             return Resultado("Memory", "warn", f"{leitura}; {modelo['name']} requirement not measured yet",
                              modelo["memory"].get("pending", ""))
         if not memoria_cabe(exigencia, gpu, fisica):
-            if wsl_dxg:
-                return Resultado("Memory", "warn", f"WSL2 VM RAM {fisica:.0f} GB (GPU VRAM managed by Windows WDDM); "
-                                 f"{modelo['name']} needs GPU {exigencia['gpu']} GB of {exigencia['fisica']} GB",
-                                 dica_wsl)
             return Resultado("Memory", "fail", f"{leitura}; {modelo['name']} needs GPU {exigencia['gpu']} GB of "
                              f"{exigencia['fisica']} GB",
                              f"Assign at least {exigencia['gpu']} GB to the GPU (Variable Graphics Memory / UMA frame "
                              f"buffer) and reboot; {modelo['name']} needs {exigencia['fisica']} GB of RAM.")
-        return Resultado("Memory", "ok", f"{leitura}; {modelo['name']} fits")
+        return Resultado("Memory", "ok", f"{leitura}; {modelo['name']} fits", dica_wsl)
     cabem = [m["name"] for m in modelos
              if (e := exigencia_memoria(m)) is not None and memoria_cabe(e, gpu, fisica)]
     if not cabem:
         menor = min((e for m in modelos if (e := exigencia_memoria(m)) is not None), key=lambda e: e["gpu"])
-        if wsl_dxg:
-            return Resultado("Memory", "warn", f"WSL2 VM RAM {fisica:.0f} GB (GPU VRAM managed by Windows WDDM; "
-                             f"sysfs amdgpu not exposed)", dica_wsl)
         return Resultado("Memory", "fail", f"{leitura}; no measured model fits",
                          f"The smallest measured model needs GPU {menor['gpu']} GB of {menor['fisica']} GB.")
-    return Resultado("Memory", "ok", f"{leitura}; fits: {', '.join(cabem)}")
+    return Resultado("Memory", "ok", f"{leitura}; fits: {', '.join(cabem)}", dica_wsl)
 
 
 def conferir_energia() -> Resultado:
@@ -1650,21 +1671,17 @@ def conferir_disco(pasta: Path) -> Resultado:
 def conferir_python_rocm() -> Resultado:
     """Confere Python e o ROCm (wheels Windows ou `/opt/rocm*`, `$ROCM_PATH` ou `.venv` no Linux).
 
-    @return Resultado Falha sem ROCm; aviso quando fora do `.venv` no Windows ou versão diferente da testada.
-    @llmdoc No Linux aceita Python >= 3.12 e verifica `$ROCM_PATH`, `hipcc`, `/opt/rocm*` e `rocm_sdk` no `.venv`.
+    @return Resultado Falha sem ROCm (ou com o 10.2 no WSL2, que trava); aviso quando fora do `.venv` no Windows ou
+            versão diferente da testada.
+    @llmdoc No Linux aceita Python >= 3.12 e avalia o ROCm de execução por `requisitos_linux.situacao_rocm`; o compilador
+            é conferido em `conferir_ferramentas_build`, porque os binários publicados não precisam dele.
     """
     if not eh_windows():
         if sys.version_info < (3, 12):
             return Resultado("Python/ROCm", "fail", f"Python {sys.version.split()[0]}", "Run NAPKIN with Python 3.12+.")
-        from . import build as modulo_build
-        rocm = modulo_build.localizar_rocm_linux(permitir_extrair=False)
-        if rocm is None:
-            if modulo_build.tem_wheel_rocm_sdk():
-                return Resultado("Python/ROCm", "ok",
-                                 f"Python {sys.version.split()[0]}, ROCm SDK wheel (unpacked on first build)")
-            return Resultado("Python/ROCm", "fail", f"Python {sys.version.split()[0]}, ROCm not found",
-                             "Install ROCm in /opt/rocm, run ./installer/install.sh --install-rocm-wheel, or set ROCM_PATH.")
-        return Resultado("Python/ROCm", "ok", f"Python {sys.version.split()[0]}, ROCm {rocm}")
+        from .requisitos_linux import situacao_rocm
+        estado, mensagem, correcao = situacao_rocm()
+        return Resultado("Python/ROCm", estado, f"Python {sys.version.split()[0]}, {mensagem}", correcao)
     from importlib import metadata
     if sys.version_info[:2] != (3, 12):
         return Resultado("Python/ROCm", "fail", f"Python {sys.version.split()[0]}", "Run NAPKIN with Python 3.12.")
@@ -1807,11 +1824,13 @@ def pull(argumentos: argparse.Namespace) -> int:
             Imprime o `api_id` de cada um, o id do modelo nas respostas do servidor HTTP.
     """
     modelos = carregar_catalogo()
-    gpu, fisica = memoria_gpu_gb(), memoria_fisica_gb()
+    leituras = ler_memoria()
     raiz = argumentos.weights_root if argumentos.weights_root is not None else pasta_pesos_raiz()
     raiz.mkdir(parents=True, exist_ok=True)
     livre = shutil.disk_usage(raiz).free / 2**30
-    print(f"Weights root: {raiz}\nGPU memory: {gpu:.0f} GB, RAM: {fisica:.0f} GB, free disk: {livre:.0f} GB\n")
+    memoria = (f"GPU memory: {leituras[0]:.0f} GB, RAM: {leituras[1]:.0f} GB" if leituras else
+               "GPU memory: unknown (Windows did not answer WSL2; the memory requirement was not checked)")
+    print(f"Weights root: {raiz}\n{memoria}, free disk: {livre:.0f} GB\n")
     cabem = []
     texto_baixados = {m["id"] for m in modelos if pesos_prontos(raiz / m["id"], m)}
     visao_pendentes = {m["id"] for m in modelos
@@ -1825,7 +1844,7 @@ def pull(argumentos: argparse.Namespace) -> int:
         if exigencia is None:
             sufixo = ", downloaded" if baixado else (", vision missing" if so_visao else "")
             situacao = "not measured" + sufixo
-        elif memoria_cabe(exigencia, gpu, fisica) and livre >= disco_preciso:
+        elif (leituras is None or memoria_cabe(exigencia, *leituras)) and livre >= disco_preciso:
             situacao = "downloaded" if baixado else ("fits (vision missing)" if so_visao else "fits")
             cabem.append((exigencia["gpu"], exigencia["fisica"], m))
         else:
@@ -1884,6 +1903,11 @@ def pull(argumentos: argparse.Namespace) -> int:
             print()
             release.garantir_pacote(m["id"], PASTA_KERNELS_PADRAO / m["id"], raiz / m["id"],
                                     PASTA_DADOS_DOWNLOADS / m["id"])
+    if not eh_windows():
+        from .requisitos_linux import situacao_rocm
+        estado, mensagem, correcao = situacao_rocm()
+        if estado != "ok":
+            print(f"\nBefore loading the model: {mensagem}. {correcao}", flush=True)
     return 0
 
 
@@ -1892,15 +1916,16 @@ def avisar_hf_token() -> None:
 
     @return None
     @llmdoc O Hugging Face limita a vazão de downloads anônimos. O `huggingface_hub` e o conversor do Qwen4 leem
-            `HF_TOKEN` (ou `HUGGING_FACE_HUB_TOKEN`) do ambiente; sem nenhuma das duas, imprime o passo a passo no
-            PowerShell. Não é erro: o download segue anônimo.
+            `HF_TOKEN` (ou `HUGGING_FACE_HUB_TOKEN`) do ambiente; sem nenhuma das duas, imprime o passo a passo do
+            sistema (PowerShell ou shell do Linux). Não é erro: o download segue anônimo.
     """
     if os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"):
         return
+    passos = ('  $env:HF_TOKEN = "hf_..."          # this PowerShell window only\n'
+              '  setx HF_TOKEN "hf_..."            # permanent (open a new terminal afterwards)') if eh_windows() else (
+              '  export HF_TOKEN="hf_..."          # this shell only (add it to ~/.bashrc to keep it)')
     print("\nTip: no Hugging Face token found, so downloads are rate-limited. For faster downloads, create a free "
-          "read token at https://huggingface.co/settings/tokens and set it before 'napkin pull':\n"
-          '  $env:HF_TOKEN = "hf_..."          # this PowerShell window only\n'
-          '  setx HF_TOKEN "hf_..."            # permanent (open a new terminal afterwards)', flush=True)
+          f"read token at https://huggingface.co/settings/tokens and set it before 'napkin pull':\n{passos}", flush=True)
 
 
 def escolher_modelos(recomendado: dict, cabem: list, sem_medicao: list[dict], baixados: set[str],

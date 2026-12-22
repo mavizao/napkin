@@ -35,7 +35,7 @@ namespace megakernel::mistral5 {
  * @param saida_qkv [M, 16896] FP32 pós-conv + SiLU contíguo `[q | k | v]` por token
  * @param canais total de canais (`16896`)
  * @param stride_in stride em elementos BF16 entre tokens em `entrada_in` (`18432`)
- * @param tokens quantidade M de tokens sequenciais da vaga (`1..16`)
+ * @param tokens quantidade M de tokens sequenciais da vaga (`1..2048`)
  * @param snap_conv_out opcional `[3, stride_snap_floats]` FP32 gravando `(s0,s1,s2)` após cada token `t < 3`
  * @param stride_snap_floats stride em floats entre snapshots consecutivos (`t` e `t+1`), ignorado se `snap_conv_out == nullptr`
  * @return void
@@ -103,7 +103,7 @@ void gdp_conv1d_silu_qkv_m16(
  * @param o_norm_peso [1536] BF16 parâmetro `o_norm.weight` (aplicado sobre os 64 dims da cabeça)
  * @param estado_s [24, 64, 128] FP32 estado matricial `S` (layout `[cabeca, col_v, lin_k]` contíguo por thread)
  * @param saida_o [M, 24, 64] BF16 saída pós-`RMSNorm(o * SiLU(z)) * o_norm` pronta para `wo`
- * @param tokens quantidade M de tokens sequenciais (`1..16`)
+ * @param tokens quantidade M de tokens sequenciais (`1..2048`)
  * @param escala_beta multiplicador de `sigmoid(beta)` (`1.0f` padrão ML5)
  * @param eps_norm epsilon da `o_norm` (`1e-5f`)
  * @param snap_s_out opcional `[3, stride_snap_floats]` FP32 gravando `S` após cada token `t < 3`

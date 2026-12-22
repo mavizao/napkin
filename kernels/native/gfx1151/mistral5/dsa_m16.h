@@ -4,9 +4,9 @@
  * Responsabilidades:
  * - preparar e gravar `K` e `V` diretamente em OCP FP8 E4M3FN (+ escalas FP32) nas páginas físicas do pool
  *   compartilhado (`ROPE_DIM = 0`, zero cálculo trigonométrico) e `indexer_k` em FP8 pós-`k_norm` (LayerNorm);
- * - pontuar posições do contexto pelo Lightning Indexer (`4` cabeças × `128` dims FP8 + `weights_proj[4]` + `ReLU`);
- * - executar a atenção esparsa MQA `16:1` sobre os até `2048` índices selecionados, desquantizando `K`/`V` FP8
- *   inline via `kv_fp8_e4m3fn.h` com `0 B/lane` de spill e softmax online FP32.
+ * - pontuar posições do contexto pelo Lightning Indexer (`4` cabeças × `128` dims FP8 + `weights_proj[4]` + `ReLU`).
+ *
+ * A atenção e a seleção em lote ficam em `prefill_wmma_m5.h`.
  *
  * @package megakernel.native.gfx1151.mistral5
  * @llmdoc Reutiliza integralmente `f32_para_fp8_e4m3fn` e `fp8_e4m3fn_para_f32` de `f3_qsahc/kv_fp8_e4m3fn.h`.
@@ -229,95 +229,6 @@ void dsa_indexador_pontuar_m16(
 }
 
 /**
- * Atenção esparsa MQA `16:1` (`head_dim = 256`, NoPE, FP8 nativo) sobre `n_sel` posições selecionadas (`<= 2048`).
- *
- * @param q_in [M, 16, 256] BF16 consultas das 16 cabeças Q de cada token
- * @param tabela_paginas mapa de páginas físicas da vaga
- * @param indices_sel [M, 2048] int32 posições absolutas selecionadas por token (ou nullptr para atenção densa
- *   `0..n_sel-1`, só com `M = 1`)
- * @param k_fp8_pool [num_paginas, 16, 256] U8 chaves FP8
- * @param k_esc_pool [num_paginas, 16] FP32 escalas K
- * @param v_fp8_pool [num_paginas, 16, 256] U8 valores FP8
- * @param v_esc_pool [num_paginas, 16] FP32 escalas V
- * @param saida [M, 16, 256] BF16 saída concatenada pronta para `wo`
- * @param n_sel quantidade de chaves atendidas por token (`min(comprimento, 2048)`, igual para os `M` tokens)
- * @return void
- * @llmdoc Grid: `(16, M)` (1 CTA = 1 cabeça Q de 1 token, todos em paralelo), Block: `(256)` (`8` waves32; cada thread
- *   retém 1 dimensão `d` de `0..255` em FP32 com softmax online!). Como cada thread segura apenas `q_reg` + `acc_o`
- *   + `m_max` + `l_sum`, o kernel usa ~`32 VGPRs`, `0 B/lane` spill e escala até `2048` posições em ~`40 µs`.
- */
-__global__ __launch_bounds__(256, 8)
-void dsa_atender_mqa16_fp8_m16(
-    const uint16_t* __restrict__ q_in,
-    const int32_t* __restrict__ tabela_paginas,
-    const int32_t* __restrict__ indices_sel,
-    const uint8_t* __restrict__ k_fp8_pool,
-    const float* __restrict__ k_esc_pool,
-    const uint8_t* __restrict__ v_fp8_pool,
-    const float* __restrict__ v_esc_pool,
-    uint16_t* __restrict__ saida,
-    uint32_t n_sel
-) {
-    const uint32_t h = blockIdx.x;
-    if (h >= uint32_t(dimensoes_mistral5::DSA_CABECAS_Q)) return;
-    const uint32_t token = blockIdx.y;
-    q_in += uint64_t(token) * uint64_t(dimensoes_mistral5::DSA_DIM_Q);
-    saida += uint64_t(token) * uint64_t(dimensoes_mistral5::DSA_DIM_Q);
-    if (indices_sel) indices_sel += uint64_t(token) * uint64_t(dimensoes_mistral5::DSA_TOPK);
-    const uint32_t tid = threadIdx.x;  // d = 0..255
-    if (indices_sel != nullptr && indices_sel[0] < 0) {
-        saida[h * 256u + tid] = 0x7FC0u;
-        return;
-    }
-    const uint32_t lane = tid & 31u;
-    const uint32_t onda = tid >> 5;
-
-    constexpr float ESCALA_ATT = 0.0625f;  // 1 / sqrt(256)
-    const float q_val = bf16_para_f32(q_in[h * 256u + tid]) * ESCALA_ATT;
-
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    float acc_o = 0.0f;
-    __shared__ float lds_dot[8];
-
-    for (uint32_t i = 0; i < n_sel; ++i) {
-        const uint32_t pos = indices_sel ? uint32_t(indices_sel[i]) : i;
-        const uint32_t pag_fis = uint32_t(tabela_paginas[pos >> 4]);
-        const uint32_t slot = pos & 15u;
-        const uint64_t tok_off = uint64_t(pag_fis) * 16ull + uint64_t(slot);
-
-        const float k_val = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(k_fp8_pool[tok_off * 256ull + tid])
-            * k_esc_pool[tok_off];
-        float prod = q_val * k_val;
-        #pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) prod += __shfl_xor(prod, off, 32);
-        if (lane == 0u) lds_dot[onda] = prod;
-        __syncthreads();
-        if (onda == 0u) {
-            float s = (lane < 8u) ? lds_dot[lane] : 0.0f;
-            #pragma unroll
-            for (int off = 4; off >= 1; off >>= 1) s += __shfl_xor(s, off, 32);
-            if (lane == 0u) lds_dot[0] = s;
-        }
-        __syncthreads();
-        const float score = lds_dot[0];
-        __syncthreads();
-
-        const float novo_m = fmaxf(m_max, score);
-        const float alpha = expf(m_max - novo_m);
-        const float p = expf(score - novo_m);
-        const float v_val = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(v_fp8_pool[tok_off * 256ull + tid])
-            * v_esc_pool[tok_off];
-        acc_o = fmaf(acc_o, alpha, p * v_val);
-        l_sum = fmaf(l_sum, alpha, p);
-        m_max = novo_m;
-    }
-
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    saida[h * 256u + tid] = f32_para_bf16(acc_o * inv_l);
-}
-
-/**
  * Variante capturável em `hipGraph_t` de `dsa_preparar_fp8_m16` lendo `pos_inicial` de um ponteiro device `pos_dev`.
  *
  * @param k_bruto [M, 256] BF16 chave MQA
@@ -460,87 +371,6 @@ void dsa_preparar_fp8_dev_m16(
         if (tid == 0u) idx_k_esc_pool[tok_off] = esc_i;
         idx_k_fp8_pool[tok_off * 128ull + tid] = megakernel::f3_qsahc::f32_para_fp8_e4m3fn(norm_k / esc_i);
     }
-}
-
-/**
- * Variante em lote e capturável em `hipGraph_t` de `dsa_atender_mqa16_fp8_m16` para `pos_base + tokens <= 2048`
- * (atenção causal densa lendo `pos_base` de `pos_dev[0]` e processando `tokens` em `blockIdx.y`).
- *
- * @param q_in [M, 16, 256] BF16 consultas
- * @param tabela_paginas mapa de páginas físicas da vaga
- * @param k_fp8_pool pool K FP8
- * @param k_esc_pool pool escalas K
- * @param v_fp8_pool pool V FP8
- * @param v_esc_pool pool escalas V
- * @param saida [M, 16, 256] BF16 saída concatenada
- * @param pos_dev [1] uint32 ponteiro device com `pos_base`
- * @param tokens quantidade M de tokens no passo (`1..4`)
- * @return void
- * @llmdoc Grid: `(16, tokens)`, Block: `(256)`, `0 B/lane` spill. Bit-idêntica (`δ = 0`) à chamada token a token.
- */
-__global__ __launch_bounds__(256, 8)
-void dsa_atender_mqa16_fp8_dev_m16(
-    const uint16_t* __restrict__ q_in,
-    const int32_t* __restrict__ tabela_paginas,
-    const uint8_t* __restrict__ k_fp8_pool,
-    const float* __restrict__ k_esc_pool,
-    const uint8_t* __restrict__ v_fp8_pool,
-    const float* __restrict__ v_esc_pool,
-    uint16_t* __restrict__ saida,
-    const uint32_t* __restrict__ pos_dev,
-    uint32_t tokens
-) {
-    const uint32_t h = blockIdx.x;
-    const uint32_t t = blockIdx.y;
-    if (h >= uint32_t(dimensoes_mistral5::DSA_CABECAS_Q) || t >= tokens) return;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t onda = tid >> 5;
-    const uint32_t comp = pos_dev[0] + t + 1u;
-
-    constexpr float ESCALA_ATT = 0.0625f;
-    const uint64_t q_off = (uint64_t(t) * uint32_t(dimensoes_mistral5::DSA_CABECAS_Q) + h) * 256ull;
-    const float q_val = bf16_para_f32(q_in[q_off + tid]) * ESCALA_ATT;
-
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    float acc_o = 0.0f;
-    __shared__ float lds_dot[8];
-
-    for (uint32_t pos = 0; pos < comp; ++pos) {
-        const uint32_t pag_fis = uint32_t(tabela_paginas[pos >> 4]);
-        const uint32_t slot = pos & 15u;
-        const uint64_t tok_off = uint64_t(pag_fis) * 16ull + uint64_t(slot);
-
-        const float k_val = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(k_fp8_pool[tok_off * 256ull + tid])
-            * k_esc_pool[tok_off];
-        float prod = q_val * k_val;
-        #pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) prod += __shfl_xor(prod, off, 32);
-        if (lane == 0u) lds_dot[onda] = prod;
-        __syncthreads();
-        if (onda == 0u) {
-            float s = (lane < 8u) ? lds_dot[lane] : 0.0f;
-            #pragma unroll
-            for (int off = 4; off >= 1; off >>= 1) s += __shfl_xor(s, off, 32);
-            if (lane == 0u) lds_dot[0] = s;
-        }
-        __syncthreads();
-        const float score = lds_dot[0];
-        __syncthreads();
-
-        const float novo_m = fmaxf(m_max, score);
-        const float alpha = expf(m_max - novo_m);
-        const float p = expf(score - novo_m);
-        const float v_val = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(v_fp8_pool[tok_off * 256ull + tid])
-            * v_esc_pool[tok_off];
-        acc_o = fmaf(acc_o, alpha, p * v_val);
-        l_sum = fmaf(l_sum, alpha, p);
-        m_max = novo_m;
-    }
-
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    saida[q_off + tid] = f32_para_bf16(acc_o * inv_l);
 }
 
 }  // namespace megakernel::mistral5

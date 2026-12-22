@@ -22,7 +22,7 @@ Rather than wrapping a generic serving framework, NAPKIN coordinates the **40 RD
 - **Quantization & Lossless `Delta-E8M0` Scale Compression (`~50 GiB` RAM Free on 128 GB):** Routed MoE experts use the **official AMD Quark `MXFP4` weights** as shipped (zero re-quantization; on Qwen4-35B-A3B, `conversor_qwen4.py` also converts the shared expert BF16 → MXFP4 and n-gram table BF16 → FP8 in pure NumPy). Dense attention/GDN/MTP projections run in **`INT8` per-channel** in **Normal mode** (our `δ = 0` bit-exact baseline vs the unpruned reference kernel path) and move to **`MXFP4 W4A16`** only in opt-in **`--fast`** (`MK395_GDN_MXFP4=6`, never touching MoE experts, `lm_head`, or GDN gates). Separately, our **lossless `Delta-E8M0`** encoding compresses the MoE `E8M0` scale banks in RDNA 3.5 scalar `SMEM` cache with **exact `δ = 0` bit-for-bit equality**, saving **`2.88 GiB` VRAM** with zero `.mkg1` disk programs across all three models — bringing live `DXCore` footprint to **`76.18–76.99 GiB`** (`--fast`) / **`77.69–78.78 GiB`** (`Normal`) and leaving **`~50 GiB` free** on 128 GB systems.
 - **Real GPU Stochastic Sampling (`temperature`, `top_p`, `top_k`, `seed`) + Bit-Exact `temperature = 0` Fast Path:** Both OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) honor `temperature`, `top_p`, `top_k`, and `seed` directly on the GPU using deterministic **Philox-4x32-10** Gumbel-Max nucleus sampling (`uint64` fixed-point `top_p`, `0 B/lane` spill) and exact speculative rejection sampling (`q_k = delta`) across **both** `B=1` **`DFlash2 T=8` (`γ=7`) + `Prompt Lookup 7`** (via an on-demand stochastic `T=8` HIP Graph) and batched `M=4` (`k=3`) verification. Omitting `temperature` uses the standard API default `temperature = 0.7` with a random 64-bit seed; pass **`temperature: 0`** explicitly for deterministic `δ = 0` greedy decoding with 2-plane WMMA `lm_head` triage. Passing `seed` guarantees exact sampling from the target distribution `p` under any concurrency and bit-exact reproducibility under the same batch and draft trajectory (different draft trajectories across concurrency levels still sample from the exact same target distribution `p`).
 - **Shared Paged KV Pool & Opt-In `--kv-cache fp8` (Up to `4×512k` Flash-Next / `4×1M` Qwen4 / `4×262k` Mistral 5):** A shared paged QSA KV pool (`GerenciadorPoolPaginasQSA`) with zero-copy Radix `page_id` sharing and `G/16 - 1` Copy-on-Write (`δ = 0` in BF16), a `128`-token ring-buffered `raw_key_cache`, live DXCore memory budgeting (bypassing ROCm 10.2 Windows `hipMemGetInfo` 2× over-reporting above 64 GiB), and opt-in OCP FP8 E4M3FN KV cache (`--kv-cache fp8`, validated `3/3 PASS` on 8k/32k/64k NIAH) unlock extended multi-slot profiles (`--kv-pool 786432` for Flash-Next `4×262k` native / `4×512k --yarn`; `--kv-pool 2097152` for Qwen4 `4×1M` native).
-- **3 Catalog Models Including Experimental `Mistral 5 Nano` (`95B-A7B`) + Pixtral 30L Vision:** Alongside `Qwen3.8-Flash-Next` (production) and `Qwen4-35B-A3B`, NAPKIN includes a native zero-`.mkg1` engine for **`Mistral 5 Nano`** (`NemoChonk-Nano-95B-A7B-Preview`, 44 physical blocks, `48.62 GiB` resident in `--fast`, pure-Python Tekken v15 tokenizer, and a 30-layer **Pixtral WMMA Vision Tower** validated on `1024×1024` and multi-image prompts).
+- **3 Catalog Models, with `Mistral 5 Nano` (`95B-A7B`) + Pixtral 30L Vision:** Alongside `Qwen3.8-Flash-Next` and `Qwen4-35B-A3B`, NAPKIN includes a native zero-`.mkg1` engine for **`Mistral 5 Nano`** (`NemoChonk-Nano-95B-A7B-Preview`, 44 physical blocks, `48.62 GiB` resident in `--fast`, pure-Python Tekken v15 tokenizer, and a 30-layer **Pixtral WMMA Vision Tower** validated on `1024×1024` and multi-image prompts).
 - **Open-Source Engine + Transparent Release Artifacts (`claude-wrapper.ps1` / `claude-wrapper.sh`):** All `gfx1151` GPU HIP kernels, host runtime, converters, vision towers, and the OpenAI/Anthropic HTTP server (`:8080`, live dashboard, multimodal chat UI, `napkin config --weights-dir`, and [`claude-wrapper.ps1`](claude-wrapper.ps1) / [`claude-wrapper.sh`](claude-wrapper.sh)) are open source in this repository. Optional auxiliary release artifacts downloaded by `napkin pull` — the XDNA 2 Layer-0 NPU `.xclbin` binaries (compiled via MLIR-AIE/IRON, optional via `--no-npu`), the `draft-selection` top-32k vocabulary index, and the `DFlash2` drafter weights — are published as SHA-256-verified GitHub Release packages.
 
 ---
@@ -71,16 +71,33 @@ Dedicated `85 W` validation figures (`tok/s`) matching Section 12 of [BENCHMARKS
 | **Normal** (INT8 GDN) | 58.2 | **67.2** *(up to 75.8)* | **70.1** | **79.3** *(87.1 @ 4×65k)* | **6.22×** (δ = 0) |
 | **`--fast`** (gdn_mxfp4=3) | 52.5 | **71.2** | **65.4** | **82.9** | δ = 0 |
 
-### 4. Experimental Catalog Model — Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, 85 W)
+### 4. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, 85 W)
 
-Native `gfx1151` port (`98` engine kernels + `4` resident kernels, `0 B/lane` spill audited on both Windows COFF and Linux ELF, zero `.mkg1` programs, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, 2-plane WMMA `lm_head` triage, high-occupancy Latent MoE + warp-parallel router + deduplicated verify `M=2..4`, CPU `Prompt Lookup` + hybrid `M=2 ↔ M=4` MTP, tiled WMMA `64×128×64` + grouped MoE + batched sparse DSA block prefill, pure-Python Tekken v15 tokenizer, and 30-layer **Pixtral WMMA Vision Tower**). Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`:
+Native `gfx1151` port (`98` engine kernels + `4` resident kernels, `0 B/lane` spill audited on both Windows COFF and Linux ELF, zero `.mkg1` programs, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, 2-plane WMMA `lm_head` triage, high-occupancy Latent MoE + warp-parallel router + deduplicated verify `M=2..4`, CPU `Prompt Lookup` + hybrid `M=2 ↔ M=4` MTP, attention split into `32` work-groups per token, tiled WMMA `64×128×64` + per-expert WMMA MoE + batched sparse DSA prefill in `2,048`-token blocks, pure-Python Tekken v15 tokenizer, and 30-layer **Pixtral WMMA Vision Tower**). Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`:
 
-| Mode | Resident GPU (DXCore) | Total DXCore (`1×65k`–`4×65k`) | `B=1` `M=1` Decode (Wave 5) | `B=1` Default (`M=2 ↔ M=4` + `Prompt Lookup`, δ = 0) | Cold Text Prefill (WMMA) | Pixtral 30L WMMA Vision (`--fast`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`--fast`** (`gdn_mxfp4=6`, `lm_head` INT8) | **48.62 GiB** | **52.69–54.25 GiB** *(3.13–3.17 GiB host delta)* | **47.3** prose / **48.1–48.6** code `tok/s` *(up from 35.8 / 36.1)* | **50.4** prose / **57.5–58.6** code / **67.2–69.1** rep. JSON / **78.0–79.5** rep. code / **80.6–81.9** code edit `tok/s` | `511` tok **321.7** · `4k` **303.3** · `8k` **292.7** `tok/s` | `112×112` **204.7 ms** · `1024×1024` **4.58–4.63 s** (`307–311 tok/s`, `4.3–4.7×` faster) · `100%` color & spatial pass |
-| **Normal** (`INT8` dense, `lm_head` BF16) | **50.58 GiB** | **54.65–56.21 GiB** *(3.13–3.17 GiB host delta)* | — | — | — | `112×112` `364 ms` TTFT (`Blue` pass, pre-WMMA) |
+**Cold Prefill and Long-Context Decode (`--fast`, `B=1`, English prose, `tok/s`):**
 
-> **Experimental Status Note:** Wave 5 (**high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs**, **1-wave32 warp-parallel top-10 router** cutting router latency `3–4×`, saturated `64`/`96`-CTA `gate`/`down_proj`, and **CPU `Prompt Lookup` (`lookup_draft.h`, `<0.03 ms`)** feeding `M=4` verify directly ahead of the hybrid `M=2 ↔ M=4` MTP scheduler) pushed Mistral 5 Nano `B=1` decode to **`47.3–48.6 tok/s` in pure `M=1`** and **`50.4` prose / `57.5–58.6` code (`58.9–59.4` without lookup) / `67.2–69.1` repetitive JSON / `78.0–79.5` repetitive code / `80.6–81.9` code edit `tok/s`** (`100%` `δ = 0` bit-exact across 15/15 runs; `contaminado=False`). Combined with Wave 4 fusions and tiled WMMA block prefill (`3.3×–4.8×` faster cold text & `1024×1024` vision prefill), see Section 12.3 of [BENCHMARKS.md](BENCHMARKS.md) for the full A/B breakdown.
+| Prompt Tokens | Cold Prefill | Default Decode (`M=2 ↔ M=4` + `Prompt Lookup`) | `M=1` Decode |
+| :--- | :---: | :---: | :---: |
+| **`512`** | **558** *(was 317)* | **49.5** *(was 44.6)* | **50.1** *(was 40.8)* |
+| **`4,096`** | **887** *(was 299)* | **49.6** *(was 34.4)* | **49.3** *(was 29.0)* |
+| **`8,192`** | **861** *(was 290)* | **48.0** *(was 32.9)* | **49.2** *(was 28.5)* |
+
+**Short-Prompt Decode (`--fast`, `B=1`, `tok/s`):**
+
+| Regime | Prose | Code | Repetitive JSON | Repetitive Code | Code Edit |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Default** (`M=2 ↔ M=4` + `Prompt Lookup`) | **52.0** | **61.4** | **81.8** | **80.5** | **71.9** |
+| **`M=1`** | **50.5** | **50.6** | **50.4** | **50.6** | **50.4** |
+
+**Memory and Vision:**
+
+| Mode | Resident GPU (DXCore) | Total DXCore (`1×65k`–`4×65k`) | Pixtral 30L Vision |
+| :--- | :---: | :---: | :--- |
+| **`--fast`** (`gdn_mxfp4=6`, `lm_head` INT8) | **48.62 GiB** | **53.1–54.7 GiB** *(3.13–3.17 GiB host delta)* | `1024×1024` image prompt (`1,431` tokens): first token in **1.67 s** (**858 `tok/s`**) |
+| **Normal** (`INT8` dense, `lm_head` BF16) | **50.58 GiB** | **55.1–56.6 GiB** *(3.13–3.17 GiB host delta)* | same tower |
+
+"Was" is NAPKIN v2.1.1 on the same machine and prompts. Greedy output is identical between `M=1`, `M=4`, and the default regime. Conditions and the full history are in Section 12.3 of [BENCHMARKS.md](BENCHMARKS.md).
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the complete **144-cell official benchmark tables** (dedicated Prefill and Decode `min / avg / max tok/s` tables across `Prose`, `Repetitive prose`, `Code creation`, `Repetitive code creation`, `Code edit`, and `Repetitive code edit` at `B=1, 2, 4` and `0, 4096, 8192, 32768` context tokens, raw data in [benchmarks/results_ryzen_ai_max_395_85w.json](benchmarks/results_ryzen_ai_max_395_85w.json), runner in [benchmarks/run_benchmarks.py](benchmarks/run_benchmarks.py)).
 
@@ -145,7 +162,8 @@ NAPKIN/
 │   ├── plataforma.py      # OS abstraction layer (Windows Win32 / Linux POSIX sockets, /dev/shm, sysfs, processes)
 │   ├── build.py           # Native engine build (`napkin build` on Windows & Linux ROCm; 2 binaries, zero `.hsaco`/`.mkg1`)
 │   ├── pacote.py          # Engine package install and the engine config of `napkin serve --model`
-│   ├── release.py         # GitHub Releases parts of the engine package and their download in `napkin pull`
+│   ├── release.py         # GitHub Releases parts of the engine package (one per OS) and their download in `napkin pull`
+│   ├── requisitos_linux.py # glibc, libstdc++, HIP and ROCm checks for the prebuilt Linux engine
 │   ├── residente.py       # GPU weight resident: load, registry, background run and stop
 │   ├── troca.py           # Live model/profile switch from the chat, run by `napkin serve` (catalog and steps)
 │   ├── server/            # OpenAI + Anthropic HTTP server, Tekken v15 tokenizer, live dashboard & chat UI, vision & metrics
@@ -186,7 +204,8 @@ NAPKIN/
 | Component | Requirement | Notes |
 | :--- | :--- | :--- |
 | **OS / Kernel** | Linux (WSL2 with ROCm GPU passthrough validated end-to-end; bare-metal `amdgpu` uses the same POSIX/ROCm code paths, not yet benchmarked independently) | Uses POSIX `AF_UNIX` (`<pw_dir>/.napkin-run`, `chmod 0700/0600`, `SO_PEERCRED`), `/dev/shm` pixel sections, `sysfs` `amdgpu` + `/proc/meminfo`, and `dlopen`/`dlclose` |
-| **ROCm** | ROCm with `hipcc` / `clang++` targeting `gfx1151` (validated with ROCm 10.2) | Compiles `libnapkin-engine.so` and `napkin-resident` (**`0 B/lane` spill audited across all `1,538` Linux ELF kernels**: `716+4` `qwen3.8-flash-next`, `712+4` `qwen4-35b-a3b`, and `98+4` `mistral-5-nano`; **`1,578` Windows COFF kernels**: `736+4`, `732+4`, `98+4`) |
+| **ROCm** | **ROCm 10.3** on both bare-metal Linux and WSL2: `amdrocm-core-sdk10.3-gfx1151` in `/opt/rocm` (AMD release-candidate repository, `https://rc.repo.amd.com/rocm/core/packages/`), or the wheels of `install.sh --install-rocm-wheel`. Do not use ROCm 10.2 on WSL2: it hangs with several kernels queued ([TheRock#10097](https://github.com/ROCm/TheRock/issues/10097)) | Runs the prebuilt `libnapkin-engine.so` and `napkin-resident`, and compiles them with `napkin build` (**`0 B/lane` spill audited across all `1,538` Linux ELF kernels**: `716+4` `qwen3.8-flash-next`, `712+4` `qwen4-35b-a3b`, and `98+4` `mistral-5-nano`; **`1,578` Windows COFF kernels**: `736+4`, `732+4`, `98+4`) |
+| **System libraries** (prebuilt engine) | glibc 2.38+ and the libstdc++ of GCC 13.2+ (for example Ubuntu 24.04), OpenSSL 3 | Checked by `napkin pull`; on an older system, compile the engine with `napkin build` |
 | **NPU / XRT** | Not required in Phase 1A | Automatically uses GPU prefill (`GPU_declarada`); XRT is never linked on Linux |
 | **Python** | Python 3.12+ (`numpy`, `pillow`, `huggingface-hub`) | Zero PyTorch required |
 
@@ -195,15 +214,18 @@ NAPKIN/
 ./installer/install.sh
 ./napkin.sh doctor
 
-# 2. Build native Linux binaries from source (no Windows or XRT needed)
-./napkin.sh build qwen4-35b-a3b
-./napkin.sh build qwen3.8-flash-next
-./napkin.sh build mistral-5-nano
+# 2. Download the weights and the prebuilt Linux engine (no compiler needed)
+./napkin.sh pull qwen4-35b-a3b           # or qwen3.8-flash-next / mistral-5-nano; without an id, a menu
 
-# 3. Start resident and server on Linux (GPU-only; validated end-to-end on WSL2 ROCm 10.2)
+# 3. Start resident and server on Linux (GPU-only)
 ./napkin.sh resident --fast --model qwen4-35b-a3b
 ./napkin.sh serve --model qwen4-35b-a3b --no-npu
+
+# Alternative to the prebuilt engine: compile it on this machine, after the pull
+./napkin.sh build qwen4-35b-a3b
 ```
+
+`napkin pull` picks the engine package of the operating system it runs on. When the release has no Linux binaries, or they cannot run on this machine (older glibc or libstdc++, another HIP library version), it says why, installs the rest of the package and points to `napkin build`.
 
 > **WSL2 Note:** If `dados/config.json` points to a Windows drive (e.g. `G:\NAPKIN\weights`), NAPKIN automatically translates it to `/mnt/g/NAPKIN/weights` under WSL2. If you load large models or host Engram tables inside WSL2, raise `[wsl2] memory=96GB` in `%USERPROFILE%\.wslconfig` and run `wsl --shutdown`.
 
@@ -253,7 +275,7 @@ cd C:\NAPKIN
 .\napkin serve --model qwen3.8-flash-next --no-npu
 ```
 
-### Mistral 5 Nano Quickstart (Experimental · Zero `.mkg1` · Pixtral 30L Vision)
+### Mistral 5 Nano Quickstart (Zero `.mkg1` · Pixtral 30L Vision)
 
 Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, ~58.9 GiB weights, native `FP8` KV cache, zero `.mkg1` programs, and 30-layer Pixtral WMMA vision) runs through the exact same `napkin` commands on both Windows 11 and Linux/WSL:
 
@@ -261,7 +283,7 @@ Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, ~58.9 GiB weights, native `FP8
 # 1. Download official checkpoint (~58.9 GiB) + extract Pixtral 30L vision shard (vision\torre_visao.safetensors)
 .\napkin pull mistral-5-nano
 
-# 2. Build native binaries (if compiling from source; 98 + 4 kernels, 0 B/lane spill, zero .hsaco / .mkg1)
+# 2. Optional: build native binaries instead of using the prebuilt ones (98 + 4 kernels, 0 B/lane spill, zero .hsaco / .mkg1)
 .\napkin build mistral-5-nano
 
 # 3. Load weights resident (--fast = 48.62 GiB DXCore, INT8 lm_head + Delta-E8M0) and start server (native fp8 KV)
