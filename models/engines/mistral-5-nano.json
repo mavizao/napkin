@@ -69,18 +69,18 @@
   },
   "artefatos": [],
   "release": {
-    "tag": "engine-mistral-5-nano-v2",
+    "tag": "engine-mistral-5-nano-v3",
     "partes": [
       {
         "nome": "napkin-mistral-5-nano-engine.tar.001",
-        "bytes": 2375680,
-        "sha256": "454ee239e17973ccd1ab85e5949cefeffcd194e75d98d948f49227c98915221a"
+        "bytes": 2416640,
+        "sha256": "a197d7b1a4aaea13ce6bd2016bd6afc15816c42996748191c03c6093b6f38b3e"
       }
     ],
     "binarios": {
-      "napkin-engine.dll": "20879641cc5f4b185003e9b60a816914a92ed57ed7268e6bc4199f7029cd1573",
-      "napkin-resident.exe": "37349ae9e01a1f1a58cdc532eff790d553e95d4aa97c3cf0b8bc27f9b8fe5fb8",
-      "build-receipt.tsv": "4bbf4eb8194c38c8c2d8f7c6e5b404c39044220ab6546ba1aade6064f9ee1069"
+      "napkin-engine.dll": "864bde10aba5327cf701d07680afb02416487676603b8006de454eb3770c3413",
+      "napkin-resident.exe": "c3df72e031925fe47aa4182c6efa4de7982d51c86ea31ba256627caa283c5c80",
+      "build-receipt.tsv": "88118e42d146a90bddc4bac0e1efdf866a1328aa811441d028b7f688aa70afe0"
     }
   }
 }

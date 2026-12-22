@@ -172,18 +172,18 @@
     "pool_padrao_tokens_fp8": 786432
   },
   "release": {
-    "tag": "engine-qwen3.8-flash-next-v2",
+    "tag": "engine-qwen3.8-flash-next-v3",
     "partes": [
       {
         "nome": "napkin-qwen3.8-flash-next-engine.tar.001",
-        "bytes": 1221048320,
-        "sha256": "a9770f583f317186b19a86615fef6553a2875b40c47bfb23a474d11479f4218a"
+        "bytes": 1224622080,
+        "sha256": "f3e0b256e90aa0fb1a3fb3b06a555d5af5d15e0250613659a09f09701e5119d8"
       }
     ],
     "binarios": {
-      "napkin-engine.dll": "66ab53b6c54397a32ee062b49f96bcddf41e5ca986a8d2ae6d48f707357d8b39",
-      "napkin-resident.exe": "764601325cc1d98784fe5739a4016305f3781cdafb177c2592047772a65cd7ed",
-      "build-receipt.tsv": "b9965effaccec755daba613a9e9d54d0a1c066aa2b06a28e7895d0e9f17703c6"
+      "napkin-engine.dll": "b2ae5082adce14a38a3bd50b2b20394707ebd72f0fd2e938ecd18202755318b6",
+      "napkin-resident.exe": "09d07bab3c85c1bd32e8d31b955dc2e0fdc260f777b880660e351a83e9ff79c9",
+      "build-receipt.tsv": "a2091646d86c8c7ed2f78549cc473eb780010875c2733c839cb49cc326ca3b93"
     }
   }
 }

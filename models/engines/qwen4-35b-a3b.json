@@ -234,18 +234,18 @@
     "pool_padrao_tokens_fp8": 2097152
   },
   "release": {
-    "tag": "engine-qwen4-35b-a3b-v2",
+    "tag": "engine-qwen4-35b-a3b-v3",
     "partes": [
       {
         "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
-        "bytes": 17039360,
-        "sha256": "680561c3921ab3b37a3af9c8b58758da82d825af5052a0775e38cbaf45dc38f9"
+        "bytes": 20387840,
+        "sha256": "1c944edd6973f279c0c4380d035d0e363b1a536b91d3dbbbfbb39e86e90134c7"
       }
     ],
     "binarios": {
-      "napkin-engine.dll": "a3f6468e6f2e6fe09ba1bf69631d968c3ae0655ae8d7bf4d7f4972e9867ecda5",
-      "napkin-resident.exe": "2c3b6d163c1781435b8b4c40fbacddda96553819c7dba4ac03168f43c8e49957",
-      "build-receipt.tsv": "d2b8bd3bfbfd5cbe4f406871b51f2c4c09601fd655d9d3009586d95289c43cb5"
+      "napkin-engine.dll": "525975f773471a1df6bd1e99e01d043083f9a0099cfeb76bf42a0017d2febc5b",
+      "napkin-resident.exe": "2487efa0affd975c5a6a20f3e8eaccf16c87a52d3b408f5d9807adb9b5ce6454",
+      "build-receipt.tsv": "ff7aa386c97fec4376da1076a200a11d19c649b993b2c302ebcd5afd390b92bb"
     }
   }
 }
