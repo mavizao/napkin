@@ -172,18 +172,40 @@
     "pool_padrao_tokens_fp8": 786432
   },
   "release": {
-    "tag": "engine-qwen3.8-flash-next-v3",
-    "partes": [
-      {
-        "nome": "napkin-qwen3.8-flash-next-engine.tar.001",
-        "bytes": 1224622080,
-        "sha256": "f3e0b256e90aa0fb1a3fb3b06a555d5af5d15e0250613659a09f09701e5119d8"
+    "linux": {
+      "tag": "engine-qwen3.8-flash-next-v4",
+      "partes": [
+        {
+          "nome": "napkin-qwen3.8-flash-next-engine-linux.tar.001",
+          "bytes": 1224560640,
+          "sha256": "331a2687eb7b3bf9eafd32301984cfbb16ba219956e3c66641fe185440c43fbd"
+        }
+      ],
+      "binarios": {
+        "libnapkin-engine.so": "fc7c2ab076706d7648dd4003af7f877916f59a13c0df6b127c4d809caab2619c",
+        "napkin-resident": "e561ca7ac5b4e2b45d34167f9ab275bcec5c2613a82bd9cb7aa385e4815a2fd2",
+        "build-receipt.tsv": "24ea61468cc6074e3d70ba4e3d52ccadab694bc4535092f0d634a5c1e64d58f3"
+      },
+      "requisitos": {
+        "glibc": "2.38",
+        "glibcxx": "3.4.32",
+        "hip": "libamdhip64.so.7"
       }
-    ],
-    "binarios": {
-      "napkin-engine.dll": "b2ae5082adce14a38a3bd50b2b20394707ebd72f0fd2e938ecd18202755318b6",
-      "napkin-resident.exe": "09d07bab3c85c1bd32e8d31b955dc2e0fdc260f777b880660e351a83e9ff79c9",
-      "build-receipt.tsv": "a2091646d86c8c7ed2f78549cc473eb780010875c2733c839cb49cc326ca3b93"
+    },
+    "windows": {
+      "tag": "engine-qwen3.8-flash-next-v3",
+      "partes": [
+        {
+          "nome": "napkin-qwen3.8-flash-next-engine.tar.001",
+          "bytes": 1224622080,
+          "sha256": "f3e0b256e90aa0fb1a3fb3b06a555d5af5d15e0250613659a09f09701e5119d8"
+        }
+      ],
+      "binarios": {
+        "napkin-engine.dll": "b2ae5082adce14a38a3bd50b2b20394707ebd72f0fd2e938ecd18202755318b6",
+        "napkin-resident.exe": "09d07bab3c85c1bd32e8d31b955dc2e0fdc260f777b880660e351a83e9ff79c9",
+        "build-receipt.tsv": "a2091646d86c8c7ed2f78549cc473eb780010875c2733c839cb49cc326ca3b93"
+      }
     }
   }
 }
