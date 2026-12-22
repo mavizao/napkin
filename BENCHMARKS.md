@@ -542,7 +542,7 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(Because Mistral 5 Nano's native FP8 DSA MQA-1 KV + indexer costs only `5.73 KiB/token` across all 9 layers, `4 × 262,144` = `1M` total dedicated KV fits in **`58.85 GiB`** total DXCore in `--fast` with `contaminado=False`, leaving `~50+ GiB` free on 128 GB without requiring a shared overcommit pool. The `4×131k → 4×262k` measured delta is `2.87 GiB`, matching `512k × 5.73 KiB = 2.866 GiB`.)*
 
-*(The matrix above was measured with the `512`-token prefill arena. The `2,048`-token arena adds `449 MiB` of GPU memory, whatever the slot count: peak DXCore went from `53.29` to `53.73 GiB` at `1 × 65,536`, `--fast`.)*
+*(The matrix above was measured with the `512`-token prefill arena. The `2,048`-token arena adds `449 MiB` of GPU memory, whatever the slot count: peak DXCore went from `53.29` to `53.73 GiB` at `1 × 65,536`, `--fast`. The current `4,096`-token arena is about `386 MiB` larger than the `2,048`-token one, computed from the buffer sizes.)*
 
 **4-Shard Parallel Streaming Loader (`58.9 GiB` Checkpoint, `--fast`, `Delta-E8M0` `-2.140 GiB`, `contaminado=False`):**
 
@@ -570,6 +570,16 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 | **`8,192` tokens** | `289.8` | **`861.1`** | **`2.97×`** |
 
 *(Latent MoE `w1`/`w2` now run as WMMA `BF16` GEMMs, one work-group row per expert, instead of scalar grouped kernels; the macro-block grew from `512` to `2,048` tokens, so each expert's weights are read once for about four times more tokens; the dense GEMMs dispatch token tiles first. Same conditions as the long-context decode table below.)*
+
+**Cold Text Prefill — v2.2.0 vs Current (`--fast`, `B=1`, `85 W`, Windows 11):**
+
+| Prompt Length | v2.2.0 (`tok/s`) | Current (`tok/s`) | Speedup |
+| :--- | :---: | :---: | :---: |
+| **`512` tokens** | `555.2` | **`1,225.5`** | **`2.21×`** |
+| **`4,096` tokens** | `874.9` | **`1,804.4`** | **`2.06×`** |
+| **`8,192` tokens** | `845.7` | **`1,750.5`** | **`2.07×`** |
+
+*(Memory requests now stay in flight across work-group barriers: the barrier waits only for LDS, and weights, activations, and GDP token inputs are requested two to four steps ahead. The GDP recurrence stores its LDS data so that all lanes hit distinct banks, the MXFP4 GEMM accumulates `4×4` WMMA fragments per wave in `128×256×64` tiles, and the expert MoE reads `128 B` of contiguous weights per row and starts each tile at a different column, so work-groups spread over the memory channels. The macro-block grew from `2,048` to `4,096` tokens, the busiest experts are dispatched first, and the GDP recurrence shares one dispatch with the expert MoE of the same block. The causal convolution runs inside the recurrence, each residual write is fused with the next residual read, and the DSA indexer now uses WMMA. Weights, precision, and top-k are unchanged. Conditions: `M=1` rows, median of three runs per cell on English prose, both builds alternating in the same resident session, no concurrent build. Absolute values drift by about `5%` between sessions. Parity: identical text between `M=1`, `M=4`, and the default regime on prompts of `512`, `2,044–2,047`, `4,096`, and `8,192` tokens, and with two slots running `8,192` and `8,200` tokens at once. The text differs from v2.2.0 because floating-point sums are taken in a different order.)*
 
 **Pixtral 30L WMMA Vision Tower Validation (`128×128×64` WMMA GEMM + `BQ=64 × BKV=32` FlashAttention WMMA, `contaminado=False`):**
 
@@ -623,6 +633,22 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 | | `8,192` | `28.48` | **`49.17`** | **`+73%`** | `35.11 → 20.34` | `1.00` |
 
 *(The `FP32` attention of each token is split into `32` work-groups of `64` positions with partial softmax sums, followed by one reduction, so a single token now occupies the whole GPU. Step time no longer grows between `512` and `8,192` tokens. Conditions: one run per cell on English prose, `256` greedy output tokens, both builds in the same resident session, no concurrent build. Parity: `M=1`, `M=4`, and the default regime produced identical text at `512`, `4,096`, and `8,192` tokens, on prompts of `2,044–2,047` tokens, and with two slots running `8,192` and `8,200` tokens at once. The text differs from the v2.1.0 build because floating-point sums are taken in a different order.)*
+
+**Decode with Prefetched GEMV and MoE Weights (`--fast`, `B=1`, `85 W`, Windows 11) — v2.2.0 vs Current:**
+
+| Decode Regime | Prompt | v2.2.0 → Current (`ms/step`) | Change | Current (`tok/s`) | Tokens / Step |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Default (`MTP M=2 ↔ M=4` + `Prompt Lookup`)** | `512` | `34.56 → 30.50` | **`−12%`** | **`57.27`** | `1.75` |
+| | `4,096` | `35.22 → 30.11` | **`−15%`** | **`56.84`** | `1.71` |
+| | `8,192` | `35.52 → 30.71` | **`−14%`** | **`55.73`** | `1.71` |
+| **Fixed `MTP M=4` (`depth=3`, no lookup)** | `512` | `53.40 → 40.21` | **`−25%`** | **`51.56`** | `2.07` |
+| | `4,096` | `55.32 → 40.55` | **`−27%`** | **`53.29`** | `2.16` |
+| | `8,192` | `54.27 → 40.90` | **`−25%`** | **`49.48`** | `2.02` |
+| **`M=1` (`mtp=nao`)** | `512` | `20.60 → 18.50` | **`−10%`** | **`54.06`** | `1.00` |
+| | `4,096` | `20.72 → 18.39` | **`−11%`** | **`54.39`** | `1.00` |
+| | `8,192` | `20.71 → 18.70` | **`−10%`** | **`53.48`** | `1.00` |
+
+*(Each wave requests the next weight rows before computing the current one, activations sit in LDS on distinct banks, all outputs of a wave are written in one memory round trip, and rows of `2 KiB` are read from different starting columns. Independent small projections share one dispatch, and the routed expert sum is fused with its `RMSNorm`. Compare the `ms/step` columns: the generated text changed with the order of the floating-point sums, and so did the draft acceptance. Same runs, conditions, and parity checks as the prefill table above.)*
 
 **Short-Prompt Decode and Vision (`--fast`, `B=1`, `85 W`, Windows 11) — v2.1.1 vs Current:**
 

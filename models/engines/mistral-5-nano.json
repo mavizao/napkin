@@ -35,35 +35,35 @@
   },
   "memoria": {
     "1x262144": {
-      "gpu_gib": 5.63,
+      "gpu_gib": 6.01,
       "host_gib": 3.13
     },
     "1x131072": {
-      "gpu_gib": 4.86,
+      "gpu_gib": 5.24,
       "host_gib": 3.13
     },
     "1x65536": {
-      "gpu_gib": 4.89,
+      "gpu_gib": 5.27,
       "host_gib": 3.13
     },
     "2x262144": {
-      "gpu_gib": 7.56,
+      "gpu_gib": 7.94,
       "host_gib": 3.15
     },
     "2x131072": {
-      "gpu_gib": 5.78,
+      "gpu_gib": 6.16,
       "host_gib": 3.15
     },
     "4x262144": {
-      "gpu_gib": 10.73,
+      "gpu_gib": 11.11,
       "host_gib": 3.18
     },
     "4x131072": {
-      "gpu_gib": 7.86,
+      "gpu_gib": 8.24,
       "host_gib": 3.18
     },
     "4x65536": {
-      "gpu_gib": 6.07,
+      "gpu_gib": 6.45,
       "host_gib": 3.17
     }
   },

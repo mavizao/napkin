@@ -335,6 +335,8 @@ void mistral5_cabeca_triagem_wmma_m16(
 
     const uint32_t onda = blockIdx.x * 8u + onda_local;
     const uint32_t ondas = gridDim.x * 8u;
+    // Cada onda começa num passo diferente: os ladrilhos distam 24 KiB, e sem o giro todas leriam os mesmos canais juntas.
+    const uint32_t giro = onda & 7u;
 
     #pragma unroll 1
     for (uint32_t t0 = onda * 2u; t0 < M5_CABECA_TILES; t0 += ondas * 2u) {
@@ -350,7 +352,7 @@ void mistral5_cabeca_triagem_wmma_m16(
             reinterpret_cast<const uint4*>(alto) + uint64_t(t_idx[0]) * uint64_t(NBLOCOS64) * 32ull + lane,
             reinterpret_cast<const uint4*>(alto) + uint64_t(t_safe1) * uint64_t(NBLOCOS64) * 32ull + lane
         };
-        uint4 w_prox[2] = {carregar_peso_nt(ptr_a[0]), carregar_peso_nt(ptr_a[1])};
+        uint4 w_prox[2] = {carregar_peso_nt(ptr_a[0] + giro * 32u), carregar_peso_nt(ptr_a[1] + giro * 32u)};
 
         v8f32_m5 acc[2] = {
             v8f32_m5{0, 0, 0, 0, 0, 0, 0, 0},
@@ -360,7 +362,7 @@ void mistral5_cabeca_triagem_wmma_m16(
         for (uint32_t g64 = 0; g64 < NBLOCOS64; ++g64) {
             const uint4 wc[2] = {w_prox[0], w_prox[1]};
             if (g64 + 1u < NBLOCOS64) {
-                const uint32_t off = (g64 + 1u) * 32u;
+                const uint32_t off = girar_passo_m5<NBLOCOS64>(g64 + 1u, giro) * 32u;
                 w_prox[0] = carregar_peso_nt(ptr_a[0] + off);
                 w_prox[1] = carregar_peso_nt(ptr_a[1] + off);
             }
@@ -375,7 +377,7 @@ void mistral5_cabeca_triagem_wmma_m16(
                 w0[tv] = metade ? w_outro : wc[tv];
                 w1[tv] = metade ? wc[tv] : w_outro;
             }
-            const uint32_t kf = g64 * 64u;
+            const uint32_t kf = girar_passo_m5<NBLOCOS64>(g64, giro) * 64u;
             {
                 const v16i16_m5 a0 = ler_fragmento_bf16_m5(pa + kf + 0u);
                 acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, nibbles_alto_16_para_bf16_m5(w0[0].x, w0[0].y), acc[0]);

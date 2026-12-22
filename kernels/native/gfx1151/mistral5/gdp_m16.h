@@ -20,105 +20,51 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include "auxiliares_m5.h"
 #include "wide_residual_m16.h"
 
 namespace megakernel::mistral5 {
 
 /**
- * Convolução causal depthwise `k=4` + `SiLU` fundida para os 16.896 canais `[q(3072) | k(9216) | v(4608)]` do GDP,
- * lendo diretamente do buffer fundido `buf_gdp_in[M, 18432]` e gravando `buf_gdp_qkv_f32[M, 16896]` (1 único
- * lançamento por camada GDP em vez de 3, preservando `δ = 0` e snapshots MTP `t < 3`).
+ * Lê da LDS os 32 elementos da parte K desta via, cada um uma vez por linha de 16 vias, e os distribui na linha.
  *
- * @param entrada_in [M, stride_in] BF16 saída fundida de `w_in_proj` (`stride_in = 18432`)
- * @param peso_conv [16896, 4] BF16 pesos concatenados `[q_conv1d | k_conv1d | v_conv1d]`
- * @param estado_conv [16896, 3] FP32 histórico contíguo dos 3 tokens anteriores (atualizado in-place)
- * @param saida_qkv [M, 16896] FP32 pós-conv + SiLU contíguo `[q | k | v]` por token
- * @param canais total de canais (`16896`)
- * @param stride_in stride em elementos BF16 entre tokens em `entrada_in` (`18432`)
- * @param tokens quantidade M de tokens sequenciais da vaga (`1..2048`)
- * @param snap_conv_out opcional `[3, stride_snap_floats]` FP32 gravando `(s0,s1,s2)` após cada token `t < 3`
- * @param stride_snap_floats stride em floats entre snapshots consecutivos (`t` e `t+1`), ignorado se `snap_conv_out == nullptr`
+ * @param vetor vetor de 128 floats em LDS no leiaute `[elemento 0..31][parte 0..3]`
+ * @param coluna coluna V da via dentro da linha de 16 (`0..3`)
+ * @param parte parte K da via (`0..3`)
+ * @param saida 32 elementos da parte, na ordem original
  * @return void
- * @llmdoc Grid: `((16896 + 255) / 256) = 66`, Block: `(256)`, `0 B/lane` spill.
+ * @llmdoc Com o vetor contíguo, as 32 vias liam os mesmos 4 bancos da LDS (as partes distam 32 palavras e as 8 colunas
+ *   repetem o endereço): 32 ciclos por leitura. Aqui a via da coluna `c` lê só os elementos `c + 4r`, em 16 bancos
+ *   distintos, e o `permlane16` copia os da coluna `c'` para as quatro colunas da linha.
  */
-__global__ __launch_bounds__(256, 8)
-void gdp_conv1d_silu_qkv_m16(
+__device__ __forceinline__ void ler_parte_k_lds(const float* vetor, uint32_t coluna, uint32_t parte, float (&saida)[32]) {
+    constexpr uint32_t SELETOR[4] = {0x32103210u, 0x76547654u, 0xBA98BA98u, 0xFEDCFEDCu};
+    #pragma unroll
+    for (uint32_t r = 0; r < 8u; ++r) {
+        const uint32_t x = __float_as_uint(vetor[(coluna + 4u * r) * 4u + parte]);
+        #pragma unroll
+        for (uint32_t c = 0; c < 4u; ++c) {
+            saida[4u * r + c] = __uint_as_float(__builtin_amdgcn_permlane16(x, x, SELETOR[c], SELETOR[c], false, false));
+        }
+    }
+}
+
+constexpr uint32_t GDP_BYTES_LDS = 3328u;  ///< LDS de `corpo_gdp_recorrencia_m5`
+
+/**
+ * Corpo de `gdp_recorrencia_h3_m16` para uma cabeça. Demais parâmetros como no kernel.
+ *
+ * @param cabeca cabeça GDP (`0..23`)
+ * @param lds `GDP_BYTES_LDS` bytes de LDS, alinhados a 16
+ * @return void
+ */
+__device__ __forceinline__ void corpo_gdp_recorrencia_m5(
+    uint32_t cabeca,
+    void* lds,
     const uint16_t* __restrict__ entrada_in,
     const uint16_t* __restrict__ peso_conv,
     float* __restrict__ estado_conv,
-    float* __restrict__ saida_qkv,
-    uint32_t canais,
-    uint32_t stride_in,
-    uint32_t tokens,
-    float* __restrict__ snap_conv_out = nullptr,
-    uint64_t stride_snap_floats = 0ull
-) {
-    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
-    if (c >= canais) return;
-
-    const uint16_t* wc = peso_conv + uint64_t(c) * 4ull;
-    const float w0 = bf16_para_f32(wc[0]);
-    const float w1 = bf16_para_f32(wc[1]);
-    const float w2 = bf16_para_f32(wc[2]);
-    const float w3 = bf16_para_f32(wc[3]);
-
-    float* st = estado_conv + uint64_t(c) * 3ull;
-    float s0 = st[0];
-    float s1 = st[1];
-    float s2 = st[2];
-
-    for (uint32_t t = 0; t < tokens; ++t) {
-        const float x = bf16_para_f32(entrada_in[uint64_t(t) * stride_in + c]);
-        const float acc = fmaf(w3, x, fmaf(w2, s2, fmaf(w1, s1, w0 * s0)));
-        const float y = acc / (1.0f + expf(-acc));
-        saida_qkv[uint64_t(t) * canais + c] = y;
-        s0 = s1;
-        s1 = s2;
-        s2 = x;
-        if (snap_conv_out != nullptr && t < 3u) {
-            float* dst_snap = snap_conv_out + uint64_t(t) * stride_snap_floats + uint64_t(c) * 3ull;
-            dst_snap[0] = s0;
-            dst_snap[1] = s1;
-            dst_snap[2] = s2;
-        }
-    }
-
-    st[0] = s0;
-    st[1] = s1;
-    st[2] = s2;
-}
-
-/**
- * Recorrência Gated DeltaProduct com 3 reflexões Householder fundidas em VGPRs + `RMSNormGated(norm_before_gate=False)`,
- * com gravação opcional de snapshots do estado `S` após cada token `t < 3` para rollback MTP `M=4` (`δ = 0`).
- *
- * @param q_in [M, 24, 128] FP32 pós-conv+SiLU
- * @param k_in [M, 24, 3, 128] FP32 pós-conv+SiLU das 3 chaves Householder (layout `[tokens, cabecas, householder, dk]`)
- * @param v_in [M, 24, 3, 64] FP32 pós-conv+SiLU dos 3 valores Householder (layout `[tokens, cabecas, householder, dv]`)
- * @param beta_bruto [M, 24, 3] BF16 projeção `w_beta` antes de sigmoid (layout `[tokens, cabecas, householder]`)
- * @param decay_bruto [M, 24] BF16 projeção `w_decay` antes de softplus
- * @param z_gate [M, 24, 64] BF16 projeção `wo_gate` (Mamba2 output gate aplicado ANTES da RMSNorm)
- * @param a_log [24] BF16 parâmetro `decay.A_log`
- * @param dt_bias [24] BF16 parâmetro `decay.dt_bias`
- * @param o_norm_peso [1536] BF16 parâmetro `o_norm.weight` (aplicado sobre os 64 dims da cabeça)
- * @param estado_s [24, 64, 128] FP32 estado matricial `S` (layout `[cabeca, col_v, lin_k]` contíguo por thread)
- * @param saida_o [M, 24, 64] BF16 saída pós-`RMSNorm(o * SiLU(z)) * o_norm` pronta para `wo`
- * @param tokens quantidade M de tokens sequenciais (`1..2048`)
- * @param escala_beta multiplicador de `sigmoid(beta)` (`1.0f` padrão ML5)
- * @param eps_norm epsilon da `o_norm` (`1e-5f`)
- * @param snap_s_out opcional `[3, stride_snap_floats]` FP32 gravando `S` após cada token `t < 3`
- * @param stride_snap_floats stride em floats entre snapshots consecutivos (`t` e `t+1`), ignorado se `snap_s_out == nullptr`
- * @return void
- * @llmdoc Grid: `(24)` (`1` CTA por cabeça `0..23`), Block: `(256)` (`8` waves32; cada grupo de 4 threads consecutivas
- *   cobre 1 coluna V `0..63`, com cada thread retendo `32` linhas K do estado `S[24, 64, 128]` em `32 VGPRs`,
- *   L2-norm em `q` (escalado por `1/sqrt(128)`) e `k[0..2]`, e `RMSNormGated(norm_before_gate=False)` sobre todas
- *   as 64 dimensões da cabeça via `lds_o[64]`, com `0 B/lane` spill).
- */
-__global__ __launch_bounds__(256, 4)
-void gdp_recorrencia_h3_m16(
-    const float* __restrict__ qkv_in,
     const uint16_t* __restrict__ beta_decay_bruto,
-    const uint16_t* __restrict__ entrada_in,
     const uint16_t* __restrict__ a_log,
     const uint16_t* __restrict__ dt_bias,
     const uint16_t* __restrict__ o_norm_peso,
@@ -127,12 +73,13 @@ void gdp_recorrencia_h3_m16(
     uint32_t tokens,
     float escala_beta,
     float eps_norm,
-    float* __restrict__ snap_s_out = nullptr,
-    uint64_t stride_snap_floats = 0ull
+    float* __restrict__ snap_s_out,
+    uint64_t stride_snap_floats,
+    float* __restrict__ snap_conv_out,
+    uint64_t stride_snap_conv
 ) {
     // 1 CTA = 1 cabeça (Grid = 24 CTAs; 256 threads = 64 colunas V × 4 partes de 32 linhas K = 128 linhas K)
-    const uint32_t cabeca = blockIdx.x;
-    if (cabeca >= uint32_t(dimensoes_mistral5::GDP_CABECAS_V)) return;
+    if (cabeca >= uint32_t(dimensoes_mistral5::GDP_CABECAS_V) || tokens == 0u) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t col_v = tid >> 2;      // 0..63
@@ -168,49 +115,121 @@ void gdp_recorrencia_h3_m16(
 
     const float exp_alog = expf(bf16_para_f32(a_log[cabeca]));
     const float bias_dt = bf16_para_f32(dt_bias[cabeca]);
-    const float w_onorm = bf16_para_f32(o_norm_peso[cabeca * DV + col_v]);
+    const uint32_t onda = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    float (*lds_qk)[DK] = reinterpret_cast<float (*)[DK]>(lds);  // q e k[0..2] já normalizados, `[elemento][parte]`
+    float* lds_v = lds_qk[1u + HH];                              // [HH * DV]
+    float (*lds_o)[DV] = reinterpret_cast<float (*)[DV]>(lds_v + HH * DV);  // alterna por token: a onda 7 lê um deles
+    static_assert(((1u + HH) * DK + HH * DV + 2u * DV) * sizeof(float) == GDP_BYTES_LDS, "GDP LDS layout");
 
-    __shared__ float lds_q[DK];
-    __shared__ float lds_k[HH][DK];
-    __shared__ float lds_v[HH][DV];
-    __shared__ float lds_o[DV];
+    // Ondas 0..3: q, k0, k1, k2; ondas 4 e 5: v[0..127] e v[64..191]; ondas 6 e 7 repetem q e não gravam.
+    const uint32_t off_vet = (onda == 0u || onda > 5u) ? cabeca * DK
+                             : (onda < 4u)             ? OFF_K + (cabeca * HH + onda - 1u) * DK
+                                                       : OFF_V + cabeca * HH * DV + (onda - 4u) * DV;
+    const uint32_t canal0 = off_vet + lane;  // a thread cuida dos canais `canal0 + 32 * i`, i = 0..3
+    // Os BF16 vêm na palavra de 32 bits alinhada que os contém, e a metade certa sai no uso: com leituras de 16 bits o
+    // compilador junta duas num registrador e espera a memória logo depois do pedido.
+    const uint32_t* vet_base = reinterpret_cast<const uint32_t*>(entrada_in) + (canal0 >> 1);
+    const uint32_t* z_base = reinterpret_cast<const uint32_t*>(entrada_in) + ((STRIDE_QKV + cabeca * DV + col_v) >> 1);
+    const uint32_t* bd_base = reinterpret_cast<const uint32_t*>(beta_decay_bruto);
+    const uint32_t i_decay = OFF_DECAY + cabeca;
+    static_assert(STRIDE_IN % 2u == 0u && STRIDE_BD % 2u == 0u && STRIDE_QKV % 2u == 0u && DV % 2u == 0u,
+                  "BF16 pairs must keep the same alignment for every token");
+    auto metade_f32 = [](uint32_t palavra, uint32_t indice) __attribute__((always_inline)) {
+        return __uint_as_float((indice & 1u) ? (palavra & 0xFFFF0000u) : (palavra << 16));
+    };
+    const float w_onorm0 = bf16_para_f32(o_norm_peso[cabeca * DV + lane]);
+    const float w_onorm1 = bf16_para_f32(o_norm_peso[cabeca * DV + lane + 32u]);
 
-    for (uint32_t t = 0; t < tokens; ++t) {
-        // Carrega q[t, h, 128], k[t, h, 0..2, 128] e v[t, h, 0..2, 64] do buffer contíguo qkv_in[t, 16896]
-        const float* qkv_t = qkv_in + uint64_t(t) * STRIDE_QKV;
-        const float* qt = qkv_t + uint64_t(cabeca) * DK;
-        if (tid < DK) lds_q[tid] = qt[tid];
+    // Convolução causal: pesos e os 3 tokens anteriores dos 4 canais da thread.
+    uint2 w_conv[4];
+    float h0[4], h1[4], h2[4];
+    #pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint64_t c = canal0 + i * 32u;
+        w_conv[i] = reinterpret_cast<const uint2*>(peso_conv)[c];
+        h0[i] = estado_conv[c * 3ull];
+        h1[i] = estado_conv[c * 3ull + 1ull];
+        h2[i] = estado_conv[c * 3ull + 2ull];
+    }
+
+    // Entradas de um token lidas por esta thread, pedidas ADIANTE tokens antes do uso.
+    struct EntradaToken {
+        uint32_t vet[4];
+        uint32_t z;
+        uint32_t decay;
+        uint32_t beta[HH];
+    };
+    constexpr uint32_t ADIANTE = 4u;
+    EntradaToken fila[ADIANTE];
+    // Sem desvio no fim do bloco (repete o último token): com um caminho sem leitura, o compilador perde a conta das
+    // leituras mais novas e espera todas elas (`vmcnt(0)`).
+    auto pedir = [&](uint32_t t_pedido, EntradaToken& e) __attribute__((always_inline)) {
+        const uint32_t t = (t_pedido < tokens) ? t_pedido : tokens - 1u;
+        const uint32_t* vp = vet_base + uint64_t(t) * (STRIDE_IN / 2u);
         #pragma unroll
-        for (uint32_t j = 0; j < HH; ++j) {
-            const float* kt = qkv_t + OFF_K + (uint64_t(cabeca) * HH + j) * DK;
-            if (tid < DK) lds_k[j][tid] = kt[tid];
-            const float* vt = qkv_t + OFF_V + (uint64_t(cabeca) * HH + j) * DV;
-            if (tid < DV) lds_v[j][tid] = vt[tid];
-        }
-        __syncthreads();
+        for (uint32_t i = 0; i < 4u; ++i) e.vet[i] = vp[i * 16u];
+        e.z = z_base[uint64_t(t) * (STRIDE_IN / 2u)];
+        const uint32_t* bd_t = bd_base + uint64_t(t) * (STRIDE_BD / 2u);
+        e.decay = bd_t[i_decay >> 1];
+        #pragma unroll
+        for (uint32_t j = 0; j < HH; ++j) e.beta[j] = bd_t[(cabeca * HH + j) >> 1];
+    };
+    #pragma unroll
+    for (uint32_t s = 0; s < ADIANTE; ++s) pedir(s, fila[s]);
 
-        // L2-norm em q (escalado por 1/sqrt(128)) e k[0..2] nas primeiras 4 waves
-        if (tid < 128u) {
-            const uint32_t vec = tid >> 5;   // 0=q, 1=k0, 2=k1, 3=k2
-            const uint32_t lane = tid & 31u;
-            float* alvo = (vec == 0u) ? lds_q : lds_k[vec - 1u];
-            float n2 = 0.0f;
+    auto passo = [&](uint32_t t, EntradaToken& e) __attribute__((always_inline)) {
+        // L2-norm em q (escalado por 1/sqrt(128)) e k[0..2]: a onda inteira segura um vetor de 128
+        if (onda < 6u) {
+            float y[4];
             #pragma unroll
             for (uint32_t i = 0; i < 4u; ++i) {
-                const float x = alvo[lane + i * 32u];
-                n2 = fmaf(x, x, n2);
+                const float x = metade_f32(e.vet[i], lane);
+                const float acc = fmaf(metade_f32(w_conv[i].y, 1u), x,
+                                  fmaf(metade_f32(w_conv[i].y, 0u), h2[i],
+                                  fmaf(metade_f32(w_conv[i].x, 1u), h1[i], metade_f32(w_conv[i].x, 0u) * h0[i])));
+                y[i] = acc / (1.0f + expf(-acc));
+                h0[i] = h1[i];
+                h1[i] = h2[i];
+                h2[i] = x;
             }
-            #pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) n2 += __shfl_xor(n2, off, 32);
-            const float inv = rsqrtf(n2 + EPS_L2) * ((vec == 0u) ? ESCALA_Q : 1.0f);
-            #pragma unroll
-            for (uint32_t i = 0; i < 4u; ++i) alvo[lane + i * 32u] *= inv;
+            if (snap_conv_out != nullptr && t < 3u) {
+                #pragma unroll
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    float* dst = snap_conv_out + uint64_t(t) * stride_snap_conv + uint64_t(canal0 + i * 32u) * 3ull;
+                    dst[0] = h0[i];
+                    dst[1] = h1[i];
+                    dst[2] = h2[i];
+                }
+            }
+            float inv = 1.0f;
+            if (onda < 4u) {
+                float n2 = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0; i < 4u; ++i) n2 = fmaf(y[i], y[i], n2);
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) n2 += __shfl_xor(n2, off, 32);
+                inv = rsqrtf(n2 + EPS_L2) * ((onda == 0u) ? ESCALA_Q : 1.0f);
+            }
+            if (onda < 4u) {
+                // elemento lane + 32 * parte -> [lane][parte]
+                *reinterpret_cast<float4*>(lds_qk[onda] + lane * 4u) =
+                    make_float4(y[0] * inv, y[1] * inv, y[2] * inv, y[3] * inv);
+            } else {
+                #pragma unroll
+                for (uint32_t i = 0; i < 4u; ++i) lds_v[(onda - 4u) * DV + lane + i * 32u] = y[i];
+            }
         }
-        __syncthreads();
+        const float a_dt = metade_f32(e.decay, i_decay);
+        float bj_tok[HH];
+        #pragma unroll
+        for (uint32_t j = 0; j < HH; ++j) bj_tok[j] = metade_f32(e.beta[j], cabeca * HH + j);
+        const float z = metade_f32(e.z, col_v);
+        pedir(t + ADIANTE, e);
+        barreira_lds_m5();
 
         // Decaimento softplus: g = exp(-exp(A_log) * softplus(a + dt_bias))
-        const uint16_t* bd_t = beta_decay_bruto + uint64_t(t) * STRIDE_BD;
-        const float x_dt = bf16_para_f32(bd_t[OFF_DECAY + cabeca]) + bias_dt;
+        const float x_dt = a_dt + bias_dt;
         const float sp_dt = (x_dt > 20.0f) ? x_dt : log1pf(expf(x_dt));
         const float g = expf(-exp_alog * sp_dt);
         #pragma unroll
@@ -219,19 +238,20 @@ void gdp_recorrencia_h3_m16(
         // 3 reflexões Householder sequenciais 100% em registradores VGPR (zero __syncthreads no loop!)
         #pragma unroll
         for (uint32_t j = 0; j < HH; ++j) {
-            const float bj = bf16_para_f32(bd_t[uint64_t(cabeca) * HH + j]);
-            const float beta = escala_beta / (1.0f + expf(-bj));
+            const float beta = escala_beta / (1.0f + expf(-bj_tok[j]));
 
+            float kj[32];
+            ler_parte_k_lds(lds_qk[1u + j], col_v & 3u, parte_k, kj);
             float dot_sk = 0.0f;
             #pragma unroll
-            for (uint32_t i = 0; i < 32u; ++i) dot_sk = fmaf(s_reg[i], lds_k[j][k_base + i], dot_sk);
+            for (uint32_t i = 0; i < 32u; ++i) dot_sk = fmaf(s_reg[i], kj[i], dot_sk);
             // Redução exata dos 4 lanes da mesma coluna V (parte_k = 0..3) intra-wave32
             dot_sk += __shfl_xor(dot_sk, 1, 32);
             dot_sk += __shfl_xor(dot_sk, 2, 32);
 
-            const float erro_v = beta * (lds_v[j][col_v] - dot_sk);
+            const float erro_v = beta * (lds_v[j * DV + col_v] - dot_sk);
             #pragma unroll
-            for (uint32_t i = 0; i < 32u; ++i) s_reg[i] = fmaf(lds_k[j][k_base + i], erro_v, s_reg[i]);
+            for (uint32_t i = 0; i < 32u; ++i) s_reg[i] = fmaf(kj[i], erro_v, s_reg[i]);
         }
 
         // Snapshot exato do estado S após o token t (8 × float4 para rollback MTP M=4 sem recomputação)
@@ -245,34 +265,52 @@ void gdp_recorrencia_h3_m16(
         }
 
         // Leitura da saída y = S^T q e multiplicação pelo gate SiLU(z) ANTES da RMSNorm (norm_before_gate=False)
+        float q_parte[32];
+        ler_parte_k_lds(lds_qk[0], col_v & 3u, parte_k, q_parte);
         float dot_sq = 0.0f;
         #pragma unroll
-        for (uint32_t i = 0; i < 32u; ++i) dot_sq = fmaf(s_reg[i], lds_q[k_base + i], dot_sq);
+        for (uint32_t i = 0; i < 32u; ++i) dot_sq = fmaf(s_reg[i], q_parte[i], dot_sq);
         dot_sq += __shfl_xor(dot_sq, 1, 32);
         dot_sq += __shfl_xor(dot_sq, 2, 32);
         if (parte_k == 0u) {
-            const uint16_t* z_t = entrada_in + uint64_t(t) * STRIDE_IN + STRIDE_QKV;
-            const float z = bf16_para_f32(z_t[uint64_t(cabeca) * DV + col_v]);
             const float silu_z = z / (1.0f + expf(-z));
-            lds_o[col_v] = dot_sq * silu_z;
+            lds_o[t & 1u][col_v] = dot_sq * silu_z;
         }
-        __syncthreads();
+        barreira_lds_m5();
 
         // RMSNorm(o * SiLU(z)) * o_norm_peso nos 64 elementos da cabeça (Mamba2 RMSNormGated norm_before_gate=False)
-        if (tid < 32u) {
-            const float v0 = lds_o[tid];
-            const float v1 = lds_o[tid + 32u];
+        if (onda == 7u) {
+            const float v0 = lds_o[t & 1u][lane];
+            const float v1 = lds_o[t & 1u][lane + 32u];
             float e2 = fmaf(v0, v0, v1 * v1);
             #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) e2 += __shfl_xor(e2, off, 32);
             const float inv_rms = rsqrtf(e2 / float(DV) + eps_norm);
-            lds_q[0] = inv_rms;
+            uint16_t* o_t = saida_o + (uint64_t(t) * NH + cabeca) * DV + lane;
+            o_t[0] = f32_para_bf16(v0 * inv_rms * w_onorm0);
+            o_t[32] = f32_para_bf16(v1 * inv_rms * w_onorm1);
         }
-        __syncthreads();
-        if (parte_k == 0u) {
-            saida_o[(uint64_t(t) * NH + cabeca) * DV + col_v] = f32_para_bf16(lds_o[col_v] * lds_q[0] * w_onorm);
+    };
+
+    for (uint32_t t0 = 0; t0 < tokens; t0 += ADIANTE) {
+        passo(t0, fila[0]);
+        if (t0 + 1u >= tokens) break;
+        passo(t0 + 1u, fila[1]);
+        if (t0 + 2u >= tokens) break;
+        passo(t0 + 2u, fila[2]);
+        if (t0 + 3u >= tokens) break;
+        passo(t0 + 3u, fila[3]);
+    }
+
+    // Canais repetidos entre as ondas 4 e 5 recebem o mesmo valor das duas.
+    if (onda < 6u) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            float* st = estado_conv + uint64_t(canal0 + i * 32u) * 3ull;
+            st[0] = h0[i];
+            st[1] = h1[i];
+            st[2] = h2[i];
         }
-        __syncthreads();
     }
 
     // Grava o estado S atualizado de volta na memória global via 8 × float4 (128-bit alinhado)
@@ -282,6 +320,59 @@ void gdp_recorrencia_h3_m16(
         s_dst4[i] = make_float4(s_reg[i * 4u + 0u], s_reg[i * 4u + 1u],
                                 s_reg[i * 4u + 2u], s_reg[i * 4u + 3u]);
     }
+}
+
+/**
+ * Bloco GDP completo por cabeça: convolução causal depthwise `k=4` + `SiLU` dos canais `[q(3072) | k(9216) | v(4608)]`,
+ * recorrência Gated DeltaProduct com 3 reflexões Householder em VGPRs e `RMSNormGated(norm_before_gate=False)`, com
+ * gravação opcional dos estados após cada token `t < 3` para rollback MTP `M=4` (`δ = 0`).
+ *
+ * @param entrada_in [M, 18432] BF16 saída fundida `[q | k | v | z_gate]` de `w_in_proj`; `z_gate` é aplicado ANTES da RMSNorm
+ * @param peso_conv [16896, 4] BF16 pesos concatenados `[q_conv1d | k_conv1d | v_conv1d]`
+ * @param estado_conv [16896, 3] FP32 os 3 tokens anteriores de cada canal (atualizado in-place)
+ * @param beta_decay_bruto [M, 96] BF16 `[beta(24, 3) | decay(24)]`, antes de sigmoid e softplus
+ * @param a_log [24] BF16 parâmetro `decay.A_log`
+ * @param dt_bias [24] BF16 parâmetro `decay.dt_bias`
+ * @param o_norm_peso [1536] BF16 parâmetro `o_norm.weight` (aplicado sobre os 64 dims da cabeça)
+ * @param estado_s [24, 64, 128] FP32 estado matricial `S` (layout `[cabeca, col_v, lin_k]` contíguo por thread)
+ * @param saida_o [M, 24, 64] BF16 saída pós-`RMSNorm(o * SiLU(z)) * o_norm` pronta para `wo`
+ * @param tokens quantidade M de tokens sequenciais (`1..4096`)
+ * @param escala_beta multiplicador de `sigmoid(beta)` (`1.0f` padrão ML5)
+ * @param eps_norm epsilon da `o_norm` (`1e-5f`)
+ * @param snap_s_out opcional `[3, stride_snap_floats]` FP32 gravando `S` após cada token `t < 3`
+ * @param stride_snap_floats stride em floats entre snapshots consecutivos (`t` e `t+1`), ignorado se `snap_s_out == nullptr`
+ * @param snap_conv_out opcional `[3, stride_snap_conv]` FP32 gravando `estado_conv` após cada token `t < 3`
+ * @param stride_snap_conv stride em floats entre snapshots consecutivos, ignorado se `snap_conv_out == nullptr`
+ * @return void
+ * @llmdoc Grid: `(24)` (`1` CTA por cabeça `0..23`), Block: `(256)` (`8` waves32; cada grupo de 4 threads consecutivas
+ *   cobre 1 coluna V `0..63`, com cada thread retendo `32` linhas K do estado `S[24, 64, 128]` em `32 VGPRs`,
+ *   L2-norm em `q` (escalado por `1/sqrt(128)`) e `k[0..2]`, e `RMSNormGated(norm_before_gate=False)` sobre todas
+ *   as 64 dimensões da cabeça via `lds_o`, com `0 B/lane` spill). As entradas de cada token são pedidas quatro tokens
+ *   antes, em registradores alternados por nome, e cada token usa duas barreiras só de LDS (`barreira_lds_m5`). Cada
+ *   thread das ondas 0..5 cuida de 4 canais da convolução e os guarda em registrador entre um token e outro.
+ */
+__global__ __launch_bounds__(256, 4)
+void gdp_recorrencia_h3_m16(
+    const uint16_t* __restrict__ entrada_in,
+    const uint16_t* __restrict__ peso_conv,
+    float* __restrict__ estado_conv,
+    const uint16_t* __restrict__ beta_decay_bruto,
+    const uint16_t* __restrict__ a_log,
+    const uint16_t* __restrict__ dt_bias,
+    const uint16_t* __restrict__ o_norm_peso,
+    float* __restrict__ estado_s,
+    uint16_t* __restrict__ saida_o,
+    uint32_t tokens,
+    float escala_beta,
+    float eps_norm,
+    float* __restrict__ snap_s_out = nullptr,
+    uint64_t stride_snap_floats = 0ull,
+    float* __restrict__ snap_conv_out = nullptr,
+    uint64_t stride_snap_conv = 0ull
+) {
+    __shared__ uint4 lds[GDP_BYTES_LDS / 16u];
+    corpo_gdp_recorrencia_m5(blockIdx.x, lds, entrada_in, peso_conv, estado_conv, beta_decay_bruto, a_log, dt_bias, o_norm_peso,
+                             estado_s, saida_o, tokens, escala_beta, eps_norm, snap_s_out, stride_snap_floats, snap_conv_out, stride_snap_conv);
 }
 
 }  // namespace megakernel::mistral5
