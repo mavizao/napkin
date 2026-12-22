@@ -125,6 +125,7 @@ expandir_embedding_normar_HC(
 #pragma unroll
     for (int r = 0; r < HC; ++r) {
         float peso_r[POR];
+        __builtin_amdgcn_sched_barrier(0);  // um ramo por vez: sem ela os endereços dos quatro passam de 96 VGPRs
 #pragma unroll
         for (int e = 0; e < POR; ++e) peso_r[e] = pesoNorma[r * HIDDEN + t + 256 * e];
 #pragma unroll

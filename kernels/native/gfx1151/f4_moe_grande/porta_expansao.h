@@ -200,9 +200,11 @@ __device__ __forceinline__ uint32_t indice_thread_item() {
 
 /**
  * Índice da thread na CTA da porta, opaco no ponto da chamada e limitado a TAMANHO_BLOCO_PORTA.
+ * @param onda índice da onda na CTA (threadIdx.x / 32), uniforme na onda e por isso num SGPR
  * @return threadIdx.x
  * @throws Não lança.
- * @llmdoc indice_thread_item seguido de __builtin_assume(thread < TAMANHO_BLOCO_PORTA): o asm tira do
+ * @llmdoc Refaz threadIdx.x como onda * 32 + lane (mbcnt), sem manter o VGPR da entrada vivo pelo kernel inteiro.
+ *   Opaco como indice_thread_item, seguido de __builtin_assume(thread < TAMANHO_BLOCO_PORTA): o asm tira do
  *   compilador o valor, e com ele a faixa que o threadIdx.x traz do __launch_bounds__; a suposição devolve só a
  *   faixa, sem instrução emitida. Assim os testes que o controle já resolvia em compilação (linha da reunião
  *   dentro dos LADRILHOS*16 do buffer na porta larga de 3 e 4 ladrilhos) continuam resolvidos, e os índices
@@ -210,8 +212,10 @@ __device__ __forceinline__ uint32_t indice_thread_item() {
  *   da porta pequena e dos outros ladrilhos) atravessavam sem uso o laço WMMA de quatro ladrilhos, no pico de
  *   212 vivos, e 20 deles o laço de ladrilhos da porta pequena, no pico de 200.
  */
-__device__ __forceinline__ uint32_t indice_thread_porta() {
-    const uint32_t thread = indice_thread_item();
+__device__ __forceinline__ uint32_t indice_thread_porta(uint32_t onda) {
+    asm volatile("" : "+s"(onda));  // cada chamada refaz a soma, em vez de reaproveitar a primeira num VGPR vivo
+    uint32_t thread = onda * 32u + __builtin_amdgcn_mbcnt_lo(~0u, 0u);
+    asm volatile("" : "+v"(thread));
     __builtin_assume(thread < TAMANHO_BLOCO_PORTA);
     return thread;
 }
@@ -488,14 +492,17 @@ __device__ __forceinline__ void pedir_reuniao(const uint16_t* origem, const Reun
 template <uint32_t LOTE, uint32_t PASSO_BUFFER = UINT4_BUFFER_ETAPA>
 __device__ __forceinline__ void gravar_reuniao_par(const ReuniaoEtapa<LOTE>& reuniao, const uint4 (&brutos)[LOTE],
     uint4* buffers, uint32_t thread) {
+    static_assert(TAMANHO_BLOCO_PORTA % BLOCOS_PAR == 0, "each batch round starts at the same block of the token row");
+    // Endereço da rodada 0; a rodada r soma r * TAMANHO_BLOCO_PORTA / BLOCOS_PAR linhas, deslocamento imediato do ds.
+    const uint32_t bloco = thread % BLOCOS_PAR;
+    uint4* const destino = buffers + (bloco / BLOCOS_ETAPA) * PASSO_BUFFER + (thread / BLOCOS_PAR) * PASSO_LDS_ETAPA +
+                           bloco % BLOCOS_ETAPA;
     #pragma unroll
     for(uint32_t r = 0; r < LOTE; ++r) {
-        const uint32_t posicao = thread + r * TAMANHO_BLOCO_PORTA, bloco = posicao % BLOCOS_PAR;
         if(reuniao.ativos[r]) {
             uint4 valor = make_uint4(0,0,0,0);
             if(reuniao.validos[r]) valor = bloco_ativacao_porta(brutos[r]);
-            buffers[(bloco / BLOCOS_ETAPA) * PASSO_BUFFER + (posicao / BLOCOS_PAR) * PASSO_LDS_ETAPA +
-                    bloco % BLOCOS_ETAPA] = valor;
+            destino[r * (TAMANHO_BLOCO_PORTA / BLOCOS_PAR) * PASSO_LDS_ETAPA] = valor;
         }
     }
 }
@@ -1180,6 +1187,7 @@ __device__ __forceinline__ void fixar_quantidade_pequena(uint32_t& quantidade) {
  * @param f faixa inteira pequena
  * @param bloco_linhas bloco de LINHAS_ITEM_PORTA linhas de saída
  * @param memoria LDS para quatro ativações completas
+ * @param onda_cta índice da onda na CTA, em SGPR (indice_thread_porta)
  * @return void
  * @llmdoc Cada cadeia segue os mesmos grupos e somar_grupo<8> do VALU original;
  *   o peso é desquantizado uma vez (desquantizar_grupo_bytes, mesmos pares da
@@ -1202,11 +1210,11 @@ __device__ __forceinline__ void fixar_quantidade_pequena(uint32_t& quantidade) {
  */
 template <bool DELTA_E8M0 = false>
 __device__ __forceinline__ void porta_expansao_pequena(Entrada e, Agrupamento a, Bancos b, Saidas s,
-    FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria) {
+    FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria, uint32_t onda_cta) {
     using namespace f3moe;
     using GeometriaPorta = Geometria<OCULTO, INTERMEDIARIO, 8>;
     static_assert(BYTES_ESCALA % 256 == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0 slicing");
-    const uint32_t thread = indice_thread_porta();
+    const uint32_t thread = indice_thread_porta(onda_cta);
     const uint32_t onda = thread / 32, lane = thread % 32, lado = lane % 8;
     static_assert(uint64_t(f3moe::N_EXPERTS + 1) * uint64_t(BYTES_PESO) <= 0xFFFFFFFFull,
         "expert weight offset fits in 32 bits");
@@ -1297,6 +1305,7 @@ __device__ __forceinline__ void porta_expansao_pequena(Entrada e, Agrupamento a,
  * @param f faixa inteira pequena, com mais de TOKENS_PASSADA_PEQUENA/2 tokens
  * @param bloco_linhas bloco de LINHAS_ITEM_PORTA linhas de saída
  * @param memoria LDS para oito ativações de meia linha (os mesmos 20480 B da porta pequena)
+ * @param onda_cta índice da onda na CTA, em SGPR (indice_thread_porta)
  * @return void
  * @throws Não lança; exige faixa pequena admitida pela CSR (quantidade de 5 a 8).
  * @llmdoc Só para quantidade > 4. A porta_expansao_pequena faz duas
@@ -1317,7 +1326,7 @@ __device__ __forceinline__ void porta_expansao_pequena(Entrada e, Agrupamento a,
  */
 template <bool DELTA_E8M0 = false>
 __device__ __forceinline__ void porta_expansao_pequena_passada_unica(Entrada e, Agrupamento a, Bancos b, Saidas s,
-    FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria) {
+    FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria, uint32_t onda_cta) {
     using namespace f3moe;
     using GeometriaPorta = Geometria<OCULTO, INTERMEDIARIO, 8>;
     constexpr uint32_t GRUPOS_METADE = GeometriaPorta::T / 2;
@@ -1331,7 +1340,7 @@ __device__ __forceinline__ void porta_expansao_pequena_passada_unica(Entrada e, 
         "eight token half-rows occupy the small gate LDS");
     static_assert(LOTE_METADE * TAMANHO_BLOCO_PORTA == TOKENS_PASSADA_PEQUENA * PASSO_METADE,
         "the gather of one half goes out in a single wave of LOTE_METADE uint4 per thread");
-    const uint32_t thread = indice_thread_porta();
+    const uint32_t thread = indice_thread_porta(onda_cta);
     const uint32_t onda = thread / 32, lane = thread % 32, lado = lane % 8;
     static_assert(uint64_t(f3moe::N_EXPERTS + 1) * uint64_t(BYTES_PESO) <= 0xFFFFFFFFull,
         "expert weight offset fits in 32 bits");
@@ -1475,7 +1484,7 @@ __device__ __forceinline__ void somar_etapa_par_porta(const BytesGrupoPorta& pro
     asm volatile("" : "+v"(impar.codigos_par));
     #pragma unroll
     for(uint32_t j = 0; j < LADRILHOS; ++j) {
-        grupo_wmma_porta_expansao<PESOS_PAR>(pares_porta, pares_expansao, leitura + (j*16+(lane&15))*PASSO_LDS_ETAPA,
+        grupo_wmma_porta_expansao<PESOS_PAR>(pares_porta, pares_expansao, leitura + (lane&15)*PASSO_LDS_ETAPA + j*16*PASSO_LDS_ETAPA,
             escala_porta, escala_expansao, acumulados_porta[j], acumulados_expansao[j]);
         fixar_acumulador(acumulados_porta[j]);
         fixar_acumulador(acumulados_expansao[j]);
@@ -1513,7 +1522,7 @@ __device__ __forceinline__ void somar_etapa_impar_porta(const BytesGrupoImparPor
                                             : escala_grupo(impar.codigos_par >> 16);
     #pragma unroll
     for(uint32_t j = 0; j < LADRILHOS; ++j) {
-        grupo_wmma_porta_expansao<PESOS_PAR>(pares_porta, pares_expansao, leitura + (j*16+(lane&15))*PASSO_LDS_ETAPA,
+        grupo_wmma_porta_expansao<PESOS_PAR>(pares_porta, pares_expansao, leitura + (lane&15)*PASSO_LDS_ETAPA + j*16*PASSO_LDS_ETAPA,
             escala_porta, escala_expansao, acumulados_porta[j], acumulados_expansao[j]);
         fixar_acumulador(acumulados_porta[j]);
         fixar_acumulador(acumulados_expansao[j]);
@@ -1725,6 +1734,7 @@ __device__ __forceinline__ void superetapa_porta(const uint16_t* x, const Reunia
  * @param f faixa
  * @param bloco_linhas bloco de LINHAS_ITEM_PORTA linhas
  * @param memoria LDS, pelo menos 4*UINT4_BUFFER_ETAPA uint4
+ * @param onda_cta índice da onda na CTA, em SGPR (indice_thread_porta)
  * @return void
  * @llmdoc Os ladrilhos de 16 tokens reaproveitam cada peso. Mantém a ordem
  *   crescente dos grupos K32 e o acumulador FP32 com escala por grupo da F3.
@@ -1756,10 +1766,10 @@ __device__ __forceinline__ void superetapa_porta(const uint16_t* x, const Reunia
  */
 template <uint32_t LADRILHOS, bool PESOS_PAR, bool TROCA_LDS = false, bool DELTA_E8M0 = false>
 __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, Bancos b, Saidas s,
-    FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria) {
+    FaixaEspecialista f, uint32_t bloco_linhas, uint4* memoria, uint32_t onda_cta) {
     using namespace f3moe;
     static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "wide range has one to four tiles");
-    const uint32_t thread = indice_thread_porta();
+    const uint32_t thread = indice_thread_porta(onda_cta);
     const uint32_t onda = thread / 32, lane = thread % 32;
     const uint32_t linha = bloco_linhas * LINHAS_ITEM_PORTA + onda * 16 + (lane & 15);
     real8 acumulados_porta[LADRILHOS], acumulados_expansao[LADRILHOS];
@@ -1809,15 +1819,19 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
             etapa_porta_impar<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(ativacao,reuniao,pesos,escalas,linha,par + 1,
                 par_b + UINT4_BUFFER_ETAPA,par_a,impar,pesos_a,acumulados_porta,acumulados_expansao,thread);
         }
+        // Índices refeitos: os endereços dos pares desenrolados não atravessam vivos o laço WMMA.
+        const uint32_t thread_fim = indice_thread_porta(onda_cta);
+        const uint32_t lane_fim = thread_fim % 32;
+        const uint32_t linha_fim = bloco_linhas * LINHAS_ITEM_PORTA + (thread_fim / 32) * 16 + (lane_fim & 15);
         constexpr uint32_t PAR_FIM = PARES_PORTA - 2;
-        etapa_porta_par<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(pesos,escalas,linha,PAR_FIM + 1,pesos_b,pesos_a,impar,
-            par_a,acumulados_porta,acumulados_expansao,lane);
-        etapa_porta_impar<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(ativacao,reuniao,pesos,escalas,linha,PAR_FIM,
-            par_a + UINT4_BUFFER_ETAPA,par_b,impar,pesos_b,acumulados_porta,acumulados_expansao,thread);
-        etapa_porta_par<LADRILHOS,PESOS_PAR,TROCA_LDS,true>(pesos,escalas,linha,PAR_FIM + 1,
-            pesos_a,pesos_b,impar,par_b,acumulados_porta,acumulados_expansao,lane);
-        etapa_porta_impar<LADRILHOS,PESOS_PAR,TROCA_LDS,true>(ativacao,reuniao,pesos,escalas,linha,PAR_FIM + 1,
-            par_b + UINT4_BUFFER_ETAPA,par_a,impar,pesos_a,acumulados_porta,acumulados_expansao,thread);
+        etapa_porta_par<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(pesos,escalas,linha_fim,PAR_FIM + 1,pesos_b,pesos_a,impar,
+            par_a,acumulados_porta,acumulados_expansao,lane_fim);
+        etapa_porta_impar<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(ativacao,reuniao,pesos,escalas,linha_fim,PAR_FIM,
+            par_a + UINT4_BUFFER_ETAPA,par_b,impar,pesos_b,acumulados_porta,acumulados_expansao,thread_fim);
+        etapa_porta_par<LADRILHOS,PESOS_PAR,TROCA_LDS,true>(pesos,escalas,linha_fim,PAR_FIM + 1,
+            pesos_a,pesos_b,impar,par_b,acumulados_porta,acumulados_expansao,lane_fim);
+        etapa_porta_impar<LADRILHOS,PESOS_PAR,TROCA_LDS,true>(ativacao,reuniao,pesos,escalas,linha_fim,PAR_FIM + 1,
+            par_b + UINT4_BUFFER_ETAPA,par_a,impar,pesos_a,acumulados_porta,acumulados_expansao,thread_fim);
     } else {
         constexpr uint32_t PASSO = uint4_buffer_superetapa<LADRILHOS>(), LOTE = lote_porta<LADRILHOS>();
         constexpr uint32_t SUPERETAPAS = PARES_PORTA / N;
@@ -1841,12 +1855,14 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
             superetapa_porta<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(ativacao,reuniao,pesos,escalas,linha,superetapa + 1,
                 conjunto_b,conjunto_a,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread);
         }
-        superetapa_porta<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(ativacao,reuniao,pesos,escalas,linha,SUPERETAPAS - 2,
-            conjunto_a,conjunto_b,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread);
-        superetapa_porta<LADRILHOS,PESOS_PAR,TROCA_LDS,true>(ativacao,reuniao,pesos,escalas,linha,SUPERETAPAS - 1,
-            conjunto_b,conjunto_a,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread);
+        const uint32_t thread_fim = indice_thread_porta(onda_cta);
+        const uint32_t linha_fim = bloco_linhas * LINHAS_ITEM_PORTA + (thread_fim / 32) * 16 + (thread_fim & 15);
+        superetapa_porta<LADRILHOS,PESOS_PAR,TROCA_LDS,false>(ativacao,reuniao,pesos,escalas,linha_fim,SUPERETAPAS - 2,
+            conjunto_a,conjunto_b,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread_fim);
+        superetapa_porta<LADRILHOS,PESOS_PAR,TROCA_LDS,true>(ativacao,reuniao,pesos,escalas,linha_fim,SUPERETAPAS - 1,
+            conjunto_b,conjunto_a,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread_fim);
     }
-    const uint32_t thread_epilogo = indice_thread_porta();
+    const uint32_t thread_epilogo = indice_thread_porta(onda_cta);
     const uint32_t lane_epilogo = thread_epilogo % 32;
     const uint32_t posicao = posicao_permutada(bloco_linhas * LINHAS_ITEM_PORTA + (thread_epilogo / 32) * 16 +
         (lane_epilogo & 15));
@@ -1869,13 +1885,16 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
  * Zera os contadores e o bilhete do acumulador da redução da mesma camada.
  * @param tokens quantidade de tokens do bloco
  * @param parcelas início da área de parcelas, onde ficam o acumulador e, depois dele, o controle
+ * @param onda índice da onda na CTA (indice_thread_porta)
  * @return void
  * @throws Não lança; exige a área de parcelas dimensionada por orcar.
  * @llmdoc Grade inteira em passo gridDim.x*blockDim.x, antes do laço de itens. A área de parcelas pode ser reusada
  *   por outras fases entre camadas, então o zero é refeito em toda camada; o fim do kernel publica as gravações
- *   para a redução, que vem depois no mesmo stream.
+ *   para a redução, que vem depois no mesmo stream. O índice da thread é opaco (indice_thread_porta): sem isso o
+ *   ROCm 10.3 junta threadIdx.x e zero4 numa tupla de cinco VGPRs viva até o fim do kernel, que derrama.
  */
-__device__ __forceinline__ void zerar_controle_acumulador(uint32_t tokens, float* parcelas) {
+__device__ __forceinline__ void zerar_controle_acumulador(uint32_t tokens, float* parcelas, uint32_t onda) {
+    const uint32_t thread = indice_thread_porta(onda);
     uint32_t* const controle = reinterpret_cast<uint32_t*>(parcelas + deslocamento_contadores_acumulador(tokens));
     // A palavra seguinte (bilhete_porta) é zerada pelo lançador antes da porta.
     const size_t palavras = size_t(tokens) * BLOCOS_ACUMULADOR + 1u;
@@ -1883,13 +1902,13 @@ __device__ __forceinline__ void zerar_controle_acumulador(uint32_t tokens, float
         const size_t quadras = palavras / 4u;
         uint4* const controle_u4 = reinterpret_cast<uint4*>(controle);
         const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-        for(size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < quadras; i += size_t(gridDim.x) * blockDim.x)
+        for(size_t i = size_t(blockIdx.x) * blockDim.x + thread; i < quadras; i += size_t(gridDim.x) * blockDim.x)
             controle_u4[i] = zero4;
         const size_t base_cauda = quadras * 4u;
-        if(blockIdx.x == 0 && base_cauda + threadIdx.x < palavras)
-            controle[base_cauda + threadIdx.x] = 0u;
+        if(blockIdx.x == 0 && base_cauda + thread < palavras)
+            controle[base_cauda + thread] = 0u;
     } else {
-        for(size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < palavras; i += size_t(gridDim.x) * blockDim.x)
+        for(size_t i = size_t(blockIdx.x) * blockDim.x + thread; i < palavras; i += size_t(gridDim.x) * blockDim.x)
             controle[i] = 0u;
     }
 }
@@ -1920,9 +1939,10 @@ __device__ __forceinline__ void zerar_controle_acumulador(uint32_t tokens, float
 template <bool DELTA_E8M0>
 __device__ __forceinline__ void executar_laco_porta_expansao(Entrada e, Agrupamento a, Bancos b, Saidas s) {
     if(*a.erro) return;
-    zerar_controle_acumulador(e.tokens, s.parcelas);
+    const uint32_t onda = __builtin_amdgcn_readfirstlane(threadIdx.x / 32u);
+    zerar_controle_acumulador(e.tokens, s.parcelas, onda);
     __shared__ uint4 memoria[UINT4_LDS_PORTA];
-    const uint32_t itens = *a.numero_faixas * ITENS_PORTA_POR_FAIXA;
+    const uint32_t itens = __builtin_amdgcn_readfirstlane(*a.numero_faixas * ITENS_PORTA_POR_FAIXA);
     __shared__ uint32_t bilhete_lido;
     __shared__ FaixaEspecialista faixa_lida;
     uint32_t* const bilhete_porta = reinterpret_cast<uint32_t*>(
@@ -1943,12 +1963,16 @@ __device__ __forceinline__ void executar_laco_porta_expansao(Entrada e, Agrupame
         const uint32_t bloco = item % ITENS_PORTA_POR_FAIXA;
         const uint32_t ladrilhos = (f.quantidade + 15) / 16;
         if(f.pequeno && 2 * f.quantidade > TOKENS_PASSADA_PEQUENA)
-            porta_expansao_pequena_passada_unica<DELTA_E8M0>(e,a,b,s,f,bloco,memoria);
-        else if(f.pequeno) porta_expansao_pequena<DELTA_E8M0>(e,a,b,s,f,bloco,memoria);
-        else if(ladrilhos == 1) porta_expansao_larga<1,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria);
-        else if(ladrilhos == 2) porta_expansao_larga<2,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria);
-        else if(ladrilhos == 3) porta_expansao_larga<3,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria);
-        else porta_expansao_larga<4,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria);
+            porta_expansao_pequena_passada_unica<DELTA_E8M0>(e,a,b,s,f,bloco,memoria,onda);
+        else if(f.pequeno) porta_expansao_pequena<DELTA_E8M0>(e,a,b,s,f,bloco,memoria,onda);
+        else {
+            // Bilhete em SGPR: no VGPR ele atravessaria o laço WMMA. Só a thread 0 (lane 0 da onda 0) usa o valor.
+            seguinte = __builtin_amdgcn_readfirstlane(seguinte);
+            if(ladrilhos == 1) porta_expansao_larga<1,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria,onda);
+            else if(ladrilhos == 2) porta_expansao_larga<2,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria,onda);
+            else if(ladrilhos == 3) porta_expansao_larga<3,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria,onda);
+            else porta_expansao_larga<4,PESOS_ETAPA_PAR_PORTA,TROCA_LDS_PORTA,DELTA_E8M0>(e,a,b,s,f,bloco,memoria,onda);
+        }
         if(threadIdx.x == 0) {
             bilhete_lido = seguinte;
             if(seguinte < itens) faixa_lida = a.faixas[seguinte / ITENS_PORTA_POR_FAIXA];
