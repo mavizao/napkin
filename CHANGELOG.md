@@ -2,12 +2,31 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
-## Unreleased
+## 2.3.0 (2026-12-22)
+
+Mistral 5 Nano reads prompts about twice as fast and decodes 10 to 27% faster per step. Its engine package is new
+(`engine-mistral-5-nano-v5`); the Qwen packages did not change.
+
+### Mistral 5 Nano
+
+Windows 11, `--fast`, one slot, 85 W, against 2.2.0 in the same session:
+
+| | 512 tokens | 4,096 tokens | 8,192 tokens |
+|---|---|---|---|
+| Cold prefill | 555 → 1,225 tok/s | 875 → 1,804 tok/s | 846 → 1,750 tok/s |
+| Decode, default mode | 34.6 → 30.5 ms/step | 35.2 → 30.1 ms/step | 35.5 → 30.7 ms/step |
+
+- Prefill runs in blocks of 4,096 tokens. This uses about 0.38 GiB more GPU memory, already counted when NAPKIN picks
+  slots and context.
+- Greedy output can differ from 2.2.0 in some words, because the order of the floating-point sums changed. Within 2.3.0
+  it is the same with and without speculative decoding.
+
+### HTTP server
 
 The HTTP server, the dashboard and the web chat now come from the `llm-http-server` package, shared with REDLINE.
 `napkin serve` keeps its command, its options, the metrics history and the conversations saved in the browser.
 
-### Before you update
+#### Before you update
 
 - **Run the installer again after `git pull`.** It adds the new package to `.venv`; without it, `napkin serve` stops and
   says what to run. See [Updating](README.md#updating).
@@ -23,7 +42,7 @@ The HTTP server, the dashboard and the web chat now come from the `llm-http-serv
 - **The routes under `/api/` have English names**, and so do their fields. The OpenAI and Anthropic APIs did not
   change. If you have a script that calls the dashboard routes, use the table below.
 
-### New
+#### New
 
 - The chat accepts images when the loaded model reads them.
 - Both APIs accept PDF files with a text layer.
@@ -31,7 +50,7 @@ The HTTP server, the dashboard and the web chat now come from the `llm-http-serv
 - The dashboard and the chat ask for the token on a login page when the server has one.
 - `reasoning_effort` accepts `max`, the same as `xhigh`.
 
-### Changed
+#### Changed
 
 - System messages sent in the middle of a conversation keep their position.
 - Attached text is no longer cut at 400,000 characters.
@@ -44,7 +63,7 @@ The HTTP server, the dashboard and the web chat now come from the `llm-http-serv
 - `run_benchmarks.py --manage-http-8080` no longer stops a server whose state it cannot read, for example one that asks
   for a token.
 
-### Renamed routes
+#### Renamed routes
 
 | Before | Now |
 |---|---|

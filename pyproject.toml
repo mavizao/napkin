@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "napkin-engine"
-version = "2.2.0"
+version = "2.3.0"
 description = "NAPKIN: NPU + APU Persistent Kernel INference for AMD Ryzen AI Max (Strix Halo, gfx1151 + XDNA 2)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "llm-http-server>=1.0,<2",
+    "llm-http-server>=1.0.1,<2",
     "numpy>=1.26",
     "huggingface_hub>=0.25",
     "Pillow>=10.0",
