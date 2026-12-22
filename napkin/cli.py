@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import importlib.util
 import json
 import os
 import secrets
@@ -102,6 +103,7 @@ PASTA_SERVIDOR = RAIZ
 """Pasta do pacote público que contém o módulo do servidor HTTP (diretório de trabalho do `serve`)."""
 
 MODULO_SERVIDOR = "napkin.server"
+PACOTE_SERVIDOR = "llm_http_server"
 """Módulo Python do servidor HTTP, executado com `python -m`."""
 
 BUILD_WINDOWS_MINIMO = 22000
@@ -1197,12 +1199,28 @@ def perguntar_kv_cache(modelo_id: str | None = None) -> str:
     return ordenadas[int(resposta) - 1]
 
 
+def exigir_pacote_servidor() -> None:
+    """Confere que o pacote do servidor HTTP está instalado neste Python.
+
+    @return None
+    @throws SystemExit Pacote ausente, com o comando do instalador.
+    @llmdoc Falta em quem atualizou o clone com `git pull` e não rodou o instalador de novo. Só procura o pacote, sem
+            importá-lo.
+    """
+    if importlib.util.find_spec(PACOTE_SERVIDOR) is not None:
+        return
+    instalador = RAIZ / "installer" / ("install.ps1" if eh_windows() else "install.sh")
+    raise SystemExit("the llm-http-server package is not installed in this Python environment; "
+                     f"run the installer again: {instalador}")
+
+
 def serve(argumentos: argparse.Namespace) -> int:
     """Sobe o servidor HTTP com as opções traduzidas.
 
     @param argumentos Opções de `napkin serve`.
     @return int Código de saída do servidor, ou 0 no `--dry-run`.
-    @throws SystemExit Sem o módulo do servidor no pacote, ou pelas conferências de `configuracao_do_modelo`.
+    @throws SystemExit Sem o pacote do servidor HTTP (`exigir_pacote_servidor`, menos no `--dry-run`), sem o módulo do
+            servidor, ou pelas conferências de `configuracao_do_modelo`.
     @llmdoc Fica em primeiro plano até Ctrl+C. Com `--model`, a configuração gerada vira o `--engine-config` (também no
             `--dry-run`, que grava os arquivos de `dados/motor` e mostra a linha de comando). Sem `--model`,
             `--engine-config` nem `--simulated`, o modelo vem de `escolher_modelo_servido` e segue como `--model`;
@@ -1212,6 +1230,8 @@ def serve(argumentos: argparse.Namespace) -> int:
             o `/chat` pede outro modelo, modo ou perfil, o servidor sai com `CODIGO_SAIDA_TROCA`, a troca é feita aqui
             (`executar_troca`) e o servidor sobe de novo no mesmo console, com o mesmo KV cache.
     """
+    if not argumentos.dry_run:
+        exigir_pacote_servidor()
     if argumentos.modelo_servido is None and argumentos.motor_configuracao is None and not argumentos.motor_simulado:
         argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run)
         if sys.stdin.isatty() and not argumentos.dry_run:

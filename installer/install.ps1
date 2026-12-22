@@ -7,7 +7,7 @@
   - conferir o PowerShell, o Windows e o Python 3.12 (pelo lançador py) e rodar o `napkin doctor` com o Python do
     sistema antes de baixar qualquer coisa, parando se a máquina tiver alguma falha (FAIL);
   - criar o ambiente .venv do repositório com o Python 3.12, instalar nele todas as dependências do
-    requirements.txt e o próprio NAPKIN em modo editável, para que `python -m napkin` funcione de qualquer pasta;
+    requirements.txt (com o servidor HTTP, llm-http-server, do PyPI) e o próprio NAPKIN em modo editável, para que `python -m napkin` funcione de qualquer pasta;
   - copiar o napkin.exe que o pip gera no .venv para a raiz do repositório, onde `.\napkin` passa a achá-lo
     antes do napkin.cmd (sem a pergunta "Terminate batch job" do cmd ao apertar Ctrl+C);
   - instalar no mesmo ambiente o ROCm SDK do índice oficial da AMD para Windows (whl-next), na versão com que o
@@ -23,6 +23,7 @@
           Windows 11 (build 22000 ou maior). O índice da AMD entra só no pip do ROCm (--index-url); as demais dependências vêm do PyPI.
           O NAPKIN entra com --editable e --no-deps: o código continua lido da pasta do repositório (as pastas
           weights\ e kernels\ seguem relativas a ela) e as dependências vêm só do requirements.txt.
+          Pode rodar de novo a cada atualização: o .venv existente é mantido.
           Falha com mensagem explícita em cada pré-requisito ausente. Textos para a pessoa em inglês;
           identificadores em português.
 #>
@@ -111,4 +112,5 @@ Write-Host 'Choosing the largest model that fits'
 & $python -m napkin pull --recommend-only
 if ($LASTEXITCODE -ne 0) { Parar 'no measured model fits this machine (see the doctor output above).' }
 Write-Host "Installation done. Next step (Quickstart step 2), from ${Raiz}: .\napkin pull"
+Write-Host 'After a git pull, run this installer again: a new version may need new Python packages.'
 exit $codigoDoctor

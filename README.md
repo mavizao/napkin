@@ -197,7 +197,7 @@ NAPKIN/
 | **Power** (for the published numbers) | High performance plan · 85 W SPL/sPPT/fPPT · CPU boost off | ✓ (warning only) |
 | **Python** | Python 3.12 (`winget install -e --id Python.Python.3.12`) | ✓ |
 
-`installer\install.ps1` installs everything else (Python packages and the ROCm SDK for Windows) inside `.venv`, and `napkin pull` downloads the prebuilt engine. Building the engine from source is optional and has extra requirements, listed in [Building Native Binaries](#building-native-binaries).
+`installer\install.ps1` installs everything else (Python packages, the HTTP server included, and the ROCm SDK for Windows) inside `.venv`, and `napkin pull` downloads the prebuilt engine. Building the engine from source is optional and has extra requirements, listed in [Building Native Binaries](#building-native-binaries).
 
 ### Native Linux / WSL2 (ROCm · Phase 1A GPU-Only)
 
@@ -304,7 +304,7 @@ Weights can live on another drive (e.g. `G:\NAPKIN\weights`) without modifying t
 .\napkin config --reset                           # restores default <repo>/weights
 ```
 
-The OpenAI and Anthropic APIs, the dashboard and the web chat come from the `llm-http-server` package, which the installer adds to `.venv`.
+The OpenAI and Anthropic APIs, the dashboard and the web chat come from the [`llm-http-server`](https://pypi.org/project/llm-http-server/) package, which the installer adds to `.venv` from PyPI.
 
 The server listens on `127.0.0.1`. To reach it from another machine, pass `--host 0.0.0.0 --allow-external --allowed-hosts <names or addresses clients use>` and a token, in the file of `--token-file` or in `NAPKIN_API_TOKEN`. The dashboard and the chat then ask for the token.
 
@@ -315,8 +315,11 @@ The model and profile selectors at the top of the web chat (`http://127.0.0.1:80
 ```powershell
 .\napkin resident --stop   # the engine binaries cannot be replaced while the resident uses them
 git pull
+.\installer\install.ps1    # installs the Python packages the new version needs; safe to run again
 .\napkin pull all          # installs the engine packages of the new release; weights are not downloaded again
 ```
+
+On Linux / WSL2, use `./napkin.sh` and `./installer/install.sh`, with `--install-rocm-wheel` if you installed ROCm that way. If `napkin serve` says that the `llm-http-server` package is not installed, the installer was not run after `git pull`. [CHANGELOG.md](CHANGELOG.md) lists what changes in each version.
 
 A clone made before the final 1.0 commit (December 20, 2026) answers `git pull` with "refusing to merge unrelated histories". Update it once with `git fetch origin` and `git reset --hard origin/main`; from then on `git pull` works.
 
