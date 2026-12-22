@@ -1,7 +1,7 @@
 """Imagem no servidor HTTP do mk395: decodificação, pré-processamento, expansão dos placeholders e identidade.
 
 Responsabilidades:
-- Decodificar a imagem recebida em base64 (`imagem_de_base64`) só com o decodificador do Pillow do formato declarado,
+- Decodificar a imagem recebida (`imagem_de_bytes`) só com o decodificador do Pillow do formato declarado,
   conferir pelo cabeçalho (antes de decodificar os pixels) formato, quadros, modo, área e os tokens da imagem contra o
   orçamento do pedido, e convertê-la em RGB de 8 bits, como o `decode_image(mode=RGB)` do torchvision que o
   processador oficial usa para imagem em base64 (sem aplicar a orientação EXIF).
@@ -38,8 +38,6 @@ e padrões (de 1×1 até 4096×4096); não há tolerância.
 
 from __future__ import annotations
 
-import base64
-import binascii
 from collections import OrderedDict
 import hashlib
 import io
@@ -51,6 +49,8 @@ import time
 import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator
+
+from llm_http_server.contract import MediaError
 
 if TYPE_CHECKING:
     import numpy as np
@@ -117,7 +117,7 @@ TRIO_IMAGEM = TOKEN_INICIO_VISAO + TOKEN_IMAGEM + TOKEN_FIM_VISAO
 """O que o chat template dos dois checkpoints emite para cada item `image` do conteúdo."""
 
 
-class ErroImagem(ValueError):
+class ErroImagem(MediaError):
     """Imagem recusada: base64 inválido, tipo divergente, formato ou modo fora do contrato, razão de aspecto.
 
     @llmdoc A mensagem é em inglês e vai ao cliente no 400 do tradutor, precedida do caminho do campo.
@@ -812,15 +812,15 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
 
     @param dados bytes do arquivo de imagem.
     @param tipo_midia tipo MIME declarado pelo cliente (`image/png`...), ou None quando o cliente não declara.
-    @param reservar orçamento de tokens de imagem do pedido (`OrcamentoImagens.reservar` do motor), chamado antes de
+    @param reservar orçamento de mídia do pedido (`MediaBudget.reserve`), chamado antes de
            decodificar os pixels; None só na prova e nos testes, sem motor.
-    @param so_cabecalho verdadeiro na contagem de tokens (`OrcamentoImagens.so_contagem`): devolve a imagem só de
+    @param so_cabecalho verdadeiro na contagem de tokens (`MediaBudget.count_only`): devolve a imagem só de
            cabeçalho, com a grade do tamanho redimensionado, `rgb` None e hash vazio, sem decodificar os pixels.
     @param formato `"qwen"` (padrão, fator 32 / `redimensionamento_inteligente`) ou `"pixtral"` (fator 28 /
            `redimensionamento_pixtral`, redimensionando diretamente do original em uma única reamostragem).
     @return ImagemPreparada pronta para o prompt (ou só para contar os tokens dele).
     @throws ErroImagem tipo declarado fora de TIPOS_MIDIA, formato desconhecido e os de `_decodificar_rgb`; o que
-            `reservar` levantar (PedidoInvalido do motor); ImportError sem Pillow ou sem numpy.
+            `reservar` levantar (InvalidRequest do motor); ImportError sem Pillow ou sem numpy.
     @llmdoc Sem orientação EXIF, `convert("RGB")` e reamostragem bicúbica em NumPy puro (`reamostrar_bicubico`). No
             formato `"pixtral"`, redimensiona diretamente do RGB original para múltiplo de 28 sem passar pelo
             redimensionamento Qwen (evita dupla reamostragem e garante contagem de orçamento coerente). Mantém um
@@ -998,62 +998,6 @@ def reamostrar_bicubico(rgb: np.ndarray, altura: int, largura: int) -> np.ndarra
 
 
 _RE_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
-
-
-def bytes_de_base64(texto: str) -> bytes:
-    """Decodifica base64 padrão, recusando caracteres fora do alfabeto.
-
-    @param texto base64 (quebras de linha e espaços são removidos antes).
-    @return bytes decodificados.
-    @throws ErroImagem texto vazio, fora do alfabeto ou com preenchimento inválido.
-    @llmdoc Validação estrita: lixo no meio do texto não é descartado em silêncio.
-    """
-    limpo = "".join(texto.split())
-    if not limpo or not _RE_BASE64.fullmatch(limpo):
-        raise ErroImagem("image data is not valid base64")
-    try:
-        return base64.b64decode(limpo, validate=True)
-    except (binascii.Error, ValueError) as erro:
-        raise ErroImagem("image data is not valid base64: %s" % erro) from erro
-
-
-def imagem_de_base64(texto: str, tipo_midia: str | None, reservar: Callable[[int], None] | None,
-                     so_cabecalho: bool = False, formato: str = "qwen") -> ImagemPreparada:
-    """Imagem preparada a partir do base64 de um bloco Anthropic ou de uma URL `data:` da OpenAI.
-
-    @param texto dados em base64.
-    @param tipo_midia tipo MIME declarado (obrigatório na Anthropic e na URL `data:`), ou None.
-    @param reservar orçamento de tokens de imagem do pedido (ver `imagem_de_bytes`).
-    @param so_cabecalho só o tamanho, para a contagem de tokens (ver `imagem_de_bytes`).
-    @param formato `"qwen"` (padrão) ou `"pixtral"`.
-    @return ImagemPreparada
-    @throws ErroImagem os de `bytes_de_base64` e de `imagem_de_bytes`; o que `reservar` levantar.
-    @llmdoc Ponto de entrada dos tradutores.
-    """
-    return imagem_de_bytes(bytes_de_base64(texto), tipo_midia, reservar, so_cabecalho, formato=formato)
-
-
-_RE_URL_DADOS = re.compile(r"data:(?P<tipo>[^;,]+)(?P<parametros>(;[^;,]*)*);base64,(?P<dados>.*)", re.DOTALL)
-
-
-def imagem_de_url_dados(url: str, reservar: Callable[[int], None] | None,
-                        so_cabecalho: bool = False, formato: str = "qwen") -> ImagemPreparada:
-    """Imagem preparada a partir de uma URL `data:<tipo>;base64,<dados>`.
-
-    @param url URL `data:`.
-    @param reservar orçamento de tokens de imagem do pedido (ver `imagem_de_bytes`).
-    @param so_cabecalho só o tamanho, para a contagem de tokens (ver `imagem_de_bytes`).
-    @param formato `"qwen"` (padrão) ou `"pixtral"`.
-    @return ImagemPreparada
-    @throws ErroImagem URL `data:` sem `;base64,` ou com tipo fora de TIPOS_MIDIA, e os de `imagem_de_base64`; o que
-            `reservar` levantar.
-    @llmdoc Parâmetros extras entre o tipo e `;base64` (por exemplo `;charset=...`) são aceitos e ignorados.
-    """
-    casamento = _RE_URL_DADOS.fullmatch(url)
-    if casamento is None:
-        raise ErroImagem("data URL must have the form data:<media type>;base64,<data>")
-    return imagem_de_base64(casamento.group("dados"), casamento.group("tipo").strip().lower(), reservar,
-                            so_cabecalho, formato=formato)
 
 
 @dataclass(frozen=True)

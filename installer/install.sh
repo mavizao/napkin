@@ -3,7 +3,8 @@
 #
 # Responsabilidades:
 # - conferir Linux e Python 3.12+ (`python3` + módulo `venv`);
-# - criar `.venv` na raiz do repositório, instalar `requirements.txt` e o próprio NAPKIN em modo editável
+# - criar `.venv` na raiz do repositório, instalar `requirements.txt` (com o servidor HTTP, `llm-http-server`, do
+#   PyPI) e o próprio NAPKIN em modo editável
 #   (`--no-deps --editable`), disponibilizando `.venv/bin/napkin` e `./napkin.sh`;
 # - opcionalmente instalar os wheels Linux do ROCm SDK 10.3 (`--install-rocm-wheel`) quando ROCm de sistema
 #   (`/opt/rocm`) ou `$ROCM_PATH` não estiverem presentes;
@@ -13,7 +14,7 @@
 # @package napkin.installer
 # @llmdoc Não altera permissões do sistema nem instala pacotes apt como root. Funciona tanto em Linux bare-metal
 #         (`/dev/kfd` + `/opt/rocm`) quanto em WSL2 (`/dev/dxg` + ROCm SDK). Mensagens ao usuário em inglês;
-#         identificadores internos em pt-BR.
+#         identificadores internos em pt-BR. Pode rodar de novo a cada atualização: o `.venv` existente é mantido.
 
 set -euo pipefail
 
@@ -96,5 +97,6 @@ printf '\nInstallation done. Next steps from %s:\n' "$raiz"
 printf '  ./napkin.sh pull                       # menu: downloads the weights and the prebuilt engine\n'
 printf '  ./napkin.sh resident --fast --model <model id>\n'
 printf '  ./napkin.sh serve --model <model id> --no-npu\n'
+printf 'After a git pull, run this installer again: a new version may need new Python packages.\n'
 printf 'To compile the engine yourself, run ./napkin.sh build <model id> after the pull.\n'
 exit "$codigo_doctor"

@@ -1,0 +1,62 @@
+# Changelog
+
+Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
+
+## Unreleased
+
+The HTTP server, the dashboard and the web chat now come from the `llm-http-server` package, shared with REDLINE.
+`napkin serve` keeps its command, its options, the metrics history and the conversations saved in the browser.
+
+### Before you update
+
+- **Run the installer again after `git pull`.** It adds the new package to `.venv`; without it, `napkin serve` stops and
+  says what to run. See [Updating](README.md#updating).
+- **Network access now needs a token.** If you start the server with `--host 0.0.0.0`, or any address outside
+  `127.0.0.1`, it is refused until you also pass `--allow-external`, `--allowed-hosts` with the names or addresses the
+  clients use, and a token in `--token-file` or `NAPKIN_API_TOKEN`. On an isolated machine, `--allow-no-token` replaces
+  the token. The default, `127.0.0.1`, needs nothing.
+- Behind a reverse proxy, list its host name in `--allowed-hosts`: a request with another `Host` header is refused.
+- `python -m napkin.server`, if you call it directly, has English options only, the same as `napkin serve`.
+- **The metrics file and the saved conversations are converted once.** It happens on the first start and on the
+  first visit of each browser, and nothing is lost. An older version of NAPKIN cannot read them afterwards: keep a
+  copy of the metrics file if you may go back.
+- **The routes under `/api/` have English names**, and so do their fields. The OpenAI and Anthropic APIs did not
+  change. If you have a script that calls the dashboard routes, use the table below.
+
+### New
+
+- The chat accepts images when the loaded model reads them.
+- Both APIs accept PDF files with a text layer.
+- The Anthropic API accepts `search_result`, `tool_reference` and `compaction` blocks.
+- The dashboard and the chat ask for the token on a login page when the server has one.
+- `reasoning_effort` accepts `max`, the same as `xhigh`.
+
+### Changed
+
+- System messages sent in the middle of a conversation keep their position.
+- Attached text is no longer cut at 400,000 characters.
+- Stopping the server waits up to 30 seconds for the responses in progress.
+- A request must arrive within 60 seconds, and at most 256 connections are open at a time.
+- Fields of the wrong type are refused with status 400 instead of being ignored.
+- During a model switch, a streamed request gets status 503 (OpenAI) or 529 (Anthropic), not an error inside a 200.
+- A client that disconnects while waiting leaves the queue.
+- After a long cancelled request, the GPU is released when the idle time ends, even with the queue probe off.
+- `run_benchmarks.py --manage-http-8080` no longer stops a server whose state it cannot read, for example one that asks
+  for a token.
+
+### Renamed routes
+
+| Before | Now |
+|---|---|
+| `GET /api/estado` | `GET /api/state` |
+| `GET /api/metricas` (events `metricas` and `fim`) | `GET /api/metrics` (events `metrics` and `end`) |
+| `GET /api/historico?janela=` | `GET /api/history?window=` |
+| `GET /api/requisicoes?limite=` | `GET /api/requests?limit=` |
+| `GET /api/modelos` | `GET /api/models` |
+| `GET /api/modelo/troca` | `GET /api/model/switch` |
+| `POST /api/modelo/trocar` (`modelo`, `perfil`) | `POST /api/model/switch` (`model`, `profile`) |
+| `POST /api/motor/iniciar` | `POST /api/engine/start` |
+| `POST /api/anexos/extrair` (`nome`, `conteudo_base64`, `tipo_mime`) | `POST /api/attachments/extract` (`name`, `content_base64`, `mime_type`) |
+| header `X-Solicitacao-Local` | header `X-Local-Request` |
+
+The changelog of the `llm-http-server` package has the complete list, with the renamed fields.

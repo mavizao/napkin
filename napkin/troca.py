@@ -277,7 +277,7 @@ def executar_troca(argumentos: argparse.Namespace) -> None:
     @llmdoc A troca que falha grava `fase="erro"` com o motivo e sem `em_andamento` (o modal mostra o erro quando o
             servidor volta) e põe de volta o modelo, o modo e o perfil de origem; só a volta que também falha encerra o
             `napkin serve`. O servidor de destino dá a troca por concluída quando o motor vivo é o destino
-            (`ControladorTrocaModelo.estado_troca_vivo`).
+            (`ControladorTrocaModelo.estado_troca`).
     """
     if not CAMINHO_ESTADO.is_file():
         raise SystemExit(f"the server stopped for a model switch, but {CAMINHO_ESTADO} does not exist")

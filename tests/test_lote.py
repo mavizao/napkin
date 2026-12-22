@@ -5,13 +5,13 @@ Responsabilidades:
   troca, prontidão com `lote=<N>` e o plano em pedaços (o `plano_prefill` da E17 com pedaço).
 - Conferir o motor falso da D15 (recusas listadas, erro de plano limpo só na primeira linha, stderr por vaga) e o
   condutor (prefill intercalado, recusa por sequência, desconexão, parada, `max_tokens`, falha fatal, telemetria).
-- Conferir a fila do núcleo (`FilaMultiplexada`): N vagas, ordem de chegada e espera sem 400 com as vagas ocupadas,
+- Conferir a fila do núcleo (`MultiplexedQueue`): N vagas, ordem de chegada e espera sem 400 com as vagas ocupadas,
   inclusive pelo HTTP com três clientes.
 - Conferir o `MotorReal` com `vagas` 1, 2 e 4: perfil de uma vaga idêntico à E17-R2 (argv e DLL da configuração e do
   manifesto de produção), argv dos perfis 2 e 4, perfil com as chaves SHA256_* antigas aceito sem ler o SHA-256,
   contexto por vaga tirado só do `contexto=` do manifesto do perfil (sem ele, ou fora da lista, recusado no start),
   `vagas` fora de 1, 2 e 4 recusado, recusas
-  `saida_excedida`, `contexto_excedido` (citando o contexto por vaga) e `recusa_motor` da vaga, cessão que espera a
+  `saida_excedida`, `context_exceeded` (citando o contexto por vaga) e `engine_refusal` da vaga, cessão que espera a
   vaga ocupada e cache de prefixo indisponível no lote sem a chave `lote_prefixo_reaproveitado`.
 - Servir de base aos testes do prefixo por vaga (`test_lote_prefixo.py`): o residente falso em lote e o
   `gravar_perfil` aceitam a opção.
@@ -35,6 +35,7 @@ import time
 import unittest
 from pathlib import Path
 
+from apoio_servidor import montar_servidor
 from napkin.server.motor import criar_motor
 from napkin.server.motor.condutor_lote import CondutorLote
 from napkin.server.motor.lote_simulado import (EOS_SIMULADO, MotorLoteSimulado, ResidenteLoteSimulado,
@@ -44,8 +45,8 @@ from napkin.server.motor.protocolo_lote import (ROTA_LOTE_GPU, ROTA_LOTE_NPU, Er
                                                  ler_aceitos_lote, ler_argmax, ler_entrada, ler_fim,
                                                  ler_programas_justapostos, linha_mtp_lote, linhas_imagem_max)
 from napkin.server.motor.real import MotorReal, TravaGPU, extrair_metricas_stderr, plano_prefill
-from napkin.server.motor.simulado import serializar_prompt
-from napkin.server.nucleo.fila import FilaMultiplexada
+from llm_http_server.mock import serialize_prompt
+from llm_http_server.core.queue import MultiplexedQueue
 
 PRAZO_S = 20.0
 
@@ -53,7 +54,7 @@ PRAZO_S = 20.0
 class RegistroMemoria:
     """Registro de teste em memória: métricas publicadas e linhas de requisição.
 
-    @llmdoc Mesma interface usada pela fila (`publicar`, `registrar_requisicao`).
+    @llmdoc Mesma interface usada pela fila (`publicar`, `record_request`).
     """
 
     def __init__(self) -> None:
@@ -65,7 +66,7 @@ class RegistroMemoria:
         self.metricas, self.linhas = [], []
         self._trava = threading.Lock()
 
-    def publicar(self, nome: str, valor: float, instante: float | None = None) -> None:
+    def publish(self, nome: str, valor: float, instante: float | None = None) -> None:
         """Guarda uma métrica.
 
         @param nome nome. @param valor valor. @param instante instante (ignorado).
@@ -75,7 +76,7 @@ class RegistroMemoria:
         with self._trava:
             self.metricas.append((nome, valor))
 
-    def registrar_requisicao(self, linha: dict) -> None:
+    def record_request(self, linha: dict) -> None:
         """Guarda a linha de uma requisição.
 
         @param linha dict da fila.
@@ -105,8 +106,8 @@ def pedido_lote(conteudo: str, id_requisicao: str, **extra) -> dict:
     @return dict pedido.
     @llmdoc `max_tokens` padrão 4000 (acima das respostas simuladas).
     """
-    base = {"id": id_requisicao, "sistema": "", "mensagens": [{"papel": "user", "conteudo": conteudo}],
-            "max_tokens": 4000, "temperatura": 0.0, "modelo": "mk395"}
+    base = {"id": id_requisicao, "system": "", "messages": [{"role": "user", "content": conteudo}],
+            "max_tokens": 4000, "temperature": 0.0, "model": "mk395"}
     base.update(extra)
     return base
 
@@ -114,11 +115,11 @@ def pedido_lote(conteudo: str, id_requisicao: str, **extra) -> dict:
 def texto_de(eventos: list[dict]) -> str:
     """Concatena os deltas de texto.
 
-    @param eventos eventos de `gerar`.
+    @param eventos eventos de `generate`.
     @return str texto.
     @llmdoc Auxiliar.
     """
-    return "".join(e["delta"] for e in eventos if e["tipo"] == "texto")
+    return "".join(e["delta"] for e in eventos if e["type"] == "text")
 
 
 def texto_referencia(pedido: dict, tokens_resposta: tuple[int, int], maximo: int | None = None) -> str:
@@ -128,7 +129,7 @@ def texto_referencia(pedido: dict, tokens_resposta: tuple[int, int], maximo: int
     @return str texto esperado.
     @llmdoc Recalcula pela função do motor falso: só o prompt entra na conta.
     """
-    ids = TokenizadorSimuladoLote.ids_prompt(serializar_prompt(pedido["mensagens"], pedido.get("sistema") or ""))
+    ids = TokenizadorSimuladoLote.ids_prompt(serialize_prompt(pedido["messages"], pedido.get("system") or ""))
     resposta = resposta_da_sequencia(ids, tokens_resposta)
     corte = resposta.index(EOS_SIMULADO)
     if maximo is not None:
@@ -175,7 +176,7 @@ def consumir_em_thread(gerador, destino: dict, chave: str) -> threading.Thread:
             for evento in gerador:
                 eventos.append(evento)
         except BaseException as erro:
-            eventos.append({"tipo": "excecao", "erro": repr(erro)})
+            eventos.append({"type": "excecao", "error": repr(erro)})
         destino[chave] = eventos
 
     fio = threading.Thread(target=correr, daemon=True)
@@ -400,34 +401,34 @@ class TestesLoteSimulado(unittest.TestCase):
         lote = self.criar(3, escala_tempo=0.02)
         resultados, fios = {}, []
         for pedido in pedidos:
-            fios.append(consumir_em_thread(lote.gerar(pedido), resultados, pedido["id"]))
+            fios.append(consumir_em_thread(lote.generate(pedido), resultados, pedido["id"]))
             if len(fios) % 3 == 0:
                 for fio in fios[-3:]:
                     fio.join(PRAZO_S)
         sozinho = self.criar(1)
         for pedido in pedidos:
-            eventos_sozinho = list(sozinho.gerar(pedido))
+            eventos_sozinho = list(sozinho.generate(pedido))
             with self.subTest(pedido=pedido["id"]):
-                self.assertEqual(resultados[pedido["id"]][-1]["tipo"], "fim")
+                self.assertEqual(resultados[pedido["id"]][-1]["type"], "end")
                 self.assertEqual(texto_de(resultados[pedido["id"]]), texto_de(eventos_sozinho))
                 self.assertEqual(texto_de(eventos_sozinho), texto_referencia(pedido, self.FAIXA))
         self.assertEqual(entradas_por_total(lote.residente.linhas), entradas_por_total(sozinho.residente.linhas))
         self.assertEqual(max(lote.residente.tamanhos_mtp), 3, "no step served the three sequences together")
 
     def test_recusa_por_sequencia_nao_afeta_as_outras(self):
-        """`recusado_seq` vira 400 `recusa_motor` só para o pedido recusado; o outro termina normalmente."""
+        """`recusado_seq` vira 400 `engine_refusal` só para o pedido recusado; o outro termina normalmente."""
         motor = self.criar(2, recusar_acima=200)
         registro = RegistroMemoria()
-        fila = FilaMultiplexada(motor, registro)
+        fila = MultiplexedQueue(motor, registro)
         resultados = {}
-        fios = [consumir_em_thread(fila.gerar(pedido_lote("curto", "ok")), resultados, "ok"),
-                consumir_em_thread(fila.gerar(pedido_lote("y" * 400, "grande")), resultados, "grande")]
+        fios = [consumir_em_thread(fila.generate(pedido_lote("curto", "ok")), resultados, "ok"),
+                consumir_em_thread(fila.generate(pedido_lote("y" * 400, "grande")), resultados, "grande")]
         for fio in fios:
             fio.join(PRAZO_S)
-        self.assertEqual(resultados["ok"][-1]["tipo"], "fim")
+        self.assertEqual(resultados["ok"][-1]["type"], "end")
         ultimo = resultados["grande"][-1]
-        self.assertEqual((ultimo["tipo"], ultimo.get("pedido_invalido"), ultimo.get("recusa")),
-                         ("erro", True, "recusa_motor"))
+        self.assertEqual((ultimo["type"], ultimo.get("invalid_request"), ultimo.get("refusal")),
+                         ("error", True, "engine_refusal"))
         self.assertEqual((registro.por_id("grande")["status"], registro.por_id("ok")["status"]), (400, 200))
         self.assertEqual(motor.condutor.ocupadas(), 0)
 
@@ -435,81 +436,81 @@ class TestesLoteSimulado(unittest.TestCase):
         """Com 2 vagas e 4 clientes, só 2 geram ao mesmo tempo; os outros esperam na ordem de chegada, sem 400."""
         motor = self.criar(2)
         registro = RegistroMemoria()
-        fila = FilaMultiplexada(motor, registro)
-        abertos = [fila.gerar(pedido_lote("cliente %d" % i, "c%d" % i)) for i in range(2)]
+        fila = MultiplexedQueue(motor, registro)
+        abertos = [fila.generate(pedido_lote("cliente %d" % i, "c%d" % i)) for i in range(2)]
         for gerador in abertos:
             next(gerador)
         resultados, fios = {}, []
         for i in (2, 3):
-            fios.append(consumir_em_thread(fila.gerar(pedido_lote("cliente %d" % i, "c%d" % i)), resultados,
+            fios.append(consumir_em_thread(fila.generate(pedido_lote("cliente %d" % i, "c%d" % i)), resultados,
                                            "c%d" % i))
-            esperar(lambda: fila.estado()["fila"] == i - 1)
-        self.assertEqual(fila.estado()["vagas"], 2)
+            esperar(lambda: fila.state()["queue"] == i - 1)
+        self.assertEqual(fila.state()["slots"], 2)
         list(abertos[0])
         list(abertos[1])
         for fio in fios:
             fio.join(PRAZO_S)
-        self.assertEqual({k: v[-1]["tipo"] for k, v in resultados.items()}, {"c2": "fim", "c3": "fim"})
-        self.assertLessEqual(registro.por_id("c2")["hora"], registro.por_id("c3")["hora"])
+        self.assertEqual({k: v[-1]["type"] for k, v in resultados.items()}, {"c2": "end", "c3": "end"})
+        self.assertLessEqual(registro.por_id("c2")["time"], registro.por_id("c3")["time"])
         self.assertEqual(sorted(linha["status"] for linha in registro.linhas), [200, 200, 200, 200])
-        self.assertEqual(fila.estado()["fila"], 0)
+        self.assertEqual(fila.state()["queue"], 0)
 
     def test_desconexao_conclui_a_vaga_em_segundo_plano(self):
         """Fechar o gerador no meio pede o encerramento: a vaga sai com `fim <s>` e fica livre."""
         motor = self.criar(2, tokens_resposta=(1500, 1500), escala_tempo=0.02)
-        gerador = motor.gerar(pedido_lote("desiste", "a"))
+        gerador = motor.generate(pedido_lote("desiste", "a"))
         for evento in gerador:
-            if evento["tipo"] == "texto":
+            if evento["type"] == "text":
                 break
         gerador.close()
         esperar(lambda: motor.condutor.ocupadas() == 0)
         self.assertEqual(motor.residente.linhas[-1], "fim 0")
-        self.assertEqual(list(motor.gerar(pedido_lote("depois", "b")))[-1]["tipo"], "fim")
+        self.assertEqual(list(motor.generate(pedido_lote("depois", "b")))[-1]["type"], "end")
 
     def test_parada_e_max_tokens(self):
         """Parada corta o texto antes dela; `max_tokens` corta na contagem certa e limita o passo MTP."""
         motor = self.criar(2)
         referencia = texto_referencia(pedido_lote("parada", "p"), self.FAIXA)
         parada = referencia[10:14]
-        eventos = list(motor.gerar(pedido_lote("parada", "p", parar=[parada])))
-        self.assertEqual((eventos[-1]["tipo"], eventos[-1]["motivo"]), ("fim", "parada"))
+        eventos = list(motor.generate(pedido_lote("parada", "p", stop=[parada])))
+        self.assertEqual((eventos[-1]["type"], eventos[-1]["reason"]), ("end", "stop_sequence"))
         self.assertEqual(texto_de(eventos), referencia[:referencia.find(parada)])
-        eventos = list(motor.gerar(pedido_lote("corte", "m", max_tokens=6)))
-        self.assertEqual((eventos[-1]["motivo"], eventos[-1]["tokens_saida"]), ("max_tokens", 6))
+        eventos = list(motor.generate(pedido_lote("corte", "m", max_tokens=6)))
+        self.assertEqual((eventos[-1]["reason"], eventos[-1]["output_tokens"]), ("max_tokens", 6))
         self.assertEqual(motor.condutor.ocupadas(), 0)
 
     def test_falha_fatal_chega_a_todas_as_sequencias(self):
         """Falha do motor no `mtp_lote` derruba o condutor: todas as sequências recebem erro e o estado é erro."""
         motor = self.criar(2, residente=ResidenteLoteSimulado(2, self.FAIXA, falhar_em="mtp_lote"))
         resultados = {}
-        fios = [consumir_em_thread(motor.gerar(pedido_lote("um", "a")), resultados, "a"),
-                consumir_em_thread(motor.gerar(pedido_lote("dois", "b")), resultados, "b")]
+        fios = [consumir_em_thread(motor.generate(pedido_lote("um", "a")), resultados, "a"),
+                consumir_em_thread(motor.generate(pedido_lote("dois", "b")), resultados, "b")]
         for fio in fios:
             fio.join(PRAZO_S)
         for chave in ("a", "b"):
             with self.subTest(chave=chave):
-                self.assertEqual(resultados[chave][-1]["tipo"], "erro")
-                self.assertIn("failure injected", resultados[chave][-1]["mensagem"])
-        self.assertEqual(motor.estado()["estado"], "erro")
+                self.assertEqual(resultados[chave][-1]["type"], "error")
+                self.assertIn("failure injected", resultados[chave][-1]["message"])
+        self.assertEqual(motor.state()["state"], "error")
 
     def test_telemetria_por_sequencia(self):
         """Durante a geração o estado traz cada vaga ocupada; no fim, a vaga vai à linha do Registro."""
         motor = self.criar(2, tokens_resposta=(600, 600), escala_tempo=0.02)
         registro = RegistroMemoria()
-        fila = FilaMultiplexada(motor, registro)
+        fila = MultiplexedQueue(motor, registro)
         resultados = {}
-        fios = [consumir_em_thread(fila.gerar(pedido_lote("telemetria %d" % i, "t%d" % i)), resultados, "t%d" % i)
+        fios = [consumir_em_thread(fila.generate(pedido_lote("telemetria %d" % i, "t%d" % i)), resultados, "t%d" % i)
                 for i in range(2)]
-        esperar(lambda: len([s for s in fila.estado()["sequencias"] if s["tokens_saida"] > 5]) == 2)
-        estado = fila.estado()
-        self.assertEqual((estado["estado"], estado["vagas"], estado["fila"]), ("gerando", 2, 0))
-        self.assertEqual(sorted(s["vaga"] for s in estado["sequencias"]), [0, 1])
+        esperar(lambda: len([s for s in fila.state()["sequences"] if s["output_tokens"] > 5]) == 2)
+        estado = fila.state()
+        self.assertEqual((estado["state"], estado["slots"], estado["queue"]), ("generating", 2, 0))
+        self.assertEqual(sorted(s["slot"] for s in estado["sequences"]), [0, 1])
         for fio in fios:
             fio.join(PRAZO_S)
         for chave in ("t0", "t1"):
-            self.assertEqual(resultados[chave][-1]["tipo"], "fim")
-            self.assertIn(registro.por_id(chave)["vaga"], (0, 1))
-        self.assertEqual(fila.estado()["sequencias"], [])
+            self.assertEqual(resultados[chave][-1]["type"], "end")
+            self.assertIn(registro.por_id(chave)["slot"], (0, 1))
+        self.assertEqual(fila.state()["sequences"], [])
 
 
 class TestesHTTPLote(unittest.TestCase):
@@ -524,18 +525,12 @@ class TestesHTTPLote(unittest.TestCase):
         @return None
         @llmdoc Motor com 2 vagas, pela mesma fábrica do `--vagas 2`.
         """
-        from napkin.server.metricas.registro import Registro
-        from napkin.server.nucleo.rotas import Rotas
-        from napkin.server.nucleo.servidor import criar_servidor
-        from napkin.server.tradutores import anthropic, openai
+        from llm_http_server.metrics.registry import Registry
 
         self._pasta = tempfile.TemporaryDirectory()
-        self.registro = Registro(str(Path(self._pasta.name) / "metricas.sqlite"), gravacao_automatica=False)
-        rotas = Rotas()
-        anthropic.registrar_rotas(rotas)
-        openai.registrar_rotas(rotas)
+        self.registro = Registry(str(Path(self._pasta.name) / "metricas.sqlite"), automatic_writes=False)
         self.motor = criar_motor("simulado", 2, tokens_resposta=(200, 200), escala_tempo=0.01)
-        self.servidor = criar_servidor("127.0.0.1", 0, self.motor, self.registro, rotas, silencioso=True)
+        self.servidor = montar_servidor(self.motor, self.registro)
         self.porta = self.servidor.server_address[1]
         threading.Thread(target=self.servidor.serve_forever, daemon=True).start()
 
@@ -547,7 +542,7 @@ class TestesHTTPLote(unittest.TestCase):
         """
         self.servidor.shutdown()
         self.servidor.server_close()
-        self.registro.fechar()
+        self.registro.close()
         self._pasta.cleanup()
 
     def pedir(self, metodo: str, caminho: str, corpo: dict | None = None) -> tuple[int, object]:
@@ -586,7 +581,7 @@ class TestesHTTPLote(unittest.TestCase):
         estados = []
         limite = time.monotonic() + PRAZO_S
         while any(f.is_alive() for f in fios) and time.monotonic() < limite:
-            estados.append(self.pedir("GET", "/api/estado")[1])
+            estados.append(self.pedir("GET", "/api/state")[1])
             time.sleep(0.02)
         for fio in fios:
             fio.join(PRAZO_S)
@@ -598,7 +593,7 @@ class TestesHTTPLote(unittest.TestCase):
         self.assertEqual(sorted(respostas), [0, 1, 2])
         self.assertTrue(all(e["slots"] == 2 for e in estados))
         self.assertTrue(all(len(e["sequences"]) <= 2 for e in estados))
-        self.assertEqual([linha["status"] for linha in self.registro.requisicoes(10)], [200, 200, 200])
+        self.assertEqual([linha["status"] for linha in self.registro.requests(10)], [200, 200, 200])
 
 
 class TestesCondutorDireto(unittest.TestCase):
@@ -773,10 +768,10 @@ ARGUMENTOS_HOST_PRODUCAO_JSON = r'''[
     "prefill_prompt_tokens=8000",
     "prefill_estacionamento_bancos=1"
 ]'''
-CHAVES_ESTADO_E17 = {"estado", "fila", "contexto_usado", "contexto_max", "modelo", "modelo_nome", "modelo_ativo",
-                     "requisicao_atual", "motor_real", "cache_prefixo"}
-CHAVES_MOTOR_REAL_E17 = {"modo", "sessao", "troca", "residente_pid", "contaminado", "ultimo_erro", "stderr",
-                         "trava_gpu", "requisicoes_na_troca", "liberar_apos_ocioso_s", "intervalo_cessao_s", "cessao"}
+CHAVES_ESTADO_E17 = {"state", "queue", "context_used", "max_context", "model", "model_name", "active_model",
+                     "current_request", "real_engine", "prefix_cache"}
+CHAVES_MOTOR_REAL_E17 = {"mode", "session", "switch", "resident_pid", "contaminated", "last_error", "stderr",
+                         "gpu_lock", "requests_in_switch", "release_after_idle_s", "yield_interval_s", "yield"}
 
 
 def argv_lote_base(contexto: int) -> list[str]:
@@ -956,20 +951,20 @@ class TestesPerfilUmaVaga(tmr.TestesMotorReal):
                 self.assertEqual(motor.argv, esperado)
                 self.assertEqual(motor.argv[1], "pesos=C:\\mk395\\pesos")
                 self.assertEqual(motor.motor_dll, "C:\\mk395\\build\\SESSAO-262K-dll\\mk395_motor.dll")
-                self.assertEqual((motor.modo, motor.contexto_max, motor.capacidade), ("sessao_aberta", 262144, 1))
+                self.assertEqual((motor.modo, motor.contexto_max, motor.capacidade), ("open_session", 262144, 1))
                 self.assertEqual((motor.pedaco, motor.reaproveitar_prefixo, motor.argv_lote), (8192, True, None))
-                estado = motor.estado()
-                self.assertEqual(set(estado), CHAVES_ESTADO_E17 | {"vagas"})
-                self.assertEqual(set(estado["motor_real"]), CHAVES_MOTOR_REAL_E17)
-                self.assertEqual((estado["vagas"], estado["cache_prefixo"]["disponivel"]), (1, True))
-                motor.desligar()
+                estado = motor.state()
+                self.assertEqual(set(estado), CHAVES_ESTADO_E17 | {"slots", "gdn_mxfp4", "gdn_mxfp4_mode"})
+                self.assertEqual(set(estado["real_engine"]), CHAVES_MOTOR_REAL_E17)
+                self.assertEqual((estado["slots"], estado["prefix_cache"]["available"]), (1, True))
+                motor.shut_down()
         self.assertEqual(self.residente.pedidos, [])
 
     def test_vagas_explicito_sobrepoe_a_chave_da_configuracao(self):
         """`--vagas 1` (parâmetro explícito) vence `vagas: 2` da configuração e monta a E17-R2."""
         perfis = {"2": gravar_perfil(self.pasta, 2, 131072)}
         motor = self.criar_producao(vagas=2, perfis_vagas=perfis, vagas_explicitas=1)
-        self.assertEqual((motor.capacidade, motor.modo), (1, "sessao_aberta"))
+        self.assertEqual((motor.capacidade, motor.modo), (1, "open_session"))
 
 
 class TestesMotorRealLote(tmr.TestesMotorReal):
@@ -1020,10 +1015,10 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
                 self.assertEqual(motor.argv_lote, esperado)
                 self.assertEqual(motor.motor_dll_lote, str(self.pasta / ("lote-%d.dll" % vagas)))
                 self.assertEqual((motor.modo, motor.capacidade, motor.contexto_max, motor.pedaco_lote),
-                                 ("lote", vagas, contexto, 8192))
+                                 ("batch", vagas, contexto, 8192))
                 self.assertEqual(motor.argv, tmr.ARGV_SESSAO_KV_262K)
                 self.assertEqual(motor.motor_dll, "C:\\mk395\\build\\X\\mk395_motor.dll")
-                motor.desligar()
+                motor.shut_down()
 
     def test_perfil_de_uma_vaga_vai_pelo_lote(self):
         """`vagas` 1 com o perfil "1" (o `-fast` de uma vaga): argv com `serve_lote=1` e sem `lote_programas=`, DLL do
@@ -1032,13 +1027,13 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         motor = self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=1, perfis_vagas={"1": perfil})
         self.assertEqual(motor.argv_lote, argv_lote_base(262144) + ["prefill_pedaco_M8B=8192", "serve_lote=1"])
         self.assertEqual((motor.modo, motor.capacidade, motor.contexto_max, motor.motor_dll_lote),
-                         ("lote", 1, 262144, perfil["motor_dll"]))
-        eventos = list(motor.gerar(tmr.pedido("Oi", id="a")))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+                         ("batch", 1, 262144, perfil["motor_dll"]))
+        eventos = list(motor.generate(tmr.pedido("Oi", id="a")))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         pedido_motor = next(p for p in self.residente.pedidos if p["comando"] == "motor")
         self.assertEqual((pedido_motor["dll"], pedido_motor["argv"]), (perfil["motor_dll"], motor.argv_lote))
-        self.assertEqual((len(self.residente.trocas), motor.estado()["vagas"]), (1, 1))
-        final = motor.desligar()
+        self.assertEqual((len(self.residente.trocas), motor.state()["slots"]), (1, 1))
+        final = motor.shut_down()
         self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
 
     def test_perfil_com_rota_NPU_mantem_as_opcoes_NPU(self):
@@ -1050,10 +1045,10 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         self.assertEqual(motor.argv_lote, argv + ["prefill_pedaco_M8B=8192", "serve_lote=4",
                                                   "lote_programas=C:\\mk395\\build\\CABIMENTO-T65536-J4"])
         self.assertEqual((motor.rota_lote, motor._opcoes_retiradas_lote), ("NPU_entrada", []))
-        motor.desligar()
+        motor.shut_down()
         sem_fontes = dict(gravar_perfil(self.pasta, 4, 65536, [a for a in argv if not a.startswith("prefill_NPU_fontes=")]),
                           lote_rota="NPU_entrada")
-        self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=4, perfis_vagas={"4": sem_fontes}).desligar()
+        self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=4, perfis_vagas={"4": sem_fontes}).shut_down()
         sem_diretorio = dict(gravar_perfil(self.pasta, 4, 65536,
                                            [a for a in argv if not a.startswith("prefill_NPU_diretorio=")]),
                              lote_rota="NPU_entrada")
@@ -1064,8 +1059,8 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         """Duas requisições simultâneas numa troca só, cada uma com o texto que teria sozinha."""
         motor = self.criar_lote()
         resultados = {}
-        fios = [consumir_em_thread(motor.gerar(tmr.pedido("Primeira pergunta", id="a")), resultados, "a"),
-                consumir_em_thread(motor.gerar(tmr.pedido("Segunda, mais longa", id="b")), resultados, "b")]
+        fios = [consumir_em_thread(motor.generate(tmr.pedido("Primeira pergunta", id="a")), resultados, "a"),
+                consumir_em_thread(motor.generate(tmr.pedido("Segunda, mais longa", id="b")), resultados, "b")]
         for fio in fios:
             fio.join(PRAZO_S)
         self.assertEqual(len(self.residente.trocas), 1)
@@ -1075,13 +1070,13 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         tokenizador = tmr.TokenizadorFalso()
         for chave, conteudo in (("a", "Primeira pergunta"), ("b", "Segunda, mais longa")):
             with self.subTest(chave=chave):
-                self.assertEqual(resultados[chave][-1]["tipo"], "fim")
+                self.assertEqual(resultados[chave][-1]["type"], "end")
                 ids = tokenizador.ids_prompt([{"role": "user", "content": conteudo}])
                 resposta = resposta_da_sequencia(ids, (30, 60))
                 self.assertEqual(tmr.texto_de(resultados[chave]),
                                  tokenizador.decodificar(resposta[:resposta.index(EOS_SIMULADO)]))
-                self.assertEqual(resultados[chave][-1]["lote"]["fonte_mtp_aceitacao"], "stderr")
-        final = motor.desligar()
+                self.assertEqual(resultados[chave][-1]["batch"]["fonte_mtp_aceitacao"], "stderr")
+        final = motor.shut_down()
         self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
         self.assertTrue(self.trava_livre())
 
@@ -1090,47 +1085,47 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         self.trocar_residente(tokens_resposta=(400, 400), escala_tempo=0.02)
         motor = self.criar_lote()
         resultados = {}
-        fio = consumir_em_thread(motor.gerar(tmr.pedido("estado", id="e")), resultados, "e")
-        esperar(lambda: any(s["tokens_saida"] > 2 for s in motor.estado()["sequencias"]))
-        estado = motor.estado()
-        self.assertEqual((estado["estado"], estado["vagas"], estado["contexto_max"]), ("gerando", 2, 131072))
-        self.assertEqual([s["vaga"] for s in estado["sequencias"]], [0])
-        self.assertEqual(estado["motor_real"]["modo"], "lote")
-        self.assertFalse(estado["cache_prefixo"]["disponivel"])
-        self.assertIn("lote", estado["cache_prefixo"]["motivo"])
+        fio = consumir_em_thread(motor.generate(tmr.pedido("state", id="e")), resultados, "e")
+        esperar(lambda: any(s["output_tokens"] > 2 for s in motor.state()["sequences"]))
+        estado = motor.state()
+        self.assertEqual((estado["state"], estado["slots"], estado["max_context"]), ("generating", 2, 131072))
+        self.assertEqual([s["slot"] for s in estado["sequences"]], [0])
+        self.assertEqual(estado["real_engine"]["mode"], "batch")
+        self.assertFalse(estado["prefix_cache"]["available"])
+        self.assertIn("batch", estado["prefix_cache"]["reason"])
         fio.join(PRAZO_S)
-        self.assertEqual(resultados["e"][-1]["tipo"], "fim")
+        self.assertEqual(resultados["e"][-1]["type"], "end")
         self.assertFalse(any(linha.startswith("requisicao") for linha in self.residente.trocas[0]["linhas"]))
 
     def test_prontidao_sem_lote_nao_recebe_nenhuma_linha(self):
         """DLL que não declara `lote=2`: nenhuma linha sai, a troca fecha limpa e o pedido vira erro."""
         self.trocar_residente(sem_lote_na_prontidao=True)
         motor = self.criar_lote()
-        eventos = list(motor.gerar(tmr.pedido("Oi", id="a")))
-        self.assertEqual(eventos[-1]["tipo"], "erro")
-        self.assertIn("lote=2", eventos[-1]["mensagem"])
+        eventos = list(motor.generate(tmr.pedido("Oi", id="a")))
+        self.assertEqual(eventos[-1]["type"], "error")
+        self.assertIn("lote=2", eventos[-1]["message"])
         esperar(lambda: self.residente.trocas and self.residente.trocas[0]["codigo"] is not None)
         self.assertEqual(self.residente.trocas[0]["linhas"], [])
         self.assertEqual((self.residente.trocas[0]["codigo"], self.residente.contaminado), (0, False))
 
     def test_tres_recusas_do_lote(self):
-        """`max_tokens` > 32000 sofre clamp seguro; `contexto_excedido` quando prompt lota a vaga e `recusa_motor` só da vaga."""
+        """`max_tokens` > 32000 sofre clamp seguro; `context_exceeded` quando prompt lota a vaga e `engine_refusal` só da vaga."""
         self.trocar_residente(recusar_acima=60)
         motor = self.criar_lote()
         # Prompt que ocupa toda a vaga (>= 131072) continua recusado com contexto_excedido antes de abrir troca
-        contexto = list(motor.gerar(tmr.pedido("z" * 131080, id="c", max_tokens=32000)))[-1]
-        self.assertEqual(contexto.get("recusa"), "contexto_excedido")
-        self.assertIn("per-slot context of 131072 tokens with 2 slots", contexto["mensagem"])
+        contexto = list(motor.generate(tmr.pedido("z" * 131080, id="c", max_tokens=32000)))[-1]
+        self.assertEqual(contexto.get("refusal"), "context_exceeded")
+        self.assertIn("per-slot context of 131072 tokens with 2 slots", contexto["message"])
         self.assertEqual(self.residente.trocas, [])
         # max_tokens=32001 em prompt curto sofre clamp seguro e conclui normalmente
-        clampado = list(motor.gerar(tmr.pedido("Oi", id="s", max_tokens=32001)))
-        self.assertEqual(clampado[-1]["tipo"], "fim")
-        recusada = list(motor.gerar(tmr.pedido("z" * 80, id="grande")))[-1]
-        self.assertEqual((recusada.get("pedido_invalido"), recusada.get("recusa")), (True, "recusa_motor"))
-        self.assertIn("batch slot 0 (the exchange continues)", recusada["mensagem"])
-        seguinte = list(motor.gerar(tmr.pedido("ok", id="ok", max_tokens=20)))
-        self.assertEqual((seguinte[-1]["tipo"], len(self.residente.trocas)), ("fim", 1))
-        final = motor.desligar()
+        clampado = list(motor.generate(tmr.pedido("Oi", id="s", max_tokens=32001)))
+        self.assertEqual(clampado[-1]["type"], "end")
+        recusada = list(motor.generate(tmr.pedido("z" * 80, id="grande")))[-1]
+        self.assertEqual((recusada.get("invalid_request"), recusada.get("refusal")), (True, "engine_refusal"))
+        self.assertIn("batch slot 0 (the exchange continues)", recusada["message"])
+        seguinte = list(motor.generate(tmr.pedido("ok", id="ok", max_tokens=20)))
+        self.assertEqual((seguinte[-1]["type"], len(self.residente.trocas)), ("end", 1))
+        final = motor.shut_down()
         self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
 
     def test_fila_cheia_espera_sem_400(self):
@@ -1138,15 +1133,15 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         self.trocar_residente(tokens_resposta=(400, 400), escala_tempo=0.05)
         motor = self.criar_lote()
         registro = RegistroMemoria()
-        fila = FilaMultiplexada(motor, registro)
+        fila = MultiplexedQueue(motor, registro)
         resultados = {}
-        fios = [consumir_em_thread(fila.gerar(tmr.pedido("cliente %d" % i, id="c%d" % i)), resultados, "c%d" % i)
+        fios = [consumir_em_thread(fila.generate(tmr.pedido("cliente %d" % i, id="c%d" % i)), resultados, "c%d" % i)
                 for i in range(3)]
-        esperar(lambda: fila.estado()["fila"] == 1)
-        self.assertLessEqual(len(fila.estado()["sequencias"]), 2)
+        esperar(lambda: fila.state()["queue"] == 1)
+        self.assertLessEqual(len(fila.state()["sequences"]), 2)
         for fio in fios:
             fio.join(PRAZO_S)
-        self.assertEqual({k: v[-1]["tipo"] for k, v in resultados.items()}, {"c0": "fim", "c1": "fim", "c2": "fim"})
+        self.assertEqual({k: v[-1]["type"] for k, v in resultados.items()}, {"c0": "end", "c1": "end", "c2": "end"})
         self.assertEqual(sorted(linha["status"] for linha in registro.linhas), [200, 200, 200])
         self.assertLessEqual(max(self.residente.motores_lote[0].tamanhos_mtp), 2)
         self.assertEqual(len(self.residente.trocas), 1)
@@ -1157,17 +1152,17 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         sinais = [None]
         motor = self.criar_lote(intervalo_cessao_s=60.0, sonda_fila=lambda: sinais[-1])
         resultados = {}
-        fio = consumir_em_thread(motor.gerar(tmr.pedido("longa", id="l")), resultados, "l")
-        esperar(lambda: any(s["tokens_saida"] > 2 for s in motor.estado()["sequencias"]))
+        fio = consumir_em_thread(motor.generate(tmr.pedido("longa", id="l")), resultados, "l")
+        esperar(lambda: any(s["output_tokens"] > 2 for s in motor.state()["sequences"]))
         sinais.append("manual bench request (test)")
         self.assertIsNone(motor._ceder_se_preciso())
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "pronta")
+        self.assertEqual(motor.state()["real_engine"]["session"], "ready")
         fio.join(PRAZO_S)
-        self.assertEqual(resultados["l"][-1]["tipo"], "fim")
+        self.assertEqual(resultados["l"][-1]["type"], "end")
         esperar(lambda: motor._condutor.ocupadas() == 0)
         self.assertEqual(motor._ceder_se_preciso(), "manual bench request (test)")
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
-        self.assertIn("test", motor.estado()["motor_real"]["cessao"]["motivo"])
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
+        self.assertIn("test", motor.state()["real_engine"]["yield"]["reason"])
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertTrue(self.trava_livre())
 
@@ -1178,19 +1173,19 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
 
         sonda, chamadas = self.sonda_roteirizada([ErroSonda("TimeoutExpired"), None])
         motor = self.criar_lote(intervalo_cessao_s=60.0, sonda_fila=sonda)
-        eventos = list(motor.gerar(tmr.pedido("Oi", id="a")))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(tmr.pedido("Oi", id="a")))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         self.assertEqual((len(chamadas), len(self.residente.trocas)), (2, 1))
-        self.assertEqual(motor.desligar()["codigo"], 0)
+        self.assertEqual(motor.shut_down()["codigo"], 0)
         sonda, chamadas = self.sonda_roteirizada([ErroSonda("TimeoutExpired 1"), ErroSonda("TimeoutExpired 2")])
         motor = self.criar_lote(intervalo_cessao_s=60.0, sonda_fila=sonda)
-        eventos = list(motor.gerar(tmr.pedido("Oi", id="b")))
-        self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
-        self.assertTrue(eventos[-1]["mensagem"].startswith(
-            "bench yielded to the GPU queue: queue probe failed twice in a row"), eventos[-1]["mensagem"])
+        eventos = list(motor.generate(tmr.pedido("Oi", id="b")))
+        self.assertEqual(eventos[-1]["type"], "error", eventos[-1])
+        self.assertTrue(eventos[-1]["message"].startswith(
+            "bench yielded to the GPU queue: queue probe failed twice in a row"), eventos[-1]["message"])
         self.assertEqual((len(chamadas), len(self.residente.trocas)), (2, 1))
-        self.assertNotEqual(motor.estado()["estado"], "erro")
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
+        self.assertNotEqual(motor.state()["state"], "error")
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
 
     def lote_ocioso_com_sonda(self, respostas: list) -> tuple:
         """Abre uma troca em lote, atende um pedido e espera as vagas livres, com a sonda roteirizada.
@@ -1202,9 +1197,9 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         """
         sonda, chamadas = self.sonda_roteirizada(respostas)
         motor = self.criar_lote(intervalo_cessao_s=60.0, sonda_fila=sonda)
-        self.assertEqual(list(motor.gerar(tmr.pedido("Oi", id="a")))[-1]["tipo"], "fim")
+        self.assertEqual(list(motor.generate(tmr.pedido("Oi", id="a")))[-1]["type"], "end")
         esperar(lambda: motor._condutor.ocupadas() == 0)
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "pronta")
+        self.assertEqual(motor.state()["real_engine"]["session"], "ready")
         return motor, chamadas
 
     def test_vigia_do_lote_com_falha_unica_da_sonda_rele_e_nao_cede(self):
@@ -1214,8 +1209,8 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         motor, chamadas = self.lote_ocioso_com_sonda([None, ErroSonda("TimeoutExpired"), None])
         self.assertIsNone(motor._ceder_lote_se_preciso())
         self.assertEqual(len(chamadas), 3)
-        detalhe = motor.estado()["motor_real"]
-        self.assertEqual((detalhe["sessao"], detalhe["trava_gpu"], detalhe["cessao"]), ("pronta", True, None))
+        detalhe = motor.state()["real_engine"]
+        self.assertEqual((detalhe["session"], detalhe["gpu_lock"], detalhe["yield"]), ("ready", True, None))
         self.assertEqual(self.residente.trocas[0]["codigo"], None)
 
     def test_vigia_do_lote_com_falha_unica_e_releitura_com_pedido_cede_pelo_pedido(self):
@@ -1226,8 +1221,8 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
                                                       "manual bench request (t)"])
         self.assertEqual(motor._ceder_lote_se_preciso(), "manual bench request (t)")
         self.assertEqual(len(chamadas), 3)
-        self.assertEqual(motor.estado()["motor_real"]["cessao"]["motivo"], "manual bench request (t)")
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
+        self.assertEqual(motor.state()["real_engine"]["yield"]["reason"], "manual bench request (t)")
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertTrue(self.trava_livre())
 
@@ -1235,7 +1230,7 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         """Perfil com SHA256_motor_dll e SHA256_manifesto que não batem com os arquivos: o lote sobe igual."""
         perfil = dict(gravar_perfil(self.pasta, 2, 131072), SHA256_motor_dll="0" * 64, SHA256_manifesto="não é SHA")
         motor = self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=2, perfis_vagas={"2": perfil})
-        self.assertEqual((motor.modo, motor.capacidade, motor.motor_dll_lote), ("lote", 2, perfil["motor_dll"]))
+        self.assertEqual((motor.modo, motor.capacidade, motor.motor_dll_lote), ("batch", 2, perfil["motor_dll"]))
 
     def test_perfil_com_DLL_de_lote_ausente_recusado_no_start(self):
         """DLL do perfil apagada: OSError no start, sem nenhum pedido ao residente."""
@@ -1284,12 +1279,12 @@ class TestesMotorRealLote(tmr.TestesMotorReal):
         perfil = gravar_perfil(self.pasta, 2, 131072)
         for contexto_do_perfil in (65536, None):
             entrada = dict(perfil, contexto=contexto_do_perfil) if contexto_do_perfil else {
-                k: v for k, v in perfil.items() if k != "contexto"}
+                k: v for k, v in perfil.items() if k != "context"}
             with self.subTest(contexto_do_perfil=contexto_do_perfil):
                 motor = self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=2, perfis_vagas={"2": entrada})
                 self.assertEqual(motor.contexto_max, 131072)
-                self.assertEqual(motor.metadados_modelo()["contexto_max"], 131072)
-                motor.desligar()
+                self.assertEqual(motor.model_metadata()["max_context"], 131072)
+                motor.shut_down()
 
 
 for _classe in (TestesPerfilUmaVaga, TestesMotorRealLote):

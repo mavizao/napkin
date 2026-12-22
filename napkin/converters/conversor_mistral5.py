@@ -28,7 +28,6 @@ import math
 import os
 import shutil
 import struct
-import sys
 import threading
 import time
 import urllib.error

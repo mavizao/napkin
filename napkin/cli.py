@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import importlib.util
 import json
 import os
 import secrets
@@ -102,6 +103,7 @@ PASTA_SERVIDOR = RAIZ
 """Pasta do pacote público que contém o módulo do servidor HTTP (diretório de trabalho do `serve`)."""
 
 MODULO_SERVIDOR = "napkin.server"
+PACOTE_SERVIDOR = "llm_http_server"
 """Módulo Python do servidor HTTP, executado com `python -m`."""
 
 BUILD_WINDOWS_MINIMO = 22000
@@ -242,9 +244,9 @@ por `--no-keep-alive` e `--no-delta-e8m0`). As opções de diagnóstico do resid
 têm forma pública."""
 
 TRADUCOES_SERVIDOR = (
-    Traducao("--host", "endereco", ("--endereco", "{}"), "listen address (default: 127.0.0.1)",
+    Traducao("--host", "endereco", ("--host", "{}"), "listen address (default: 127.0.0.1)",
              texto_nao_vazio, padrao="127.0.0.1", metavar="ADDRESS"),
-    Traducao("--port", "porta", ("--porta", "{}"), "TCP port (default: 8080)", porta_tcp, padrao=8080, metavar="PORT"),
+    Traducao("--port", "porta", ("--port", "{}"), "TCP port (default: 8080)", porta_tcp, padrao=8080, metavar="PORT"),
     Traducao("--model", "modelo_servido", (), "model id: serve the real engine on the running resident (napkin "
              "resident), with the engine package in kernels\\<model id>; the mode (normal or fast) comes from the "
              "resident. Default: the model of the running resident; with no resident, a menu of the downloaded "
@@ -252,19 +254,29 @@ TRADUCOES_SERVIDOR = (
              "fit) and the KV cache unless --slots, --context or --kv-cache is given. The web chat can then switch "
              "model, mode and profile live (the server restarts in this console)", texto_nao_vazio,
              metavar="ID", grupo="motor"),
-    Traducao("--engine-config", "motor_configuracao", ("--motor", "real", "--motor-configuracao", "{}"),
+    Traducao("--engine-config", "motor_configuracao", ("--engine-config", "{}"),
              "engine config JSON (resident registry, engine DLL, slot profiles): serve the real engine; a relative "
              "path is resolved from the current folder", caminho_absoluto, metavar="FILE", grupo="motor"),
-    Traducao("--simulated", "motor_simulado", ("--motor", "simulado"), "serve the simulated engine (no GPU), for "
+    Traducao("--simulated", "motor_simulado", ("--simulated",), "serve the simulated engine (no GPU), for "
              "client tests", grupo="motor"),
-    Traducao("--slots", "vagas", ("--vagas", "{}"), "concurrent request slots: 1, 2 or 4 (default: from the engine "
+    Traducao("--slots", "vagas", ("--slots", "{}"), "concurrent request slots: 1, 2 or 4 (default: from the engine "
              "config; with --model, the model's default; with no --model, the menu asks)", int, escolhas=(1, 2, 4), metavar="{1,2,4}"),
-    Traducao("--metrics-db", "banco", ("--banco", "{}"), "SQLite file for the metrics; a relative path is resolved "
+    Traducao("--metrics-db", "banco", ("--metrics-db", "{}"), "SQLite file for the metrics; a relative path is resolved "
              "from the current folder (default: inside the server folder of the package)", caminho_absoluto,
              metavar="FILE"),
-    Traducao("--quiet", "silencioso", ("--silencioso",), "turn the access log off"),
+    Traducao("--allow-external", "permitir_externo", ("--allow-external",), "allow a listen address outside loopback; "
+             "also needs --allowed-hosts and a token"),
+    Traducao("--allowed-hosts", "hosts_permitidos", ("--allowed-hosts", "{}"), "comma separated names or addresses "
+             "accepted in the Host header", texto_nao_vazio, metavar="LIST"),
+    Traducao("--allowed-origins", "origens_permitidas", ("--allowed-origins", "{}"), "comma separated origins accepted "
+             "from browsers, for example https://chat.example.com", texto_nao_vazio, metavar="LIST"),
+    Traducao("--token-file", "arquivo_token", ("--token-file", "{}"), "file with the API token (or set NAPKIN_API_TOKEN); "
+             "a relative path is resolved from the current folder", caminho_absoluto, metavar="FILE"),
+    Traducao("--allow-no-token", "permitir_sem_token", ("--allow-no-token",), "allow external access without a token, on "
+             "a machine isolated by a firewall"),
+    Traducao("--quiet", "silencioso", ("--quiet",), "turn the access log off"),
 )
-"""Opções públicas de `napkin serve` → opções do `python -m napkin.server` (`ler_argumentos` do `__main__`)."""
+"""Opções públicas de `napkin serve` → opções do `python -m napkin.server` (`principal` do `__main__`)."""
 
 
 class OpcaoUnica(argparse.Action):
@@ -1187,12 +1199,28 @@ def perguntar_kv_cache(modelo_id: str | None = None) -> str:
     return ordenadas[int(resposta) - 1]
 
 
+def exigir_pacote_servidor() -> None:
+    """Confere que o pacote do servidor HTTP está instalado neste Python.
+
+    @return None
+    @throws SystemExit Pacote ausente, com o comando do instalador.
+    @llmdoc Falta em quem atualizou o clone com `git pull` e não rodou o instalador de novo. Só procura o pacote, sem
+            importá-lo.
+    """
+    if importlib.util.find_spec(PACOTE_SERVIDOR) is not None:
+        return
+    instalador = RAIZ / "installer" / ("install.ps1" if eh_windows() else "install.sh")
+    raise SystemExit("the llm-http-server package is not installed in this Python environment; "
+                     f"run the installer again: {instalador}")
+
+
 def serve(argumentos: argparse.Namespace) -> int:
     """Sobe o servidor HTTP com as opções traduzidas.
 
     @param argumentos Opções de `napkin serve`.
     @return int Código de saída do servidor, ou 0 no `--dry-run`.
-    @throws SystemExit Sem o módulo do servidor no pacote, ou pelas conferências de `configuracao_do_modelo`.
+    @throws SystemExit Sem o pacote do servidor HTTP (`exigir_pacote_servidor`, menos no `--dry-run`), sem o módulo do
+            servidor, ou pelas conferências de `configuracao_do_modelo`.
     @llmdoc Fica em primeiro plano até Ctrl+C. Com `--model`, a configuração gerada vira o `--engine-config` (também no
             `--dry-run`, que grava os arquivos de `dados/motor` e mostra a linha de comando). Sem `--model`,
             `--engine-config` nem `--simulated`, o modelo vem de `escolher_modelo_servido` e segue como `--model`;
@@ -1202,6 +1230,8 @@ def serve(argumentos: argparse.Namespace) -> int:
             o `/chat` pede outro modelo, modo ou perfil, o servidor sai com `CODIGO_SAIDA_TROCA`, a troca é feita aqui
             (`executar_troca`) e o servidor sobe de novo no mesmo console, com o mesmo KV cache.
     """
+    if not argumentos.dry_run:
+        exigir_pacote_servidor()
     if argumentos.modelo_servido is None and argumentos.motor_configuracao is None and not argumentos.motor_simulado:
         argumentos.modelo_servido = escolher_modelo_servido(argumentos.dry_run)
         if sys.stdin.isatty() and not argumentos.dry_run:

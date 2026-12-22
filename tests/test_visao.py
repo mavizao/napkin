@@ -44,8 +44,9 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import test_lote as tl  # noqa: E402
+from apoio_servidor import contexto_da_rota, rotas_das_apis  # noqa: E402
 from napkin.server.motor import visao  # noqa: E402
-from napkin.server.motor.base import OrcamentoImagens, PedidoInvalido  # noqa: E402
+from llm_http_server.contract import Capabilities, Media, Engine, MediaBudget, InvalidRequest  # noqa: E402
 from napkin.server.motor.condutor_lote import CondutorLote, SequenciaLote  # noqa: E402
 from napkin.server.motor.lote_simulado import EOS_SIMULADO, ResidenteLoteSimulado  # noqa: E402
 from napkin.server.motor.prefixo_kv import (fnv1a64_ids, fnv1a64_prefixo, guarda_prefixo,  # noqa: E402
@@ -54,9 +55,8 @@ from napkin.server.motor.protocolo_lote import (ImagemLinha, linha_imagem, linha
                                                  ler_imagem)
 from napkin.server.motor.real import (MotorReal, SecaoMemoria, TravaGPU, deslocamentos_alinhados,  # noqa: E402
                                        mensagens_chatml)
-from napkin.server.motor.simulado import MotorSimulado  # noqa: E402
-from napkin.server.nucleo.fila import FilaMultiplexada  # noqa: E402
-from napkin.server.tradutores import anthropic, openai  # noqa: E402
+from llm_http_server.core.queue import MultiplexedQueue  # noqa: E402
+from llm_http_server.core.routes import Routes  # noqa: E402
 
 PRAZO_S = tl.PRAZO_S
 PEDACO = 8192
@@ -124,22 +124,25 @@ def preparada(largura: int, altura: int, valor: int = 0) -> visao.ImagemPreparad
     return visao.preparar_rgb(np.full((altura, largura, 3), valor, dtype=np.uint8), altura, largura)
 
 
-class MotorCaptura:
+class MotorCaptura(Engine):
     """Motor falso que guarda o pedido e responde um texto fixo.
 
-    @llmdoc Basta para os tradutores: `conferir_pedido`, `gerar` e `contar_tokens` com o contrato de eventos.
+    @llmdoc Declara entrada de imagem com os limites dados e prepara a imagem como o `MotorReal`.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, limite: int = 16384, contexto: int = 262144) -> None:
         """Sem pedido guardado.
 
+        @param limite tokens de imagem por requisição. @param contexto contexto por requisição.
         @return None
         @llmdoc Construtor.
         """
+        self.capabilities = Capabilities(slots=1, max_context=contexto, media=frozenset({"image"}),
+                                       max_media_tokens=limite)
         self.ultimo_pedido = None
         self.contagem = None
 
-    def conferir_pedido(self, pedido: dict) -> None:
+    def check_request(self, pedido: dict) -> None:
         """Guarda o pedido.
 
         @param pedido pedido do contrato. @return None
@@ -147,47 +150,53 @@ class MotorCaptura:
         """
         self.ultimo_pedido = pedido
 
-    def gerar(self, pedido: dict):
+    def generate(self, pedido: dict):
         """Eventos de uma resposta curta.
 
         @param pedido pedido do contrato. @return iterador de eventos.
         @llmdoc Contrato mínimo do motor.
         """
         self.ultimo_pedido = pedido
-        yield {"tipo": "inicio", "id": pedido.get("id", "x"), "tokens_prompt": 10, "tokens_reaproveitados": 0}
-        yield {"tipo": "texto", "delta": "ok"}
-        yield {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": 1, "metricas": {}}
+        yield {"type": "start", "id": pedido.get("id", "x"), "prompt_tokens": 10, "reused_tokens": 0}
+        yield {"type": "text", "delta": "ok"}
+        yield {"type": "end", "reason": "end_turn", "output_tokens": 1, "metrics": {}}
 
-    def contar_tokens(self, mensagens, sistema="", ferramentas=None, escolha=None, variaveis=None) -> int:
+    def count_tokens(self, pedido: dict) -> int:
         """Guarda as mensagens da contagem.
 
-        @param mensagens mensagens do contrato. @param sistema sistema. @param ferramentas ferramentas.
-        @param escolha escolha. @param variaveis variáveis do template.
+        @param pedido pedido do contrato.
         @return int 7.
         @llmdoc Só para conferir o que chega ao motor.
         """
-        self.contagem = mensagens
+        self.contagem = pedido["messages"]
         return 7
 
-    def limites_imagem(self) -> tuple[int, int]:
-        """Limites do orçamento de imagens.
+    def state(self) -> dict:
+        """Estado ocioso.
 
-        @return tuple (16384, 262144): uma imagem no teto cabe.
-        @llmdoc `orcamento` troca o método por instância para outros limites.
+        @return dict
+        @llmdoc Contrato do motor.
         """
-        return 16384, 262144
+        return {"state": "idle", "model": "m"}
+
+    def prepare_media(self, midia: Media, orcamento: MediaBudget) -> visao.ImagemPreparada:
+        """Prepara a imagem com a mesma chamada do `MotorReal`.
+
+        @param midia imagem conferida pelo servidor. @param orcamento orçamento do pedido.
+        @return visao.ImagemPreparada
+        @llmdoc Só o cabeçalho é lido quando o pedido é uma contagem.
+        """
+        return visao.imagem_de_bytes(midia.data, midia.mime, orcamento.reserve, so_cabecalho=orcamento.count_only)
 
 
-def orcamento(limite: int = 16384, contexto: int = 262144) -> OrcamentoImagens:
-    """Orçamento de imagens sobre um motor falso com os limites dados.
+def orcamento(limite: int = 16384, contexto: int = 262144) -> MediaBudget:
+    """Orçamento de imagens de um motor com os limites dados.
 
     @param limite tokens de imagem por requisição. @param contexto contexto por requisição.
-    @return OrcamentoImagens
-    @llmdoc Para chamar os conversores dos tradutores e `imagem_de_bytes` com o orçamento.
+    @return OrcamentoMidia
+    @llmdoc Para chamar `imagem_de_bytes` com o orçamento.
     """
-    motor = MotorCaptura()
-    motor.limites_imagem = lambda: (limite, contexto)
-    return OrcamentoImagens(motor)
+    return MediaBudget(MotorCaptura(limite, contexto).capabilities)
 
 
 def renderizar_falso(mensagens: list[dict], ferramentas) -> str:
@@ -299,16 +308,14 @@ class TestesPreprocessamento(unittest.TestCase):
         self.assertEqual(imagem.hash_inteiro & 0xFFFFFFFF, zlib.crc32(imagem.bytes_bf16()))
 
     def test_recusas(self):
-        """Tipo divergente, base64 inválido, tipo não aceito, bytes que não são imagem e modo de 16 bits."""
+        """Tipo divergente, tipo não aceito, bytes que não são imagem e modo de 16 bits."""
         dados = png(256, 256, 1)
         dezesseis = io.BytesIO()
         Image.fromarray(np.zeros((64, 64), dtype=np.uint16)).save(dezesseis, "PNG")
         casos = [(lambda: visao.imagem_de_bytes(dados, "image/jpeg", None), "does not match the image data (PNG)"),
-                 (lambda: visao.imagem_de_base64("@@@", "image/png", None), "base64"),
                  (lambda: visao.imagem_de_bytes(dados, "image/bmp", None), "unsupported media type"),
                  (lambda: visao.imagem_de_bytes(b"nada", "image/png", None), "could not decode"),
                  (lambda: visao.imagem_de_bytes(dezesseis.getvalue(), "image/png", None), "unsupported image mode"),
-                 (lambda: visao.imagem_de_url_dados("data:image/png," + b64(dados), None), "data URL"),
                  (lambda: visao.redimensionamento_inteligente(10, 3000), "aspect ratio")]
         for chamada, trecho in casos:
             with self.subTest(trecho=trecho), self.assertRaises(visao.ErroImagem) as erro:
@@ -335,7 +342,7 @@ class TestesPreprocessamento(unittest.TestCase):
         try:
             for tipo in ("image/png", "image/jpeg", "image/gif", "image/webp"):
                 with self.subTest(tipo=tipo), self.assertRaises(visao.ErroImagem) as erro:
-                    visao.imagem_de_base64(b64(eps), tipo, None)
+                    visao.imagem_de_bytes(eps, tipo, None)
                 self.assertIn("could not decode the image as", str(erro.exception))
         finally:
             EpsImagePlugin.EpsImageFile._open = original
@@ -394,21 +401,18 @@ class TestesPreprocessamento(unittest.TestCase):
     def test_orcamento_recusa_antes_de_decodificar(self):
         """O orçamento confere a soma antes de decodificar: a imagem que passa do limite nem é decodificada."""
         limite = orcamento(limite=100)
-        visao.imagem_de_bytes(png(256, 256, 1), "image/png", limite.reservar)
+        visao.imagem_de_bytes(png(256, 256, 1), "image/png", limite.reserve)
         corrompida = bytearray(png(256, 256, 2))
         posicao = corrompida.index(b"IDAT") + 8
         corrompida[posicao:posicao + 16] = b"\x00" * 16
-        with self.assertRaises(PedidoInvalido) as recusa:
-            visao.imagem_de_bytes(bytes(corrompida), "image/png", limite.reservar)
-        self.assertEqual(recusa.exception.recusa, "imagem_excedida")
+        with self.assertRaises(InvalidRequest) as recusa:
+            visao.imagem_de_bytes(bytes(corrompida), "image/png", limite.reserve)
+        self.assertEqual(recusa.exception.refusal, "media_exceeded")
         self.assertIn("128 tokens", str(recusa.exception))
         contexto = orcamento(contexto=66)
-        with self.assertRaises(PedidoInvalido) as recusa:
-            visao.imagem_de_bytes(png(256, 256, 1), "image/png", contexto.reservar)
-        self.assertEqual(recusa.exception.recusa, "contexto_excedido")
-        with self.assertRaises(PedidoInvalido) as recusa:
-            visao.imagem_de_bytes(png(256, 256, 1), "image/png", OrcamentoImagens(MotorSimulado(escala_tempo=0)).reservar)
-        self.assertEqual(recusa.exception.recusa, "visao_ausente")
+        with self.assertRaises(InvalidRequest) as recusa:
+            visao.imagem_de_bytes(png(256, 256, 1), "image/png", contexto.reserve)
+        self.assertEqual(recusa.exception.refusal, "context_exceeded")
 
     def test_redimensionamento(self):
         """`smart_resize`: múltiplos de 32, aumento abaixo de 65.536 px e redução acima de 16.777.216 px."""
@@ -451,9 +455,9 @@ class TestesPrompt(unittest.TestCase):
     def test_expansao_em_ordem(self):
         """Texto e duas imagens intercalados: trios expandidos na ordem, `inicio` certo e tokens de cada imagem."""
         pequena, larga = preparada(256, 256, 1), preparada(512, 256, 2)
-        mensagens = mensagens_chatml({"mensagens": [{"papel": "user", "conteudo": [
-            {"tipo": "texto", "texto": "ab"}, {"tipo": "imagem", "imagem": pequena},
-            {"tipo": "texto", "texto": "c"}, {"tipo": "imagem", "imagem": larga}]}]})
+        mensagens = mensagens_chatml({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "ab"}, {"type": "media", "media": pequena},
+            {"type": "text", "text": "c"}, {"type": "media", "media": larga}]}]})
         prompt = self.montar(mensagens)
         esperado = ([ord(c) for c in "<user>ab"] + [248053] + [248056] * 64 + [248054] + [ord("c")] + [248053]
                     + [248056] * 128 + [248054] + [ord(c) for c in "<assistant>"])
@@ -463,9 +467,9 @@ class TestesPrompt(unittest.TestCase):
     def test_marcador_resiste_a_reordenacao(self):
         """Um template que renderiza as mensagens de trás para frente ainda casa cada trio com a sua imagem."""
         a, b = preparada(256, 256, 1), preparada(512, 256, 2)
-        mensagens = mensagens_chatml({"mensagens": [{"papel": "user", "conteudo": [{"tipo": "imagem", "imagem": a}]},
-                                                    {"papel": "assistant", "conteudo": "x"},
-                                                    {"papel": "user", "conteudo": [{"tipo": "imagem", "imagem": b}]}]})
+        mensagens = mensagens_chatml({"messages": [{"role": "user", "content": [{"type": "media", "media": a}]},
+                                                    {"role": "assistant", "content": "x"},
+                                                    {"role": "user", "content": [{"type": "media", "media": b}]}]})
         prompt = visao.montar_ids_prompt(mensagens, lambda m, f: renderizar_falso(m[::-1], f), codificar_com_especiais,
                                          codificar_texto_comum, IDS_VISAO)
         self.assertEqual([item.imagem for item in prompt.imagens], [b, a])
@@ -478,8 +482,8 @@ class TestesPrompt(unittest.TestCase):
         self.assertFalse(set(so_texto.ids) & {248053, 248054, 248055, 248056, 248057})
         self.assertEqual(so_texto.ids, codificar_texto_comum(renderizar_falso([{"role": "user", "content": texto}],
                                                                               None)))
-        com_imagem = self.montar(mensagens_chatml({"mensagens": [{"papel": "user", "conteudo": [
-            {"tipo": "texto", "texto": texto}, {"tipo": "imagem", "imagem": preparada(256, 256)}]}]}))
+        com_imagem = self.montar(mensagens_chatml({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": texto}, {"type": "media", "media": preparada(256, 256)}]}]}))
         self.assertEqual((com_imagem.ids.count(248056), com_imagem.ids.count(248053)), (64, 1))
 
     def test_texto_puro_segue_o_caminho_de_sempre(self):
@@ -490,8 +494,8 @@ class TestesPrompt(unittest.TestCase):
     def test_imagem_so_em_user_e_tool(self):
         """Imagem no assistente é recusada na conversão para o template."""
         with self.assertRaises(ValueError):
-            mensagens_chatml({"mensagens": [{"papel": "user", "conteudo": "a"}, {"papel": "assistant", "conteudo": [
-                {"tipo": "imagem", "imagem": preparada(256, 256)}]}]})
+            mensagens_chatml({"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": [
+                {"type": "media", "media": preparada(256, 256)}]}]})
 
 
 @unittest.skipUnless(TEM_TOKENIZERS and os.path.isfile(PESOS_FN + "/tokenizer.json")
@@ -525,38 +529,21 @@ class TestesTokenizadorReal(unittest.TestCase):
         for pasta in (PESOS_FN, PESOS_Q4):
             with self.subTest(pasta=pasta):
                 tokenizador = TokenizadorCheckpoint(pasta)
-                sem = tokenizador.ids_prompt(mensagens_chatml({"mensagens": [{"papel": "user", "conteudo": "Oi"}]}))
-                com = tokenizador.preparar_prompt(mensagens_chatml({"mensagens": [{"papel": "user", "conteudo": [
-                    {"tipo": "imagem", "imagem": imagem}, {"tipo": "texto", "texto": "Oi"}]}]}))
+                sem = tokenizador.ids_prompt(mensagens_chatml({"messages": [{"role": "user", "content": "Oi"}]}))
+                com = tokenizador.preparar_prompt(mensagens_chatml({"messages": [{"role": "user", "content": [
+                    {"type": "media", "media": imagem}, {"type": "text", "text": "Oi"}]}]}))
                 self.assertEqual(len(com.ids), len(sem) + imagem.tokens + 2)
                 self.assertEqual(com.ids.count(248056), imagem.tokens)
 
 
-class RotasFalsas:
-    """Roteador falso: guarda as rotas registradas.
-
-    @llmdoc Mesmo contrato do roteador do núcleo.
-    """
-
-    def __init__(self) -> None:
-        """Mapa vazio. @return None @llmdoc Construtor."""
-        self.mapa = {}
-
-    def registrar(self, metodo: str, caminho: str, funcao) -> None:
-        """Guarda a rota. @param metodo método. @param caminho caminho. @param funcao manipulador. @return None
-        @llmdoc Auxiliar."""
-        self.mapa[(metodo, caminho)] = funcao
-
-
-def chamar(rotas: RotasFalsas, caminho: str, corpo: dict, motor) -> dict:
+def chamar(rotas: Routes, caminho: str, corpo: dict, motor) -> dict:
     """Chama uma rota POST com o contexto mínimo.
 
     @param rotas roteador. @param caminho rota. @param corpo corpo JSON. @param motor motor.
     @return dict resposta do manipulador.
     @llmdoc Auxiliar.
     """
-    return rotas.mapa[("POST", caminho)]({"corpo": corpo, "cabecalhos": {}, "consulta": {}, "motor": motor,
-                                          "registro": None})
+    return rotas.resolve("POST", caminho)[0](contexto_da_rota(corpo, motor))
 
 
 class TestesTradutores(unittest.TestCase):
@@ -571,73 +558,9 @@ class TestesTradutores(unittest.TestCase):
         @return None
         @llmdoc Antes de cada teste.
         """
-        self.rotas = RotasFalsas()
-        anthropic.registrar_rotas(self.rotas)
-        openai.registrar_rotas(self.rotas)
+        self.rotas = rotas_das_apis()
         self.dados = png(256, 256, 5)
         self.imagem = visao.imagem_de_bytes(self.dados, "image/png", None)
-
-    def test_anthropic_imagem_na_mensagem_em_ordem(self):
-        """Texto, imagem e texto viram três partes na ordem; textos seguidos continuam unidos por linha nova."""
-        corpo = {"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "a"}, {"type": "text", "text": "b"}, bloco_imagem(self.dados),
-            {"type": "text", "text": "c"}]}]}
-        pedido = anthropic.converter_corpo(corpo, orcamento())
-        conteudo = pedido["mensagens"][0]["conteudo"]
-        self.assertEqual([parte["tipo"] for parte in conteudo], ["texto", "imagem", "texto"])
-        self.assertEqual((conteudo[0]["texto"], conteudo[1]["imagem"], conteudo[2]["texto"]), ("a\nb", self.imagem, "c"))
-        texto = anthropic.converter_corpo({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]}, orcamento())
-        self.assertEqual(texto["mensagens"][0]["conteudo"], "a\nb")
-
-    def test_anthropic_imagem_no_tool_result(self):
-        """Imagem dentro de `tool_result` vira parte da mensagem `tool`; com `is_error`, o prefixo vem antes."""
-        historico = [{"role": "user", "content": "leia"},
-                     {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]}]
-        for erro, primeiro in ((False, None), (True, anthropic.PREFIXO_ERRO_FERRAMENTA)):
-            with self.subTest(is_error=erro):
-                corpo = {"model": "m", "max_tokens": 10, "messages": historico + [{"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "t1", "is_error": erro,
-                     "content": [bloco_imagem(self.dados), {"type": "text", "text": "ok"}]}]}]}
-                mensagem = anthropic.converter_corpo(corpo, orcamento())["mensagens"][2]
-                self.assertEqual((mensagem["papel"], mensagem["id_chamada"]), ("tool", "t1"))
-                tipos = [parte["tipo"] for parte in mensagem["conteudo"]]
-                if primeiro is None:
-                    self.assertEqual(tipos, ["imagem", "texto"])
-                else:
-                    self.assertEqual(tipos, ["texto", "imagem", "texto"])
-                    self.assertEqual(mensagem["conteudo"][0]["texto"], primeiro)
-
-    def test_anthropic_recusas(self):
-        """URL http, `file`, vídeo, `document`, imagem no sistema e imagem no assistente saem 400 sem chamar o motor."""
-        url = {"type": "image", "source": {"type": "url", "url": "http://exemplo.invalido/a.png"}}
-        casos = [
-            ({"messages": [{"role": "user", "content": [url]}]}, "image URLs are not supported"),
-            ({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "file", "file_id": "f"}}]}]},
-             "only 'base64'"),
-            ({"messages": [{"role": "user", "content": [{"type": "video", "source": {}}]}]}, "video is not supported"),
-            ({"messages": [{"role": "user", "content": [{"type": "document", "source": {}}]}]}, "'document' blocks"),
-            ({"system": [bloco_imagem(self.dados)], "messages": [{"role": "user", "content": "a"}]},
-             "only accepted in user messages"),
-            ({"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": [
-                bloco_imagem(self.dados)]}]}, "only accepted in user messages"),
-        ]
-        for extra, trecho in casos:
-            with self.subTest(trecho=trecho):
-                motor = MotorCaptura()
-                resposta = chamar(self.rotas, "/v1/messages", {"model": "m", "max_tokens": 10, **extra}, motor)
-                self.assertEqual((resposta["status"], resposta["json"]["error"]["type"]), (400, "invalid_request_error"))
-                self.assertIn(trecho, resposta["json"]["error"]["message"])
-                self.assertIsNone(motor.ultimo_pedido)
-
-    def test_anthropic_motor_sem_visao_recusa_com_400(self):
-        """O motor simulado recusa a imagem com 400 em `/v1/messages` e em `count_tokens`."""
-        corpo = {"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [bloco_imagem(self.dados)]}]}
-        for caminho in ("/v1/messages", "/v1/messages/count_tokens"):
-            with self.subTest(caminho=caminho):
-                resposta = chamar(self.rotas, caminho, corpo, MotorSimulado(escala_tempo=0))
-                self.assertEqual((resposta["status"], resposta["json"]["error"]["type"]), (400, "invalid_request_error"))
-                self.assertIn("images are not supported by the simulated engine", resposta["json"]["error"]["message"])
 
     def test_anthropic_count_tokens_entrega_a_imagem_ao_motor(self):
         """A contagem lê só o cabeçalho da imagem e a entrega ao motor, que conta a expansão: mesma grade, sem pixels."""
@@ -645,7 +568,7 @@ class TestesTradutores(unittest.TestCase):
         resposta = chamar(self.rotas, "/v1/messages/count_tokens", {"model": "m", "messages": [
             {"role": "user", "content": [bloco_imagem(self.dados), {"type": "text", "text": "x"}]}]}, motor)
         self.assertEqual(resposta["json"], {"input_tokens": 7})
-        contada = motor.contagem[0]["conteudo"][0]["imagem"]
+        contada = motor.contagem[0]["content"][0]["media"]
         self.assertEqual((contada.grade, contada.tokens), (self.imagem.grade, self.imagem.tokens))
         self.assertIsNone(contada.rgb)
         with self.assertRaises(ValueError):
@@ -683,20 +606,6 @@ class TestesTradutores(unittest.TestCase):
                     self.assertEqual(resposta["status"], 400, resposta)
                     self.assertIn("above the limit", resposta["json"]["error"]["message"])
 
-    def test_motor_sem_visao_pela_fila_real(self):
-        """Pela `FilaMultiplexada`, o simulado recusa a imagem com 400 nas três rotas (nunca 500 por falta de método)."""
-        fila = FilaMultiplexada(MotorSimulado(escala_tempo=0), tl.RegistroMemoria())
-        corpo = {"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [bloco_imagem(self.dados)]}]}
-        corpo_openai = {"model": "m", "messages": [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64(self.dados)}}]}]}
-        for caminho, dados in (("/v1/messages", corpo), ("/v1/messages/count_tokens", corpo),
-                               ("/v1/chat/completions", corpo_openai)):
-            with self.subTest(caminho=caminho):
-                resposta = chamar(self.rotas, caminho, dados, fila)
-                self.assertEqual(resposta["status"], 400, resposta)
-                self.assertIn("images are not supported by the simulated engine",
-                              resposta["json"]["error"]["message"])
-
     def test_orcamento_nas_rotas(self):
         """Duas imagens de 64 tokens num motor de 100: 400 nas três rotas, sem chegar ao motor."""
         corpo = {"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [
@@ -707,52 +616,12 @@ class TestesTradutores(unittest.TestCase):
         for caminho, dados in (("/v1/messages", corpo), ("/v1/messages/count_tokens", corpo),
                                ("/v1/chat/completions", corpo_openai)):
             with self.subTest(caminho=caminho):
-                motor = MotorCaptura()
-                motor.limites_imagem = lambda: (100, 262144)
+                motor = MotorCaptura(limite=100)
                 resposta = chamar(self.rotas, caminho, dados, motor)
                 self.assertEqual(resposta["status"], 400)
-                self.assertIn("above the engine limit of 100 image tokens", resposta["json"]["error"]["message"])
+                self.assertIn("above the engine limit of 100 media tokens", resposta["json"]["error"]["message"])
                 self.assertIsNone(motor.ultimo_pedido)
                 self.assertIsNone(motor.contagem)
-
-    def test_openai_image_url_em_data_url(self):
-        """`image_url` com URL `data:` vira parte de imagem; mensagens `user` seguidas se juntam com a imagem."""
-        url = "data:image/png;base64," + b64(self.dados)
-        sistema, mensagens = openai._traduzir_mensagens([
-            {"role": "user", "content": [{"type": "text", "text": "a"},
-                                         {"type": "image_url", "image_url": {"url": url, "detail": "high"}}]},
-            {"role": "user", "content": "b"}], orcamento())
-        conteudo = mensagens[0]["conteudo"]
-        self.assertEqual([parte["tipo"] for parte in conteudo], ["texto", "imagem", "texto"])
-        self.assertEqual((conteudo[1]["imagem"], conteudo[2]["texto"]), (self.imagem, "\n\nb"))
-        _, so_texto = openai._traduzir_mensagens([{"role": "user", "content": [{"type": "text", "text": "a"}]},
-                                                  {"role": "user", "content": "b"}], orcamento())
-        self.assertEqual(so_texto[0]["conteudo"], "a\n\nb")
-
-    def test_openai_recusas(self):
-        """URL http, vídeo, `input_image`, imagem no sistema e o motor simulado saem 400."""
-        casos = [
-            ({"type": "image_url", "image_url": {"url": "https://exemplo.invalido/a.png"}}, "user",
-             "image URLs are not supported", "unsupported_content"),
-            ({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}}, "user",
-             "video is not supported", "unsupported_content"),
-            ({"type": "input_image", "image_url": "data:image/png;base64,AA=="}, "user", "`input_image` parts",
-             "unsupported_content"),
-            ({"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64(self.dados)}}, "system",
-             "only accepted in user and tool", "unsupported_content"),
-        ]
-        for parte, papel, trecho, codigo in casos:
-            with self.subTest(trecho=trecho):
-                mensagens = [{"role": papel, "content": [parte]}] + ([{"role": "user", "content": "a"}]
-                                                                     if papel == "system" else [])
-                resposta = chamar(self.rotas, "/v1/chat/completions", {"model": "m", "messages": mensagens},
-                                  MotorCaptura())
-                self.assertEqual((resposta["status"], resposta["json"]["error"]["code"]), (400, codigo))
-                self.assertIn(trecho, resposta["json"]["error"]["message"])
-        resposta = chamar(self.rotas, "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64(self.dados)}}]}]},
-            MotorSimulado(escala_tempo=0))
-        self.assertEqual((resposta["status"], resposta["json"]["error"]["code"]), (400, "unsupported_content"))
 
 
 def chave_com_imagem(ids: list[int], inicio: int, imagem: visao.ImagemPreparada) -> list:
@@ -1125,8 +994,8 @@ class TestesCaminhoDeTexto(unittest.TestCase):
 
         codigo = ("import sys; sys.modules['numpy'] = None; "
                   "import napkin.server.motor.prefixo_kv, napkin.server.motor.condutor_lote, "
-                  "napkin.server.motor.real, napkin.server.motor.simulado, napkin.server.motor.lote_simulado, "
-                  "napkin.server.tradutores.anthropic, napkin.server.tradutores.openai; print('ok')")
+                  "napkin.server.motor.real, napkin.server.motor.lote_simulado, "
+                  "llm_http_server.app; print('ok')")
         saida = subprocess.run([sys.executable, "-B", "-c", codigo], capture_output=True, text=True,
                                cwd=str(Path(__file__).resolve().parents[1]), timeout=120)
         self.assertEqual((saida.returncode, saida.stdout.strip()), (0, "ok"), saida.stderr)
@@ -1159,15 +1028,6 @@ class TestesCaminhoDeTexto(unittest.TestCase):
         prompt = visao.montar_ids_prompt(mensagens, renderizar_falso, codificar_texto_comum, codificar_texto_comum,
                                          nunca)
         self.assertEqual(prompt.imagens, ())
-
-    def test_simulado_recusa_imagem_com_400_sem_erro_do_motor(self):
-        """`MotorSimulado.gerar` direto com imagem: evento de recusa (`pedido_invalido`), motor fora de `erro`."""
-        motor = MotorSimulado(escala_tempo=0)
-        eventos = list(motor.gerar({"id": "s", "mensagens": [{"papel": "user", "conteudo": [
-            {"tipo": "imagem", "imagem": preparada(256, 256)}]}], "max_tokens": 5, "parar": []}))
-        self.assertTrue(eventos[-1].get("pedido_invalido"), eventos[-1])
-        self.assertEqual(eventos[-1].get("recusa"), "visao_ausente")
-        self.assertNotEqual(motor.estado()["estado"], "erro")
 
 
 class TransporteSecoes(tl.tmr.TransporteTCP):
@@ -1258,31 +1118,31 @@ class TestesMotorRealImagem(tl.TestesMotorRealLote):
         @return dict pedido do contrato.
         @llmdoc Texto longo para passar da guarda de 2048.
         """
-        return {"id": "img", "mensagens": [{"papel": "user", "conteudo": [
-            {"tipo": "texto", "texto": "x" * 50}, {"tipo": "imagem", "imagem": imagem},
-            {"tipo": "texto", "texto": texto}]}], "max_tokens": 20, "parar": []}
+        return {"id": "img", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "x" * 50}, {"type": "media", "media": imagem},
+            {"type": "text", "text": texto}]}], "max_tokens": 20, "stop": []}
 
     def test_sem_opcao_recusa_antes_da_troca(self):
-        """Perfil sem `imagem_linhas_max`: 400 `visao_ausente` na conferência, sem abrir troca."""
+        """Perfil sem `imagem_linhas_max`: 400 `vision_missing` na conferência, sem abrir troca."""
         motor = self.criar_imagem(None)
-        with self.assertRaises(PedidoInvalido) as recusa:
-            motor.conferir_pedido(self.pedido(preparada(256, 256), "a"))
-        self.assertEqual(recusa.exception.recusa, "visao_ausente")
+        with self.assertRaises(InvalidRequest) as recusa:
+            motor.check_request(self.pedido(preparada(256, 256), "a"))
+        self.assertEqual(recusa.exception.refusal, "vision_missing")
         self.assertEqual(self.residente.trocas, [])
 
     def test_acima_do_limite_recusa(self):
-        """Mais tokens de imagem que N: 400 `imagem_excedida`."""
+        """Mais tokens de imagem que N: 400 `media_exceeded`."""
         motor = self.criar_imagem(32)
-        with self.assertRaises(PedidoInvalido) as recusa:
-            motor.conferir_pedido(self.pedido(preparada(256, 256), "a"))
-        self.assertEqual(recusa.exception.recusa, "imagem_excedida")
+        with self.assertRaises(InvalidRequest) as recusa:
+            motor.check_request(self.pedido(preparada(256, 256), "a"))
+        self.assertEqual(recusa.exception.refusal, "media_exceeded")
 
     def test_envia_linha_imagem_e_publica_os_pixels(self):
         """Linha `imagem` depois do `entrou` com a fonte `pixels`; seção com o BF16 da imagem e fechada no fim."""
         motor = self.criar_imagem(4096)
         imagem = preparada(256, 256, 3)
-        eventos = list(motor.gerar(self.pedido(imagem, "y" * 4200)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido(imagem, "y" * 4200)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         linhas = self.residente.trocas[0]["linhas"]
         indice = next(i for i, l in enumerate(linhas) if l.startswith("entrar"))
         partes = linhas[indice + 1].split()
@@ -1295,32 +1155,28 @@ class TestesMotorRealImagem(tl.TestesMotorRealLote):
         self.assertTrue(linhas[indice + 2].startswith("bloco "))
 
     def test_contagem_e_limites_sem_opcao_recusam(self):
-        """Sem `imagem_linhas_max`, `contar_tokens` e `limites_imagem` recusam `visao_ausente`, como a geração."""
+        """Sem `imagem_linhas_max`, o motor não declara imagem e `count_tokens` recusa `vision_missing`, como a geração."""
         motor = self.criar_imagem(None)
-        with self.assertRaises(PedidoInvalido) as recusa:
-            motor.contar_tokens(self.pedido(preparada(256, 256), "a")["mensagens"])
-        self.assertEqual(recusa.exception.recusa, "visao_ausente")
-        with self.assertRaises(PedidoInvalido) as recusa:
-            motor.limites_imagem()
-        self.assertEqual(recusa.exception.recusa, "visao_ausente")
+        with self.assertRaises(InvalidRequest) as recusa:
+            motor.count_tokens(self.pedido(preparada(256, 256), "a"))
+        self.assertEqual(recusa.exception.refusal, "vision_missing")
+        self.assertEqual((motor.capabilities.media, motor.capabilities.max_media_tokens), (frozenset(), None))
         self.assertEqual(self.residente.trocas, [])
 
     def test_contagem_acima_do_limite_recusa(self):
-        """Acima de N, `contar_tokens` recusa `imagem_excedida`; `limites_imagem` dá (N, contexto por vaga)."""
+        """Acima de N, `count_tokens` recusa `media_exceeded`; as capacidades dão N e o contexto por vaga."""
         motor = self.criar_imagem(32)
-        with self.assertRaises(PedidoInvalido) as recusa:
-            motor.contar_tokens(self.pedido(preparada(256, 256), "a")["mensagens"])
-        self.assertEqual(recusa.exception.recusa, "imagem_excedida")
-        self.assertEqual(motor.limites_imagem(), (32, 131072))
+        with self.assertRaises(InvalidRequest) as recusa:
+            motor.count_tokens(self.pedido(preparada(256, 256), "a"))
+        self.assertEqual(recusa.exception.refusal, "media_exceeded")
+        self.assertEqual((motor.capabilities.max_media_tokens, motor.capabilities.max_context), (32, 131072))
         self.assertEqual(self.residente.trocas, [])
 
     def test_tres_rotas_pela_fila_real(self):
-        """Pela `FilaMultiplexada` (o objeto que as rotas recebem no servidor): imagem aceita nas três rotas."""
+        """Pela `MultiplexedQueue` (o objeto que as rotas recebem no servidor): imagem aceita nas três rotas."""
         motor = self.criar_imagem(4096)
-        fila = FilaMultiplexada(motor, tl.RegistroMemoria())
-        rotas = RotasFalsas()
-        anthropic.registrar_rotas(rotas)
-        openai.registrar_rotas(rotas)
+        fila = MultiplexedQueue(motor, tl.RegistroMemoria())
+        rotas = rotas_das_apis()
         dados = png(256, 256, 6)
         mensagens = [{"role": "user", "content": [{"type": "text", "text": "x" * 50}, bloco_imagem(dados),
                                                   {"type": "text", "text": "y" * 4200}]}]
@@ -1344,13 +1200,13 @@ class TestesMotorRealImagem(tl.TestesMotorRealLote):
         motor = self.criar_imagem(4096)
         transporte = motor._obter_transporte()
         transporte.falhar = True
-        eventos = list(motor.gerar(self.pedido(preparada(256, 256, 3), "y" * 4200)))
-        self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
-        self.assertIn("could not publish the image pixels", eventos[-1]["mensagem"])
-        self.assertNotEqual(motor.estado()["estado"], "erro")
+        eventos = list(motor.generate(self.pedido(preparada(256, 256, 3), "y" * 4200)))
+        self.assertEqual(eventos[-1]["type"], "error", eventos[-1])
+        self.assertIn("could not publish the image pixels", eventos[-1]["message"])
+        self.assertNotEqual(motor.state()["state"], "error")
         transporte.falhar = False
-        eventos = list(motor.gerar(self.pedido(preparada(256, 256, 4), "y" * 4200)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido(preparada(256, 256, 4), "y" * 4200)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
 
 
 for _nome in [n for n in dir(tl.TestesMotorRealLote) if n.startswith("test_")]:

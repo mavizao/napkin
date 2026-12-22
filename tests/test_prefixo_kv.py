@@ -170,11 +170,11 @@ class TestCache(unittest.TestCase):
             cache.registrar(s2, 8192)
         cache.contar_reaproveitamento(8192)
         estado = cache.estado(True, None)
-        self.assertEqual((estado["posicao_guardada"], estado["reaproveitamentos"], estado["tokens_reaproveitados"]),
+        self.assertEqual((estado["saved_position"], estado["reuses"], estado["reused_tokens"]),
                          (8192, 1, 8192))
-        cache.invalidar("fim_troca")
+        cache.invalidar("exchange_end")
         self.assertEqual((cache.posicao, cache.consultar(s2), cache.invalidacoes), (0, 0, 1))
-        self.assertEqual(cache.estado(False, "x")["ultimo_motivo_invalidacao"], "fim_troca")
+        self.assertEqual(cache.estado(False, "x")["last_invalidation_reason"], "exchange_end")
 
     def test_sessao_aberta_sem_sobra_minima(self):
         """Na sessão aberta (sobra 0) o turno curto reaproveita; prompt que não passa da guarda não reaproveita.

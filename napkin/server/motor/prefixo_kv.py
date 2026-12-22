@@ -405,9 +405,9 @@ class CachePrefixoSessao:
         @return dict com disponivel, motivo, posição guardada e contadores.
         @llmdoc Formato lido pelo painel e pelo chat (`cache_prefixo.disponivel`).
         """
-        return {"disponivel": disponivel, "motivo": motivo, "posicao_guardada": self.posicao,
-                "reaproveitamentos": self.reaproveitamentos, "tokens_reaproveitados": self.tokens_reaproveitados,
-                "invalidacoes": self.invalidacoes, "ultimo_motivo_invalidacao": self.ultimo_motivo_invalidacao}
+        return {"available": disponivel, "reason": motivo, "saved_position": self.posicao,
+                "reuses": self.reaproveitamentos, "reused_tokens": self.tokens_reaproveitados,
+                "invalidations": self.invalidacoes, "last_invalidation_reason": self.ultimo_motivo_invalidacao}
 
 
 class ArvorePrefixoRadix:

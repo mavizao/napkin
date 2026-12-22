@@ -43,6 +43,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 RAIZ_REPO = Path(__file__).resolve().parent.parent
@@ -944,18 +945,36 @@ def inspecionar_dono_porta_8080() -> None:
 
 
 SESSOES_AUSENTES_HTTP = ("absent", "ausente", None, "")
-"""`real_engine.session` de `/api/estado` sem sessão aberta: o valor público (`absent`) e o interno de um servidor
+"""`real_engine.session` de `/api/state` sem sessão aberta: o valor público (`absent`) e o interno de um servidor
 anterior à tradução dos valores (`ausente`), porque o `:8080` pode estar rodando uma versão mais antiga."""
 ESTADOS_GERANDO_HTTP = ("reading", "generating", "lendo", "gerando")
-"""`state` de `/api/estado` com geração em curso: os públicos e os internos de um servidor anterior à tradução."""
+"""`state` de `/api/state` com geração em curso: os públicos e os internos de um servidor anterior à tradução."""
+
+
+def ler_estado_http_8080() -> object:
+    """Lê o estado do `napkin.server` que está em `:8080`.
+
+    @return object JSON da resposta.
+    @throws OSError Se o servidor não responder ou recusar a rota.
+    @llmdoc Um servidor anterior à versão em inglês do `llm-http-server` só tem `/api/estado`; o 404 da rota nova leva
+            a ela, com as mesmas chaves na resposta.
+    """
+    for rota in ("/api/state", "/api/estado"):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:8080{rota}", timeout=3.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as erro:
+            if erro.code != 404 or rota == "/api/estado":
+                raise
 
 
 def ceder_e_parar_http_8080(prazo_cessao_s: float = 120.0) -> None:
-    """Aguarda a cessão limpa da troca em `/api/estado` (sem requisição ativa) e encerra `napkin.server` em `:8080`.
+    """Aguarda a cessão limpa da troca em `/api/state` (sem requisição ativa) e encerra `napkin.server` em `:8080`.
 
     @param prazo_cessao_s Tempo máximo em segundos aguardando requisição ativa e cessão da sessão antes de recusar.
     @return None
-    @throws RuntimeError Se a porta `:8080` pertencer a outro serviço ou se ainda houver geração ativa após o prazo.
+    @throws RuntimeError Se a porta `:8080` pertencer a outro serviço, se ainda houver geração ativa após o prazo ou se
+            o servidor não disser o que está fazendo (por exemplo, porque exige token).
     @llmdoc Executado sob `PosseWindows(NOME_PEDIDO)` para que o servidor HTTP devolva a sessão da DLL antes de parar,
             nunca interrompendo à força uma requisição do usuário ainda em geração.
     """
@@ -964,24 +983,32 @@ def ceder_e_parar_http_8080(prazo_cessao_s: float = 120.0) -> None:
     inspecionar_dono_porta_8080()
     limite = time.monotonic() + max(5.0, float(prazo_cessao_s))
     ultimo_estado: dict | None = None
+    falha_leitura = "no answer"
     while time.monotonic() < limite:
         if not porta_8080_ativa():
             return
         try:
-            with urllib.request.urlopen("http://127.0.0.1:8080/api/estado", timeout=3.0) as resp:
-                est = json.loads(resp.read().decode("utf-8"))
-            if isinstance(est, dict):
-                ultimo_estado = est
+            est = ler_estado_http_8080()
+            ultimo_estado = est if isinstance(est, dict) else None
+            if ultimo_estado is not None:
                 sessao = ((est.get("real_engine") or {}).get("session"))
                 fila = int(est.get("queue") or 0)
                 estado_txt = str(est.get("state") or "")
                 if sessao in SESSOES_AUSENTES_HTTP and fila == 0 and estado_txt not in ESTADOS_GERANDO_HTTP:
                     break
-        except Exception:
+        except Exception as erro:
             if not porta_8080_ativa():
                 return
+            ultimo_estado, falha_leitura = None, str(erro)
+            if isinstance(erro, urllib.error.HTTPError) and erro.code in (401, 403):
+                break
         time.sleep(0.5)
 
+    if porta_8080_ativa() and ultimo_estado is None:
+        raise RuntimeError(
+            f"Refusing to force-stop HTTP :8080: could not read its state ({falha_leitura}), so a generation may be "
+            "in flight. Stop that server yourself and run the benchmark again."
+        )
     if porta_8080_ativa() and isinstance(ultimo_estado, dict):
         fila_ativa = int(ultimo_estado.get("queue") or 0)
         estado_ativo = str(ultimo_estado.get("state") or "")
@@ -1003,7 +1030,7 @@ def restaurar_http_8080(
 
     @param config_b4 Caminho Windows do JSON de configuração de produção (`B41439RMP26FASTR102.json`).
     @param liberar_posse Callback opcional chamado imediatamente após o novo `napkin.server` fazer bind em `:8080` e
-                         responder `/health == 200` (antes de `/api/motor/iniciar`, que adquire `PosseWindows`).
+                         responder `/health == 200` (antes de `/api/engine/start`, que adquire `PosseWindows`).
     @param python_exe Executável Python Windows para subir `napkin.server` (padrão: `PYTHON_WIN` / `sys.executable`).
     @return dict Resumo com `http_pid`, `health`, `engine_start`, `text_ok` e `vision_blue`.
     @throws RuntimeError Se a porta `:8080` não estiver livre, se o processo morrer, se `/health` falhar ou se as
@@ -1034,15 +1061,13 @@ def restaurar_http_8080(
                 python_exe or PYTHON_WIN,
                 "-m",
                 "napkin.server",
-                "--porta",
+                "--port",
                 "8080",
-                "--endereco",
+                "--host",
                 "127.0.0.1",
-                "--motor",
-                "real",
-                "--motor-configuracao",
+                "--engine-config",
                 config_b4,
-                "--banco",
+                "--metrics-db",
                 BANCO_HTTP_PADRAO,
             ],
             stdin=subprocess.DEVNULL,
@@ -1075,16 +1100,16 @@ def restaurar_http_8080(
             liberar_posse()
 
         req_ini = urllib.request.Request(
-            "http://127.0.0.1:8080/api/motor/iniciar",
+            "http://127.0.0.1:8080/api/engine/start",
             data=b"{}",
-            headers={"Content-Type": "application/json", "X-Solicitacao-Local": "1"},
+            headers={"Content-Type": "application/json", "X-Local-Request": "1"},
             method="POST",
         )
         with urllib.request.urlopen(req_ini, timeout=180.0) as resp:
             inicio_json = json.loads(resp.read().decode("utf-8"))
         fase_ini = ((inicio_json.get("engine_start") or {}).get("phase")) or inicio_json.get("phase")
         if fase_ini != "ready":
-            raise RuntimeError(f"Restored HTTP :8080 failed to reach 'ready' phase on /api/motor/iniciar: {inicio_json}")
+            raise RuntimeError(f"Restored HTTP :8080 failed to reach 'ready' phase on /api/engine/start: {inicio_json}")
 
         corpo_ok = json.dumps(
             {
@@ -1279,13 +1304,13 @@ def construir_prompt_calibrado(
 
         @param texto_usuario Conteúdo candidato da mensagem `user`.
         @return int Total exato de tokens.
-        @llmdoc Encapsula `motor.contar_tokens` com `enable_thinking=False`.
+        @llmdoc Encapsula `motor.count_tokens` com `enable_thinking=False`.
         """
-        return motor.contar_tokens(
-            [{"papel": "user", "conteudo": texto_usuario}],
-            sistema=carga.sistema,
-            variaveis_template=variaveis,
-        )
+        return motor.count_tokens({
+            "system": carga.sistema,
+            "messages": [{"role": "user", "content": texto_usuario}],
+            "template_variables": variaveis,
+        })
 
     tokens_base = contar(nucleo_sem_recheio)
     if contexto_alvo <= 0:
@@ -1412,15 +1437,15 @@ def rodar_fluxo_vaga(
     exigir_frio: bool = True,
     min_tokens_reaproveitados: int = 0,
 ) -> dict:
-    """Consome `motor.gerar(pedido)` gravando carimbos de tempo de alta resolução para cada marco de prefill e decode.
+    """Consome `motor.generate(pedido)` gravando carimbos de tempo de alta resolução para cada marco de prefill e decode.
 
     @param motor Instância viva de `MotorReal`.
     @param pedido Dicionário de pedido interno (`temperatura` configurável, `enable_thinking=False`).
     @param exigir_frio Quando verdadeiro (`cold`), falha alto se qualquer token do prefixo vier do cache Radix.
     @param min_tokens_reaproveitados Piso mínimo obrigatório de `tokens_reaproveitados` quando `warm` (`>= 2048`).
     @return dict Traço completo da vaga (`t_inicio`, `marcos_prefill`, `t_gerando`, `marcos_decode`, `tokens_reaproveitados`...).
-    @throws RuntimeError Se o fluxo emitir evento `erro`, encerrar sem `fim` ou violar o contrato `cold`/`warm` de cache.
-    @llmdoc Como a sessão já foi aberta com `iniciar_motor()`, `t_inicio` corresponde ao início efetivo da inferência.
+    @throws RuntimeError Se o fluxo emitir evento `error`, encerrar sem `end` ou violar o contrato `cold`/`warm` de cache.
+    @llmdoc Como a sessão já foi aberta com `start_engine()`, `t_inicio` corresponde ao início efetivo da inferência.
     """
     t_chamada = time.perf_counter()
     t_inicio = None
@@ -1432,65 +1457,65 @@ def rodar_fluxo_vaga(
     fim_ev = None
     partes_texto: list[str] = []
 
-    for ev in motor.gerar(pedido):
+    for ev in motor.generate(pedido):
         agora = time.perf_counter()
-        tipo = ev.get("tipo")
-        if tipo == "inicio":
+        tipo = ev.get("type")
+        if tipo == "start":
             t_inicio = agora
             inicio_ev = ev
-        elif tipo == "fase":
-            fase = ev.get("fase")
-            if fase == "lendo":
-                prog = float(ev.get("progresso") or 0.0)
+        elif tipo == "phase":
+            fase = ev.get("phase")
+            if fase == "reading":
+                prog = float(ev.get("progress") or 0.0)
                 if prog > 0.0:
                     marcos_prefill.append((agora, prog))
-            elif fase == "gerando":
+            elif fase == "generating":
                 t_gerando = agora
-        elif tipo == "texto":
-            delta_txt = ev.get("delta") if "delta" in ev else ev.get("texto", "")
+        elif tipo == "text":
+            delta_txt = ev.get("delta") or ""
             if delta_txt:
                 partes_texto.append(delta_txt)
                 marcos_decode.append((agora, max(1, len(delta_txt.encode("utf-8")))))
-        elif tipo == "erro":
+        elif tipo == "error":
             raise RuntimeError(f"Engine error on request {pedido.get('id')}: {ev}")
-        elif tipo == "fim":
+        elif tipo == "end":
             t_fim_ev = agora
             fim_ev = ev
 
     if fim_ev is None or inicio_ev is None:
-        raise RuntimeError(f"Stream ended without inicio/fim on request {pedido.get('id')}")
+        raise RuntimeError(f"Stream ended without start/end on request {pedido.get('id')}")
     if t_inicio is None:
         t_inicio = t_chamada
     if t_gerando is None:
         t_gerando = marcos_decode[0][0] if marcos_decode else (t_fim_ev or time.perf_counter())
 
-    reaproveitados_previsto_ini = inicio_ev.get("tokens_reaproveitados")
-    info_mr = fim_ev.get("motor_real") or {}
-    info_lt = fim_ev.get("lote") or {}
-    if info_lt.get("tokens_reaproveitados") is not None:
-        reaproveitados_efetivo: int | None = int(info_lt["tokens_reaproveitados"])
-    elif info_mr.get("tokens_reaproveitados") is not None:
-        reaproveitados_efetivo = int(info_mr["tokens_reaproveitados"])
+    reaproveitados_previsto_ini = inicio_ev.get("reused_tokens")
+    info_mr = fim_ev.get("real_engine") or {}
+    info_lt = fim_ev.get("batch") or {}
+    if info_lt.get("reused_tokens") is not None:
+        reaproveitados_efetivo: int | None = int(info_lt["reused_tokens"])
+    elif info_mr.get("reused_tokens") is not None:
+        reaproveitados_efetivo = int(info_mr["reused_tokens"])
     else:
         reaproveitados_efetivo = None
 
     if reaproveitados_efetivo is None:
         if exigir_frio or min_tokens_reaproveitados > 0:
             raise RuntimeError(
-                f"Engine fim event omitted actual tokens_reaproveitados on request {pedido.get('id')}: "
-                f"motor_real={info_mr}, lote={info_lt}"
+                f"Engine end event omitted actual reused_tokens on request {pedido.get('id')}: "
+                f"real_engine={info_mr}, batch={info_lt}"
             )
         reaproveitados_efetivo = 0
 
     if exigir_frio and reaproveitados_efetivo != 0:
         raise RuntimeError(
             f"Unexpected Radix prefix hit during cold benchmark ({pedido.get('id')}): "
-            f"effective={reaproveitados_efetivo} (predicted_inicio={reaproveitados_previsto_ini})"
+            f"effective={reaproveitados_efetivo} (predicted_start={reaproveitados_previsto_ini})"
         )
     if min_tokens_reaproveitados > 0 and reaproveitados_efetivo < min_tokens_reaproveitados:
         raise RuntimeError(
             f"Radix warm benchmark ({pedido.get('id')}) effectively reused only {reaproveitados_efetivo} tokens "
-            f"(expected >= {min_tokens_reaproveitados}; predicted_inicio={reaproveitados_previsto_ini})"
+            f"(expected >= {min_tokens_reaproveitados}; predicted_start={reaproveitados_previsto_ini})"
         )
 
     t_ultimo_tok = (
@@ -1501,7 +1526,7 @@ def rodar_fluxo_vaga(
     fonte_aceitacao = str(
         info_lt.get("fonte_mtp_aceitacao")
         or info_mr.get("fonte_mtp_aceitacao")
-        or ("stderr" if (fim_ev.get("metricas") or {}).get("mtp_aceitacao") is not None else "")
+        or ("stderr" if (fim_ev.get("metrics") or {}).get("mtp_acceptance") is not None else "")
     )
 
     return {
@@ -1511,11 +1536,11 @@ def rodar_fluxo_vaga(
         "t_ultimo_token": t_ultimo_tok,
         "marcos_prefill": marcos_prefill,
         "marcos_decode": marcos_decode,
-        "tokens_prompt": int(inicio_ev["tokens_prompt"]),
+        "tokens_prompt": int(inicio_ev["prompt_tokens"]),
         "tokens_reaproveitados": reaproveitados_efetivo,
-        "tokens_saida": int(fim_ev["tokens_saida"]),
-        "motivo": fim_ev.get("motivo"),
-        "metricas": fim_ev.get("metricas") or {},
+        "tokens_saida": int(fim_ev["output_tokens"]),
+        "motivo": fim_ev.get("reason"),
+        "metricas": fim_ev.get("metrics") or {},
         "fonte_mtp_aceitacao": fonte_aceitacao,
         "lote": info_lt,
         "amostra_texto": "".join(partes_texto)[:180],
@@ -1531,7 +1556,7 @@ def ponderar_eventos_decode_pos_ttft(
     """Converte os eventos `texto` pós-TTFT de uma vaga em marcos de conclusão de passo GPU ponderados por bytes UTF-8.
 
     @param marcos_decode Lista de `(instante_s, bytes_utf8)` não vazios emitidos pela vaga (incluindo o 1º token do TTFT).
-    @param tokens_saida Total exato de tokens gerados pela vaga segundo o evento `fim` do motor.
+    @param tokens_saida Total exato de tokens gerados pela vaga segundo o evento `end` do motor.
     @param t_ultimo_token Instante final de decode da vaga caso só exista 1 evento `texto` emitido.
     @param limiar_rajada_s Janela máxima (`3 ms`) para fundir tokens emitidos em rajada pelo mesmo passo de verificação
                            especulativa (`MTP k=3` ou `DFlash2 / Prompt Lookup T=8`).
@@ -1696,12 +1721,12 @@ def executar_celula(
     if modo_cache == "warm" and prompt_aquecimento is not None:
         ped_prime = {
             "id": f"prime_{modo}_t{temperatura:.3f}_b{vagas}_c{contexto_alvo}_{carga.chave}",
-            "sistema": carga.sistema,
-            "mensagens": [{"papel": "user", "conteudo": prompt_aquecimento}],
+            "system": carga.sistema,
+            "messages": [{"role": "user", "content": prompt_aquecimento}],
             "max_tokens": 16,
-            "temperatura": float(temperatura),
-            "parar": [],
-            "variaveis_template": {"enable_thinking": False},
+            "temperature": float(temperatura),
+            "stop": [],
+            "template_variables": {"enable_thinking": False},
         }
         rodar_fluxo_vaga(motor, ped_prime, exigir_frio=False, min_tokens_reaproveitados=0)
 
@@ -1729,12 +1754,12 @@ def executar_celula(
         pedidos = [
             {
                 "id": f"bench_{modo}_{modo_cache}_t{temperatura:.3f}_b{vagas}_c{contexto_alvo}_{carga.chave}_r{r}_s{s}",
-                "sistema": carga.sistema,
-                "mensagens": [{"papel": "user", "conteudo": lote_prompts[s][0]}],
+                "system": carga.sistema,
+                "messages": [{"role": "user", "content": lote_prompts[s][0]}],
                 "max_tokens": max_tokens_saida,
-                "temperatura": float(temperatura),
-                "parar": [],
-                "variaveis_template": {"enable_thinking": False},
+                "temperature": float(temperatura),
+                "stop": [],
+                "template_variables": {"enable_thinking": False},
             }
             for s in range(vagas)
         ]
@@ -1828,7 +1853,7 @@ def executar_celula(
                     f"(t_gerando={tr['t_gerando']:.6f}, t_ultimo_token={tr['t_ultimo_token']:.6f})."
                 )
             tokens_saida_total += tr["tokens_saida"]
-            ac = tr["metricas"].get("mtp_aceitacao")
+            ac = tr["metricas"].get("mtp_acceptance")
             if ac is not None:
                 soma_aceitacao.append(float(ac))
                 if tr.get("fonte_mtp_aceitacao"):
@@ -2531,8 +2556,8 @@ def gerar_relatorio_markdown(dados: dict, *, incluir_referencia_qwen4: bool = Tr
             "### Measurement Rules",
             "",
             "1. **Both Modes Measured on the Same Engine Commit (`Normal` & `--fast`):** Normal mode explicitly passes `gdn_mxfp4=0` (`MK395_GDN_MXFP4=0`) to both `residente_pesos.exe` and the `mk395_motor.dll` batch manifest so all GDN, QSA, and MTP dense projections run in standard `INT8`; `--fast` mode passes `gdn_mxfp4=6` (`MK395_GDN_MXFP4=6`, `W4A16` MXFP4 GDN `in_proj`/`out_proj`, QSA, and MTP dense projections, keeping GDN `b|a` gates and MTP MoE in `INT8`). Both modes run on a single clean `residente_pesos.exe` instance at a time.",
-            "2. **After-Inference-Start Timing:** The GPU weight resident and the batch session (`POST /api/motor/iniciar`) are already open before timing begins (`preparo_ms = 0`). Prefill timing starts when the request enters the engine (`inicio`) and ends when the first output token is ready (`fase = gerando`); decode timing spans from the first token to completion.",
-            "3. **Cold vs. Warm `Radix` Prefix Regimes (`--cache-modes cold,warm`):** In `cold` mode (default), every request prepends a unique deterministic session header at the opening of the user message (well within the first `2,048`-token Radix block) and selects a distinct passage offset so the first block hash never collides (`tokens_reaproveitados == 0` asserted fail-loud on actual `fim` reuse). In `warm` mode (`--warm-radix`, contexts `>= 2,560`), an untimed priming pass per `(mode, temperature, batch, context, workload)` cell populates the `2,048`-token Radix blocks of the shared prefix and every measured slot asserts effective `tokens_reaproveitados >= 2,048`.",
+            "2. **After-Inference-Start Timing:** The GPU weight resident and the batch session (`POST /api/engine/start`) are already open before timing begins (`preparo_ms = 0`). Prefill timing starts when the request enters the engine (`start`) and ends when the first output token is ready (`phase = generating`); decode timing spans from the first token to completion.",
+            "3. **Cold vs. Warm `Radix` Prefix Regimes (`--cache-modes cold,warm`):** In `cold` mode (default), every request prepends a unique deterministic session header at the opening of the user message (well within the first `2,048`-token Radix block) and selects a distinct passage offset so the first block hash never collides (`reused_tokens == 0` asserted fail-loud on actual `end` reuse). In `warm` mode (`--warm-radix`, contexts `>= 2,560`), an untimed priming pass per `(mode, temperature, batch, context, workload)` cell populates the `2,048`-token Radix blocks of the shared prefix and every measured slot asserts effective `reused_tokens >= 2,048`.",
             regra_corpus,
             "5. **Genuine `min / avg / max tok/s` Without Burst, Fencepost, or Single-Sample Fabrication:**",
             "   - **Prefill:** `avg` is total prefilled tokens divided by elapsed prefill wall time; `min` and `max` are recorded across `>= 1,024`-token `B=1` (or `>= 2,048 × B`-token `B >= 2`) cold prefill progress intervals and across aggregate batch prefill trials (`tok_prefill_batch / dur_prefill_batch`). The `Samples` column shows the exact sample count `n` per cell; when a cell consists of a single aggregate batch measurement (`n = 1`), `min` and `max` are explicitly marked `— (n=1)` rather than repeating `avg` three times.",
@@ -3004,26 +3029,26 @@ def executar_suite(args: argparse.Namespace) -> dict:
                 t_abertura = time.perf_counter()
                 motor = criar_motor("real", b, configuracao=str(cfg_temp))
                 try:
-                    recibo_ini = motor.iniciar_motor()
-                    if recibo_ini.get("fase") != "ready":
+                    recibo_ini = motor.start_engine()
+                    if recibo_ini.get("phase") != "ready":
                         raise RuntimeError(f"Engine failed to start for mode={modo} B={b}: {recibo_ini}")
-                    est_motor = motor.estado()
-                    modelo_id = str(est_motor.get("modelo_nome") or est_motor.get("modelo") or "Qwen3.8-Flash-Next")
+                    est_motor = motor.state()
+                    modelo_id = str(est_motor.get("model_name") or est_motor.get("model") or "Qwen3.8-Flash-Next")
                     modelos_por_modo[modo] = modelo_id
                     print(
                         f"[BENCH] mode={modo.upper()} B={b} ready in {time.perf_counter() - t_abertura:.2f}s "
-                        f"(model={modelo_id}, max_context={est_motor.get('contexto_max')})",
+                        f"(model={modelo_id}, max_context={est_motor.get('max_context')})",
                         flush=True,
                     )
 
                     ped_warmup = {
                         "id": f"warmup_{modo}_b{b}",
-                        "sistema": "Reply directly.",
-                        "mensagens": [{"papel": "user", "conteudo": f"[Warmup-{modo}-B{b}] Write two sentences about orbital mechanics."}],
+                        "system": "Reply directly.",
+                        "messages": [{"role": "user", "content": f"[Warmup-{modo}-B{b}] Write two sentences about orbital mechanics."}],
                         "max_tokens": 24,
-                        "temperatura": 0.0,
-                        "parar": [],
-                        "variaveis_template": {"enable_thinking": False},
+                        "temperature": 0.0,
+                        "stop": [],
+                        "template_variables": {"enable_thinking": False},
                     }
                     rodar_fluxo_vaga(motor, ped_warmup)
 
@@ -3092,7 +3117,7 @@ def executar_suite(args: argparse.Namespace) -> dict:
                                         gravar_markdown=False,
                                     )
                 finally:
-                    motor.desligar()
+                    motor.shut_down()
 
                 memoria_por_modo_e_lote[modo][str(b)] = extrair_memoria_troca(
                     pasta_trocas_b,

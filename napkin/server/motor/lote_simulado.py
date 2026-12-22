@@ -25,12 +25,12 @@ Responsabilidades:
   Windows); as linhas `imagem` aceitas ficam em `imagens_recebidas` para os testes.
 - `TokenizadorSimuladoLote`: um ID por caractere no prompt e um ID por palavra na saída.
 - `MotorLoteSimulado`: `Motor` com `capacidade` N sobre o `CondutorLote`, com conferência de contexto e o plano em
-  pedaços do M8B igual ao do motor real em lote e telemetria por sequência no `estado()`. Aceita o contrato de
-  ferramentas (E21) como o `MotorSimulado`: valida ferramentas, escolha e histórico, põe ferramentas e prefixo forçado
-  no prompt serializado e passa os eventos de cada vaga pelo `ferramentas.interpretar_eventos` da própria requisição.
+  pedaços do M8B igual ao do motor real em lote e telemetria por sequência no `state()`. Aceita o contrato de
+  ferramentas (E21) como o `SimulatedEngine`: valida ferramentas, escolha e histórico, põe ferramentas e prefixo forçado
+  no prompt serializado e passa os eventos de cada vaga pelo `parse_events` da própria requisição.
 
 @package napkin.server.motor
-@llmdoc Usado com `--motor simulado --vagas N` (N 2 ou 4) e nos testes da fila multiplexada. Tempo simulado:
+@llmdoc Usado com `--simulated --slots N` (N 2 ou 4) e nos testes da fila multiplexada. Tempo simulado:
         `escala_tempo` 0 roda instantâneo; maior que 0 dorme por linha, só para dar forma ao painel (nada aqui é
         medida nem estimativa do motor real).
 """
@@ -43,16 +43,19 @@ import threading
 import time
 from typing import Callable, Iterator
 
-from .base import MODELO_PADRAO, RECUSA_MOTOR, Motor, PedidoInvalido, exigir_texto, orcamento_saida
+from llm_http_server.contract import (REFUSAL_ENGINE, Capabilities, Engine, InvalidRequest, output_budget,
+                                      thinking_active)
+from llm_http_server.mock import SAMPLE_SENTENCES, SimulatedEngine, serialize_prompt
+from llm_http_server.tools import PreparedTools, parse_events, prepare_tools
+
+from .base import MODELO_PADRAO
 from .condutor_lote import CondutorLote, ErroLote, conduzir_sequencia, estado_de_lote
-from .ferramentas import PreparoFerramentas, interpretar_eventos, preparar_ferramentas, validar_historico
 from .prefixo_kv import (SUBBLOCO_PREFIXO, deve_guardar_fronteira_prefixo, fnv1a64_prefixo, guarda_prefixo,
                          plano_prefill_reaproveitado)
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, MARCA_PRONTO_LOTE, MARCA_PRONTO_PREFIXO,
                              TOKENS_TEXTO_DEPOIS_DA_IMAGEM, ErroProtocoloLote, ImagemLinha, RecusaLinha, RecusaSequencia)
 from .visao import PIXELS_MAXIMOS, TAMANHO_PATCH, chave_de_marcas, ids_da_chave
 from .real import BLOCO_EXTERNO, plano_prefill
-from .simulado import FRASES_EXEMPLO, MotorSimulado, serializar_prompt
 
 EOS_SIMULADO = 0
 BASE_PROMPT = 1_000_000
@@ -74,7 +77,7 @@ def _pedacos_vocabulario() -> list[str]:
     @return list[str] pedaços; o ID de um pedaço é a posição dele mais 1 (o 0 é o EOS).
     @llmdoc Ordem fixa (ordenada) para os IDs serem estáveis entre execuções.
     """
-    palavras = sorted({p for frase in FRASES_EXEMPLO for p in frase.split(" ")})
+    palavras = sorted({p for frase in SAMPLE_SENTENCES for p in frase.split(" ")})
     return palavras + [" " + p for p in palavras]
 
 
@@ -94,7 +97,7 @@ class TokenizadorSimuladoLote:
     def ids_prompt(texto: str) -> list[int]:
         """IDs do prompt serializado.
 
-        @param texto prompt serializado (`serializar_prompt`).
+        @param texto prompt serializado (`serialize_prompt`).
         @return list[int] um ID por caractere.
         @llmdoc O prompt nunca é decodificado.
         """
@@ -134,7 +137,7 @@ def resposta_da_sequencia(ids_prompt: list[int], tokens_resposta: tuple[int, int
     tamanho = sorteio.randint(*tokens_resposta)
     resposta, primeiro = [], True
     while len(resposta) < tamanho:
-        for palavra in sorteio.choice(FRASES_EXEMPLO).split(" "):
+        for palavra in sorteio.choice(SAMPLE_SENTENCES).split(" "):
             resposta.append(_ID_DO_PEDACO[palavra if primeiro else " " + palavra])
             primeiro = False
             if len(resposta) >= tamanho:
@@ -666,15 +669,13 @@ class ResidenteLoteSimulado:
         return acoes[partes[0]](partes)
 
 
-class MotorLoteSimulado(Motor):
+class MotorLoteSimulado(Engine):
     """Motor simulado com N vagas sobre o condutor em lote.
 
-    @llmdoc O núcleo lê `capacidade` e admite até N gerações ao mesmo tempo. As recusas antes do `inicio` são as do
-            motor real em lote: contexto (`orcamento_saida`); o plano é o de pedaços do M8B (`plano_prefill` com
+    @llmdoc O servidor lê `capacidades.vagas` e admite até N gerações ao mesmo tempo. As recusas antes do `start` são as do
+            motor real em lote: contexto (`output_budget`); o plano é o de pedaços do M8B (`plano_prefill` com
             pedaço).
     """
-
-    descricao_motor = "simulated batch engine"
 
     def __init__(self, capacidade: int = 2, contexto_max: int = CONTEXTO_VAGA, modelo: str = MODELO_PADRAO,
                  tokens_resposta: tuple[int, int] = (40, 220), escala_tempo: float = 0.0,
@@ -702,7 +703,9 @@ class MotorLoteSimulado(Motor):
         self.contexto_max = int(contexto_max)
         self.modelo = modelo
         self.pedaco = pedaco
-        self._regras = MotorSimulado(escala_tempo=0.0, raciocinio_padrao=raciocinio_padrao)
+        self.capabilities = Capabilities(slots=capacidade, max_context=self.contexto_max,
+                                       default_thinking=raciocinio_padrao)
+        self._regras = SimulatedEngine(self.capabilities)
         self.residente = residente or ResidenteLoteSimulado(capacidade, tokens_resposta, escala_tempo,
                                                             recusar_acima=recusar_acima, contexto=self.contexto_max,
                                                             pedaco=pedaco)
@@ -710,90 +713,88 @@ class MotorLoteSimulado(Motor):
         self.condutor = CondutorLote(self.residente.comando, capacidade, self.tokenizador.eos,
                                      vocabulario=len(PEDACOS) + 1)
 
-    def _preparar(self, pedido: dict) -> tuple[list[int], int, list[int], list[str], PreparoFerramentas]:
+    def _ids_prompt(self, pedido: dict) -> tuple[list[int], PreparedTools]:
+        """Tokeniza o prompt de um pedido já validado pelas regras do simulado.
+
+        @param pedido dict do contrato.
+        @return tuple (ids, ferramentas validadas).
+        """
+        preparo = prepare_tools(pedido)
+        return self.tokenizador.ids_prompt(serialize_prompt(pedido["messages"], pedido.get("system") or "",
+                                                             preparo.tools, preparo.prefix)), preparo
+
+    def _preparar(self, pedido: dict) -> tuple[list[int], int, list[int], list[str], PreparedTools]:
         """Valida, tokeniza e confere o pedido.
 
         @param pedido dict do contrato.
         @return tuple (ids, maximo, plano, paradas, ferramentas validadas do pedido).
-        @throws ValueError pedido malformado, ferramentas, escolha ou histórico inválidos; PedidoInvalido contexto
+        @throws ValueError pedido malformado, ferramentas, escolha ou histórico inválidos; InvalidRequest contexto
                 excedido.
-        @llmdoc Ponto único de `conferir_pedido` e `gerar`. A validação é a do `MotorSimulado` (`_validar_pedido`,
-                que devolve o `PreparoFerramentas`); ferramentas e prefixo forçado entram no prompt serializado, como
-                no simulado de uma vaga e no motor real.
+        @llmdoc Ponto único de `check_request` e `generate`. A validação e o texto do prompt são os do `SimulatedEngine`
+                do pacote; ferramentas e prefixo forçado entram no prompt, como no motor real.
         """
-        preparo = self._regras._validar_pedido(pedido)
-        ids = self.tokenizador.ids_prompt(serializar_prompt(pedido["mensagens"], pedido.get("sistema") or "",
-                                                            preparo.ferramentas, preparo.prefixo))
-        maximo = orcamento_saida(len(ids), pedido.get("max_tokens"), self.contexto_max)
+        self._regras.check_request(pedido)
+        ids, preparo = self._ids_prompt(pedido)
+        maximo = output_budget(len(ids), pedido.get("max_tokens"), self.capabilities)
         return (ids, maximo, plano_prefill(len(ids), BLOCO_EXTERNO, True, self.pedaco),
-                list(pedido.get("parar") or []), preparo)
+                list(pedido.get("stop") or []), preparo)
 
-    def conferir_pedido(self, pedido: dict) -> None:
+    def check_request(self, request: dict) -> None:
         """Confere o pedido sem ocupar vaga.
 
-        @param pedido dict do contrato.
+        @param request dict do contrato.
         @return None
-        @throws ValueError pedido malformado, ferramentas, escolha ou histórico inválidos; PedidoInvalido recusa por
+        @throws ValueError pedido malformado, ferramentas, escolha ou histórico inválidos; InvalidRequest recusa por
                 tamanho.
-        @llmdoc A mesma preparação de `gerar`.
+        @llmdoc A mesma preparação de `generate`.
         """
-        self._preparar(pedido)
+        self._preparar(request)
 
-    def contar_tokens(self, mensagens: list[dict], sistema: str = "", ferramentas: list | None = None,
-                      escolha_ferramenta: dict | None = None, variaveis_template: dict | None = None) -> int:
+    def count_tokens(self, request: dict) -> int:
         """Tokens do prompt simulado (um por caractere do prompt serializado).
 
-        @param mensagens lista de mensagens do contrato.
-        @param sistema texto de sistema.
-        @param ferramentas lista `ferramentas` do contrato, ou None.
-        @param escolha_ferramenta `escolha_ferramenta` do contrato, ou None (automática).
-        @param variaveis_template `variaveis_template` do pedido, ou None; aceito pelo contrato e sem efeito aqui.
-        @return int tokens do prompt serializado com ferramentas e o prefixo forçado.
-        @throws ValueError ferramentas, escolha ou histórico inválidos; PedidoInvalido `visao_ausente` com imagem.
-        @llmdoc Exato para este simulado: mesmo `preparar_ferramentas` e mesmo `serializar_prompt` de `_preparar`,
-                que não leva template; as variáveis dele não mudam a contagem nem o `tokens_prompt` da geração.
+        @param request dict do contrato; só os campos que formam o prompt são lidos.
+        @return int tokens do prompt com ferramentas e o prefixo forçado.
+        @throws ValueError ferramentas, escolha ou histórico inválidos; InvalidRequest `vision_missing` com imagem.
         """
-        exigir_texto(mensagens, self.descricao_motor)
-        validar_historico(mensagens)
-        preparo = preparar_ferramentas({"ferramentas": ferramentas, "escolha_ferramenta": escolha_ferramenta})
-        return len(self.tokenizador.ids_prompt(serializar_prompt(mensagens, sistema, preparo.ferramentas,
-                                                                 preparo.prefixo)))
+        self._regras.count_tokens(request)
+        return len(self._ids_prompt(request)[0])
 
-    def gerar(self, pedido: dict) -> Iterator[dict]:
+    def generate(self, request: dict) -> Iterator[dict]:
         """Gera os eventos de um pedido numa vaga do lote.
 
-        @param pedido dict do contrato.
+        @param request dict do contrato.
         @return Iterator[dict] inicio, fase lendo, fase gerando, raciocinio, texto, chamada, fim; ou erro como último.
-        @throws Nenhuma: falhas viram evento `erro`.
+        @throws Nenhuma: falhas viram evento `error`.
         @llmdoc As recusas limpas do motor falso (`recusado_seq`, `recusado`) saem como `erro` com `pedido_invalido`
-                depois do `inicio`, como a `recusa_motor` do lote 1. Os eventos da vaga passam pelo
-                `interpretar_eventos` com o `preparo` desta requisição (sem estado compartilhado entre vagas).
+                depois do `inicio`, como a `engine_refusal` do lote 1. Os eventos da vaga passam pelo
+                `parse_events` com o `preparo` desta requisição (sem estado compartilhado entre vagas).
         """
         try:
-            ids, maximo, plano, paradas, preparo = self._preparar(pedido)
-        except PedidoInvalido as recusa:
-            yield recusa.evento()
+            ids, maximo, plano, paradas, preparo = self._preparar(request)
+        except InvalidRequest as recusa:
+            yield recusa.event()
             return
         except ValueError as erro:
-            yield {"tipo": "erro", "mensagem": str(erro)}
+            yield {"type": "error", "message": str(erro)}
             return
-        id_requisicao = str(pedido.get("id") or "req_lote")
-        yield {"tipo": "inicio", "id": id_requisicao, "tokens_prompt": len(ids), "tokens_reaproveitados": 0}
-        yield {"tipo": "fase", "fase": "lendo", "progresso": 0.0}
+        id_requisicao = str(request.get("id") or "req_lote")
+        yield {"type": "start", "id": id_requisicao, "prompt_tokens": len(ids), "reused_tokens": 0}
+        yield {"type": "phase", "phase": "reading", "progress": 0.0}
         sequencia = None
         try:
             sequencia = self.condutor.admitir(id_requisicao, ids, plano, maximo)
-            yield from interpretar_eventos(conduzir_sequencia(self.condutor, sequencia, self.tokenizador, paradas),
-                                           preparo, self._regras._raciocinio_aberto(pedido, preparo))
+            yield from parse_events(conduzir_sequencia(self.condutor, sequencia, self.tokenizador, paradas),
+                                           preparo, thinking_active(request, self.capabilities))
         except (RecusaSequencia, RecusaLinha) as recusa:
-            yield PedidoInvalido(RECUSA_MOTOR, str(recusa)).evento()
+            yield InvalidRequest(REFUSAL_ENGINE, str(recusa)).event()
         except ErroLote as erro:
-            yield {"tipo": "erro", "mensagem": "%s: %s" % (type(erro).__name__, erro)}
+            yield {"type": "error", "message": "%s: %s" % (type(erro).__name__, erro)}
         finally:
             if sequencia is not None and not sequencia.concluida:
                 self.condutor.encerrar(sequencia)
 
-    def estado(self) -> dict:
+    def state(self) -> dict:
         """Estado do motor com a telemetria por sequência e do lote.
 
         @return dict do contrato mais `sequencias` (lista de `CondutorLote.telemetria`) e `lote`.

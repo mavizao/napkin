@@ -14,7 +14,7 @@ Responsabilidades:
 - Conferir o fim da troca nas duas gerações do residente: o da base B (ROCm 10.2) sem `hash_depois` e o das produções
   10.1 com `hash_antes` e `hash_depois`, que não são lidos (`SessaoTroca.encerrar`).
 - Conferir a chamada de ferramentas no motor real: ferramentas, histórico e prefixo forçado entregues ao tokenizador,
-  evento `chamada`, raciocínio aberto, queda para texto por `max_tokens`, `contar_tokens` com o mesmo prefixo
+  evento `chamada`, raciocínio aberto, queda para texto por `max_tokens`, `count_tokens` com o mesmo prefixo
   forçado e raciocínio desligado da geração, e o prompt longo com ferramentas pela rota em pedaços do 262k.
 - Conferir as recusas de pedido inválido antes da troca (contexto excedido e saída acima de 32000), inclusive pelo
   caminho inteiro de tradutor e fila até o 400, com e sem ferramentas, o limite pelo contexto carregado (32768 e 262144) e as duas rotas do
@@ -44,8 +44,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from napkin.server.motor import CHAVES_METRICAS
-from napkin.server.motor.base import MAX_TOKENS_PADRAO, SAIDA_MAXIMA, PedidoInvalido, orcamento_saida
+from apoio_servidor import contexto_da_rota
+from llm_http_server.contract import METRICS_KEYS, MAX_OUTPUT
 from napkin.server.motor.cessao import SondaFilaGPU
 from napkin.server.motor.real import (
     PEDACO_M8B,
@@ -602,8 +602,8 @@ def pedido(conteudo: str = "Oi", **extra) -> dict:
     @return dict pedido.
     @llmdoc Auxiliar.
     """
-    base = {"id": "req_01", "sistema": "", "mensagens": [{"papel": "user", "conteudo": conteudo}],
-            "max_tokens": 256, "temperatura": 0.0, "modelo": "mk395"}
+    base = {"id": "req_01", "system": "", "messages": [{"role": "user", "content": conteudo}],
+            "max_tokens": 256, "temperature": 0.0, "model": "mk395"}
     base.update(extra)
     return base
 
@@ -615,7 +615,7 @@ def texto_de(eventos: list[dict]) -> str:
     @return str resposta.
     @llmdoc Auxiliar.
     """
-    return "".join(e["delta"] for e in eventos if e["tipo"] == "texto")
+    return "".join(e["delta"] for e in eventos if e["type"] == "text")
 
 
 class TestesMotorReal(unittest.TestCase):
@@ -670,7 +670,7 @@ class TestesMotorReal(unittest.TestCase):
         """
         for motor in self.motores:
             try:
-                motor.desligar()
+                motor.shut_down()
             except ErroResidente:
                 pass
         self.residente.fechar()
@@ -709,33 +709,33 @@ class TestesMotorReal(unittest.TestCase):
     def test_sessao_continua_duas_requisicoes_numa_troca(self):
         """Duas requisições na mesma troca, eventos na ordem do contrato e texto completo."""
         motor = self.criar()
-        self.assertEqual(motor.modo, "sessao_continua")
+        self.assertEqual(motor.modo, "continuous_session")
         self.assertEqual(motor.prefill_m, 64)
         for numero in range(2):
-            eventos = list(motor.gerar(pedido("Conte algo %d" % numero)))
-            tipos = [e["tipo"] for e in eventos]
-            self.assertEqual(tipos[0], "inicio")
-            self.assertEqual(tipos[-1], "fim", eventos[-1])
-            self.assertIn("fase", tipos)
-            self.assertLess(tipos.index("fase"), tipos.index("texto"))
-            fases = [e for e in eventos if e["tipo"] == "fase"]
-            self.assertEqual(fases[-1], {"tipo": "fase", "fase": "gerando"})
-            self.assertEqual(fases[-2]["progresso"], 1.0)
+            eventos = list(motor.generate(pedido("Conte algo %d" % numero)))
+            tipos = [e["type"] for e in eventos]
+            self.assertEqual(tipos[0], "start")
+            self.assertEqual(tipos[-1], "end", eventos[-1])
+            self.assertIn("phase", tipos)
+            self.assertLess(tipos.index("phase"), tipos.index("text"))
+            fases = [e for e in eventos if e["type"] == "phase"]
+            self.assertEqual(fases[-1], {"type": "phase", "phase": "generating"})
+            self.assertEqual(fases[-2]["progress"], 1.0)
             self.assertEqual(texto_de(eventos), RESPOSTA)
             fim = eventos[-1]
-            self.assertEqual(fim["motivo"], "fim_turno")
-            self.assertEqual(fim["tokens_saida"], len(RESPOSTA))
-            self.assertEqual(set(fim["metricas"]), set(CHAVES_METRICAS))
-            self.assertIsNotNone(fim["metricas"]["mtp_aceitacao"])
-            self.assertIsNone(fim["metricas"]["engram_faltas"])
+            self.assertEqual(fim["reason"], "end_turn")
+            self.assertEqual(fim["output_tokens"], len(RESPOSTA))
+            self.assertEqual(set(fim["metrics"]), set(METRICS_KEYS))
+            self.assertIsNotNone(fim["metrics"]["mtp_acceptance"])
+            self.assertIsNone(fim["metrics"]["engram_misses"])
             inicio = eventos[0]
-            self.assertEqual(inicio["tokens_prompt"], motor.contar_tokens(pedido("Conte algo %d" % numero)["mensagens"]))
+            self.assertEqual(inicio["prompt_tokens"], motor.count_tokens(pedido("Conte algo %d" % numero)))
         self.assertEqual(len(self.residente.trocas), 1)
         linhas = self.residente.trocas[0]["linhas"]
         self.assertEqual(linhas.count("fim"), 2)
-        self.assertEqual(motor.estado()["estado"], "ocioso")
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "pronta")
-        motor.desligar()
+        self.assertEqual(motor.state()["state"], "idle")
+        self.assertEqual(motor.state()["real_engine"]["session"], "ready")
+        motor.shut_down()
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertFalse(self.residente.contaminado)
         self.assertNotIn("encerrar", [p["comando"] for p in self.residente.pedidos])
@@ -749,10 +749,10 @@ class TestesMotorReal(unittest.TestCase):
         """
         self.residente.hash_bancos_101 = True
         motor = self.criar()
-        eventos = list(motor.gerar(pedido("Conte algo")))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(pedido("Conte algo")))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         self.assertEqual(texto_de(eventos), RESPOSTA)
-        motor.desligar()
+        motor.shut_down()
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertFalse(self.residente.contaminado)
         self.assertTrue(self.trava_livre())
@@ -827,9 +827,9 @@ class TestesMotorReal(unittest.TestCase):
 
         with mock.patch.object(MotorReal, "_garantir_trava", garantir_registrando):
             motor = self.criar(argv_com(1048576, pesos))
-            self.assertEqual((motor.contexto_max, motor.estado()["vagas"]), (1048576, 1))
+            self.assertEqual((motor.contexto_max, motor.state()["slots"]), (1048576, 1))
             self.assertEqual(com_trava, [motor])
-            motor.desligar()
+            motor.shut_down()
             self.motores.remove(motor)
             with self.assertRaises(ContextoForaDaRegra) as recusa:
                 self.criar(argv_com(2097152, pesos))
@@ -846,11 +846,11 @@ class TestesMotorReal(unittest.TestCase):
     def test_troca_por_requisicao_com_plano_textual(self):
         """Rota 2048: uma troca por requisição, prefill_prompt_tokens no argv e blocos 2048 mais cauda."""
         motor = self.criar(ARGV_POR_REQUISICAO)
-        self.assertEqual(motor.modo, "troca_por_requisicao")
+        self.assertEqual(motor.modo, "session_per_request")
         conteudo = "x" * 5000
-        eventos = list(motor.gerar(pedido(conteudo, max_tokens=10)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        total = eventos[0]["tokens_prompt"]
+        eventos = list(motor.generate(pedido(conteudo, max_tokens=10)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        total = eventos[0]["prompt_tokens"]
         troca = self.residente.trocas[0]
         self.assertIn("prefill_prompt_tokens=%d" % total, troca["argv"])
         tamanhos = [len(l.split()) - 2 for l in troca["linhas"] if l.startswith("bloco ")]
@@ -858,14 +858,14 @@ class TestesMotorReal(unittest.TestCase):
         self.assertEqual(tamanhos[:2], [2048, 2048])
         self.assertEqual(troca["codigo"], 0)
         fim = eventos[-1]
-        self.assertEqual(fim["motivo"], "max_tokens")
-        self.assertEqual(fim["tokens_saida"], 10)
+        self.assertEqual(fim["reason"], "max_tokens")
+        self.assertEqual(fim["output_tokens"], 10)
         self.assertEqual(texto_de(eventos), RESPOSTA[:10])
-        self.assertEqual(fim["metricas"]["engram_faltas"], 200)
-        self.assertAlmostEqual(fim["metricas"]["engram_espera_ms"], 4.0)
-        self.assertEqual(fim["motor_real"]["final_troca"]["codigo"], 0)
-        curto = list(motor.gerar(pedido("curto", max_tokens=5)))
-        self.assertEqual(curto[-1]["tipo"], "fim", curto[-1])
+        self.assertEqual(fim["metrics"]["engram_misses"], 200)
+        self.assertAlmostEqual(fim["metrics"]["engram_wait_ms"], 4.0)
+        self.assertEqual(fim["real_engine"]["final_troca"]["codigo"], 0)
+        curto = list(motor.generate(pedido("curto", max_tokens=5)))
+        self.assertEqual(curto[-1]["type"], "end", curto[-1])
         self.assertEqual(len(self.residente.trocas), 2)
         self.assertFalse(any(a.startswith("prefill_NPU") for a in self.residente.trocas[1]["argv"]))
         self.assertEqual(self.residente.sessoes_controle, 2)
@@ -873,20 +873,20 @@ class TestesMotorReal(unittest.TestCase):
     def test_parada_corta_o_texto(self):
         """Sequência de parada encerra com motivo parada e sem o texto da parada."""
         motor = self.criar()
-        eventos = list(motor.gerar(pedido(parar=["Tudo"])))
-        self.assertEqual(eventos[-1]["motivo"], "parada")
+        eventos = list(motor.generate(pedido(stop=["Tudo"])))
+        self.assertEqual(eventos[-1]["reason"], "stop_sequence")
         self.assertEqual(texto_de(eventos), RESPOSTA[:RESPOSTA.index("Tudo")])
 
     def test_cancelamento_no_prefill_conclui_o_protocolo(self):
         """Fechar o gerador no meio do prefill ainda manda o prompt inteiro e o fim."""
         motor = self.criar()
         conteudo = "y" * 1000
-        geracao = motor.gerar(pedido(conteudo))
+        geracao = motor.generate(pedido(conteudo))
         total = None
         for evento in geracao:
-            if evento["tipo"] == "inicio":
-                total = evento["tokens_prompt"]
-            if evento["tipo"] == "fase" and evento.get("progresso", 0) > 0:
+            if evento["type"] == "start":
+                total = evento["prompt_tokens"]
+            if evento["type"] == "phase" and evento.get("progress", 0) > 0:
                 break
         geracao.close()
         linhas = self.residente.trocas[0]["linhas"]
@@ -894,8 +894,8 @@ class TestesMotorReal(unittest.TestCase):
             sum(1 for l in linhas if l.startswith("passo "))
         self.assertEqual(consumidos, total)
         self.assertEqual(linhas[-1], "fim")
-        self.assertEqual(motor.estado()["estado"], "ocioso")
-        seguinte = list(motor.gerar(pedido("depois")))
+        self.assertEqual(motor.state()["state"], "idle")
+        seguinte = list(motor.generate(pedido("depois")))
         self.assertEqual(texto_de(seguinte), RESPOSTA)
         self.assertEqual(len(self.residente.trocas), 1)
 
@@ -903,28 +903,28 @@ class TestesMotorReal(unittest.TestCase):
         """estado() acompanha lendo, gerando e ocioso."""
         motor = self.criar()
         vistos = []
-        for evento in motor.gerar(pedido()):
-            if evento["tipo"] in ("inicio", "texto"):
-                vistos.append(motor.estado()["estado"])
-        self.assertEqual(vistos[0], "lendo")
-        self.assertEqual(vistos[-1], "gerando")
-        estado = motor.estado()
-        self.assertEqual(estado["estado"], "ocioso")
-        self.assertEqual(estado["contexto_max"], 32768)
-        self.assertIsNone(estado["requisicao_atual"])
+        for evento in motor.generate(pedido()):
+            if evento["type"] in ("start", "text"):
+                vistos.append(motor.state()["state"])
+        self.assertEqual(vistos[0], "reading")
+        self.assertEqual(vistos[-1], "generating")
+        estado = motor.state()
+        self.assertEqual(estado["state"], "idle")
+        self.assertEqual(estado["max_context"], 32768)
+        self.assertIsNone(estado["current_request"])
 
     def test_liberacao_por_ociosidade_devolve_troca_canal_e_trava(self):
         """Ocioso, o motor encerra a troca com EOF, fecha o canal e solta a trava; a próxima requisição retoma."""
         motor = self.criar(liberar_apos_ocioso_s=0.3)
-        list(motor.gerar(pedido()))
+        list(motor.generate(pedido()))
         limite = time.monotonic() + 5
         while self.residente.trocas[0]["codigo"] is None and time.monotonic() < limite:
             time.sleep(0.05)
         time.sleep(0.2)
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertTrue(self.trava_livre())
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
-        eventos = list(motor.gerar(pedido("de novo")))
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
+        eventos = list(motor.generate(pedido("de novo")))
         self.assertEqual(texto_de(eventos), RESPOSTA)
         self.assertEqual(len(self.residente.trocas), 2)
         self.assertNotIn("encerrar", [p["comando"] for p in self.residente.pedidos])
@@ -933,19 +933,19 @@ class TestesMotorReal(unittest.TestCase):
         """Residente contaminado: erro explícito e nenhum pedido motor."""
         self.residente.contaminado = True
         motor = self.criar()
-        eventos = list(motor.gerar(pedido()))
-        self.assertEqual(eventos[-1]["tipo"], "erro")
-        self.assertIn("resident contaminated; no exchange requested", eventos[-1]["mensagem"])
+        eventos = list(motor.generate(pedido()))
+        self.assertEqual(eventos[-1]["type"], "error")
+        self.assertIn("resident contaminated; no exchange requested", eventos[-1]["message"])
         self.assertNotIn("motor", [p["comando"] for p in self.residente.pedidos])
-        self.assertEqual(motor.estado()["estado"], "erro")
+        self.assertEqual(motor.state()["state"], "error")
 
     def test_recusa_da_troca_vira_erro(self):
         """Recusa do residente vira evento erro, último da sequência."""
         self.residente.recusar = True
         motor = self.criar()
-        eventos = list(motor.gerar(pedido()))
-        self.assertEqual([e["tipo"] for e in eventos][-1], "erro")
-        self.assertNotIn("fim", [e["tipo"] for e in eventos])
+        eventos = list(motor.generate(pedido()))
+        self.assertEqual([e["type"] for e in eventos][-1], "error")
+        self.assertNotIn("end", [e["type"] for e in eventos])
 
     def conferir_recusa_limpa(self, argv, **extra) -> None:
         """`recusado <motivo>` na primeira linha: nada mais é enviado, a troca fecha limpa e o motor fica ocioso.
@@ -953,28 +953,28 @@ class TestesMotorReal(unittest.TestCase):
         @param argv argv do serve (um dos dois modos).
         @param extra campos extras do pedido recusado (por exemplo, `ferramentas`).
         @return None
-        @llmdoc O evento final é `erro` com `pedido_invalido` e `recusa_motor`, a troca termina com código 0 depois
+        @llmdoc O evento final é `erro` com `pedido_invalido` e `engine_refusal`, a troca termina com código 0 depois
                 de uma única linha, o residente segue limpo e o pedido seguinte é atendido numa troca nova.
         """
         self.residente.recusar_linha = True
         motor = self.criar(argv)
-        eventos = list(motor.gerar(pedido("x" * 3000, max_tokens=10, **extra)))
-        self.assertEqual(eventos[0]["tipo"], "inicio")
-        self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
-        self.assertIs(eventos[-1]["pedido_invalido"], True)
-        self.assertEqual(eventos[-1]["recusa"], "recusa_motor")
-        self.assertIn("text bloco does not contain", eventos[-1]["mensagem"])
+        eventos = list(motor.generate(pedido("x" * 3000, max_tokens=10, **extra)))
+        self.assertEqual(eventos[0]["type"], "start")
+        self.assertEqual(eventos[-1]["type"], "error", eventos[-1])
+        self.assertIs(eventos[-1]["invalid_request"], True)
+        self.assertEqual(eventos[-1]["refusal"], "engine_refusal")
+        self.assertIn("text bloco does not contain", eventos[-1]["message"])
         troca = self.residente.trocas[0]
         self.assertEqual(len(troca["linhas"]), 1)
         self.assertEqual(troca["codigo"], 0)
         self.assertFalse(self.residente.contaminado)
-        estado = motor.estado()
-        self.assertEqual(estado["estado"], "ocioso")
-        self.assertEqual(estado["motor_real"]["sessao"], "ausente")
-        self.assertIs(estado["motor_real"]["contaminado"], False)
+        estado = motor.state()
+        self.assertEqual(estado["state"], "idle")
+        self.assertEqual(estado["real_engine"]["session"], "absent")
+        self.assertIs(estado["real_engine"]["contaminated"], False)
         self.residente.recusar_linha = False
-        seguinte = list(motor.gerar(pedido("curto", max_tokens=5)))
-        self.assertEqual(seguinte[-1]["tipo"], "fim", seguinte[-1])
+        seguinte = list(motor.generate(pedido("curto", max_tokens=5)))
+        self.assertEqual(seguinte[-1]["type"], "end", seguinte[-1])
         self.assertEqual(len(self.residente.trocas), 2)
 
     def test_recusa_limpa_na_troca_por_requisicao(self):
@@ -999,7 +999,7 @@ class TestesMotorReal(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.criar([ARGV_CONTINUO[0], "C:\\outro\\persistente.hsaco", *ARGV_CONTINUO[1:]])
         argv = [a if not a.startswith("pesos=") else "pesos=C:/mk395/pesos" for a in ARGV_CONTINUO]
-        self.criar(argv).desligar()
+        self.criar(argv).shut_down()
         with self.assertRaises(ValueError):
             self.criar(ARGV_CONTINUO + ["prefill_prompt_tokens=10"])
         self.assertEqual(self.residente.pedidos, [])
@@ -1018,9 +1018,9 @@ class TestesMotorReal(unittest.TestCase):
     def test_falha_da_carga_aparece_no_erro_e_no_log_da_troca(self):
         """Motor que sai antes da prontidão: a exceção escrita no pipe de saída vai ao erro e ao log da troca."""
         self.residente.falha_carga = "manifesto_mtp without the header line"
-        eventos = list(self.criar().gerar(pedido()))
-        self.assertEqual(eventos[-1]["tipo"], "erro")
-        mensagem = eventos[-1]["mensagem"]
+        eventos = list(self.criar().generate(pedido()))
+        self.assertEqual(eventos[-1]["type"], "error")
+        mensagem = eventos[-1]["message"]
         self.assertIn("engine exited before it was ready", mensagem)
         self.assertIn("RESULTADO host failed with exception: manifesto_mtp without the header line", mensagem)
         logs = list((self.pasta / "trocas").glob("*/saida-fora-protocolo.txt"))
@@ -1034,7 +1034,7 @@ class TestesMotorReal(unittest.TestCase):
         """`RESULTADO ...` antes da primeira resposta não é resposta: vai ao log e a geração segue igual."""
         self.residente.saida_antes = ["RESULTADO resident load ok bancos_peso=3"]
         motor = self.criar()
-        self.assertEqual(texto_de(list(motor.gerar(pedido()))), RESPOSTA)
+        self.assertEqual(texto_de(list(motor.generate(pedido()))), RESPOSTA)
         logs = list((self.pasta / "trocas").glob("*/saida-fora-protocolo.txt"))
         self.assertEqual([log.read_text(encoding="utf-8") for log in logs],
                          ["RESULTADO resident load ok bancos_peso=3\n"])
@@ -1043,77 +1043,77 @@ class TestesMotorReal(unittest.TestCase):
         """Recusa o pedido ocupado sem abrir troca ou substituir o estado saudável por erro persistente."""
         motor = self.criar(liberar_apos_ocioso_s=0.2)
         limite = time.monotonic() + 5
-        while motor.estado()["motor_real"]["trava_gpu"] and time.monotonic() < limite:
+        while motor.state()["real_engine"]["gpu_lock"] and time.monotonic() < limite:
             time.sleep(0.05)
         with open(self.caminho_trava, "a") as dono:
             fcntl.flock(dono.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            eventos = list(motor.gerar(pedido()))
-        self.assertEqual(eventos[-1]["tipo"], "erro")
-        self.assertIn("bench busy", eventos[-1]["mensagem"])
-        self.assertEqual(motor.estado()["estado"], "ocioso")
-        self.assertIsNone(motor.estado()["motor_real"]["ultimo_erro"])
-        self.assertFalse(motor.estado()["motor_real"]["trava_gpu"])
+            eventos = list(motor.generate(pedido()))
+        self.assertEqual(eventos[-1]["type"], "error")
+        self.assertIn("bench busy", eventos[-1]["message"])
+        self.assertEqual(motor.state()["state"], "idle")
+        self.assertIsNone(motor.state()["real_engine"]["last_error"])
+        self.assertFalse(motor.state()["real_engine"]["gpu_lock"])
         self.assertEqual(self.residente.pedidos, [])
 
     def conferir_recusa_de_contexto(self, motor: MotorReal, eventos: list[dict],
-                                    recusa: str = "contexto_excedido") -> None:
-        """Confere a recusa antes da troca: só o evento `erro` de pedido inválido e o motor ocioso e limpo.
+                                    recusa: str = "context_exceeded") -> None:
+        """Confere a recusa antes da troca: só o evento `error` de pedido inválido e o motor ocioso e limpo.
 
         @param motor motor que recusou.
-        @param eventos eventos devolvidos por `gerar`.
-        @param recusa motivo esperado (`contexto_excedido` ou `saida_excedida`).
+        @param eventos eventos devolvidos por `generate`.
+        @param recusa motivo esperado (`context_exceeded` ou `saida_excedida`).
         @return None
-        @llmdoc Nenhum pedido ao residente, sessão ausente e sem `ultimo_erro`. A mensagem começa pelo texto em inglês
+        @llmdoc Nenhum pedido ao residente, sessão ausente e sem `last_error`. A mensagem começa pelo texto em inglês
                 da recusa, sem o nome da classe Python.
         """
-        self.assertEqual([e["tipo"] for e in eventos], ["erro"])
-        self.assertIs(eventos[0]["pedido_invalido"], True)
-        self.assertEqual(eventos[0]["recusa"], recusa)
-        self.assertRegex(eventos[0]["mensagem"], r"^(prompt of|max_tokens) \d+ ")
-        estado = motor.estado()
-        self.assertEqual(estado["estado"], "ocioso")
-        self.assertIsNone(estado["requisicao_atual"])
-        self.assertIsNone(estado["motor_real"]["ultimo_erro"])
-        self.assertEqual(estado["motor_real"]["sessao"], "ausente")
+        self.assertEqual([e["type"] for e in eventos], ["error"])
+        self.assertIs(eventos[0]["invalid_request"], True)
+        self.assertEqual(eventos[0]["refusal"], recusa)
+        self.assertRegex(eventos[0]["message"], r"^(prompt of|max_tokens) \d+ ")
+        estado = motor.state()
+        self.assertEqual(estado["state"], "idle")
+        self.assertIsNone(estado["current_request"])
+        self.assertIsNone(estado["real_engine"]["last_error"])
+        self.assertEqual(estado["real_engine"]["session"], "absent")
         self.assertEqual(self.residente.pedidos, [])
 
     def test_contexto_excedido_recusado_sem_troca(self):
-        """Prompt mais max_tokens além do contexto: PedidoInvalido com os números, motor ocioso, sem troca."""
+        """Prompt mais max_tokens além do contexto: InvalidRequest com os números, motor ocioso, sem troca."""
         motor = self.criar()
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 1000, max_tokens=SAIDA_MAXIMA)))
+        eventos = list(motor.generate(self.pedido_com_total(motor, 1000, max_tokens=MAX_OUTPUT)))
         self.conferir_recusa_de_contexto(motor, eventos)
         self.assertIn("prompt of 1000 tokens + max_tokens 32000 = 33000 tokens, above the context of 32768 tokens",
-                      eventos[0]["mensagem"])
-        seguinte = list(motor.gerar(pedido()))
-        self.assertEqual(seguinte[-1]["tipo"], "fim", seguinte[-1])
+                      eventos[0]["message"])
+        seguinte = list(motor.generate(pedido()))
+        self.assertEqual(seguinte[-1]["type"], "end", seguinte[-1])
 
     def test_contexto_no_limite_aceito_e_um_acima_recusado(self):
         """Prompt mais max_tokens igual a 32768 é atendido; 32769 é recusado antes da troca."""
         motor = self.criar()
         exato = self.pedido_com_total(motor, 1000, max_tokens=32768 - 1000)
-        eventos = list(motor.gerar(exato))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(eventos[0]["tokens_prompt"], 1000)
-        motor.desligar()
+        eventos = list(motor.generate(exato))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(eventos[0]["prompt_tokens"], 1000)
+        motor.shut_down()
         self.residente.pedidos.clear()
         acima = self.pedido_com_total(motor, 1000, max_tokens=32768 - 1000 + 1)
-        eventos = list(motor.gerar(acima))
+        eventos = list(motor.generate(acima))
         self.conferir_recusa_de_contexto(motor, eventos)
-        self.assertIn("prompt of 1000 tokens + max_tokens 31769 = 32769 tokens", eventos[0]["mensagem"])
+        self.assertIn("prompt of 1000 tokens + max_tokens 31769 = 32769 tokens", eventos[0]["message"])
 
     def test_max_tokens_ausente_limitado_ao_contexto_livre(self):
         """Sem max_tokens, o prompt que deixa espaço é atendido; o que ocupa o contexto inteiro é recusado."""
         motor = self.criar()
         livre = self.pedido_com_total(motor, 32768 - 5, max_tokens=None)
-        eventos = list(motor.gerar(livre))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertLessEqual(eventos[-1]["tokens_saida"], 5)
-        motor.desligar()
+        eventos = list(motor.generate(livre))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertLessEqual(eventos[-1]["output_tokens"], 5)
+        motor.shut_down()
         self.residente.pedidos.clear()
         cheio = self.pedido_com_total(motor, 32768, max_tokens=None)
-        eventos = list(motor.gerar(cheio))
+        eventos = list(motor.generate(cheio))
         self.conferir_recusa_de_contexto(motor, eventos)
-        self.assertIn("prompt of 32768 tokens fills the whole context of 32768 tokens", eventos[0]["mensagem"])
+        self.assertIn("prompt of 32768 tokens leaves no room for output in the context of 32768 tokens", eventos[0]["message"])
 
     def test_contexto_excedido_vira_400_pelos_tradutores_e_fila(self):
         """Anthropic e OpenAI, com e sem fluxo e com e sem ferramentas: 400 invalid_request_error, fila com 400.
@@ -1123,31 +1123,22 @@ class TestesMotorReal(unittest.TestCase):
                 residente falso. A conferência prévia recusa antes de abrir a resposta, então em fluxo também sai
                 400 JSON, sem SSE; a fila registra 400 em todos os casos e o residente não recebe nenhum pedido.
         """
-        from napkin.server.metricas.registro import Registro
-        from napkin.server.nucleo.fila import FilaMultiplexada
-        from napkin.server.tradutores import anthropic, openai
+        from llm_http_server.metrics.registry import Registry
+        from llm_http_server.core.queue import MultiplexedQueue
+        from llm_http_server.translators import anthropic, openai
 
-        registro = Registro(str(self.pasta / "metricas.sqlite"), gravacao_automatica=False)
-        self.addCleanup(registro.fechar)
+        registro = Registry(str(self.pasta / "metricas.sqlite"), automatic_writes=False)
+        self.addCleanup(registro.close)
         motor = self.criar()
-        fila = FilaMultiplexada(motor, registro)
+        fila = MultiplexedQueue(motor, registro)
         mensagens = [{"role": "user", "content": "z" * 1000}]
-        corpo_anthropic = {"model": "Qwen3.8-Flash-Next", "max_tokens": SAIDA_MAXIMA, "messages": mensagens}
-        corpo_openai = {"model": "Qwen3.8-Flash-Next", "max_tokens": SAIDA_MAXIMA, "messages": mensagens}
+        corpo_anthropic = {"model": "Qwen3.8-Flash-Next", "max_tokens": MAX_OUTPUT, "messages": mensagens}
+        corpo_openai = {"model": "Qwen3.8-Flash-Next", "max_tokens": MAX_OUTPUT, "messages": mensagens}
         ferramenta_anthropic = {"name": "ler", "input_schema": FERRAMENTAS_REAL[0]["function"]["parameters"]}
-
-        def contexto(corpo: dict) -> dict:
-            """Contexto mínimo do núcleo para chamar a rota direto.
-
-            @param corpo corpo JSON decodificado.
-            @return dict contexto com a fila no lugar do motor.
-            @llmdoc Registro None porque os tradutores não o usam.
-            """
-            return {"corpo": corpo, "cabecalhos": {}, "consulta": {}, "motor": fila, "registro": None}
 
         for fluxo in (False, True):
             for extra in ({}, {"tools": [ferramenta_anthropic]}):
-                resposta = anthropic.tratar_mensagens(contexto(dict(corpo_anthropic, stream=fluxo, **extra)))
+                resposta = anthropic.handle_messages(contexto_da_rota(dict(corpo_anthropic, stream=fluxo, **extra), fila))
                 self.assertEqual(resposta["status"], 400, (fluxo, extra))
                 self.assertNotIn("sse", resposta)
                 self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
@@ -1158,23 +1149,23 @@ class TestesMotorReal(unittest.TestCase):
                                            ("chat with tools", openai.chat_completions,
                                             dict(corpo_openai, tools=FERRAMENTAS_REAL)),
                                            ("completions", openai.completions,
-                                            {"model": "Qwen3.8-Flash-Next", "max_tokens": SAIDA_MAXIMA, "prompt": "z" * 1000})):
-                resposta = funcao(contexto(dict(corpo, stream=fluxo)))
+                                            {"model": "Qwen3.8-Flash-Next", "max_tokens": MAX_OUTPUT, "prompt": "z" * 1000})):
+                resposta = funcao(contexto_da_rota(dict(corpo, stream=fluxo), fila))
                 self.assertEqual(resposta["status"], 400, (caminho, fluxo))
                 self.assertNotIn("sse", resposta)
                 self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
                 self.assertEqual(resposta["json"]["error"]["code"], "context_length_exceeded")
                 self.assertIn("above the context of 32768 tokens", resposta["json"]["error"]["message"])
 
-        self.assertEqual([linha["status"] for linha in registro.requisicoes(20)], [400] * 10)
-        estado = motor.estado()
-        self.assertEqual(estado["estado"], "ocioso")
-        self.assertIsNone(estado["motor_real"]["ultimo_erro"])
-        self.assertEqual(estado["motor_real"]["sessao"], "ausente")
+        self.assertEqual([linha["status"] for linha in registro.requests(20)], [400] * 10)
+        estado = motor.state()
+        self.assertEqual(estado["state"], "idle")
+        self.assertIsNone(estado["real_engine"]["last_error"])
+        self.assertEqual(estado["real_engine"]["session"], "absent")
         self.assertEqual(self.residente.pedidos, [])
-        valida = anthropic.tratar_mensagens(contexto(dict(corpo_anthropic, max_tokens=64)))
+        valida = anthropic.handle_messages(contexto_da_rota(dict(corpo_anthropic, max_tokens=64), fila))
         self.assertEqual(valida["status"], 200, valida)
-        self.assertEqual(registro.requisicoes(1)[0]["status"], 200)
+        self.assertEqual(registro.requests(1)[0]["status"], 200)
 
     def test_chamada_de_ferramenta_com_historico(self):
         """Ferramentas e histórico chegam ao template; a chamada gerada vira evento `chamada` e motivo `chamada`.
@@ -1185,17 +1176,17 @@ class TestesMotorReal(unittest.TestCase):
         self.residente.resposta = "Vou ver.\n" + CHAMADA_LER
         tokenizador = TokenizadorFalso()
         motor = self.criar(tokenizador=tokenizador)
-        historico = [{"papel": "user", "conteudo": "leia"},
-                     {"papel": "assistant", "conteudo": "", "chamadas": [
-                         {"id": "c1", "nome": "ler", "argumentos": {"caminho": "/a"}}]},
-                     {"papel": "tool", "conteudo": "conteúdo", "id_chamada": "c1"},
-                     {"papel": "user", "conteudo": "e o outro?"}]
-        eventos = list(motor.gerar(pedido(mensagens=historico, ferramentas=FERRAMENTAS_REAL)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(eventos[-1]["motivo"], "chamada")
+        historico = [{"role": "user", "content": "leia"},
+                     {"role": "assistant", "content": "", "tool_calls": [
+                         {"id": "c1", "name": "ler", "arguments": {"caminho": "/a"}}]},
+                     {"role": "tool", "content": "conteúdo", "tool_call_id": "c1"},
+                     {"role": "user", "content": "e o outro?"}]
+        eventos = list(motor.generate(pedido(messages=historico, tools=FERRAMENTAS_REAL)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(eventos[-1]["reason"], "tool_call")
         self.assertEqual(texto_de(eventos), "Vou ver.")
-        chamada, = [e for e in eventos if e["tipo"] == "chamada"]
-        self.assertEqual((chamada["nome"], chamada["argumentos"]), ("ler", {"caminho": "/b", "linhas": 3}))
+        chamada, = [e for e in eventos if e["type"] == "tool_call"]
+        self.assertEqual((chamada["name"], chamada["arguments"]), ("ler", {"caminho": "/b", "linhas": 3}))
         enviado = tokenizador.ultima_chamada
         self.assertEqual(enviado["ferramentas"], FERRAMENTAS_REAL)
         self.assertEqual(enviado["prefixo_resposta"], "")
@@ -1215,33 +1206,33 @@ class TestesMotorReal(unittest.TestCase):
         self.residente.resposta = "<parameter=caminho>\n/c\n</parameter>\n</function>\n</tool_call>"
         tokenizador = TokenizadorFalso(raciocinio=True)
         motor = self.criar(tokenizador=tokenizador)
-        eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL,
-                                          escolha_ferramenta={"tipo": "especifica", "nome": "ler"})))
-        self.assertEqual(eventos[-1]["motivo"], "chamada", eventos[-1])
-        self.assertEqual([e["argumentos"] for e in eventos if e["tipo"] == "chamada"], [{"caminho": "/c"}])
+        eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL,
+                                          tool_choice={"type": "specific", "name": "ler"})))
+        self.assertEqual(eventos[-1]["reason"], "tool_call", eventos[-1])
+        self.assertEqual([e["arguments"] for e in eventos if e["type"] == "tool_call"], [{"caminho": "/c"}])
         self.assertEqual(tokenizador.ultima_chamada["prefixo_resposta"], "<tool_call>\n<function=ler>\n")
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], {"enable_thinking": False})
-        self.assertTrue(eventos[0]["tokens_prompt"] > len("<user>Oi<assistant>"))
-        motor.desligar()
+        self.assertTrue(eventos[0]["prompt_tokens"] > len("<user>Oi<assistant>"))
+        motor.shut_down()
         self.residente.resposta = "Talvez <tool_call> ajude.\n</think>\n\n" + CHAMADA_LER
-        eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL)))
+        eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL)))
         self.assertEqual(texto_de(eventos), "")
-        self.assertEqual("".join(e["delta"] for e in eventos if e["tipo"] == "raciocinio"), "Talvez <tool_call> ajude.")
-        self.assertEqual([e["tipo"] for e in eventos if e["tipo"] in ("raciocinio", "chamada")][-1], "chamada")
-        self.assertEqual(eventos[-1]["motivo"], "chamada")
-        motor.desligar()
+        self.assertEqual("".join(e["delta"] for e in eventos if e["type"] == "thinking"), "Talvez <tool_call> ajude.")
+        self.assertEqual([e["type"] for e in eventos if e["type"] in ("thinking", "tool_call")][-1], "tool_call")
+        self.assertEqual(eventos[-1]["reason"], "tool_call")
+        motor.shut_down()
         self.residente.resposta = "Vou ver.\n</think>\n\nPronto."
-        eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL)))
-        self.assertEqual("".join(e["delta"] for e in eventos if e["tipo"] == "raciocinio"), "Vou ver.")
+        eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL)))
+        self.assertEqual("".join(e["delta"] for e in eventos if e["type"] == "thinking"), "Vou ver.")
         self.assertEqual(texto_de(eventos), "Pronto.")
-        self.assertEqual(eventos[-1]["motivo"], "fim_turno")
-        motor.desligar()
+        self.assertEqual(eventos[-1]["reason"], "end_turn")
+        motor.shut_down()
         self.residente.resposta = "Vou ler.\n" + CHAMADA_LER
-        eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL,
-                                          variaveis_template={"enable_thinking": False})))
-        self.assertFalse(any(e["tipo"] == "raciocinio" for e in eventos))
+        eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL,
+                                          template_variables={"enable_thinking": False})))
+        self.assertFalse(any(e["type"] == "thinking" for e in eventos))
         self.assertEqual(texto_de(eventos), "Vou ler.")
-        self.assertEqual(eventos[-1]["motivo"], "chamada")
+        self.assertEqual(eventos[-1]["reason"], "tool_call")
 
     def test_chamada_cortada_por_max_tokens_cai_para_texto(self):
         """Chamada sem fechar no fim volta como texto, com motivo max_tokens e diagnóstico no `fim`.
@@ -1251,11 +1242,11 @@ class TestesMotorReal(unittest.TestCase):
         """
         self.residente.resposta = CHAMADA_LER
         motor = self.criar()
-        eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL, max_tokens=20)))
-        self.assertEqual(eventos[-1]["motivo"], "max_tokens", eventos[-1])
+        eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL, max_tokens=20)))
+        self.assertEqual(eventos[-1]["reason"], "max_tokens", eventos[-1])
         self.assertEqual(texto_de(eventos), CHAMADA_LER[:20])
-        self.assertEqual(eventos[-1]["diagnostico_ferramentas"], ["call without </tool_call> at the end of generation"])
-        self.assertFalse(any(e["tipo"] == "chamada" for e in eventos))
+        self.assertEqual(eventos[-1]["tool_diagnostics"], ["call without </tool_call> at the end of generation"])
+        self.assertFalse(any(e["type"] == "tool_call" for e in eventos))
 
     def test_contar_tokens_com_ferramentas(self):
         """contar_tokens repassa as ferramentas ao template.
@@ -1265,10 +1256,10 @@ class TestesMotorReal(unittest.TestCase):
         """
         tokenizador = TokenizadorFalso()
         motor = self.criar(tokenizador=tokenizador)
-        motor.contar_tokens([{"papel": "user", "conteudo": "oi"}], "", FERRAMENTAS_REAL)
+        motor.count_tokens(pedido("oi", tools=FERRAMENTAS_REAL))
         self.assertEqual(tokenizador.ultima_chamada["ferramentas"], FERRAMENTAS_REAL)
         with self.assertRaises(ValueError):
-            motor.contar_tokens([{"papel": "user", "conteudo": "oi"}], "", [{"type": "web"}])
+            motor.count_tokens(pedido("oi", tools=[{"type": "web"}]))
 
     def test_contar_tokens_com_escolha_forcada(self):
         """contar_tokens com escolha específica monta o mesmo prompt da geração: prefixo e raciocínio desligado (A2).
@@ -1280,17 +1271,17 @@ class TestesMotorReal(unittest.TestCase):
         self.residente.resposta = "<parameter=caminho>\n/c\n</parameter>\n</function>\n</tool_call>"
         tokenizador = TokenizadorFalso(raciocinio=True)
         motor = self.criar(tokenizador=tokenizador)
-        escolha = {"tipo": "especifica", "nome": "ler"}
-        mensagens = pedido()["mensagens"]
-        contado = motor.contar_tokens(mensagens, "", FERRAMENTAS_REAL, escolha)
+        escolha = {"type": "specific", "name": "ler"}
+        contado = motor.count_tokens(pedido(tools=FERRAMENTAS_REAL, tool_choice=escolha))
         self.assertEqual(tokenizador.ultima_chamada["prefixo_resposta"], "<tool_call>\n<function=ler>\n")
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], {"enable_thinking": False})
-        self.assertGreater(contado, motor.contar_tokens(mensagens, "", FERRAMENTAS_REAL))
+        self.assertGreater(contado, motor.count_tokens(pedido(tools=FERRAMENTAS_REAL)))
         self.assertIsNone(tokenizador.ultima_chamada["variaveis_template"])
-        eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL, escolha_ferramenta=escolha)))
-        self.assertEqual(eventos[0]["tokens_prompt"], contado)
+        eventos = list(motor.generate(pedido(tools=FERRAMENTAS_REAL, tool_choice=escolha)))
+        self.assertEqual(eventos[0]["prompt_tokens"], contado)
         with self.assertRaises(ValueError):
-            motor.contar_tokens(mensagens, "", FERRAMENTAS_REAL, {"tipo": "especifica", "nome": "outra"})
+            motor.count_tokens(pedido(tools=FERRAMENTAS_REAL,
+                                       tool_choice={"type": "specific", "name": "outra"}))
 
     def test_contar_tokens_com_variaveis_do_pedido(self):
         """contar_tokens leva ao template as mesmas variáveis do pedido que a geração leva (raciocínio desligado).
@@ -1301,14 +1292,13 @@ class TestesMotorReal(unittest.TestCase):
         """
         tokenizador = TokenizadorFalso(raciocinio=True)
         motor = self.criar(tokenizador=tokenizador)
-        mensagens = pedido()["mensagens"]
         desligado = {"enable_thinking": False}
-        contado = motor.contar_tokens(mensagens, "", None, None, desligado)
+        contado = motor.count_tokens(dict(pedido(), template_variables=desligado))
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], desligado)
-        eventos = list(motor.gerar(dict(pedido(), variaveis_template=desligado)))
+        eventos = list(motor.generate(dict(pedido(), template_variables=desligado)))
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], desligado)
-        self.assertEqual(eventos[0]["tokens_prompt"], contado)
-        motor.contar_tokens(mensagens)
+        self.assertEqual(eventos[0]["prompt_tokens"], contado)
+        motor.count_tokens(pedido())
         self.assertIsNone(tokenizador.ultima_chamada["variaveis_template"])
 
     def test_262k_ferramentas_em_pedacos(self):
@@ -1321,12 +1311,12 @@ class TestesMotorReal(unittest.TestCase):
         """
         self.residente.resposta = "Vou ver.\n" + CHAMADA_LER
         motor = self.criar_262k()
-        longo = dict(self.pedido_com_total(motor, 30000, max_tokens=SAIDA_MAXIMA), ferramentas=FERRAMENTAS_REAL)
-        eventos = list(motor.gerar(longo))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(eventos[-1]["motivo"], "chamada")
-        self.assertEqual(eventos[0]["tokens_prompt"], 30000)
-        self.assertEqual([e["argumentos"] for e in eventos if e["tipo"] == "chamada"], [{"caminho": "/b", "linhas": 3}])
+        longo = dict(self.pedido_com_total(motor, 30000, max_tokens=MAX_OUTPUT), tools=FERRAMENTAS_REAL)
+        eventos = list(motor.generate(longo))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(eventos[-1]["reason"], "tool_call")
+        self.assertEqual(eventos[0]["prompt_tokens"], 30000)
+        self.assertEqual([e["arguments"] for e in eventos if e["type"] == "tool_call"], [{"caminho": "/b", "linhas": 3}])
         troca = self.residente.trocas[0]
         self.assertEqual(troca["argv"].count("prefill_pedaco_M8B=%d" % PEDACO_M8B), 1)
         self.assertEqual([len(l.split()) - 2 for l in troca["linhas"] if l.startswith("bloco ")],
@@ -1343,31 +1333,31 @@ class TestesMotorReal(unittest.TestCase):
         @return dict pedido.
         @llmdoc Um caractere por token: desconta o que o template acrescenta em volta do conteúdo.
         """
-        moldura = motor.contar_tokens(pedido("")["mensagens"])
+        moldura = motor.count_tokens(pedido(""))
         resultado = pedido("z" * (total - moldura), max_tokens=max_tokens)
         if max_tokens is None:
             del resultado["max_tokens"]
-        self.assertEqual(motor.contar_tokens(resultado["mensagens"]), total)
+        self.assertEqual(motor.count_tokens(resultado), total)
         return resultado
 
     def test_m8b_8000_vai_em_linha_unica(self):
         """Com prefill_M8B=sim, o prompt de 8000 tokens vai numa linha bloco única de 8000."""
         motor = self.criar(ARGV_M8B)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 8000)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 8000)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         troca = self.residente.trocas[0]
         self.assertIn("prefill_prompt_tokens=8000", troca["argv"])
         self.assertIn("prefill_M8B=sim", troca["argv"])
         tamanhos = [len(l.split()) - 2 for l in troca["linhas"] if l.startswith("bloco ")]
         self.assertEqual(tamanhos, [8000])
         self.assertFalse(any(a.startswith("prefill_pedaco_M8B=") for a in troca["argv"]))
-        self.assertEqual(motor.estado()["estado"], "ocioso")
+        self.assertEqual(motor.state()["state"], "idle")
 
     def test_m8b_no_limite_aceito(self):
         """Prefixo de exatamente 19600 (o medido): linha única de 19600, nenhum passo e sem pedaço no argv."""
         motor = self.criar(ARGV_M8B)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, PREFIXO_MAXIMO_BLOCO_UNICO)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, PREFIXO_MAXIMO_BLOCO_UNICO)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         troca = self.residente.trocas[0]
         linhas = troca["linhas"]
         self.assertEqual([len(l.split()) - 2 for l in linhas if l.startswith("bloco ")], [19600])
@@ -1377,8 +1367,8 @@ class TestesMotorReal(unittest.TestCase):
     def test_m8b_cauda_curta_em_passos(self):
         """9 blocos de 2048 mais cauda de 10: linha única de 18432 e 10 passos."""
         motor = self.criar(ARGV_M8B)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 18442)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 18442)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         linhas = self.residente.trocas[0]["linhas"]
         self.assertEqual([len(l.split()) - 2 for l in linhas if l.startswith("bloco ")], [18432])
         self.assertEqual(sum(1 for l in linhas if l.startswith("passo ")), 10)
@@ -1395,8 +1385,8 @@ class TestesMotorReal(unittest.TestCase):
                 vão nas posições seguidas do mesmo KV e a troca termina com código 0 e o residente limpo.
         """
         antes = len(self.residente.trocas)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, total)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, total)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         troca = self.residente.trocas[antes]
         self.assertEqual(troca["argv"].count("prefill_pedaco_M8B=%d" % PEDACO_M8B), 1)
         self.assertEqual(troca["argv"].count("prefill_prompt_tokens=%d" % total), 1)
@@ -1408,15 +1398,15 @@ class TestesMotorReal(unittest.TestCase):
         self.assertEqual(sum(tamanhos) + passos, total)
         self.assertEqual(troca["codigo"], 0)
         self.assertFalse(self.residente.contaminado)
-        self.assertEqual(motor.estado()["estado"], "ocioso")
+        self.assertEqual(motor.state()["state"], "idle")
 
     def test_m8b_acima_do_limite_vai_em_pedacos(self):
         """Um token acima de 19600 e os 19640 da troca 45: pedaços de 8192 em vez da recusa de antes."""
         motor = self.criar(ARGV_M8B)
         self.conferir_rota_longa(motor, PREFIXO_MAXIMO_BLOCO_UNICO + 1, [8192, 8192, 3217])
         self.conferir_rota_longa(motor, 19640, [8192, 8192, 3256])
-        seguinte = list(motor.gerar(self.pedido_com_total(motor, 3000)))
-        self.assertEqual(seguinte[-1]["tipo"], "fim", seguinte[-1])
+        seguinte = list(motor.generate(self.pedido_com_total(motor, 3000)))
+        self.assertEqual(seguinte[-1]["type"], "end", seguinte[-1])
         self.assertFalse(any(a.startswith("prefill_pedaco_M8B=") for a in self.residente.trocas[-1]["argv"]))
 
     def test_262k_30000_e_257000_em_pedacos(self):
@@ -1432,32 +1422,32 @@ class TestesMotorReal(unittest.TestCase):
     def test_262k_8000_em_linha_unica(self):
         """Contexto 262144: o prompt de 8000 continua numa linha única, sem pedaço no argv."""
         motor = self.criar_262k()
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 8000)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 8000)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         troca = self.residente.trocas[0]
         self.assertEqual([len(l.split()) - 2 for l in troca["linhas"] if l.startswith("bloco ")], [8000])
         self.assertFalse(any(a.startswith("prefill_pedaco_M8B=") for a in troca["argv"]))
-        self.assertEqual(motor.estado()["contexto_max"], CONTEXTO_262K)
+        self.assertEqual(motor.state()["max_context"], CONTEXTO_262K)
 
     def test_262k_limite_do_contexto_e_da_saida(self):
         """Contexto 262144: prompt mais 32000 igual a 262144 é atendido; um a mais e max_tokens 32001 são recusados."""
         motor = self.criar_262k()
-        exato = self.pedido_com_total(motor, CONTEXTO_262K - SAIDA_MAXIMA, max_tokens=SAIDA_MAXIMA)
-        eventos = list(motor.gerar(exato))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(eventos[0]["tokens_prompt"], CONTEXTO_262K - SAIDA_MAXIMA)
+        exato = self.pedido_com_total(motor, CONTEXTO_262K - MAX_OUTPUT, max_tokens=MAX_OUTPUT)
+        eventos = list(motor.generate(exato))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(eventos[0]["prompt_tokens"], CONTEXTO_262K - MAX_OUTPUT)
         self.assertIn("prefill_pedaco_M8B=%d" % PEDACO_M8B, self.residente.trocas[0]["argv"])
-        motor.desligar()
+        motor.shut_down()
         self.residente.pedidos.clear()
-        acima = self.pedido_com_total(motor, CONTEXTO_262K - SAIDA_MAXIMA + 1, max_tokens=SAIDA_MAXIMA)
-        eventos = list(motor.gerar(acima))
+        acima = self.pedido_com_total(motor, CONTEXTO_262K - MAX_OUTPUT + 1, max_tokens=MAX_OUTPUT)
+        eventos = list(motor.generate(acima))
         self.conferir_recusa_de_contexto(motor, eventos)
-        self.assertIn("= 262145 tokens, above the context of 262144 tokens", eventos[0]["mensagem"])
-        acima_32k = list(motor.gerar(self.pedido_com_total(motor, 1000, max_tokens=SAIDA_MAXIMA + 1)))
-        self.assertEqual(acima_32k[-1]["tipo"], "fim", acima_32k[-1])
-        livre = list(motor.gerar(self.pedido_com_total(motor, CONTEXTO_262K - 5, max_tokens=None)))
-        self.assertEqual(livre[-1]["tipo"], "fim", livre[-1])
-        self.assertLessEqual(livre[-1]["tokens_saida"], 5)
+        self.assertIn("= 262145 tokens, above the context of 262144 tokens", eventos[0]["message"])
+        acima_32k = list(motor.generate(self.pedido_com_total(motor, 1000, max_tokens=MAX_OUTPUT + 1)))
+        self.assertEqual(acima_32k[-1]["type"], "end", acima_32k[-1])
+        livre = list(motor.generate(self.pedido_com_total(motor, CONTEXTO_262K - 5, max_tokens=None)))
+        self.assertEqual(livre[-1]["type"], "end", livre[-1])
+        self.assertLessEqual(livre[-1]["output_tokens"], 5)
 
     def test_262k_sessao_aberta_reaproveita_acima_de_19600(self):
         """Sessão aberta no 262144: 8232 (base 0), 30000 (base 8192, pedaços de 8192) e 40000 (base 28672).
@@ -1468,13 +1458,13 @@ class TestesMotorReal(unittest.TestCase):
                 cortadas na guarda e as bases efetivas de volta em `tokens_reaproveitados`.
         """
         motor = self.criar_262k(ARGV_SESSAO_KV_262K)
-        self.assertEqual(motor.modo, "sessao_aberta")
+        self.assertEqual(motor.modo, "open_session")
         self.assertEqual(motor.contexto_max, CONTEXTO_262K)
         totais = (8232, 30000, 40000)
         eventos = self.conversa(motor, totais)
         for lista in eventos:
-            self.assertEqual(lista[-1]["tipo"], "fim", lista[-1])
-        self.assertEqual([e[0]["tokens_reaproveitados"] for e in eventos], [0, 8192, 28672])
+            self.assertEqual(lista[-1]["type"], "end", lista[-1])
+        self.assertEqual([e[0]["reused_tokens"] for e in eventos], [0, 8192, 28672])
         self.assertEqual(len(self.residente.trocas), 1)
         troca = self.residente.trocas[0]
         self.assertIn("contexto=262144", troca["argv"])
@@ -1492,47 +1482,45 @@ class TestesMotorReal(unittest.TestCase):
         """`max_tokens` acima de 32000 sofre clamp seguro (200 SSE); prompt >= contexto continua 400 JSON sem troca.
 
         @return None
-        @llmdoc A conferência prévia (`conferir_pedido`) roda antes de o tradutor abrir o SSE: pedidos com
+        @llmdoc A conferência prévia (`check_request`) roda antes de o tradutor abrir o SSE: pedidos com
                 `max_tokens: 32001` em prompt curto passam com clamp seguro ao contexto, enquanto prompts que ocupam
                 o contexto inteiro continuam saindo como 400 `context_length_exceeded` sem abrir troca.
         """
-        from napkin.server.metricas.registro import Registro
-        from napkin.server.nucleo.fila import FilaMultiplexada
-        from napkin.server.tradutores import anthropic, openai
+        from llm_http_server.metrics.registry import Registry
+        from llm_http_server.core.queue import MultiplexedQueue
+        from llm_http_server.translators import anthropic, openai
 
-        registro = Registro(str(self.pasta / "metricas.sqlite"), gravacao_automatica=False)
-        self.addCleanup(registro.fechar)
+        registro = Registry(str(self.pasta / "metricas.sqlite"), automatic_writes=False)
+        self.addCleanup(registro.close)
         motor = self.criar_262k()
-        fila = FilaMultiplexada(motor, registro)
+        fila = MultiplexedQueue(motor, registro)
         mensagens_curtas = [{"role": "user", "content": "Oi"}]
         # 1. max_tokens > 32000 sofre clamp seguro (não dá 400!)
-        resp_ok = openai.chat_completions({"corpo": {"model": "Qwen3.8-Flash-Next", "max_tokens": 64000,
-                                                     "messages": mensagens_curtas, "stream": False},
-                                           "cabecalhos": {}, "consulta": {}, "motor": fila, "registro": None})
+        resp_ok = openai.chat_completions(contexto_da_rota({"model": "Qwen3.8-Flash-Next", "max_tokens": 64000,
+                                                          "messages": mensagens_curtas, "stream": False}, fila))
         self.assertEqual(resp_ok["status"], 200, resp_ok)
         self.assertIn("timings", resp_ok["json"])
-        motor.desligar()
+        motor.shut_down()
         self.residente.pedidos.clear()
         # 2. Prompt ocupando o contexto inteiro continua 400 JSON em todas as rotas
         mensagens_cheias = [{"role": "user", "content": "z" * CONTEXTO_262K}]
         ferramenta_anthropic = {"name": "ler", "input_schema": FERRAMENTAS_REAL[0]["function"]["parameters"]}
-        chamadas = ((anthropic.tratar_mensagens, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias}),
-                    (anthropic.tratar_mensagens, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias,
+        chamadas = ((anthropic.handle_messages, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias}),
+                    (anthropic.handle_messages, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias,
                                                   "tools": [ferramenta_anthropic]}),
                     (openai.chat_completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias}),
                     (openai.chat_completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "messages": mensagens_cheias,
                                                "tools": FERRAMENTAS_REAL}),
                     (openai.completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "prompt": "z" * CONTEXTO_262K}))
         for funcao, corpo in chamadas:
-            resposta = funcao({"corpo": dict(corpo, stream=True), "cabecalhos": {}, "consulta": {}, "motor": fila,
-                               "registro": None})
+            resposta = funcao(contexto_da_rota(dict(corpo, stream=True), fila))
             self.assertEqual(resposta["status"], 400, (funcao.__name__, "tools" in corpo))
             self.assertNotIn("sse", resposta)
             self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
-            if funcao is not anthropic.tratar_mensagens:
+            if funcao is not anthropic.handle_messages:
                 self.assertEqual(resposta["json"]["error"]["code"], "context_length_exceeded")
         self.assertEqual(self.residente.pedidos, [])
-        self.assertEqual(motor.estado()["estado"], "ocioso")
+        self.assertEqual(motor.state()["state"], "idle")
 
     def test_max_tokens_32000_cabe_no_contexto(self):
         """`max_tokens` 32000 com prompt de 768 tokens (soma 32768) é atendido; com 769 é recusado pelo contexto.
@@ -1542,14 +1530,14 @@ class TestesMotorReal(unittest.TestCase):
                 fim chega pelo EOS da resposta do falso.
         """
         motor = self.criar()
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 768, max_tokens=32000)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(eventos[-1]["motivo"], "fim_turno")
-        motor.desligar()
+        eventos = list(motor.generate(self.pedido_com_total(motor, 768, max_tokens=32000)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(eventos[-1]["reason"], "end_turn")
+        motor.shut_down()
         self.residente.pedidos.clear()
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 769, max_tokens=32000)))
+        eventos = list(motor.generate(self.pedido_com_total(motor, 769, max_tokens=32000)))
         self.conferir_recusa_de_contexto(motor, eventos)
-        self.assertIn("prompt of 769 tokens + max_tokens 32000 = 32769 tokens", eventos[0]["mensagem"])
+        self.assertIn("prompt of 769 tokens + max_tokens 32000 = 32769 tokens", eventos[0]["message"])
 
     def test_raciocinio_separado_sem_ferramentas(self):
         """Com raciocínio aberto no prompt, o texto antes de `</think>` vira `raciocinio` e o resto vira `texto`.
@@ -1559,13 +1547,13 @@ class TestesMotorReal(unittest.TestCase):
         """
         self.residente.resposta = "Pensei bem.\n</think>\n\nResposta final."
         motor = self.criar(tokenizador=TokenizadorFalso(raciocinio=True))
-        eventos = list(motor.gerar(pedido()))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual("".join(e["delta"] for e in eventos if e["tipo"] == "raciocinio"), "Pensei bem.")
+        eventos = list(motor.generate(pedido()))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual("".join(e["delta"] for e in eventos if e["type"] == "thinking"), "Pensei bem.")
         self.assertEqual(texto_de(eventos), "Resposta final.")
-        self.assertEqual(eventos[-1]["tokens_saida"], len(self.residente.resposta))
-        eventos = list(motor.gerar(pedido(variaveis_template={"enable_thinking": False})))
-        self.assertNotIn("raciocinio", [e["tipo"] for e in eventos])
+        self.assertEqual(eventos[-1]["output_tokens"], len(self.residente.resposta))
+        eventos = list(motor.generate(pedido(template_variables={"enable_thinking": False})))
+        self.assertNotIn("thinking", [e["type"] for e in eventos])
         self.assertEqual(texto_de(eventos), self.residente.resposta)
 
     # ------------------------------------------------------------------ sessão aberta (FRENTE-SESSAO)
@@ -1587,13 +1575,13 @@ class TestesMotorReal(unittest.TestCase):
     def test_sessao_aberta_varias_requisicoes_numa_troca(self):
         """Três requisições de tamanhos diferentes numa troca só, cada uma com cabeçalho, plano 2048 e fim."""
         motor = self.criar(ARGV_SESSAO)
-        self.assertEqual(motor.modo, "sessao_aberta")
+        self.assertEqual(motor.modo, "open_session")
         totais = []
         for total in (5000, 30, 2050):
-            eventos = list(motor.gerar(self.pedido_com_total(motor, total)))
-            self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+            eventos = list(motor.generate(self.pedido_com_total(motor, total)))
+            self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
             self.assertEqual(texto_de(eventos), RESPOSTA[:10])
-            self.assertIsNone(eventos[-1]["motor_real"]["final_troca"])
+            self.assertIsNone(eventos[-1]["real_engine"]["final_troca"])
             totais.append(total)
         self.assertEqual(len(self.residente.trocas), 1)
         troca = self.residente.trocas[0]
@@ -1605,12 +1593,12 @@ class TestesMotorReal(unittest.TestCase):
                        if l.startswith("bloco ") or (l.startswith("passo ") and int(l.split()[2]) < total)]
             self.assertEqual(prefill, plano_prefill(total, 2048))
             self.assertEqual(linhas[-1], "fim")
-        estado = motor.estado()
-        self.assertEqual(estado["estado"], "ocioso")
-        self.assertEqual(estado["motor_real"]["sessao"], "pronta")
-        self.assertEqual(estado["motor_real"]["requisicoes_na_troca"], 3)
+        estado = motor.state()
+        self.assertEqual(estado["state"], "idle")
+        self.assertEqual(estado["real_engine"]["session"], "ready")
+        self.assertEqual(estado["real_engine"]["requests_in_switch"], 3)
         self.assertEqual(self.residente.sessoes_controle, 1)
-        motor.desligar()
+        motor.shut_down()
         self.assertEqual(troca["codigo"], 0)
         self.assertFalse(self.residente.contaminado)
         self.assertTrue(self.trava_livre())
@@ -1625,26 +1613,26 @@ class TestesMotorReal(unittest.TestCase):
         @llmdoc Nada além da linha recusada sai: nem resto do prompt, nem `fim`, nem EOF.
         """
         motor = self.criar(ARGV_SESSAO)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         setattr(self.residente, atributo, True)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 4000)))
-        self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
-        self.assertIs(eventos[-1]["pedido_invalido"], True)
-        self.assertEqual(eventos[-1]["recusa"], "recusa_motor")
-        self.assertIn("open session (the exchange continues)", eventos[-1]["mensagem"])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 4000)))
+        self.assertEqual(eventos[-1]["type"], "error", eventos[-1])
+        self.assertIs(eventos[-1]["invalid_request"], True)
+        self.assertEqual(eventos[-1]["refusal"], "engine_refusal")
+        self.assertIn("open session (the exchange continues)", eventos[-1]["message"])
         troca = self.residente.trocas[0]
         self.assertEqual(len(self.requisicoes_da_troca(troca)[-1]), linhas_recusadas)
         self.assertIsNone(troca["codigo"])
-        estado = motor.estado()
-        self.assertEqual(estado["estado"], "ocioso")
-        self.assertEqual(estado["motor_real"]["sessao"], "pronta")
-        self.assertIsNone(estado["motor_real"]["ultimo_erro"])
+        estado = motor.state()
+        self.assertEqual(estado["state"], "idle")
+        self.assertEqual(estado["real_engine"]["session"], "ready")
+        self.assertIsNone(estado["real_engine"]["last_error"])
         setattr(self.residente, atributo, False)
-        seguinte = list(motor.gerar(self.pedido_com_total(motor, 2100)))
-        self.assertEqual(seguinte[-1]["tipo"], "fim", seguinte[-1])
+        seguinte = list(motor.generate(self.pedido_com_total(motor, 2100)))
+        self.assertEqual(seguinte[-1]["type"], "end", seguinte[-1])
         self.assertEqual(len(self.residente.trocas), 1)
         self.assertEqual(troca["requisicoes"], [3000, 2100])
-        motor.desligar()
+        motor.shut_down()
         self.assertEqual(troca["codigo"], 0)
         self.assertFalse(self.residente.contaminado)
 
@@ -1659,32 +1647,32 @@ class TestesMotorReal(unittest.TestCase):
     def test_sessao_aberta_cancelamento_conclui_e_mantem_a_troca(self):
         """Fechar o gerador no meio do prefill manda o resto do prompt e o fim; a troca continua aberta."""
         motor = self.criar(ARGV_SESSAO)
-        geracao = motor.gerar(self.pedido_com_total(motor, 6000))
+        geracao = motor.generate(self.pedido_com_total(motor, 6000))
         for evento in geracao:
-            if evento["tipo"] == "fase" and evento.get("progresso", 0) > 0:
+            if evento["type"] == "phase" and evento.get("progress", 0) > 0:
                 break
         geracao.close()
         troca = self.residente.trocas[0]
         self.assertEqual(troca["requisicoes"], [6000])
-        self.assertEqual(motor.estado()["estado"], "ocioso")
-        seguinte = list(motor.gerar(pedido("depois")))
+        self.assertEqual(motor.state()["state"], "idle")
+        seguinte = list(motor.generate(pedido("depois")))
         self.assertEqual(texto_de(seguinte), RESPOSTA)
         self.assertEqual(len(self.residente.trocas), 1)
-        motor.desligar()
+        motor.shut_down()
         self.assertEqual(troca["codigo"], 0)
 
     def test_sessao_aberta_ociosidade_fecha_pelo_eof_entre_requisicoes(self):
         """Ociosa, a sessão aberta fecha pelo EOF entre requisições (código 0) e a próxima abre troca nova."""
         motor = self.criar(ARGV_SESSAO, liberar_apos_ocioso_s=0.3)
-        list(motor.gerar(self.pedido_com_total(motor, 2500)))
+        list(motor.generate(self.pedido_com_total(motor, 2500)))
         limite = time.monotonic() + 5
-        while (motor.estado()["motor_real"]["trava_gpu"] or self.residente.trocas[0]["codigo"] is None) and \
+        while (motor.state()["real_engine"]["gpu_lock"] or self.residente.trocas[0]["codigo"] is None) and \
                 time.monotonic() < limite:
             time.sleep(0.05)
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 2500)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
+        eventos = list(motor.generate(self.pedido_com_total(motor, 2500)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         self.assertEqual(len(self.residente.trocas), 2)
         self.assertEqual(self.residente.trocas[1]["requisicoes"], [2500])
 
@@ -1692,8 +1680,8 @@ class TestesMotorReal(unittest.TestCase):
         """M8B na sessão aberta: prefixo em linhas de até 8192 (19.640 tokens passam), cauda curta em passos."""
         motor = self.criar(ARGV_SESSAO_M8B)
         for total in (19640, 8202):
-            eventos = list(motor.gerar(self.pedido_com_total(motor, total)))
-            self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+            eventos = list(motor.generate(self.pedido_com_total(motor, total)))
+            self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         grupos = self.requisicoes_da_troca(self.residente.trocas[0])
         self.assertEqual([len(l.split()) - 2 for l in grupos[0] if l.startswith("bloco ")], [8192, 8192, 3256])
         self.assertEqual([int(l.split()[1]) for l in grupos[0] if l.startswith("bloco ")], [0, 8192, 16384])
@@ -1703,7 +1691,7 @@ class TestesMotorReal(unittest.TestCase):
     def test_sessao_aberta_linha_de_2048_no_m8b_vira_recusa_limpa(self):
         """O erro da troca 45 (linha de 2048 onde o plano pede 8192) recusa só a requisição; a sessão continua."""
         motor = self.criar(ARGV_SESSAO_M8B)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         sessao = motor._sessao
         self.assertEqual(sessao.abrir_requisicao(30000), 1)
         with self.assertRaises(RecusaMotor) as recusa:
@@ -1711,19 +1699,19 @@ class TestesMotorReal(unittest.TestCase):
         self.assertTrue(recusa.exception.por_requisicao)
         self.assertIsNone(sessao.recusa)
         self.assertFalse(sessao.em_requisicao)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 30000)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 30000)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         troca = self.residente.trocas[0]
         self.assertEqual(troca["requisicoes"], [3000, 30000])
-        motor.desligar()
+        motor.shut_down()
         self.assertEqual(troca["codigo"], 0)
 
     def test_troca_por_requisicao_com_pedacos_braco_da_prova(self):
         """Troca nova com pedaços (braço B da prova): mesmo plano da sessão, prefill_prompt_tokens no argv."""
         motor = self.criar(ARGV_M8B + ["prefill_pedaco_M8B=8192"])
-        self.assertEqual(motor.modo, "troca_por_requisicao")
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 19640)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        self.assertEqual(motor.modo, "session_per_request")
+        eventos = list(motor.generate(self.pedido_com_total(motor, 19640)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         troca = self.residente.trocas[0]
         self.assertIn("prefill_prompt_tokens=19640", troca["argv"])
         self.assertEqual([len(l.split()) - 2 for l in troca["linhas"] if l.startswith("bloco ")], [8192, 8192, 3256])
@@ -1752,7 +1740,7 @@ class TestesMotorReal(unittest.TestCase):
         @llmdoc O tokenizador falso usa um ID por caractere e o conteúdo é só `z`: os ids de dois prompts coincidem
                 até onde começa a moldura final do menor.
         """
-        return [list(motor.gerar(self.pedido_com_total(motor, total))) for total in totais]
+        return [list(motor.generate(self.pedido_com_total(motor, total))) for total in totais]
 
     def test_requisicao_atual_traz_consumidos_e_base_para_a_vazao(self):
         """No segundo turno, cada `fase lendo` vê `consumidos` andando a partir da base 8192 e `base` = 8192.
@@ -1761,12 +1749,12 @@ class TestesMotorReal(unittest.TestCase):
         @llmdoc Campos lidos pelo amostrador da vazão ao vivo do painel (`consumidos − base` = tokens calculados).
         """
         motor = self.criar(ARGV_SESSAO_KV)
-        list(motor.gerar(self.pedido_com_total(motor, 8232)))
+        list(motor.generate(self.pedido_com_total(motor, 8232)))
         vistos = []
-        for evento in motor.gerar(self.pedido_com_total(motor, 16684)):
-            if evento["tipo"] == "fase" and evento.get("fase") == "lendo" and evento["progresso"] > 0:
-                atual = motor.estado()["requisicao_atual"]
-                vistos.append((atual["consumidos"], atual["base"]))
+        for evento in motor.generate(self.pedido_com_total(motor, 16684)):
+            if evento["type"] == "phase" and evento.get("phase") == "reading" and evento["progress"] > 0:
+                atual = motor.state()["current_request"]
+                vistos.append((atual["consumed"], atual["base"]))
         self.assertEqual(vistos, [(8192 + n, 8192) for n in self.acumulados_do_plano(16684, 8192)])
 
     def test_sessao_com_motor_saido_prepara_em_fila(self):
@@ -1777,7 +1765,7 @@ class TestesMotorReal(unittest.TestCase):
                 verdade); o que se confere é o estado publicado antes do preparo, lido pela vazão ao vivo.
         """
         motor = self.criar(ARGV_SESSAO_KV)
-        list(motor.gerar(self.pedido_com_total(motor, 8232)))
+        list(motor.generate(self.pedido_com_total(motor, 8232)))
         sessao = motor._sessao
         sessao.motor_saiu = lambda: True
         original = motor._sessao_para
@@ -1790,14 +1778,14 @@ class TestesMotorReal(unittest.TestCase):
             @return SessaoTroca a sessão já aberta.
             @llmdoc Auxiliar deste teste.
             """
-            vistos.append(motor.estado()["estado"])
+            vistos.append(motor.state()["state"])
             del sessao.motor_saiu
             return original(total, maximo)
 
         motor._sessao_para = sessao_para
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 16684)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(vistos, ["fila"])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 16684)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(vistos, ["queued"])
 
     def acumulados_do_plano(self, total: int, base: int) -> list[int]:
         """Tokens acumulados depois de cada comando do plano reaproveitado.
@@ -1816,15 +1804,15 @@ class TestesMotorReal(unittest.TestCase):
     def test_juncao_tres_turnos_numa_sessao_reaproveitam_o_prefixo(self):
         """Os três turnos da KVPREFIXO-R1 (8232, 16684 e 30000) numa troca só: bases 0, 8192 e 16384."""
         motor = self.criar(ARGV_SESSAO_KV)
-        self.assertTrue(motor.estado()["cache_prefixo"]["disponivel"])
-        self.assertEqual((motor.estado()["cache_prefixo"]["modo"], motor.estado()["cache_prefixo"]["origem"]),
-                         ("sessao", "argv prefill_prefixo_reaproveitado=sessao"))
+        self.assertTrue(motor.state()["prefix_cache"]["available"])
+        self.assertEqual((motor.state()["prefix_cache"]["mode"], motor.state()["prefix_cache"]["origin"]),
+                         ("session", "argv prefill_prefixo_reaproveitado=sessao"))
         totais = (8232, 16684, 30000)
         eventos = self.conversa(motor, totais)
         for lista in eventos:
-            self.assertEqual(lista[-1]["tipo"], "fim", lista[-1])
-        self.assertEqual([e[0]["tokens_reaproveitados"] for e in eventos], [0, 8192, 16384])
-        self.assertEqual([e[-1]["motor_real"]["tokens_reaproveitados"] for e in eventos], [0, 8192, 16384])
+            self.assertEqual(lista[-1]["type"], "end", lista[-1])
+        self.assertEqual([e[0]["reused_tokens"] for e in eventos], [0, 8192, 16384])
+        self.assertEqual([e[-1]["real_engine"]["reused_tokens"] for e in eventos], [0, 8192, 16384])
         self.assertEqual(len(self.residente.trocas), 1)
         troca = self.residente.trocas[0]
         self.assertEqual(troca["bases"], [0, 8192, 16384])
@@ -1839,61 +1827,61 @@ class TestesMotorReal(unittest.TestCase):
         # Cada requisição reconstrói no residente falso os mesmos ids do prompt que o motor tokenizou.
         for total, ids in zip(totais, troca["ids_requisicoes"]):
             self.assertEqual(ids, motor._preparar_prompt(self.pedido_com_total(motor, total)).ids)
-        estado = motor.estado()["cache_prefixo"]
-        self.assertEqual((estado["posicao_guardada"], estado["reaproveitamentos"], estado["tokens_reaproveitados"]),
+        estado = motor.state()["prefix_cache"]
+        self.assertEqual((estado["saved_position"], estado["reuses"], estado["reused_tokens"]),
                          (28672, 2, 8192 + 16384))
-        motor.desligar()
+        motor.shut_down()
         self.assertEqual(troca["codigo"], 0)
-        self.assertEqual(motor.estado()["cache_prefixo"]["posicao_guardada"], 0)
+        self.assertEqual(motor.state()["prefix_cache"]["saved_position"], 0)
 
     def test_juncao_turno_curto_reaproveita_sem_avancar_a_guarda(self):
         """Turno com menos de 2048 tokens novos reaproveita a guarda vigente; a guarda só anda quando passa dela."""
         motor = self.criar(ARGV_SESSAO_KV)
         eventos = self.conversa(motor, (8232, 9000, 16684))
-        self.assertEqual([e[-1]["tipo"] for e in eventos], ["fim"] * 3)
+        self.assertEqual([e[-1]["type"] for e in eventos], ["end"] * 3)
         troca = self.residente.trocas[0]
         self.assertEqual(troca["bases"], [0, 8192, 8192])
         grupos = self.requisicoes_da_troca(troca)
         self.assertEqual([(int(l.split()[1]), len(l.split()) - 2) for l in grupos[1] if l.startswith("bloco ")],
                          [(8192, 808)])
-        self.assertEqual(motor.estado()["cache_prefixo"]["posicao_guardada"], 16384)
+        self.assertEqual(motor.state()["prefix_cache"]["saved_position"], 16384)
 
     def test_juncao_prompt_divergente_recalcula_desde_zero(self):
         """Prompt que não começa pelo prefixo guardado vai com base 0, sem o campo reaproveitar, e troca a guarda."""
         motor = self.criar(ARGV_SESSAO_KV)
-        list(motor.gerar(self.pedido_com_total(motor, 8232)))
+        list(motor.generate(self.pedido_com_total(motor, 8232)))
         outro = pedido("w" * 9000)
-        eventos = list(motor.gerar(outro))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(eventos[0]["tokens_reaproveitados"], 0)
+        eventos = list(motor.generate(outro))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(eventos[0]["reused_tokens"], 0)
         troca = self.residente.trocas[0]
         self.assertEqual(troca["bases"], [0, 0])
         self.assertTrue(self.requisicoes_da_troca(troca)[1][0].startswith("requisicao "))
         self.assertNotIn("reaproveitar", self.requisicoes_da_troca(troca)[1][0])
-        self.assertEqual(motor.estado()["cache_prefixo"]["posicao_guardada"], 8192)
+        self.assertEqual(motor.state()["prefix_cache"]["saved_position"], 8192)
 
     def test_juncao_recusa_da_primeira_linha_esquece_o_prefixo_e_a_sessao_segue(self):
         """Recusa da primeira linha de um turno reaproveitado: 400, troca viva e o turno seguinte recalcula desde 0."""
         motor = self.criar(ARGV_SESSAO_KV)
-        list(motor.gerar(self.pedido_com_total(motor, 8232)))
+        list(motor.generate(self.pedido_com_total(motor, 8232)))
         self.residente.recusar_linha = True
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 16684)))
-        self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
-        self.assertEqual(eventos[-1]["recusa"], "recusa_motor")
-        self.assertEqual(motor.estado()["cache_prefixo"]["posicao_guardada"], 0)
+        eventos = list(motor.generate(self.pedido_com_total(motor, 16684)))
+        self.assertEqual(eventos[-1]["type"], "error", eventos[-1])
+        self.assertEqual(eventos[-1]["refusal"], "engine_refusal")
+        self.assertEqual(motor.state()["prefix_cache"]["saved_position"], 0)
         self.residente.recusar_linha = False
-        seguinte = list(motor.gerar(self.pedido_com_total(motor, 16684)))
-        self.assertEqual(seguinte[-1]["tipo"], "fim", seguinte[-1])
+        seguinte = list(motor.generate(self.pedido_com_total(motor, 16684)))
+        self.assertEqual(seguinte[-1]["type"], "end", seguinte[-1])
         troca = self.residente.trocas[0]
         self.assertEqual(troca["bases"], [0, 0])
         self.assertEqual(len(self.residente.trocas), 1)
-        motor.desligar()
+        motor.shut_down()
         self.assertEqual(troca["codigo"], 0)
 
     def test_juncao_cabecalho_com_fnv_errado_e_recusado_sem_fechar(self):
         """O residente recusa cabeçalho com fnv diferente do prefixo guardado; a sessão segue entre requisições."""
         motor = self.criar(ARGV_SESSAO_KV)
-        list(motor.gerar(self.pedido_com_total(motor, 8232)))
+        list(motor.generate(self.pedido_com_total(motor, 8232)))
         sessao = motor._sessao
         with self.assertRaises(RecusaMotor) as recusa:
             sessao.abrir_requisicao(16684, 8192, 12345)
@@ -1901,16 +1889,16 @@ class TestesMotorReal(unittest.TestCase):
         self.assertFalse(sessao.em_requisicao)
         with self.assertRaises(ErroResidente):
             sessao.abrir_requisicao(16684, 8192, None)
-        seguinte = list(motor.gerar(self.pedido_com_total(motor, 16684)))
-        self.assertEqual(seguinte[-1]["tipo"], "fim", seguinte[-1])
+        seguinte = list(motor.generate(self.pedido_com_total(motor, 16684)))
+        self.assertEqual(seguinte[-1]["type"], "end", seguinte[-1])
         self.assertEqual(self.residente.trocas[0]["bases"], [0, 8192])
 
     def test_juncao_sem_opcao_cache_indisponivel_e_argv_fora_do_contrato(self):
         """Sem a opção o cache fica indisponível; a opção fora da sessão aberta ou com lista é recusada."""
         motor = self.criar(ARGV_SESSAO_M8B)
-        self.assertFalse(motor.estado()["cache_prefixo"]["disponivel"])
-        self.assertIn("prefill_prefixo_reaproveitado=sessao", motor.estado()["cache_prefixo"]["motivo"])
-        motor.desligar()
+        self.assertFalse(motor.state()["prefix_cache"]["available"])
+        self.assertIn("prefill_prefixo_reaproveitado=sessao", motor.state()["prefix_cache"]["reason"])
+        motor.shut_down()
         for argv in (ARGV_M8B + ["prefill_pedaco_M8B=8192", "prefill_prefixo_reaproveitado=sessao"],
                      ARGV_SESSAO_M8B + ["prefill_prefixo_reaproveitado=0,8192"]):
             with self.assertRaises(ValueError, msg=argv[-1]):
@@ -1958,41 +1946,41 @@ class TestesMotorReal(unittest.TestCase):
     def test_sessao_sem_sinal_fica_viva_entre_turnos_e_reaproveita(self):
         """Sem rodada da GPU pedindo, a sessão sobrevive à pausa entre turnos: uma troca, base 8192 no segundo."""
         motor = self.motor_com_vigia([None])
-        primeiro = list(motor.gerar(self.pedido_com_total(motor, 8232)))
+        primeiro = list(motor.generate(self.pedido_com_total(motor, 8232)))
         time.sleep(0.4)
-        segundo = list(motor.gerar(self.pedido_com_total(motor, 16684)))
-        self.assertEqual([primeiro[-1]["tipo"], segundo[-1]["tipo"]], ["fim", "fim"], segundo[-1])
-        self.assertEqual(segundo[-1]["motor_real"]["tokens_reaproveitados"], 8192)
+        segundo = list(motor.generate(self.pedido_com_total(motor, 16684)))
+        self.assertEqual([primeiro[-1]["type"], segundo[-1]["type"]], ["end", "end"], segundo[-1])
+        self.assertEqual(segundo[-1]["real_engine"]["reused_tokens"], 8192)
         self.assertEqual(len(self.residente.trocas), 1)
-        detalhe = motor.estado()["motor_real"]
-        self.assertEqual((detalhe["sessao"], detalhe["trava_gpu"], detalhe["cessao"]), ("pronta", True, None))
-        self.assertEqual((detalhe["liberar_apos_ocioso_s"], detalhe["intervalo_cessao_s"]), (600.0, 0.05))
+        detalhe = motor.state()["real_engine"]
+        self.assertEqual((detalhe["session"], detalhe["gpu_lock"], detalhe["yield"]), ("ready", True, None))
+        self.assertEqual((detalhe["release_after_idle_s"], detalhe["yield_interval_s"]), (600.0, 0.05))
 
     def test_cessao_fecha_a_sessao_ociosa_e_recusa_troca_nova_enquanto_a_fila_pede(self):
         """Com a fila pedindo: EOF limpo, trava solta, estado do jeito que o http_ocioso das filas exige e 503 lógico."""
         sinais = [None]
         motor = self.motor_com_vigia(sinais)
-        list(motor.gerar(self.pedido_com_total(motor, 8232)))
+        list(motor.generate(self.pedido_com_total(motor, 8232)))
         sinais.append("GPU queue run ahead (TESTE, PID 1)")
         self.assertTrue(self.esperar(lambda: self.residente.trocas[0]["codigo"] == 0 and self.trava_livre()))
-        estado = motor.estado()
-        self.assertEqual((estado["estado"], estado["fila"], estado["requisicao_atual"]), ("ocioso", 0, None))
-        self.assertEqual((estado["motor_real"]["sessao"], estado["motor_real"]["trava_gpu"]), ("ausente", False))
-        self.assertNotEqual(estado["motor_real"]["contaminado"], True)
-        self.assertIn("TESTE", estado["motor_real"]["cessao"]["motivo"])
-        self.assertEqual(estado["cache_prefixo"]["posicao_guardada"], 0)
-        recusado = list(motor.gerar(self.pedido_com_total(motor, 16684)))
-        self.assertEqual(recusado[-1]["tipo"], "erro", recusado[-1])
-        self.assertIn("bench yielded to the GPU queue", recusado[-1]["mensagem"])
-        self.assertEqual(motor.estado()["estado"], "ocioso")
+        estado = motor.state()
+        self.assertEqual((estado["state"], estado["queue"], estado["current_request"]), ("idle", 0, None))
+        self.assertEqual((estado["real_engine"]["session"], estado["real_engine"]["gpu_lock"]), ("absent", False))
+        self.assertNotEqual(estado["real_engine"]["contaminated"], True)
+        self.assertIn("TESTE", estado["real_engine"]["yield"]["reason"])
+        self.assertEqual(estado["prefix_cache"]["saved_position"], 0)
+        recusado = list(motor.generate(self.pedido_com_total(motor, 16684)))
+        self.assertEqual(recusado[-1]["type"], "error", recusado[-1])
+        self.assertIn("bench yielded to the GPU queue", recusado[-1]["message"])
+        self.assertEqual(motor.state()["state"], "idle")
         self.assertEqual(len(self.residente.trocas), 1)
         self.assertTrue(self.trava_livre())
         sinais.append(None)
-        seguinte = list(motor.gerar(self.pedido_com_total(motor, 16684)))
-        self.assertEqual(seguinte[-1]["tipo"], "fim", seguinte[-1])
-        self.assertEqual(seguinte[-1]["motor_real"]["tokens_reaproveitados"], 0)
+        seguinte = list(motor.generate(self.pedido_com_total(motor, 16684)))
+        self.assertEqual(seguinte[-1]["type"], "end", seguinte[-1])
+        self.assertEqual(seguinte[-1]["real_engine"]["reused_tokens"], 0)
         self.assertEqual(len(self.residente.trocas), 2)
-        self.assertIsNone(motor.estado()["motor_real"]["cessao"])
+        self.assertIsNone(motor.state()["real_engine"]["yield"])
 
     def test_cessao_com_sonda_em_falha_cede_com_motivo_explicito(self):
         """Sonda que falha sempre (também na releitura) conta como pedido da fila: a sessão cede e o motivo diz a falha."""
@@ -2000,11 +1988,11 @@ class TestesMotorReal(unittest.TestCase):
 
         sinais = [None]
         motor = self.motor_com_vigia(sinais)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         sinais.append(ErroSonda("wsl.exe missing"))
-        self.assertTrue(self.esperar(lambda: self.trava_livre() and motor.estado()["motor_real"]["cessao"]))
+        self.assertTrue(self.esperar(lambda: self.trava_livre() and motor.state()["real_engine"]["yield"]))
         self.assertIn("queue probe failed twice in a row (wsl.exe missing; reread: wsl.exe missing)",
-                      motor.estado()["motor_real"]["cessao"]["motivo"])
+                      motor.state()["real_engine"]["yield"]["reason"])
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
 
     @staticmethod
@@ -2041,11 +2029,11 @@ class TestesMotorReal(unittest.TestCase):
 
         sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("TimeoutExpired"), None])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        self.assertEqual(list(motor.gerar(self.pedido_com_total(motor, 3000)))[-1]["tipo"], "fim")
+        self.assertEqual(list(motor.generate(self.pedido_com_total(motor, 3000)))[-1]["type"], "end")
         self.assertIsNone(motor._ceder_se_preciso())
         self.assertEqual(len(chamadas), 3)
-        detalhe = motor.estado()["motor_real"]
-        self.assertEqual((detalhe["sessao"], detalhe["trava_gpu"], detalhe["cessao"]), ("pronta", True, None))
+        detalhe = motor.state()["real_engine"]
+        self.assertEqual((detalhe["session"], detalhe["gpu_lock"], detalhe["yield"]), ("ready", True, None))
 
     def test_vigia_com_falha_unica_e_releitura_com_pedido_cede_pelo_pedido(self):
         """Falha uma vez e a releitura vê a fila pedindo: cede com o motivo da releitura, não com o da falha."""
@@ -2053,10 +2041,10 @@ class TestesMotorReal(unittest.TestCase):
 
         sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("TimeoutExpired"), "manual bench request (t)"])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         self.assertEqual(motor._ceder_se_preciso(), "manual bench request (t)")
         self.assertEqual(len(chamadas), 3)
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
         self.assertTrue(self.trava_livre())
 
     def test_vigia_com_falha_dupla_da_sonda_cede(self):
@@ -2065,13 +2053,13 @@ class TestesMotorReal(unittest.TestCase):
 
         sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("TimeoutExpired 1"), ErroSonda("TimeoutExpired 2")])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         motivo = motor._ceder_se_preciso()
         self.assertEqual(motivo, "queue probe failed twice in a row (TimeoutExpired 1; reread: "
                                  "TimeoutExpired 2)")
         self.assertEqual(len(chamadas), 3)
-        self.assertEqual(motor.estado()["motor_real"]["cessao"]["motivo"], motivo)
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
+        self.assertEqual(motor.state()["real_engine"]["yield"]["reason"], motivo)
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
         self.assertEqual(self.residente.trocas[0]["codigo"], 0)
         self.assertTrue(self.trava_livre())
 
@@ -2082,11 +2070,11 @@ class TestesMotorReal(unittest.TestCase):
         sonda, chamadas = self.sonda_roteirizada([None, ErroSonda("probe through wsl.exe exited with 2: b''"), None])
         sonda.tentativas = 3
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         self.assertIsNone(motor._ceder_se_preciso())
         self.assertEqual(len(chamadas), 3)
-        detalhe = motor.estado()["motor_real"]
-        self.assertEqual((detalhe["sessao"], detalhe["trava_gpu"], detalhe["cessao"]), ("pronta", True, None))
+        detalhe = motor.state()["real_engine"]
+        self.assertEqual((detalhe["session"], detalhe["gpu_lock"], detalhe["yield"]), ("ready", True, None))
 
     def test_vigia_com_falha_apos_retentativas_cede_sem_reler(self):
         """Falha que já esgotou as retentativas do transporte não é relida: a sessão cede na hora, com o erro no motivo."""
@@ -2095,12 +2083,12 @@ class TestesMotorReal(unittest.TestCase):
         erro = ErroSondaAposRetentativas("probe through wsl.exe failed after 3 attempts: TimeoutExpired")
         sonda, chamadas = self.sonda_roteirizada([None, erro])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         self.assertEqual(motor._ceder_se_preciso(),
                          "queue probe failed after retries (probe through wsl.exe failed after 3 attempts: "
                          "TimeoutExpired)")
         self.assertEqual(len(chamadas), 2)
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
         self.assertTrue(self.trava_livre())
 
     def test_tique_do_vigia_com_excecao_inesperada_cede_e_registra(self):
@@ -2108,13 +2096,13 @@ class TestesMotorReal(unittest.TestCase):
         erro = UnicodeDecodeError("ascii", b"\xff", 0, 1, "ordinal not in range(128)")
         sonda, chamadas = self.sonda_roteirizada([None, erro])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         motivo = motor._tique_vigia()
         self.assertTrue(motivo.startswith("yield watcher failed (UnicodeDecodeError: "), motivo)
         self.assertEqual(len(chamadas), 2)
-        detalhe = motor.estado()["motor_real"]
-        self.assertEqual((detalhe["sessao"], detalhe["cessao"]["motivo"], detalhe["ultimo_erro"]),
-                         ("ausente", motivo, motivo))
+        detalhe = motor.state()["real_engine"]
+        self.assertEqual((detalhe["session"], detalhe["yield"]["reason"], detalhe["last_error"]),
+                         ("absent", motivo, motivo))
         self.assertTrue(self.trava_livre())
 
     def test_vigia_sobrevive_a_excecao_em_todo_tique(self):
@@ -2139,21 +2127,21 @@ class TestesMotorReal(unittest.TestCase):
         motor._iniciar_vigia()
         self.assertTrue(self.esperar(lambda: len(tiques) >= 3))
         self.assertTrue(motor._vigia.is_alive())
-        self.assertIn("forced yield failed (RuntimeError: broken yield", motor.estado()["motor_real"]["ultimo_erro"])
+        self.assertIn("forced yield failed (RuntimeError: broken yield", motor.state()["real_engine"]["last_error"])
         motor._parar_vigia.set()
         motor._vigia.join(timeout=5.0)
         self.assertFalse(motor._vigia.is_alive())
 
     def test_troca_nova_depois_do_desligar_recusada_pela_sonda_fechada(self):
         """desligar() fecha a SondaFilaGPU de vez: a troca nova depois dele é BancadaOcupada, sem consultar nem abrir."""
-        (self.pasta / "fila").mkdir()
-        sonda = SondaFilaGPU(str(self.pasta), str(self.pasta / "fila"))
+        (self.pasta / "queue").mkdir()
+        sonda = SondaFilaGPU(str(self.pasta), str(self.pasta / "queue"))
         motor = self.criar(ARGV_SESSAO_KV, liberar_apos_ocioso_s=600.0, intervalo_cessao_s=60.0, sonda_fila=sonda)
-        self.assertEqual(list(motor.gerar(self.pedido_com_total(motor, 3000)))[-1]["tipo"], "fim")
-        motor.desligar()
-        recusado = list(motor.gerar(self.pedido_com_total(motor, 3000)))
-        self.assertEqual(recusado[-1]["tipo"], "erro", recusado[-1])
-        self.assertIn("bench yielded to the GPU queue: queue probe closed", recusado[-1]["mensagem"])
+        self.assertEqual(list(motor.generate(self.pedido_com_total(motor, 3000)))[-1]["type"], "end")
+        motor.shut_down()
+        recusado = list(motor.generate(self.pedido_com_total(motor, 3000)))
+        self.assertEqual(recusado[-1]["type"], "error", recusado[-1])
+        self.assertIn("bench yielded to the GPU queue: queue probe closed", recusado[-1]["message"])
         self.assertEqual(len(self.residente.trocas), 1)
         self.assertTrue(self.trava_livre())
 
@@ -2171,10 +2159,10 @@ class TestesMotorReal(unittest.TestCase):
         """Sonda que responde sem pedido: nada muda e não há releitura (uma chamada por consulta)."""
         sonda, chamadas = self.sonda_roteirizada([None, None])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         self.assertIsNone(motor._ceder_se_preciso())
         self.assertEqual(chamadas, [None, None])
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "pronta")
+        self.assertEqual(motor.state()["real_engine"]["session"], "ready")
 
     def test_admissao_com_falha_unica_da_sonda_abre_a_troca(self):
         """Na abertura de troca nova, falha uma vez e a releitura responde sem pedido: a troca abre e o pedido sai."""
@@ -2182,10 +2170,10 @@ class TestesMotorReal(unittest.TestCase):
 
         sonda, chamadas = self.sonda_roteirizada([ErroSonda("TimeoutExpired"), None])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 3000)))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 3000)))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
         self.assertEqual((len(chamadas), len(self.residente.trocas)), (2, 1))
-        self.assertIsNone(motor.estado()["motor_real"]["cessao"])
+        self.assertIsNone(motor.state()["real_engine"]["yield"])
 
     def test_admissao_com_falha_dupla_da_sonda_recusa_a_troca(self):
         """Na abertura de troca nova, falha e a releitura falha: BancadaOcupada, motor ocioso, sem troca."""
@@ -2193,25 +2181,25 @@ class TestesMotorReal(unittest.TestCase):
 
         sonda, chamadas = self.sonda_roteirizada([ErroSonda("TimeoutExpired 1"), ErroSonda("TimeoutExpired 2")])
         motor = self.motor_com_vigia([], intervalo_cessao_s=60.0, sonda_fila=sonda)
-        eventos = list(motor.gerar(self.pedido_com_total(motor, 3000)))
-        self.assertEqual(eventos[-1]["tipo"], "erro", eventos[-1])
+        eventos = list(motor.generate(self.pedido_com_total(motor, 3000)))
+        self.assertEqual(eventos[-1]["type"], "error", eventos[-1])
         self.assertIn("BancadaOcupada: bench yielded to the GPU queue: queue probe failed twice in a row",
-                      eventos[-1]["mensagem"])
+                      eventos[-1]["message"])
         self.assertEqual((len(chamadas), len(self.residente.trocas)), (2, 0))
-        self.assertEqual(motor.estado()["estado"], "ocioso")
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
+        self.assertEqual(motor.state()["state"], "idle")
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
 
     def test_cessao_nao_interrompe_requisicao_em_curso(self):
         """Com a trava de geração tomada (requisição em curso) a cessão espera; livre, ela acontece."""
         sinais = [None]
         motor = self.motor_com_vigia(sinais, intervalo_cessao_s=60.0)
-        list(motor.gerar(self.pedido_com_total(motor, 3000)))
+        list(motor.generate(self.pedido_com_total(motor, 3000)))
         sinais.append("manual bench request (test)")
         with motor._trava_geracao:
             self.assertIsNone(motor._ceder_se_preciso())
-            self.assertEqual(motor.estado()["motor_real"]["sessao"], "pronta")
+            self.assertEqual(motor.state()["real_engine"]["session"], "ready")
         self.assertEqual(motor._ceder_se_preciso(), "manual bench request (test)")
-        self.assertEqual(motor.estado()["motor_real"]["sessao"], "ausente")
+        self.assertEqual(motor.state()["real_engine"]["session"], "absent")
         self.assertTrue(self.trava_livre())
         self.assertIsNone(motor._ceder_se_preciso())
 
@@ -2219,12 +2207,12 @@ class TestesMotorReal(unittest.TestCase):
         """Construído sem política (partida autenticada do HTTP), o vigia não nasce; com ela nasce e para no desligar."""
         motor = self.motor_com_vigia([None], liberar_apos_ocioso_s=None)
         self.assertIsNone(motor._vigia)
-        self.assertTrue(motor.estado()["motor_real"]["trava_gpu"])
+        self.assertTrue(motor.state()["real_engine"]["gpu_lock"])
         motor.liberar_apos_ocioso_s = 600.0
         motor._agendar_liberacao()
         self.assertTrue(motor._vigia.is_alive())
-        self.assertEqual(motor.estado()["motor_real"]["liberar_apos_ocioso_s"], 600.0)
-        motor.desligar()
+        self.assertEqual(motor.state()["real_engine"]["release_after_idle_s"], 600.0)
+        motor.shut_down()
         motor._vigia.join(2)
         self.assertFalse(motor._vigia.is_alive())
         with self.assertRaises(ValueError):
@@ -2234,10 +2222,10 @@ class TestesMotorReal(unittest.TestCase):
         """O argv de produção (M8B por requisição) mais as três opções vira sessão aberta com reaproveitamento."""
         motor = self.criar(ARGV_M8B, opcoes_acrescentadas=["prefill_sessao=aberta", "prefill_pedaco_M8B=8192",
                                                            "prefill_prefixo_reaproveitado=sessao"])
-        self.assertEqual((motor.modo, motor.pedaco, motor.reaproveitar_prefixo), ("sessao_aberta", 8192, True))
+        self.assertEqual((motor.modo, motor.pedaco, motor.reaproveitar_prefixo), ("open_session", 8192, True))
         self.assertEqual(motor.argv[-3:], ["prefill_sessao=aberta", "prefill_pedaco_M8B=8192",
                                            "prefill_prefixo_reaproveitado=sessao"])
-        motor.desligar()
+        motor.shut_down()
         for acrescentadas in (["prefill_M8B=sim"], ["prefill_sessao"], "prefill_sessao=aberta"):
             with self.assertRaises(ValueError, msg=repr(acrescentadas)):
                 self.criar(ARGV_M8B, opcoes_acrescentadas=acrescentadas)
@@ -2319,9 +2307,9 @@ class TestesSaidaForaProtocolo(unittest.TestCase):
         @return SessaoTroca
         @llmdoc `leitura` e `escrita` são postas pelo teste; a pasta da troca é criada aqui, como faz o `abrir`.
         """
-        (self.pasta / "troca").mkdir(exist_ok=True)
+        (self.pasta / "switch").mkdir(exist_ok=True)
         return SessaoTroca(TransporteTCP(None), {}, "C:\\mk395\\build\\X\\mk395_motor.dll", list(ARGV_CONTINUO),
-                           self.pasta / "troca" / "stderr-HOST.bin", "teste", 1.0)
+                           self.pasta / "switch" / "stderr-HOST.bin", "teste", 1.0)
 
     def par_aberto(self, sessao: SessaoTroca, dados: bytes) -> socket.socket:
         """Liga a leitura da sessão a um socket cujo outro lado escreve `dados` e continua aberto.
@@ -2391,6 +2379,133 @@ class TestesFuncoesPuras(unittest.TestCase):
     @llmdoc As linhas de métrica são reais, copiadas de uma captura da triagem.
     """
 
+    def test_motor_real_raciocinio_padrao_desligado_e_reativacao_efetiva(self) -> None:
+        """`MotorReal` desliga raciocínio por padrão (ausente, `None` ou `{}`) e `_variaveis_efetivas` reativa sob pedido.
+
+        @return None
+        @llmdoc Confere `A3`/`A4`/`A12` sem depender de checkpoint em disco: `variaveis_template` omitido, `None` ou `{}`
+                produz `{"enable_thinking": False}` no `MotorReal`, chaves desconhecidas continuam preservadas para a
+                validação fail-loud do tokenizador, e `enable_thinking=True` ou `reasoning_effort` no pedido reabilita
+                o raciocínio em `TokenizadorCheckpoint`.
+        """
+        import json
+        import tempfile
+        from pathlib import Path
+        from napkin.server import serve_395
+        from napkin.server.motor.real import MotorReal, TokenizadorCheckpoint, TravaGPU
+
+        argv_min = [
+            "C:\\host\\mk395_host.exe",
+            "pesos=C:\\mk395\\pesos",
+            "modo=serve",
+            "programa=m1.mkg1",
+            "manifesto=m1.tsv",
+            "contexto=32768",
+        ]
+        with tempfile.TemporaryDirectory() as pasta:
+            comp_path = Path(pasta) / "compartilhado.json"
+            comp_path.write_text(
+                json.dumps(
+                    {
+                        "controle": "ctrl_teste",
+                        "identidade_servidor_controle": {"PID": 1234, "criacao_FILETIME": 5678},
+                        "motor_dll": "C:\\mk395\\build\\X\\mk395_motor.dll",
+                        "contrato_carga": {
+                            "pesos": "C:\\mk395\\pesos",
+                            "contexto": "32768",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_cfg = {
+                "compartilhado": str(comp_path),
+                "argv": argv_min,
+                "diretorio_trocas": str(Path(pasta) / "trocas"),
+            }
+            for idx, extra in enumerate(({}, {"variaveis_template": None}, {"variaveis_template": {}})):
+                cfg_p = Path(pasta) / f"cfg_{idx}.json"
+                cfg_p.write_text(json.dumps({**base_cfg, **extra}), encoding="utf-8")
+                m_nt = MotorReal(
+                    configuracao=str(cfg_p),
+                    liberar_apos_ocioso_s=None,
+                    transporte=object(),
+                    trava_gpu=TravaGPU(str(Path(pasta) / f"gpu_{idx}.lock")),
+                )
+                try:
+                    self.assertEqual(m_nt.variaveis_template, {"enable_thinking": False})
+                finally:
+                    m_nt.shut_down()
+
+            m_kw_vazio = MotorReal(
+                configuracao=dict(base_cfg),
+                variaveis_template={},
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_kw.lock")),
+            )
+            try:
+                self.assertEqual(m_kw_vazio.variaveis_template, {"enable_thinking": False})
+            finally:
+                m_kw_vazio.shut_down()
+
+            m_typo = MotorReal(
+                configuracao={**base_cfg, "variaveis_template": {"enable_thinkng": True}},
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_typo.lock")),
+            )
+            try:
+                self.assertEqual(m_typo.variaveis_template, {"enable_thinking": False, "enable_thinkng": True})
+                with self.assertRaisesRegex(ValueError, "enable_thinkng"):
+                    TokenizadorCheckpoint("C:\\mk395\\pesos", m_typo.variaveis_template)
+            finally:
+                m_typo.shut_down()
+
+            cfg_on = Path(pasta) / "cfg_on.json"
+            cfg_on.write_text(
+                json.dumps({**base_cfg, "variaveis_template": {"enable_thinking": True}}),
+                encoding="utf-8",
+            )
+            m_on = MotorReal(
+                configuracao=str(cfg_on),
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_on.lock")),
+            )
+            try:
+                self.assertEqual(m_on.variaveis_template, {"enable_thinking": True})
+            finally:
+                m_on.shut_down()
+
+            cfg_eff = Path(pasta) / "cfg_eff.json"
+            cfg_eff.write_text(
+                json.dumps({**base_cfg, "variaveis_template": {"reasoning_effort": "low"}}),
+                encoding="utf-8",
+            )
+            m_eff = MotorReal(
+                configuracao=str(cfg_eff),
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_eff.lock")),
+            )
+            try:
+                self.assertEqual(m_eff.variaveis_template, {"reasoning_effort": "low"})
+            finally:
+                m_eff.shut_down()
+
+        tok = TokenizadorCheckpoint.__new__(TokenizadorCheckpoint)
+        tok.variaveis = serve_395.variaveis_template(False, None)
+        self.assertEqual(tok._variaveis_efetivas(None), {"enable_thinking": False})
+        self.assertFalse(tok.raciocinio_ligado(None))
+        self.assertEqual(tok._variaveis_efetivas({"enable_thinking": True}), {"enable_thinking": True})
+        self.assertTrue(tok.raciocinio_ligado({"enable_thinking": True}))
+        self.assertEqual(
+            tok._variaveis_efetivas({"reasoning_effort": "low"}),
+            {"enable_thinking": True, "reasoning_effort": "low"},
+        )
+        self.assertTrue(tok.raciocinio_ligado({"reasoning_effort": "low"}))
+
     def test_metricas_de_linhas_reais(self):
         """Faltas e espera do Engram e drafts aceitos do MTP."""
         metricas = extrair_metricas_stderr(LINHAS_REAIS)
@@ -2442,24 +2557,6 @@ class TestesFuncoesPuras(unittest.TestCase):
             self.assertEqual(plano_prefill(total, 2048, True), plano_prefill(total, 2048, True, PEDACO_M8B))
         self.assertEqual(plano_prefill(19640, 2048)[:9], [2048] * 9)
 
-    def test_orcamento_saida(self):
-        """Clamp monotônico em `SAIDA_MAXIMA` (32000) e conferência estrita pelo contexto carregado."""
-        self.assertEqual(SAIDA_MAXIMA, 32000)
-        self.assertEqual(orcamento_saida(1000, 32000, 262144), 32000)
-        self.assertEqual(orcamento_saida(230144, 32000, 262144), 32000)
-        self.assertEqual(orcamento_saida(1000, None, 262144), MAX_TOKENS_PADRAO)
-        self.assertEqual(orcamento_saida(262140, None, 262144), 4)
-        self.assertEqual(orcamento_saida(1000, 32001, 262144), SAIDA_MAXIMA)
-        self.assertEqual(orcamento_saida(1000, 100000, 65536), SAIDA_MAXIMA)
-        for prompt, saida, contexto, recusa in ((230145, 32000, 262144, "contexto_excedido"),
-                                                (230145, 32001, 262144, "contexto_excedido"),
-                                                (1000, 32000, 32768, "contexto_excedido"),
-                                                (1000, 32001, 32768, "contexto_excedido"),
-                                                (262144, None, 262144, "contexto_excedido")):
-            with self.assertRaises(PedidoInvalido) as caso:
-                orcamento_saida(prompt, saida, contexto)
-            self.assertEqual(caso.exception.recusa, recusa)
-
     def test_plano_em_pedacos(self):
         """Pedaços do M8B: linhas de até P num múltiplo de 2048, cauda curta em passos, até 2048 igual à rota 2048."""
         self.assertEqual(plano_prefill(19640, 2048, True, 8192), [8192, 8192, 3256])
@@ -2481,7 +2578,7 @@ class TestesFuncoesPuras(unittest.TestCase):
                          "state: x")
         self.assertEqual(str(RecusaMotor("x")), "engine refused the first line of the exchange without changing state: x")
         self.assertIn("batch slot 3 (the exchange continues)", str(RecusaMotor("x", vaga=3)))
-        self.assertEqual(RecusaMotor("x", vaga=1).evento()["mensagem"],
+        self.assertEqual(RecusaMotor("x", vaga=1).event()["message"],
                          "engine refused the request in batch slot 1 (the exchange continues) without changing state: x")
 
 

@@ -1,11 +1,12 @@
-"""Servidor HTTP local do motor de inferência megakernel no Ryzen 395.
+"""Servidor HTTP local do NAPKIN: o motor, a troca de modelo e a montagem sobre o pacote `llm_http_server`.
 
 Responsabilidades:
-- Agrupar o núcleo HTTP, os adaptadores do motor, os tradutores das APIs Anthropic e OpenAI,
-  o registro de métricas e os arquivos estáticos do painel e do chat.
-- Ser executado com `python -m napkin.server --porta 8080 --motor simulado|real`.
+- Agrupar os adaptadores do motor (`motor/`), o catálogo e a troca de modelo (`catalogo_modelos.py`) e o leitor das
+  métricas do Windows (`metricas/`).
+- Ser executado com `python -m napkin.server --engine-config <JSON>` ou `--simulated`.
+
+As rotas, as APIs OpenAI e Anthropic, a fila, o registro de métricas, o painel e o chat são do `llm_http_server`.
 
 @package napkin.server
-@llmdoc Pacote raiz do servidor HTTP do mk395; o contrato entre os módulos está em
-        `SERVIDOR-HTTP-20261119/CONTRATO.md` e o ponto de entrada em `__main__.py`.
+@llmdoc O contrato entre o motor e o servidor está em `llm_http_server.contract`; o ponto de entrada, em `__main__.py`.
 """

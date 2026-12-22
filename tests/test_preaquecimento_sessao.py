@@ -42,7 +42,7 @@ def test_protocolo_e_sufixo_com_kv(bancada_falsa, monkeypatch):
     """
     mapa = Mock()
     faixa = Mock()
-    faixa.encerrar.return_value = {"erro": None}
+    faixa.encerrar.return_value = {"error": None}
     mapa.iniciar.return_value = faixa
     fabrica = Mock(return_value=mapa)
     monkeypatch.setattr(real, "PreaquecimentoEngram", fabrica)
@@ -54,9 +54,9 @@ def test_protocolo_e_sufixo_com_kv(bancada_falsa, monkeypatch):
         tokenizar = motor._tokenizador.ids_prompt
         motor._tokenizador.ids_prompt = lambda *a, **kw: [123] * len(tokenizar(*a, **kw))
         eventos = bancada_falsa.conversa(motor, totais)
-        assert all(lista[-1]["tipo"] == "fim" for lista in eventos), [lista[-1] for lista in eventos]
-        assert [lista[-1]["motor_real"]["tokens_reaproveitados"] for lista in eventos] == [0, 8192, 8192, 16384]
-        assert motor.desligar()["contaminado"] is False
+        assert all(lista[-1]["type"] == "end" for lista in eventos), [lista[-1] for lista in eventos]
+        assert [lista[-1]["real_engine"]["reused_tokens"] for lista in eventos] == [0, 8192, 8192, 16384]
+        assert motor.shut_down()["contaminado"] is False
         execucoes.append((bancada_falsa.residente.trocas[-1], eventos))
         if not ligado:
             fabrica.assert_not_called()
@@ -64,8 +64,8 @@ def test_protocolo_e_sufixo_com_kv(bancada_falsa, monkeypatch):
     assert troca_A["argv"] == troca_B["argv"]
     assert troca_A["linhas"] == troca_B["linhas"]
     assert [base.texto_de(e) for e in eventos_A] == [base.texto_de(e) for e in eventos_B]
-    assert all("preaquecimento_engram" not in e[-1]["motor_real"] for e in eventos_A)
-    assert eventos_B[1][-1]["motor_real"]["preaquecimento_engram"] is None
+    assert all("engram_prewarm" not in e[-1]["real_engine"] for e in eventos_A)
+    assert eventos_B[1][-1]["real_engine"]["engram_prewarm"] is None
     chamadas = mapa.iniciar.call_args_list
     assert [(len(c.args[0]), c.args[1], c.kwargs["base"]) for c in chamadas] == [
         (8232, [8192, 40], 0), (16684, [8192, 300], 8192), (30000, [8192, 4096, 1328], 16384)]
@@ -89,21 +89,21 @@ def test_limpeza_da_conducao(bancada_falsa, monkeypatch, recusa):
     motor = bancada_falsa.criar_262k(base.ARGV_SESSAO_KV_262K, configuracao={"preaquecer_engram": True})
     if recusa:
         bancada_falsa.residente.recusar_cabecalho = True
-    geracao = motor.gerar(bancada_falsa.pedido_com_total(motor, 8232))
+    geracao = motor.generate(bancada_falsa.pedido_com_total(motor, 8232))
     if recusa:
-        assert list(geracao)[-1]["pedido_invalido"] is True
+        assert list(geracao)[-1]["invalid_request"] is True
         bancada_falsa.residente.recusar_cabecalho = False
         mapa.iniciar.return_value.liberar_para_envio.assert_not_called()
     else:
         for evento in geracao:
-            if evento["tipo"] == "fase" and evento.get("progresso", 0) > 0:
+            if evento["type"] == "phase" and evento.get("progress", 0) > 0:
                 break
         geracao.close()
         assert bancada_falsa.residente.trocas[0]["requisicoes"] == [8232]
     mapa.iniciar.return_value.encerrar.assert_called_once()
-    assert bancada_falsa.conversa(motor, (9000,))[0][-1]["tipo"] == "fim"
+    assert bancada_falsa.conversa(motor, (9000,))[0][-1]["type"] == "end"
     assert len(bancada_falsa.residente.trocas) == 1
-    assert motor.desligar()["contaminado"] is False
+    assert motor.shut_down()["contaminado"] is False
 
 
 def test_fronteira_absoluta_do_ngram():
@@ -126,8 +126,8 @@ def test_fronteira_absoluta_do_ngram():
         assert recebeu.wait(2), "worker did not reach the page request"
     finally:
         recibo = tarefa.encerrar()
-    assert recibo["erro"] is None
-    assert [(p["inicio"], p["fim"]) for p in recibo["por_pedaco"]] == [(2, 5)]
+    assert recibo["error"] is None
+    assert [(p["start"], p["end"]) for p in recibo["per_chunk"]] == [(2, 5)]
     ids = sorted({r for i in (2, 3, 4) for r in engram.ids_ngram_token(constantes, *tokens[i-2:i+1], eos=0)})
     mapa.faixas.assert_called_once_with(ids)
     with pytest.raises(ValueError, match="suffix"):

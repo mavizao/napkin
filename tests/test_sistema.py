@@ -4,8 +4,7 @@ Responsabilidades:
 - conferir o parser do typeperf sobre uma amostra real gravada no 395 em 19/11/2026 (`dados/typeperf_amostra_20261119.csv`,
   5 amostras de 1 s, gravada com `nice -n 19`): cabeçalho, classificação dos adaptadores e valores das métricas
   contra os campos crus lidos à parte pelo módulo `csv`;
-- conferir a ausência sem valor inventado (campo vazio, adaptador não classificado) e o leitor do /proc;
-- conferir o coletor fora do Windows (publica só CPU e RAM e marca o resto como ausente em `fontes()`);
+- conferir a ausência sem valor inventado (campo vazio, adaptador não classificado);
 - conferir o laço do leitor com um typeperf falso (script de shell) que termina sozinho: o motivo registra o término,
   as linhas aceitas e as rejeitadas por número de colunas;
 - teste de integração curto (cerca de 6 s, typeperf em prioridade abaixo do normal) que só roda no Windows.
@@ -18,13 +17,13 @@ Responsabilidades:
 from __future__ import annotations
 
 import csv
-import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
+from llm_http_server.metrics.collector import SystemCollector
 from napkin.server.metricas import sistema
 
 AMOSTRA = Path(__file__).parent / "dados" / "typeperf_amostra_20261119.csv"
@@ -65,7 +64,7 @@ class RegistroFalso:
         """
         self.publicados: list[tuple[str, float, float]] = []
 
-    def publicar(self, nome: str, valor: float, instante: float | None = None) -> None:
+    def publish(self, nome: str, valor: float, instante: float | None = None) -> None:
         """Guarda a publicação.
 
         @param nome métrica.
@@ -127,7 +126,7 @@ class TestParserTypeperf(unittest.TestCase):
         descritores = sistema.interpretar_cabecalho(self.cabecalho)
         metricas = sistema.interpretar_linha(descritores, self.adaptadores, self.dados[0])
         self.assertNotIn("cpu_pct", metricas)
-        self.assertIn("gpu_mem_compartilhada_gb", metricas)
+        self.assertIn("gpu_mem_shared_gb", metricas)
 
     def test_classifica_gpu_e_npu_pela_topologia(self):
         """GPU = adaptador com 3D, Copy e Compute; NPU = só Compute; o adaptador só 3D fica de fora.
@@ -149,13 +148,13 @@ class TestParserTypeperf(unittest.TestCase):
             cpu = linha[self.coluna(r"\Processador(_Total)\% tempo de processador")]
             self.assertAlmostEqual(metricas["cpu_pct"], float(cpu))
             ded = linha[self.coluna(f"GPU Adapter Memory(luid_{LUID_GPU}_phys_0)\\Dedicated Usage")]
-            self.assertAlmostEqual(metricas["gpu_mem_dedicada_gb"], float(ded) / 2**30)
+            self.assertAlmostEqual(metricas["gpu_mem_dedicated_gb"], float(ded) / 2**30)
             com = linha[self.coluna(f"GPU Adapter Memory(luid_{LUID_GPU}_phys_0)\\Shared Usage")]
-            self.assertAlmostEqual(metricas["gpu_mem_compartilhada_gb"], float(com) / 2**30)
+            self.assertAlmostEqual(metricas["gpu_mem_shared_gb"], float(com) / 2**30)
             disp = linha[self.coluna("\\Memória\\MBytes disponíveis")]
             self.assertAlmostEqual(metricas["ram_disponivel_gb"], float(disp) / 1024)
-            for trecho, nome in (("Bytes de leitura de disco/s", "disco_leitura_mb_s"),
-                                 ("Bytes de gravação de disco/s", "disco_escrita_mb_s")):
+            for trecho, nome in (("Bytes de leitura de disco/s", "disk_read_mb_s"),
+                                 ("Bytes de gravação de disco/s", "disk_write_mb_s")):
                 bruto = linha[self.coluna(trecho)].strip()
                 if bruto:
                     self.assertAlmostEqual(metricas[nome], float(bruto) / 1e6)
@@ -184,8 +183,8 @@ class TestParserTypeperf(unittest.TestCase):
                     computacao += float(v)
             gpu = max(v for (l, _), v in por_motor.items() if l == LUID_GPU)
             npu = max(v for (l, _), v in por_motor.items() if l == LUID_NPU)
-            self.assertAlmostEqual(metricas["gpu_uso_pct"], min(gpu, 100.0))
-            self.assertAlmostEqual(metricas["npu_uso_pct"], min(npu, 100.0))
+            self.assertAlmostEqual(metricas["gpu_usage_pct"], min(gpu, 100.0))
+            self.assertAlmostEqual(metricas["npu_usage_pct"], min(npu, 100.0))
             self.assertAlmostEqual(metricas["gpu_uso_3d_pct"], min(tres_d, 100.0))
             self.assertAlmostEqual(metricas["gpu_uso_compute_pct"], min(computacao, 100.0))
 
@@ -199,8 +198,8 @@ class TestParserTypeperf(unittest.TestCase):
         linha[self.coluna(r"\Processador(_Total)\% tempo de processador")] = " "
         metricas = sistema.interpretar_linha(self.descritores, {"gpu": LUID_GPU, "npu": None}, linha)
         self.assertNotIn("cpu_pct", metricas)
-        self.assertNotIn("npu_uso_pct", metricas)
-        self.assertIn("gpu_uso_pct", metricas)
+        self.assertNotIn("npu_usage_pct", metricas)
+        self.assertIn("gpu_usage_pct", metricas)
 
     def test_linha_com_colunas_a_menos_falha(self):
         """Linha truncada é erro explícito.
@@ -234,52 +233,6 @@ class TestParserTypeperf(unittest.TestCase):
         self.assertTrue(adaptadores["motivo_npu"])
 
 
-class TestLinux(unittest.TestCase):
-    """Leitor do /proc e coletor fora do Windows.
-
-    @llmdoc Usa um procfs falso em diretório temporário.
-    """
-
-    def test_leitor_proc(self):
-        """CPU pelo delta de /proc/stat e RAM por MemTotal − MemAvailable.
-
-        @return None
-        @llmdoc A primeira leitura não publica CPU.
-        """
-        with tempfile.TemporaryDirectory() as raiz:
-            Path(raiz, "meminfo").write_text("MemTotal: 8388608 kB\nMemAvailable: 2097152 kB\n", encoding="ascii")
-            Path(raiz, "stat").write_text("cpu 100 0 0 900 0 0 0 0 0 0\n", encoding="ascii")
-            leitor = sistema.LeitorProcLinux(raiz)
-            primeira = leitor.amostrar()
-            self.assertNotIn("cpu_pct", primeira)
-            self.assertAlmostEqual(primeira["ram_total_gb"], 8.0)
-            self.assertAlmostEqual(primeira["ram_usada_gb"], 6.0)
-            Path(raiz, "stat").write_text("cpu 175 0 0 925 0 0 0 0 0 0\n", encoding="ascii")
-            self.assertAlmostEqual(leitor.amostrar()["cpu_pct"], 75.0)
-
-    @unittest.skipIf(sys.platform == "win32", "path outside Windows")
-    def test_coletor_fora_do_windows(self):
-        """Publica só CPU e RAM; o resto aparece ausente com motivo em fontes().
-
-        @return None
-        @llmdoc Roda o laço real por ~1,2 s com intervalo de 0,2 s.
-        """
-        registro = RegistroFalso()
-        coletor = sistema.ColetorSistema(registro, intervalo_s=0.2)
-        coletor.iniciar()
-        time.sleep(1.2)
-        coletor.parar()
-        nomes = {n for n, _, _ in registro.publicados}
-        self.assertTrue(nomes <= {"cpu_pct", "ram_total_gb", "ram_usada_gb"})
-        self.assertIn("cpu_pct", nomes)
-        fontes = coletor.fontes()
-        self.assertEqual(set(fontes), set(sistema.METRICAS_SISTEMA))
-        self.assertFalse(fontes["gpu_temp_c"]["disponivel"])
-        self.assertIn("outside Windows", fontes["gpu_temp_c"]["motivo"])
-        self.assertTrue(fontes["ram_total_gb"]["disponivel"])
-
-
-@unittest.skipIf(sys.platform == "win32", "the fake typeperf is a shell script")
 class TestLeitorTypeperfProcessoFalso(unittest.TestCase):
     """Laço do `LeitorTypeperf` com um executável falso que imprime CSV e termina sozinho.
 
@@ -350,7 +303,7 @@ class TestIntegracaoWindows(unittest.TestCase):
         @llmdoc Imprime fontes() e a última amostra para conferência manual.
         """
         registro = RegistroFalso()
-        coletor = sistema.ColetorSistema(registro, intervalo_s=1.0)
+        coletor = SystemCollector(registro, (sistema.LeitorWindows(),), interval_s=1.0)
         inicio = time.monotonic()
         coletor.iniciar()
         try:
@@ -363,11 +316,11 @@ class TestIntegracaoWindows(unittest.TestCase):
         for nome, info in sorted(fontes.items()):
             print(nome, info, file=sys.stderr)
         print("latest", coletor._ultimos, file=sys.stderr)
-        for obrigatoria in ("cpu_pct", "ram_total_gb", "ram_usada_gb", "gpu_mem_compartilhada_gb", "gpu_uso_pct"):
+        for obrigatoria in ("cpu_pct", "ram_total_gb", "ram_used_gb", "gpu_mem_shared_gb", "gpu_usage_pct"):
             self.assertIn(obrigatoria, nomes)
         if sistema.REGISTRADOR_ADL.exists():
-            self.assertIn("gpu_temp_c", nomes, fontes["gpu_temp_c"]["motivo"])
-            self.assertIn("potencia_w", nomes, fontes["potencia_w"]["motivo"])
+            self.assertIn("gpu_temp_c", nomes, fontes["gpu_temp_c"]["reason"])
+            self.assertIn("power_w", nomes, fontes["power_w"]["reason"])
 
 
 if __name__ == "__main__":

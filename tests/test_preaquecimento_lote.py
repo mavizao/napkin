@@ -6,14 +6,14 @@ Responsabilidades:
   requisição também, e que só o braço ligado pede páginas: a requisição que abre a troca começa o pré-aquecimento
   antes de a troca ser pedida (base 0), a continuação começa na admissão com a base do prefixo da vaga e a requisição
   diferente começa na admissão da outra vaga com base 0; o recibo sai no `motor_real` do `fim`.
-- Conferir a falha ao abrir o mapa (erro antes do `inicio`, motor em `erro`, nenhuma troca e reabertura na requisição
+- Conferir a falha ao abrir o mapa (erro antes do `start`, motor em `erro`, nenhuma troca e reabertura na requisição
   seguinte), a saída antes da admissão (o antecipado é juntado, nenhuma linha sai) e a configuração inválida.
 - Conferir o condutor direto: `preaquecer` recebe a base e o plano efetivos antes de qualquer linha, cada `bloco` é
   precedido do aviso ao pré-aquecimento com o índice do pedaço, as linhas são as mesmas sem ele e a falha do
   `preaquecer` não muda o estado do condutor.
 - Conferir `_PreaquecimentoVaga`: aproveita o antecipado só com base 0 e o plano da base 0, junta o descartado fora da
   admissão e o recibo é idempotente.
-- Conferir a S1 (`FilaMultiplexada._concluir`): o recibo `preaquecimento_engram` do `motor_real` do `fim` vai para os
+- Conferir a S1 (`MultiplexedQueue._concluir`): o recibo `engram_prewarm` do `real_engine` do `end` vai para os
   extras da linha do Registro só quando existe (ausente e None não criam a chave), sem virar métrica publicada e sem
   mudar o resto da linha; pelo MotorReal em lote, só o braço ligado leva o recibo, igual ao do `fim`.
 
@@ -38,10 +38,11 @@ from napkin.server.motor.lote_simulado import EOS_SIMULADO, ResidenteLoteSimulad
 from napkin.server.motor.prefixo_kv import plano_prefill_reaproveitado
 from napkin.server.motor.protocolo_lote import linha_bloco
 from napkin.server.motor.real import mensagens_chatml
-from napkin.server.nucleo.fila import FilaMultiplexada
+from llm_http_server.contract import Capabilities, Engine
+from llm_http_server.core.queue import MultiplexedQueue
 
 PEDACO = 8192
-CAMPOS_FIXOS_LINHA = ("status", "prompt", "reaproveitado", "saida", "vaga", "motivo")
+CAMPOS_FIXOS_LINHA = ("status", "prompt", "reused", "output", "slot", "reason")
 
 
 def plano_desde(total: int, base: int) -> list[int]:
@@ -80,7 +81,7 @@ class AquecedorFalso:
         @llmdoc Mesma assinatura do `PreaquecimentoEngram.iniciar`.
         """
         faixa = mock.Mock()
-        faixa.encerrar.return_value = {"erro": None}
+        faixa.encerrar.return_value = {"error": None}
         self.chamadas.append({"total": len(tokens), "plano": list(plano), "base": base, "trocas": self._trocas(),
                               "faixa": faixa})
         return faixa
@@ -124,8 +125,8 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         a = "a" * 8023
         primeiro = tl.tmr.pedido(a, id="p1")
         segundo = tl.tmr.pedido(a, id="p2")
-        segundo["mensagens"] = [{"papel": "user", "conteudo": a}, {"papel": "assistant", "conteudo": "r" * 10},
-                                {"papel": "user", "conteudo": "b" * 3000}]
+        segundo["messages"] = [{"role": "user", "content": a}, {"role": "assistant", "content": "r" * 10},
+                                {"role": "user", "content": "b" * 3000}]
         terceiro = tl.tmr.pedido("c" * 3000, id="p3")
         return [primeiro, segundo, terceiro]
 
@@ -148,11 +149,11 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
             for ligado in (False, True):
                 motor = self.criar_producao(ligado, str(ligado))
                 antes = len(self.residente.trocas)
-                eventos = [list(motor.gerar(p)) for p in self.pedidos()]
-                self.assertTrue(all(e[-1]["tipo"] == "fim" for e in eventos), [e[-1] for e in eventos])
-                self.assertEqual([e[-1]["motor_real"]["tokens_reaproveitados"] for e in eventos], [0, 6144, 0])
-                self.assertEqual([e[-1]["lote"]["vaga"] for e in eventos], [0, 0, 1])
-                final = motor.desligar()
+                eventos = [list(motor.generate(p)) for p in self.pedidos()]
+                self.assertTrue(all(e[-1]["type"] == "end" for e in eventos), [e[-1] for e in eventos])
+                self.assertEqual([e[-1]["real_engine"]["reused_tokens"] for e in eventos], [0, 6144, 0])
+                self.assertEqual([e[-1]["batch"]["slot"] for e in eventos], [0, 0, 1])
+                final = motor.shut_down()
                 self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
                 self.assertEqual(len(self.residente.trocas), antes + 1)
                 bracos.append((antes, self.residente.trocas[antes], eventos))
@@ -163,7 +164,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         self.assertEqual(troca_A["argv"], troca_B["argv"])
         self.assertEqual(troca_A["linhas"], troca_B["linhas"])
         self.assertEqual([tl.tmr.texto_de(e) for e in eventos_A], [tl.tmr.texto_de(e) for e in eventos_B])
-        self.assertTrue(all("preaquecimento_engram" not in e[-1]["motor_real"] for e in eventos_A))
+        self.assertTrue(all("engram_prewarm" not in e[-1]["real_engine"] for e in eventos_A))
         fabrica.assert_called_once()
         totais = [self.total(p) for p in self.pedidos()]
         self.assertEqual(totais[0], 8040)
@@ -176,10 +177,10 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
             indices = [i for i, n in enumerate(chamada["plano"]) if n > 1]
             self.assertEqual([c.args[0] for c in chamada["faixa"].liberar_para_envio.call_args_list], indices)
             chamada["faixa"].encerrar.assert_called_once()
-        self.assertEqual([e[-1]["motor_real"]["preaquecimento_engram"] for e in eventos_B], [
-            {"erro": None, "antecipado": True, "antecipado_descartado": False},
-            {"erro": None, "antecipado": False, "antecipado_descartado": False},
-            {"erro": None, "antecipado": False, "antecipado_descartado": False}])
+        self.assertEqual([e[-1]["real_engine"]["engram_prewarm"] for e in eventos_B], [
+            {"error": None, "antecipado": True, "antecipado_descartado": False},
+            {"error": None, "antecipado": False, "antecipado_descartado": False},
+            {"error": None, "antecipado": False, "antecipado_descartado": False}])
         self.assertEqual(aquecedor.fechado, 1)
 
     def test_falha_ao_abrir_o_mapa_e_erro_antes_da_troca(self):
@@ -187,12 +188,12 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         aquecedor = AquecedorFalso(lambda: len(self.residente.trocas))
         fabrica = mock.Mock(side_effect=[OSError("views refused"), aquecedor])
         with mock.patch.object(real, "PreaquecimentoEngram", fabrica):
-            motor = self.criar_producao(True, "falha")
-            eventos = list(motor.gerar(self.pedidos()[0]))
-            self.assertEqual(eventos, [{"tipo": "erro", "mensagem": "Engram prewarm: views refused"}])
-            self.assertEqual(motor.estado()["estado"], "erro")
+            motor = self.criar_producao(True, "failure")
+            eventos = list(motor.generate(self.pedidos()[0]))
+            self.assertEqual(eventos, [{"type": "error", "message": "Engram prewarm: views refused"}])
+            self.assertEqual(motor.state()["state"], "error")
             self.assertEqual(self.residente.trocas, [])
-            self.assertEqual(list(motor.gerar(self.pedidos()[0]))[-1]["tipo"], "fim")
+            self.assertEqual(list(motor.generate(self.pedidos()[0]))[-1]["type"], "end")
         self.assertEqual(fabrica.call_count, 2)
         self.assertEqual([c["base"] for c in aquecedor.chamadas], [0])
 
@@ -200,16 +201,16 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         """Cliente que desiste depois do `inicio`: o antecipado é juntado uma vez e nenhuma troca é pedida."""
         aquecedor = AquecedorFalso(lambda: len(self.residente.trocas))
         with mock.patch.object(real, "PreaquecimentoEngram", mock.Mock(return_value=aquecedor)):
-            motor = self.criar_producao(True, "saida")
-            geracao = motor.gerar(self.pedidos()[0])
-            self.assertEqual(next(geracao)["tipo"], "inicio")
+            motor = self.criar_producao(True, "output")
+            geracao = motor.generate(self.pedidos()[0])
+            self.assertEqual(next(geracao)["type"], "start")
             geracao.close()
             self.assertEqual(len(aquecedor.chamadas), 1)
             faixa = aquecedor.chamadas[0]["faixa"]
             faixa.encerrar.assert_called_once()
             faixa.liberar_para_envio.assert_not_called()
             self.assertEqual(self.residente.trocas, [])
-            self.assertEqual(list(motor.gerar(self.pedidos()[0]))[-1]["tipo"], "fim")
+            self.assertEqual(list(motor.generate(self.pedidos()[0]))[-1]["type"], "end")
             self.assertEqual(len(self.residente.trocas), 1)
 
     def test_configuracao_invalida_recusada_sem_trava(self):
@@ -234,28 +235,30 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
             for ligado in (False, True):
                 motor = self.criar_producao(ligado, "fila-%s" % ligado)
                 registro = tl.RegistroMemoria()
-                fila = FilaMultiplexada(motor, registro)
-                finais.append([list(fila.gerar(p))[-1] for p in self.pedidos()])
-                final = motor.desligar()
+                fila = MultiplexedQueue(motor, registro)
+                finais.append([list(fila.generate(p))[-1] for p in self.pedidos()])
+                final = motor.shut_down()
                 self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
                 registros.append(registro)
         (registro_A, registro_B), (finais_A, finais_B) = registros, finais
         for pedido, fim_A, fim_B in zip(self.pedidos(), finais_A, finais_B):
-            self.assertEqual((fim_A["tipo"], fim_B["tipo"]), ("fim", "fim"))
+            self.assertEqual((fim_A["type"], fim_B["type"]), ("end", "end"))
             linha_A, linha_B = registro_A.por_id(pedido["id"]), registro_B.por_id(pedido["id"])
-            self.assertNotIn("preaquecimento_engram", linha_A)
-            self.assertIsNotNone(fim_B["motor_real"]["preaquecimento_engram"])
-            self.assertEqual(linha_B["preaquecimento_engram"], fim_B["motor_real"]["preaquecimento_engram"])
-            self.assertEqual(set(linha_B) - {"preaquecimento_engram"}, set(linha_A))
+            self.assertNotIn("engram_prewarm", linha_A)
+            self.assertIsNotNone(fim_B["real_engine"]["engram_prewarm"])
+            self.assertEqual(linha_B["engram_prewarm"], fim_B["real_engine"]["engram_prewarm"])
+            self.assertEqual(set(linha_B) - {"engram_prewarm"}, set(linha_A))
             self.assertEqual({k: linha_B[k] for k in CAMPOS_FIXOS_LINHA}, {k: linha_A[k] for k in CAMPOS_FIXOS_LINHA})
         self.assertEqual(sorted(n for n, _v in registro_A.metricas), sorted(n for n, _v in registro_B.metricas))
 
 
-class MotorFimFalso:
+class MotorFimFalso(Engine):
     """Motor dublê da fila: devolve um `inicio` e um `fim` com métricas fixas e o `motor_real` dado.
 
-    @llmdoc Sem `capacidade`: a fila usa 1 vaga. `duracao_ms` fixa deixa a linha igual entre chamadas.
+    @llmdoc `duracao_ms` fixa deixa a linha igual entre chamadas.
     """
+
+    capabilities = Capabilities(slots=1, max_context=4096)
 
     def __init__(self, motor_real: dict | None):
         """Guarda o bloco `motor_real` do `fim`.
@@ -266,18 +269,43 @@ class MotorFimFalso:
         """
         self.motor_real = motor_real
 
-    def gerar(self, pedido: dict):
+    def check_request(self, pedido: dict) -> None:
+        """Aceita o pedido.
+
+        @param pedido pedido do contrato.
+        @return None
+        @llmdoc Contrato do motor.
+        """
+
+    def count_tokens(self, pedido: dict) -> int:
+        """Contagem fixa.
+
+        @param pedido pedido do contrato.
+        @return int 7.
+        @llmdoc Contrato do motor.
+        """
+        return 7
+
+    def state(self) -> dict:
+        """Estado ocioso.
+
+        @return dict
+        @llmdoc Contrato do motor.
+        """
+        return {"state": "idle"}
+
+    def generate(self, pedido: dict):
         """Gera o `inicio` e o `fim`.
 
         @param pedido pedido do contrato (só o `id` importa).
         @return Iterator[dict] os dois eventos.
         @llmdoc Mesma forma dos eventos do motor real que a fila lê.
         """
-        yield {"tipo": "inicio", "id": pedido["id"], "tokens_prompt": 7, "tokens_reaproveitados": 0}
-        fim = {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": 3,
-               "metricas": {"ttft_ms": 10.0, "decode_tok_s": 5.0, "duracao_ms": 30.0}}
+        yield {"type": "start", "id": pedido["id"], "prompt_tokens": 7, "reused_tokens": 0}
+        fim = {"type": "end", "reason": "end_turn", "output_tokens": 3,
+               "metrics": {"ttft_ms": 10.0, "decode_tok_s": 5.0, "duration_ms": 30.0}}
         if self.motor_real is not None:
-            fim["motor_real"] = self.motor_real
+            fim["real_engine"] = self.motor_real
         yield fim
 
 
@@ -288,34 +316,34 @@ def linha_sem_recibo(linha: dict) -> dict:
     @return dict cópia sem `hora`, `id` e `preaquecimento_engram`.
     @llmdoc Auxiliar das asserções da S1.
     """
-    return {k: v for k, v in linha.items() if k not in ("hora", "id", "preaquecimento_engram")}
+    return {k: v for k, v in linha.items() if k not in ("time", "id", "engram_prewarm")}
 
 
 class TestesReciboNaFila(unittest.TestCase):
-    """S1: `FilaMultiplexada._concluir` com o recibo do pré-aquecimento no `motor_real`.
+    """S1: `MultiplexedQueue._concluir` com o recibo do pré-aquecimento no `real_engine`.
 
     @llmdoc Sem MotorReal: o dublê devolve o `fim` pronto.
     """
 
     def test_recibo_so_quando_existe_e_metricas_iguais(self):
         """Sem bloco e recibo None: sem chave; recibo presente: na linha, fora das métricas, resto igual."""
-        recibo = {"pedacos": 2, "pedacos_feitos": 2, "cancelado": False, "erro": None, "antecipado": True,
+        recibo = {"pedacos": 2, "pedacos_feitos": 2, "cancelado": False, "error": None, "antecipado": True,
                   "antecipado_descartado": False}
-        casos = {"sem": None, "nulo": {"preparo_ms": 20.0, "preaquecimento_engram": None},
-                 "com": {"preparo_ms": 20.0, "preaquecimento_engram": recibo}}
+        casos = {"sem": None, "nulo": {"setup_ms": 20.0, "engram_prewarm": None},
+                 "com": {"setup_ms": 20.0, "engram_prewarm": recibo}}
         linhas, metricas = {}, {}
         for nome, detalhe in casos.items():
             registro = tl.RegistroMemoria()
-            eventos = list(FilaMultiplexada(MotorFimFalso(detalhe), registro).gerar({"id": nome}))
-            self.assertEqual(eventos[-1]["tipo"], "fim")
+            eventos = list(MultiplexedQueue(MotorFimFalso(detalhe), registro).generate({"id": nome}))
+            self.assertEqual(eventos[-1]["type"], "end")
             linhas[nome], metricas[nome] = registro.por_id(nome), registro.metricas
-        self.assertNotIn("preaquecimento_engram", linhas["sem"])
-        self.assertNotIn("preaquecimento_engram", linhas["nulo"])
-        self.assertEqual(linhas["com"]["preaquecimento_engram"], recibo)
+        self.assertNotIn("engram_prewarm", linhas["sem"])
+        self.assertNotIn("engram_prewarm", linhas["nulo"])
+        self.assertEqual(linhas["com"]["engram_prewarm"], recibo)
         self.assertEqual(linha_sem_recibo(linhas["com"]), linha_sem_recibo(linhas["nulo"]))
-        self.assertEqual(linhas["com"]["preparo_ms"], 20.0)
+        self.assertEqual(linhas["com"]["setup_ms"], 20.0)
         self.assertEqual(metricas["com"], metricas["nulo"])
-        self.assertNotIn("preaquecimento_engram", [n for n, _v in metricas["com"]])
+        self.assertNotIn("engram_prewarm", [n for n, _v in metricas["com"]])
 
 
 class FaixaGravadora:
@@ -464,7 +492,7 @@ class TestesPreaquecimentoVaga(unittest.TestCase):
         self.assertIs(vaga.admitir(0, [6144, 1896]), aquecedor.chamadas[0]["faixa"])
         self.assertEqual(len(aquecedor.chamadas), 1)
         recibo = vaga.encerrar()
-        self.assertEqual(recibo, {"erro": None, "antecipado": True, "antecipado_descartado": False})
+        self.assertEqual(recibo, {"error": None, "antecipado": True, "antecipado_descartado": False})
         self.assertIs(vaga.encerrar(), recibo)
         aquecedor.chamadas[0]["faixa"].encerrar.assert_called_once()
 
@@ -480,7 +508,7 @@ class TestesPreaquecimentoVaga(unittest.TestCase):
         self.assertIs(ativo, aquecedor.chamadas[1]["faixa"])
         recibo = vaga.encerrar()
         antecipado.encerrar.assert_called_once()
-        self.assertEqual(recibo, {"erro": None, "antecipado": False, "antecipado_descartado": True})
+        self.assertEqual(recibo, {"error": None, "antecipado": False, "antecipado_descartado": True})
 
     def test_sem_antecipado_e_sem_bloco(self):
         """Sem `antecipar`, o pré-aquecimento nasce na admissão; plano sem `bloco` (iniciar None) dá recibo None."""
