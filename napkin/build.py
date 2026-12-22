@@ -51,6 +51,61 @@ NOME_RECIBO = "build-receipt.tsv"
 NOME_LOGS = "build-logs"
 """Pasta dos logs de compilação dentro de `kernels\\<id>`."""
 
+NOME_MARCADOR_TROCA = "TROCA_EM_ANDAMENTO"
+"""Marcador WAL gravado antes de mover binários e removido após troca ou rollback completo."""
+
+
+def troca_incompleta_pendente(backup: Path) -> bool:
+    """Diz se `backup` guarda uma troca interrompida ou um rollback incompleto com arquivos reais.
+
+    @param backup Pasta `anterior` onde ficam os arquivos antigos durante a troca.
+    @return bool True apenas quando `TROCA_EM_ANDAMENTO` existe e há ao menos um outro arquivo de backup em `backup`.
+    @llmdoc Evita falso bloqueio se um marcador órfão sobrar sem arquivos de backup (por exemplo após rollback completo
+            com erro transitório ao apagar o marcador).
+    """
+    marcador = backup / NOME_MARCADOR_TROCA
+    if not marcador.exists():
+        return False
+    try:
+        return any(item.name != NOME_MARCADOR_TROCA for item in backup.iterdir())
+    except OSError:
+        return True
+
+
+def gravar_marcador_troca(marcador: Path, modelo_id: str) -> None:
+    """Grava atomicamente o marcador WAL `TROCA_EM_ANDAMENTO` antes de mover qualquer arquivo.
+
+    @param marcador Caminho do marcador dentro da pasta de backup.
+    @param modelo_id Identificador do modelo.
+    @return None
+    @throws SystemExit Se a gravação atômica falhar (sem deixar marcador parcial no disco).
+    @llmdoc Usa `gravar_texto_atomico` (`.tmp` + `fsync` + `os.replace`) para que `ENOSPC` nunca crie um marcador
+            vazio ou parcial antes do primeiro `replace`.
+    """
+    try:
+        gravar_texto_atomico(marcador, f"modelo={modelo_id}\n")
+    except OSError as erro:
+        raise SystemExit(f"cannot write swap marker {marcador} ({erro})") from None
+
+
+def limpar_marcador_troca(marcador: Path, pasta_limpeza: Path) -> None:
+    """Remove o marcador WAL e a pasta temporária após troca ou rollback completos, tolerando bloqueio transitório.
+
+    @param marcador Caminho do marcador `TROCA_EM_ANDAMENTO`.
+    @param pasta_limpeza Pasta de backup/staging a remover com `ignore_errors=True`.
+    @return None
+    @llmdoc Captura `OSError` no `unlink` com aviso em `stderr` para que um antivírus/indexador segurando o marcador
+            nunca aborte com traceback um build/pull já instalado nem mascare a mensagem de rollback concluído.
+    """
+    try:
+        marcador.unlink(missing_ok=True)
+    except OSError as erro:
+        print(
+            f"Warning: could not remove swap marker {marcador} ({erro}); remove it manually if needed",
+            file=sys.stderr,
+        )
+    shutil.rmtree(pasta_limpeza, ignore_errors=True)
+
 SAIDAS = (
     ("mk395_motor.dll" if eh_windows() else "libnapkin-engine.so", NOME_DLL_MOTOR),
     ("residente_pesos.exe" if eh_windows() else "napkin-resident", NOME_EXECUTAVEL_RESIDENTE),
@@ -576,62 +631,137 @@ def anonimizar(texto: str) -> str:
     return texto
 
 
+def _processo_posix_usando_alvos(alvos: set[Path]) -> tuple[int, str] | None:
+    """No POSIX/Linux, procura um processo vivo executando ou mapeando algum binário em `alvos`.
+
+    @param alvos Caminhos resolvidos dos binários públicos em `destino`.
+    @return tuple[int, str] | None `(pid, caminho)` do primeiro processo encontrado, ou `None`.
+    @llmdoc Cobre a janela TOCTOU em que `napkin-resident` já foi iniciado e está carregando pesos antes de gravar
+            `compartilhado.json`: no Linux, `os.replace` sobre executável aberto sucede, então sem esta checagem um
+            build ou `napkin pull` poderia substituir `libnapkin-engine.so`/`napkin-resident` durante a carga.
+    """
+    if eh_windows() or not Path("/proc").is_dir():
+        return None
+    alvos_str = {str(p) for p in alvos}
+    meu_pid = os.getpid()
+    try:
+        entradas = list(os.scandir("/proc"))
+    except OSError:
+        return None
+    for entrada in entradas:
+        if not entrada.name.isdigit():
+            continue
+        pid = int(entrada.name)
+        if pid == meu_pid:
+            continue
+        try:
+            exe_raw = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        exe_limpo = exe_raw[:-10] if exe_raw.endswith(" (deleted)") else exe_raw
+        try:
+            exe_res = str(Path(exe_limpo).resolve())
+        except OSError:
+            exe_res = exe_limpo
+        if exe_res in alvos_str:
+            return pid, exe_res
+        try:
+            with open(f"/proc/{pid}/maps", "r", encoding="utf-8", errors="ignore") as maps:
+                for linha in maps:
+                    for alvo in alvos_str:
+                        if alvo in linha:
+                            return pid, alvo
+        except OSError:
+            continue
+    return None
+
+
+def exigir_sem_residente_em_uso(modelo_id: str, destino: Path, *, acao: str = "build") -> None:
+    """Recusa sobrescrever ou compilar sobre um modelo cujo residente registrado ou processo POSIX está vivo.
+
+    @param modelo_id Identificador do modelo em `models/catalog.json`.
+    @param destino Pasta pública de saída (`kernels/<id>`).
+    @param acao Verbo em inglês para a mensagem de erro (`"build"` ou `"update"`).
+    @return None
+    @throws SystemExit Se `dados/residente/compartilhado.json` registrar um residente vivo usando este modelo/destino
+            ou, no Linux/POSIX, se algum processo em `/proc` estiver executando ou mapeando os binários de `destino`.
+    @llmdoc Evita desperdiçar minutos de compilação ou download e impede que o motor novo seja pareado com um
+            residente antigo no Windows ou no Linux (inclusive durante a carga inicial antes de `compartilhado.json`
+            ser gravado).
+    """
+    alvos_destino = {(destino / publico).resolve() for _, publico in SAIDAS}
+    registro = PASTA_DADOS_RESIDENTE / NOME_REGISTRO
+    vivo = residente_registrado_vivo(registro)
+    if vivo is not None:
+        try:
+            dados = json.loads(registro.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            dados = None
+        if isinstance(dados, dict):
+            caminhos_vivos = {
+                Path(str(dados[chave])).resolve()
+                for chave in ("residente_exe", "motor_dll")
+                if dados.get(chave)
+            }
+            if dados.get("modelo") == modelo_id or bool(alvos_destino & caminhos_vivos):
+                raise SystemExit(
+                    f"cannot {acao} {modelo_id} while its resident is running "
+                    f"(PID {vivo['PID']}, registry {registro}): unload it first with 'napkin resident --stop'"
+                )
+    em_uso = _processo_posix_usando_alvos(alvos_destino)
+    if em_uso is not None:
+        pid, caminho = em_uso
+        raise SystemExit(
+            f"cannot {acao} {modelo_id} while a process is using {caminho} "
+            f"(PID {pid}): stop the running resident or server first"
+        )
+
+
 def _exigir_sem_residente_em_uso(modelo_id: str, destino: Path) -> None:
-    """Recusa sobrescrever ou compilar sobre um modelo cujo residente registrado está vivo.
+    """Atalho interno para `exigir_sem_residente_em_uso(..., acao="build")`.
 
     @param modelo_id Identificador do modelo em `models/catalog.json`.
     @param destino Pasta pública de saída (`kernels/<id>`).
     @return None
-    @throws SystemExit Se `dados/residente/compartilhado.json` registrar um residente vivo usando este modelo ou
-            qualquer um dos binários públicos em `destino`.
-    @llmdoc Evita desperdiçar minutos de compilação e impede que o motor novo seja pareado com um residente antigo
-            no Windows ou no Linux (onde `replace()` sobre executável aberto sucede e só quebraria na próxima troca).
+    @throws SystemExit Se o residente deste modelo estiver em execução.
+    @llmdoc Mantido para compatibilidade com chamadas internas do módulo `build`.
     """
-    registro = PASTA_DADOS_RESIDENTE / NOME_REGISTRO
-    vivo = residente_registrado_vivo(registro)
-    if vivo is None:
-        return
-    try:
-        dados = json.loads(registro.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    alvos_destino = {(destino / publico).resolve() for _, publico in SAIDAS}
-    caminhos_vivos = {
-        Path(str(dados[chave])).resolve()
-        for chave in ("residente_exe", "motor_dll")
-        if dados.get(chave)
-    }
-    if dados.get("modelo") == modelo_id or bool(alvos_destino & caminhos_vivos):
-        raise SystemExit(
-            f"cannot build {modelo_id} while its resident is running "
-            f"(PID {vivo['PID']}, registry {registro}): unload it first with 'napkin resident --stop'"
-        )
+    exigir_sem_residente_em_uso(modelo_id, destino, acao="build")
 
 
 def _instalar_saidas_com_rollback(modelo_id: str, preparo: Path, destino: Path, linhas_recibo: list[str]) -> None:
-    """Instala todas as saídas compiladas, logs e recibo em `destino` com rollback em caso de falha.
+    """Instala todas as saídas compiladas, o recibo e os logs em `destino` com rollback em caso de falha.
 
     @param modelo_id Identificador do modelo em `models/catalog.json`.
     @param preparo Pasta temporária `kernels/<id>.compilando` contendo as novas saídas e logs.
     @param destino Pasta pública `kernels/<id>`.
     @param linhas_recibo Cabeçalho e linhas `argv_*` do `build-receipt.tsv` (os `sha256` são apensados numa cópia).
     @return None
-    @throws SystemExit Se um residente vivo usar o destino ou qualquer troca de arquivo falhar (após restaurar os
-            binários anteriores, mantendo `build-logs` e `build-receipt.tsv` intactos).
-    @llmdoc No Windows, testa abertura de escrita (`r+b`) nos binários existentes antes de mover qualquer arquivo,
-            bloqueando executáveis/DLLs mapeados mesmo fora do registro. Em seguida move os arquivos antigos para
-            `preparo/anterior` e instala os novos começando pelo residente; em `OSError`, reverte cada passo na ordem
-            inversa antes de falhar. Com todas as saídas novas instaladas, grava logo `build-receipt.tsv` via
-            `gravar_texto_atomico` (garantindo coerência entre binários e recibo mesmo se `build-logs` estiver aberto
-            por outro processo) e só então atualiza `build-logs` e remove `preparo` (tolerando `OSError` nos logs com
-            aviso em `stderr`).
+    @throws SystemExit Se um residente vivo usar o destino ou qualquer troca de arquivo (binários ou
+            `build-receipt.tsv`) falhar; tenta restaurar os arquivos anteriores e informa explicitamente qualquer
+            falha de restauração preservando o backup.
+    @llmdoc Prepara o novo `build-receipt.tsv` em `preparo` (com `fsync`) antes de tocar em `destino`. No Windows,
+            testa abertura de escrita (`r+b`) nos binários e no recibo existentes antes de mover qualquer arquivo.
+            Em seguida move os arquivos antigos para `preparo/anterior` e instala os novos (residente, motor e
+            `build-receipt.tsv` por último) dentro do mesmo bloco `try`/rollback. Se o rollback falhar em algum
+            arquivo, `preparo/anterior` é preservado e relatado na mensagem de erro. Só depois atualiza `build-logs`
+            e remove `preparo` (tolerando `OSError` nos logs com aviso em `stderr`).
     """
     _exigir_sem_residente_em_uso(modelo_id, destino)
     hashes = [(interno, publico, sha256(preparo / interno)) for interno, publico in SAIDAS]
-    ordem = list(reversed(SAIDAS))
+    linhas_finais = list(linhas_recibo)
+    for _, publico, digest in hashes:
+        linhas_finais.append(f"sha256\t{digest}  {publico}")
+    recibo_preparo = preparo / NOME_RECIBO
+    try:
+        gravar_texto_atomico(recibo_preparo, "\n".join(linhas_finais) + "\n")
+    except OSError as erro:
+        raise SystemExit(f"cannot write build receipt {recibo_preparo} ({erro})") from None
+
+    itens = list(reversed(SAIDAS)) + [(NOME_RECIBO, NOME_RECIBO)]
     destino.mkdir(parents=True, exist_ok=True)
     if eh_windows():
-        for _, publico in ordem:
+        for _, publico in itens:
             alvo = destino / publico
             if alvo.exists():
                 try:
@@ -642,37 +772,49 @@ def _instalar_saidas_com_rollback(modelo_id: str, preparo: Path, destino: Path, 
                         f"cannot replace {alvo} ({erro}); stop any running resident or server using {destino} and retry"
                     ) from None
     backup = preparo / "anterior"
-    backup.mkdir(exist_ok=True)
+    marcador_troca = backup / NOME_MARCADOR_TROCA
+    if troca_incompleta_pendente(backup):
+        raise SystemExit(
+            f"a previous build swap did not complete in {backup}; restore or remove it before building {modelo_id}"
+        )
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+    backup.mkdir(parents=True, exist_ok=True)
+    gravar_marcador_troca(marcador_troca, modelo_id)
     movidos_backup: list[str] = []
     instalados: list[tuple[str, str]] = []
     try:
-        for _, publico in ordem:
+        for _, publico in itens:
             alvo = destino / publico
             if alvo.exists():
                 alvo.replace(backup / publico)
                 movidos_backup.append(publico)
-        for interno, publico in ordem:
+        for interno, publico in itens:
             (preparo / interno).replace(destino / publico)
             instalados.append((interno, publico))
     except OSError as erro:
+        falhas_rollback: list[str] = []
         for interno, publico in reversed(instalados):
             try:
                 (destino / publico).replace(preparo / interno)
-            except OSError:
-                pass
+            except OSError as erro_rb:
+                falhas_rollback.append(f"revert {publico}: {erro_rb}")
         for publico in reversed(movidos_backup):
             try:
                 (backup / publico).replace(destino / publico)
-            except OSError:
-                pass
+            except OSError as erro_rb:
+                falhas_rollback.append(f"restore {publico}: {erro_rb}")
+        if falhas_rollback:
+            raise SystemExit(
+                f"cannot install build outputs into {destino} ({erro}); rollback was incomplete "
+                f"({'; '.join(falhas_rollback)}); previous files remain backed up in {backup}"
+            ) from None
+        limpar_marcador_troca(marcador_troca, backup)
         raise SystemExit(
-            f"cannot install build outputs into {destino} ({erro}); stop any running resident or server using "
-            f"{destino} and retry"
+            f"cannot install build outputs into {destino} ({erro}); previous files were restored; "
+            f"stop any running resident or server using {destino} and retry"
         ) from None
-    linhas_finais = list(linhas_recibo)
-    for _, publico, digest in hashes:
-        linhas_finais.append(f"sha256\t{digest}  {publico}")
-    gravar_texto_atomico(destino / NOME_RECIBO, "\n".join(linhas_finais) + "\n")
+    limpar_marcador_troca(marcador_troca, backup)
     logs = destino / NOME_LOGS
     try:
         logs_novo = preparo / NOME_LOGS
@@ -739,6 +881,12 @@ def build(modelo_id: str, ensaio: bool) -> int:
             print(f"{nome}\t{formatar(argv)}")
         return 0
     _exigir_sem_residente_em_uso(modelo["id"], destino)
+    backup_pendente = preparo / "anterior"
+    if troca_incompleta_pendente(backup_pendente):
+        raise SystemExit(
+            f"a previous build swap did not complete in {backup_pendente}; "
+            f"restore or remove it before building {modelo['id']}"
+        )
     if preparo.exists():
         print(f"Removing the leftover of a previous build: {preparo}")
         shutil.rmtree(preparo)
