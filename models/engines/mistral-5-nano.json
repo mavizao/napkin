@@ -70,18 +70,18 @@
   "artefatos": [],
   "release": {
     "linux": {
-      "tag": "engine-mistral-5-nano-v4",
+      "tag": "engine-mistral-5-nano-v5",
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine-linux.tar.001",
-          "bytes": 1730560,
-          "sha256": "ea699c2645dfaa10ab7fa65c1825eb332b50b28c28c3df379d4f23cd7bf7d32a"
+          "bytes": 2928640,
+          "sha256": "46ac03e3b61ff5104e9093658554fdc1263cd9bae2a79d21a8f253685dc42144"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "cc6eabb8d9c367282f31615bd8cd2e0f4ef1378452368de2c3e10ddf2f6df70f",
-        "napkin-resident": "1c9bc669f161c43edb64bee06dbb3c83bfc4193ca398870e02d62d11ee39cd1a",
-        "build-receipt.tsv": "14caae2d67cf9c34bce54cb8c29b4b255a1049794d84dccf7ceeb9e7644f8b6d"
+        "libnapkin-engine.so": "0e165283f4242141ae5177b0671b497b5f1869f46dcb1a1f9e4dae21bcc32e7b",
+        "napkin-resident": "b34ba18faa5d82c87c21ac19a99491934cbfba6da38cf5a5dab908e3924446ad",
+        "build-receipt.tsv": "f3a38172c25b80db04af2cca4a3cf896003a89b9dbe30aa16f8f5bf18a421765"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -90,18 +90,18 @@
       }
     },
     "windows": {
-      "tag": "engine-mistral-5-nano-v4",
+      "tag": "engine-mistral-5-nano-v5",
       "partes": [
         {
           "nome": "napkin-mistral-5-nano-engine.tar.001",
-          "bytes": 2467840,
-          "sha256": "9b9f4ca746effb715b94cbd00ce4cb45a60ecf3d624739ff98528689c9e9c22c"
+          "bytes": 3686400,
+          "sha256": "c2150ef4325bfaa590190b500e48b16c5743a474981c561504e6dcfdec4382b1"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "d036d5e596e4ab2ac46e8dbad4e75fac2ae7bd3a027f13d4379c9d3194f424b0",
-        "napkin-resident.exe": "da1546d4a54d3490f7ee38a2b84d5ba3efd66bc6f65e67cd2d57a361d49a4d71",
-        "build-receipt.tsv": "3f8bdc3466f2373d6376e916ed5edd461ccccf5822e97cd4b8a57b8c256d58d0"
+        "napkin-engine.dll": "60795062279b170e93f83166f33372fb76da66ee39a4f9ca0a76a47545f58c15",
+        "napkin-resident.exe": "12cb7b60826f75a517f24f3e55b66a45cffdba14f961311a2023df40f0dd0a8e",
+        "build-receipt.tsv": "3eb72ed1712793b3b1f431d59fb22c92fcdb2d67460d13d0269323e96e0de579"
       }
     }
   }
