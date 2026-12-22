@@ -5,9 +5,9 @@ Responsabilidades:
   5 amostras de 1 s, gravada com `nice -n 19`): cabeçalho, classificação dos adaptadores e valores das métricas
   contra os campos crus lidos à parte pelo módulo `csv`;
 - conferir a ausência sem valor inventado (campo vazio, adaptador não classificado);
-- conferir o laço do leitor com um typeperf falso (script de shell) que termina sozinho: o motivo registra o término,
+- conferir o laço do leitor com um typeperf falso (script do sistema) que termina sozinho: o motivo registra o término,
   as linhas aceitas e as rejeitadas por número de colunas;
-- teste de integração curto (cerca de 6 s, typeperf em prioridade abaixo do normal) que só roda no Windows.
+- teste de integração curto (cerca de 5 s, até 15 s, typeperf em prioridade abaixo do normal) que só roda no Windows.
 
 @package testes
 @llmdoc Testes unitários (unittest, biblioteca padrão). A integração exige `sys.platform == "win32"` e é pulada no
@@ -246,14 +246,18 @@ class TestLeitorTypeperfProcessoFalso(unittest.TestCase):
         @param conteudo bytes impressos pelo executável falso (página cp850, como o typeperf no 395).
         @return leitor já parado, com `erro`, `linhas_rejeitadas` e `ultima()` preenchidos.
         @throws AssertionError se o leitor não registrar o término em 5 s.
-        @llmdoc O script fica num diretório temporário apagado no fim.
+        @llmdoc O script (`.cmd` no Windows, `sh` nos demais) fica num diretório temporário apagado no fim.
         """
         with tempfile.TemporaryDirectory() as pasta:
             saida = Path(pasta) / "saida.csv"
             saida.write_bytes(conteudo)
-            falso = Path(pasta) / "typeperf_falso.sh"
-            falso.write_text(f"#!/bin/sh\ncat '{saida}'\n", encoding="ascii")
-            falso.chmod(0o755)
+            if sys.platform == "win32":
+                falso = Path(pasta) / "typeperf_falso.cmd"
+                falso.write_text('@type "%~dp0saida.csv"\n', encoding="ascii")
+            else:
+                falso = Path(pasta) / "typeperf_falso.sh"
+                falso.write_text(f"#!/bin/sh\ncat '{saida}'\n", encoding="ascii")
+                falso.chmod(0o755)
             leitor = sistema.LeitorTypeperf(executavel=str(falso))
             leitor.iniciar()
             try:
@@ -277,45 +281,47 @@ class TestLeitorTypeperfProcessoFalso(unittest.TestCase):
         self.assertEqual(leitor.diagnostico(time.time()), leitor.erro)
 
     def test_linha_com_colunas_a_menos_e_contada(self):
-        """Cabeçalho real e uma linha de dados truncada: nenhuma amostra e uma rejeição no motivo.
+        """Cabeçalho real e uma linha de dados truncada: nenhuma amostra e as rejeições no motivo.
 
         @return None
-        @llmdoc A linha truncada antes era descartada sem rastro.
+        @llmdoc A linha truncada antes era descartada sem rastro. São duas rejeições: a primeira só reabre o processo;
+                a do processo reaberto vira `erro`.
         """
         cabecalho = AMOSTRA.read_bytes().splitlines()[0]
         leitor = self.rodar(cabecalho + b'\r\n"12/09/2026 01:00:00.000","1.0","2.0"\r\n')
         self.assertIsNone(leitor.ultima())
-        self.assertEqual(leitor.linhas_rejeitadas, 1)
-        self.assertIn("0 accepted data line(s); 1 rejected", leitor.erro)
+        self.assertEqual(leitor.linhas_rejeitadas, 2)
+        self.assertIn("0 accepted data line(s); 2 rejected", leitor.erro)
 
 
 @unittest.skipUnless(sys.platform == "win32", "integration on Windows only")
 class TestIntegracaoWindows(unittest.TestCase):
     """Coletor real no Windows, curto.
 
-    @llmdoc Cerca de 6 s; typeperf com prioridade abaixo do normal (padrão do leitor).
+    @llmdoc Cerca de 5 s, até 15 s; typeperf com prioridade abaixo do normal (padrão do leitor).
     """
 
     def test_coletor_publica_no_windows(self):
-        """Em ~6 s publica CPU, RAM e memória da GPU; temperatura e potência se o registrador ADL existir.
+        """Em até 15 s publica CPU, RAM e memória da GPU; temperatura e potência se o registrador ADL existir.
 
         @return None
-        @llmdoc Imprime fontes() e a última amostra para conferência manual.
+        @llmdoc O prazo cabe uma reabertura do typeperf; termina assim que a CPU é publicada. Imprime sources() e a
+                última amostra para conferência manual.
         """
         registro = RegistroFalso()
         coletor = SystemCollector(registro, (sistema.LeitorWindows(),), interval_s=1.0)
         inicio = time.monotonic()
-        coletor.iniciar()
+        coletor.start()
         try:
-            while time.monotonic() - inicio < 6.0:
+            while time.monotonic() - inicio < 15.0 and not any(n == "cpu_pct" for n, _, _ in registro.publicados):
                 time.sleep(0.5)
         finally:
-            coletor.parar()
+            coletor.stop()
         nomes = {n for n, _, _ in registro.publicados}
-        fontes = coletor.fontes()
+        fontes = coletor.sources()
         for nome, info in sorted(fontes.items()):
             print(nome, info, file=sys.stderr)
-        print("latest", coletor._ultimos, file=sys.stderr)
+        print("latest", {n: v for n, v, _ in registro.publicados}, file=sys.stderr)
         for obrigatoria in ("cpu_pct", "ram_total_gb", "ram_used_gb", "gpu_mem_shared_gb", "gpu_usage_pct"):
             self.assertIn(obrigatoria, nomes)
         if sistema.REGISTRADOR_ADL.exists():

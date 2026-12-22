@@ -358,7 +358,8 @@ class LeitorTypeperf:
     @llmdoc Guarda a última amostra interpretada (`ultima()`), com o instante de chegada. Renova o processo a cada
             `reexpandir_s` para incluir instâncias de motor de processos novos. Linha que não é CSV de dados
             (mensagens do typeperf em português, linha vazia) é ignorada; linha CSV com colunas diferentes do
-            cabeçalho é contada em `linhas_rejeitadas`. `diagnostico()` explica a falta de amostra.
+            cabeçalho é contada em `linhas_rejeitadas` e faz o processo ser reaberto. `diagnostico()` explica a
+            falta de amostra.
     """
 
     def __init__(self, intervalo_s: float = 1.0, reexpandir_s: float = 60.0, luid_gpu: Optional[str] = None,
@@ -491,9 +492,15 @@ class LeitorTypeperf:
                 sido renovado nem parado é falha, com qualquer código (o kill do Windows também devolve 1, que antes
                 era tomado por renovação): o motivo vai para `erro` e a reabertura espera 5 s, em vez de reabrir em
                 laço sem deixar rastro. `erro` só é limpo quando uma linha de dados é aceita.
+                O typeperf às vezes sobe com uma coluna a menos no cabeçalho do que nas linhas (visto no 395 com a da
+                CPU, com processos nascendo na partida) e fica assim até morrer: a primeira linha com colunas
+                diferentes encerra o processo e outro é aberto na hora. Se o seguinte repetir, vira `erro` e a
+                reabertura só espera o que faltar para 2 s desde a anterior (o typeperf real leva cerca de 3 s até a
+                primeira linha, então não espera).
         """
         codificacao = "oem" if NO_WINDOWS else "cp850"
         self.contadores, self.traducao = list(CONTADORES_TYPEPERF), None
+        descasados = 0  # processos seguidos com linha de colunas diferentes do cabeçalho
         while not self._parar.is_set():
             try:
                 if NO_WINDOWS and self.traducao is None:
@@ -506,7 +513,7 @@ class LeitorTypeperf:
             inicio = time.monotonic()
             descritores: Optional[list] = None
             aceitas = 0
-            renovar = False
+            renovar = descasou = False
             for bruto in self._processo.stdout:
                 if self._parar.is_set():
                     break
@@ -522,9 +529,12 @@ class LeitorTypeperf:
                     continue
                 if descritores is None or len(campos) != len(descritores) + 1:
                     self.linhas_rejeitadas += 1
-                    continue
+                    descasados += 1
+                    descasou = True
+                    break
                 metricas = interpretar_linha(descritores, self.adaptadores, campos)
                 aceitas += 1
+                descasados = 0
                 with self._trava:
                     self._ultima = (time.time(), metricas)
                 self.erro = ""
@@ -533,14 +543,15 @@ class LeitorTypeperf:
                     break
             self._matar()
             self._processo.stdout.close()
-            if self._parar.is_set() or renovar:
+            if self._parar.is_set() or renovar or (descasou and descasados == 1):
                 continue
             # O processo terminou sem ser renovado nem parado: o kill do Windows também dá código 1, então só
             # chegar aqui já é falha, qualquer que seja o código.
-            self.erro = (f"typeperf exited on its own (code {self._processo.returncode}) after {aceitas} "
-                         f"accepted data line(s); {self.linhas_rejeitadas} rejected for columns different from the "
-                         "header since start")
-            self._parar.wait(5)
+            motivo = ("typeperf reopened and its data lines still do not match the header" if descasou else
+                      f"typeperf exited on its own (code {self._processo.returncode})")
+            self.erro = (f"{motivo} after {aceitas} accepted data line(s); {self.linhas_rejeitadas} rejected for "
+                         "columns different from the header since start")
+            self._parar.wait(max(0.0, 2 - (time.monotonic() - inicio)) if descasou else 5)
 
 
 class TermometroADL:
