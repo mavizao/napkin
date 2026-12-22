@@ -50,7 +50,7 @@ import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator
 
-from llm_http_server.contract import ErroMidia
+from llm_http_server.contract import MediaError
 
 if TYPE_CHECKING:
     import numpy as np
@@ -117,7 +117,7 @@ TRIO_IMAGEM = TOKEN_INICIO_VISAO + TOKEN_IMAGEM + TOKEN_FIM_VISAO
 """O que o chat template dos dois checkpoints emite para cada item `image` do conteúdo."""
 
 
-class ErroImagem(ErroMidia):
+class ErroImagem(MediaError):
     """Imagem recusada: base64 inválido, tipo divergente, formato ou modo fora do contrato, razão de aspecto.
 
     @llmdoc A mensagem é em inglês e vai ao cliente no 400 do tradutor, precedida do caminho do campo.
@@ -812,15 +812,15 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
 
     @param dados bytes do arquivo de imagem.
     @param tipo_midia tipo MIME declarado pelo cliente (`image/png`...), ou None quando o cliente não declara.
-    @param reservar orçamento de mídia do pedido (`OrcamentoMidia.reservar`), chamado antes de
+    @param reservar orçamento de mídia do pedido (`MediaBudget.reserve`), chamado antes de
            decodificar os pixels; None só na prova e nos testes, sem motor.
-    @param so_cabecalho verdadeiro na contagem de tokens (`OrcamentoMidia.so_contagem`): devolve a imagem só de
+    @param so_cabecalho verdadeiro na contagem de tokens (`MediaBudget.count_only`): devolve a imagem só de
            cabeçalho, com a grade do tamanho redimensionado, `rgb` None e hash vazio, sem decodificar os pixels.
     @param formato `"qwen"` (padrão, fator 32 / `redimensionamento_inteligente`) ou `"pixtral"` (fator 28 /
            `redimensionamento_pixtral`, redimensionando diretamente do original em uma única reamostragem).
     @return ImagemPreparada pronta para o prompt (ou só para contar os tokens dele).
     @throws ErroImagem tipo declarado fora de TIPOS_MIDIA, formato desconhecido e os de `_decodificar_rgb`; o que
-            `reservar` levantar (PedidoInvalido do motor); ImportError sem Pillow ou sem numpy.
+            `reservar` levantar (InvalidRequest do motor); ImportError sem Pillow ou sem numpy.
     @llmdoc Sem orientação EXIF, `convert("RGB")` e reamostragem bicúbica em NumPy puro (`reamostrar_bicubico`). No
             formato `"pixtral"`, redimensiona diretamente do RGB original para múltiplo de 28 sem passar pelo
             redimensionamento Qwen (evita dupla reamostragem e garante contagem de orçamento coerente). Mantém um

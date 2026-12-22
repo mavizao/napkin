@@ -626,9 +626,9 @@ class PreaquecimentoRequisicao:
             self._condicao.notify_all()
         if self._fio.is_alive():
             self._fio.join()
-        return {"pedacos": len(self._pedacos), "pedacos_feitos": len(self._recibos),
-                "cancelado": len(self._recibos) < len(self._pedacos) and self._erro is None, "erro": self._erro,
-                "adiante": self._adiante, "por_pedaco": list(self._recibos)}
+        return {"chunks": len(self._pedacos), "chunks_done": len(self._recibos),
+                "cancelled": len(self._recibos) < len(self._pedacos) and self._erro is None, "error": self._erro,
+                "ahead": self._adiante, "per_chunk": list(self._recibos)}
 
     def _executar(self) -> None:
         """Corpo da thread: espera a liberação de cada pedaço, calcula os ids e pede as páginas.
@@ -650,10 +650,10 @@ class PreaquecimentoRequisicao:
                 calculado = self._agora_ms()
                 fatias, recusadas, codigo = pedir_em_fatias(self._pedido, faixas)
                 self._recibos.append({
-                    "indice": indice, "inicio": inicio, "fim": fim, "ids_distintos": len(ids), "paginas": paginas,
-                    "faixas": len(faixas), "fatias": fatias, "fatias_recusadas": recusadas, "codigo_recusa": codigo,
-                    "liberado_ms": round(self._liberacoes_ms[indice], 3), "inicio_ms": round(comeco, 3),
-                    "ids_ms": round(calculado - comeco, 3), "fim_ms": round(self._agora_ms(), 3)})
+                    "index": indice, "start": inicio, "end": fim, "distinct_ids": len(ids), "pages": paginas,
+                    "ranges": len(faixas), "slices": fatias, "refused_slices": recusadas, "refusal_code": codigo,
+                    "released_ms": round(self._liberacoes_ms[indice], 3), "start_ms": round(comeco, 3),
+                    "ids_ms": round(calculado - comeco, 3), "end_ms": round(self._agora_ms(), 3)})
         except Exception as erro:
             self._erro = "%s: %s" % (type(erro).__name__, erro)
 

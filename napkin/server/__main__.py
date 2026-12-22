@@ -1,8 +1,8 @@
 """Ponto de entrada do servidor HTTP do NAPKIN.
 
 Responsabilidades:
-- Ler as opções do motor e somar a elas as do servidor (`llm_http_server.app.adicionar_opcoes`).
-- Montar o motor, a troca de modelo e os leitores de métricas numa `Composicao` e entregá-la ao `llm_http_server`, que
+- Ler as opções do motor e somar a elas as do servidor (`llm_http_server.app.add_options`).
+- Montar o motor, a troca de modelo e os leitores de métricas numa `Composition` e entregá-la ao `llm_http_server`, que
   abre a sessão do motor antes de atender e serve até Ctrl+C, SIGTERM ou uma troca de modelo.
 
 Uso: `python -m napkin.server --engine-config <JSON>` ou `python -m napkin.server --simulated`.
@@ -18,34 +18,34 @@ import argparse
 import os
 import sys
 
-from llm_http_server.app import adicionar_opcoes, executar, opcoes_de
-from llm_http_server.contract import Composicao, LeitorMetricas, Marca
+from llm_http_server.app import add_options, options_from, run
+from llm_http_server.contract import Brand, Composition, MetricsReader
 
 from .catalogo_modelos import ControladorTrocaModelo
 from .motor import VAGAS_START, criar_motor
 
 BANCO_PADRAO = os.path.join("dados", "metricas.sqlite")
-MARCA = Marca(nome="NAPKIN", letra="N", prefixo_armazenamento="mk395", chave_extensao="x_napkin",
-              variaveis_token=("NAPKIN_API_TOKEN",))
+MARCA = Brand(name="NAPKIN", letter="N", storage_prefix="mk395", extension_key="x_napkin",
+              token_variables=("NAPKIN_API_TOKEN",))
 """O prefixo é o das conversas e do tema que os navegadores já guardam."""
 
 
-def leitores_de_metricas() -> tuple[LeitorMetricas, ...]:
+def leitores_de_metricas() -> tuple[MetricsReader, ...]:
     """Leitores das métricas da máquina: typeperf e ADL no Windows, `/proc` e sysfs no Linux."""
     if sys.platform == "win32":
         from .metricas.sistema import LeitorWindows
 
         return (LeitorWindows(),)
-    from llm_http_server.metrics.linux_readers import LeitorHostLinux, LeitorSysfsAmd
+    from llm_http_server.metrics.linux_readers import AmdSysfsReader, LinuxHostReader
 
-    return LeitorSysfsAmd(), LeitorHostLinux()
+    return AmdSysfsReader(), LinuxHostReader()
 
 
 def principal(argumentos: list[str] | None = None) -> int:
     """Monta as peças e serve.
 
     @param argumentos Lista de argumentos (None usa `sys.argv`).
-    @return Código de saída do processo (`llm_http_server.app.executar`).
+    @return Código de saída do processo (`llm_http_server.app.run`).
     @throws SystemExit Opção inválida.
     @llmdoc Sem `--slots`, o motor real usa a chave `vagas` da configuração (ausente, 1) e o simulado atende uma
             requisição por vez.
@@ -57,14 +57,14 @@ def principal(argumentos: list[str] | None = None) -> int:
     analisador.add_argument("--slots", type=int, choices=VAGAS_START,
                             help="concurrent requests: with the real engine, overrides the configuration and picks its slot "
                                  "profile; with the simulated one, 2 or 4 starts the batched simulator")
-    adicionar_opcoes(analisador, BANCO_PADRAO)
+    add_options(analisador, BANCO_PADRAO)
     opcoes = analisador.parse_args(argumentos)
     if opcoes.simulated:
         instancia = criar_motor("simulado", opcoes.slots)
     else:
         instancia = criar_motor("real", opcoes.slots, configuracao=opcoes.engine_config)
-    return executar(Composicao(marca=MARCA, motor=instancia, troca=ControladorTrocaModelo(),
-                               leitores=leitores_de_metricas()), opcoes_de(opcoes))
+    return run(Composition(brand=MARCA, engine=instancia, switch=ControladorTrocaModelo(),
+                           readers=leitores_de_metricas()), options_from(opcoes))
 
 
 if __name__ == "__main__":

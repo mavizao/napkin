@@ -5,19 +5,19 @@ Responsabilidades:
   4 vagas.
 
 @package napkin.server.motor
-@llmdoc Todos cumprem `llm_http_server.contract.Motor`.
+@llmdoc Todos cumprem `llm_http_server.contract.Engine`.
 """
 
 from __future__ import annotations
 
-from llm_http_server.contract import Capacidades, Motor
+from llm_http_server.contract import Capabilities, Engine
 
 from .base import MODELO_PADRAO
 
 VAGAS_START = (1, 2, 4)
 
 
-def criar_motor(nome: str, vagas: int | None = None, **opcoes) -> Motor:
+def criar_motor(nome: str, vagas: int | None = None, **opcoes) -> Engine:
     """Cria o motor pedido na linha de comando.
 
     @param nome "simulado" ou "real" (MotorReal de motor/real.py).
@@ -36,10 +36,10 @@ def criar_motor(nome: str, vagas: int | None = None, **opcoes) -> Motor:
             from .lote_simulado import MotorLoteSimulado
 
             return MotorLoteSimulado(capacidade=vagas, **opcoes)
-        from llm_http_server.mock import MotorSimulado
+        from llm_http_server.mock import SimulatedEngine
 
-        return MotorSimulado(**{"capacidades": Capacidades(vagas=1, contexto_max=131072), "modelo": MODELO_PADRAO,
-                                **opcoes})
+        return SimulatedEngine(**{"capabilities": Capabilities(slots=1, max_context=131072), "model": MODELO_PADRAO,
+                                  **opcoes})
     if nome == "real":
         from .real import MotorReal
 

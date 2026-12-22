@@ -16,7 +16,7 @@ import json
 import unittest
 from pathlib import Path
 
-from llm_http_server.tools import interpretar_chamada, preparar_ferramentas
+from llm_http_server.tools import parse_call, prepare_tools
 from napkin.server.motor.real import mensagens_chatml
 
 PASTA_PESOS = Path("/mnt/c/mk395/pesos")
@@ -55,10 +55,10 @@ class TesteTemplateReal(unittest.TestCase):
         @llmdoc O trecho da chamada re-renderizada pelo template é interpretado de volta nos mesmos argumentos.
         """
         argumentos = {"caminho": "/a b", "linhas": 3, "opcional": None}
-        pedido = {"sistema": "Seja breve.", "mensagens": [
-            {"papel": "user", "conteudo": "leia"},
-            {"papel": "assistant", "conteudo": "Vou ler.", "chamadas": [{"id": "c1", "nome": "ler", "argumentos": argumentos}]},
-            {"papel": "tool", "conteudo": "conteúdo", "id_chamada": "c1"},
+        pedido = {"system": "Seja breve.", "messages": [
+            {"role": "user", "content": "leia"},
+            {"role": "assistant", "content": "Vou ler.", "tool_calls": [{"id": "c1", "name": "ler", "arguments": argumentos}]},
+            {"role": "tool", "content": "conteúdo", "tool_call_id": "c1"},
         ]}
         texto = self.serve.montar_prompt(str(PASTA_PESOS), mensagens_chatml(pedido), tools=FERRAMENTAS,
                                          enable_thinking=False)
@@ -69,7 +69,7 @@ class TesteTemplateReal(unittest.TestCase):
         self.assertIn("Vou ler.\n\n" + chamada + "<|im_end|>\n", texto)
         self.assertIn("<|im_start|>user\n<tool_response>\nconteúdo\n</tool_response><|im_end|>\n", texto)
         self.assertTrue(texto.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
-        self.assertEqual(interpretar_chamada(chamada, ESQUEMAS), ("ler", argumentos))
+        self.assertEqual(parse_call(chamada, ESQUEMAS), ("ler", argumentos))
 
     def test_sem_ferramentas_e_prefixo_forcado(self):
         """Sem `tools` o sistema não lista funções; o prefixo forçado repete o começo de uma chamada re-renderizada.
@@ -77,14 +77,14 @@ class TesteTemplateReal(unittest.TestCase):
         @return None
         @llmdoc O prompt forçado é o template com raciocínio desligado seguido do prefixo.
         """
-        pedido = {"mensagens": [{"papel": "user", "conteudo": "oi"}]}
+        pedido = {"messages": [{"role": "user", "content": "oi"}]}
         sem = self.serve.montar_prompt(str(PASTA_PESOS), mensagens_chatml(pedido), enable_thinking=False)
         self.assertNotIn("<tools>", sem)
-        prefixo = preparar_ferramentas({"ferramentas": FERRAMENTAS, "escolha_ferramenta": {
-            "tipo": "especifica", "nome": "ler"}}).prefixo
-        com_chamada = {"mensagens": pedido["mensagens"] + [
-            {"papel": "assistant", "conteudo": "", "chamadas": [{"id": "c", "nome": "ler", "argumentos": {}}]},
-            {"papel": "tool", "conteudo": "r", "id_chamada": "c"}]}
+        prefixo = prepare_tools({"tools": FERRAMENTAS, "tool_choice": {
+            "type": "specific", "name": "ler"}}).prefixo
+        com_chamada = {"messages": pedido["messages"] + [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "name": "ler", "arguments": {}}]},
+            {"role": "tool", "content": "r", "tool_call_id": "c"}]}
         renderizado = self.serve.montar_prompt(str(PASTA_PESOS), mensagens_chatml(com_chamada), tools=FERRAMENTAS,
                                                enable_thinking=False)
         self.assertIn("<|im_start|>assistant\n<think>\n\n</think>\n\n" + prefixo, renderizado)

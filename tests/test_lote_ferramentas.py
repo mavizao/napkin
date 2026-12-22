@@ -7,8 +7,8 @@ Responsabilidades:
   apareça em outra.
 - Conferir na vaga a chamada forçada (prefixo no fim dos IDs que vão ao HOST, raciocínio desligado e contagem igual à
   geração) e a queda para texto com diagnóstico.
-- Conferir o caminho inteiro sem HTTP (tradutores Anthropic e OpenAI, `FilaMultiplexada` e `MotorReal` em lote) com
-  dois clientes simultâneos, em fluxo e fora de fluxo, e o `diagnostico_ferramentas` na linha do Registro de cada vaga.
+- Conferir o caminho inteiro sem HTTP (tradutores Anthropic e OpenAI, `MultiplexedQueue` e `MotorReal` em lote) com
+  dois clientes simultâneos, em fluxo e fora de fluxo, e o `tool_diagnostics` na linha do Registro de cada vaga.
 - Conferir o reaproveitamento do prefixo por vaga no segundo turno de uma conversa com ferramentas (histórico com
   `chamadas` e mensagem `tool`).
 - Conferir o `MotorLoteSimulado` (`--simulated --slots N`) com o contrato de ferramentas: validação, histórico,
@@ -28,9 +28,9 @@ import unittest
 
 import test_lote as tl
 from apoio_servidor import contexto_da_rota
-from llm_http_server.contract import PedidoInvalido
+from llm_http_server.contract import InvalidRequest
 from napkin.server.motor.lote_simulado import MotorLoteSimulado
-from llm_http_server.core.queue import FilaMultiplexada
+from llm_http_server.core.queue import MultiplexedQueue
 
 tmr = tl.tmr
 
@@ -42,7 +42,7 @@ PREENCHIMENTO = "Vou conferir antes de responder. " * 6
 ROTEIRO = {
     "[[A]]": PREENCHIMENTO + "\n" + tmr.CHAMADA_LER,
     "[[B]]": PREENCHIMENTO + "\n" + tmr.CHAMADA_LER,
-    "[[C]]": PREENCHIMENTO + "\n" + CHAMADA_BUSCAR + "\n" + CHAMADA_BUSCAR.replace("vagas", "lote"),
+    "[[C]]": PREENCHIMENTO + "\n" + CHAMADA_BUSCAR + "\n" + CHAMADA_BUSCAR.replace("slots", "batch"),
     "[[D]]": PREENCHIMENTO + "\n" + tmr.CHAMADA_LER,
     "[[F]]": "<parameter=caminho>\n/c\n</parameter>\n</function>\n</tool_call>",
 }
@@ -79,11 +79,11 @@ def responder_por_marcador(prompts: list[str]):
 def chamadas_de(eventos: list[dict]) -> list[tuple[str, dict]]:
     """Chamadas (nome, argumentos) dos eventos de uma geração.
 
-    @param eventos eventos de `gerar`.
+    @param eventos eventos de `generate`.
     @return list[tuple[str, dict]]
     @llmdoc Auxiliar das asserções.
     """
-    return [(e["nome"], e["argumentos"]) for e in eventos if e["tipo"] == "chamada"]
+    return [(e["name"], e["arguments"]) for e in eventos if e["type"] == "tool_call"]
 
 
 class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
@@ -114,57 +114,57 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         return self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=4, perfis_vagas=perfis, **extra)
 
     def test_quatro_vagas_simultaneas_cada_uma_com_suas_ferramentas(self):
-        """Quatro pedidos numa troca: cada vaga usa só as ferramentas e o `chamada_unica` do próprio pedido."""
+        """Quatro pedidos numa troca: cada vaga usa só as ferramentas e o `single_call` do próprio pedido."""
         motor = self.criar_producao_B4()
         self.assertEqual((motor.capacidade, motor.contexto_max, motor.reaproveitar_prefixo), (4, 65536, True))
         pedidos = {
-            "a": tmr.pedido("[[A]] leia", id="a", max_tokens=2000, ferramentas=tmr.FERRAMENTAS_REAL),
-            "b": tmr.pedido("[[B]] procure", id="b", max_tokens=2000, ferramentas=FERRAMENTA_BUSCAR),
-            "c": tmr.pedido("[[C]] procure duas vezes", id="c", max_tokens=2000, ferramentas=FERRAMENTA_BUSCAR,
-                            chamada_unica=True),
+            "a": tmr.pedido("[[A]] leia", id="a", max_tokens=2000, tools=tmr.FERRAMENTAS_REAL),
+            "b": tmr.pedido("[[B]] procure", id="b", max_tokens=2000, tools=FERRAMENTA_BUSCAR),
+            "c": tmr.pedido("[[C]] procure duas vezes", id="c", max_tokens=2000, tools=FERRAMENTA_BUSCAR,
+                            single_call=True),
             "d": tmr.pedido("[[D]] sem ferramentas", id="d", max_tokens=2000),
         }
         resultados = {}
-        fios = [tl.consumir_em_thread(motor.gerar(p), resultados, chave) for chave, p in pedidos.items()]
-        tl.esperar(lambda: len(motor.estado().get("sequencias") or []) == 4,
+        fios = [tl.consumir_em_thread(motor.generate(p), resultados, chave) for chave, p in pedidos.items()]
+        tl.esperar(lambda: len(motor.state().get("sequences") or []) == 4,
                    mensagem="the four slots were not occupied at the same time")
         for fio in fios:
             fio.join(tl.PRAZO_S)
-        self.assertEqual({k: v[-1]["tipo"] for k, v in resultados.items()},
-                         {"a": "fim", "b": "fim", "c": "fim", "d": "fim"}, resultados)
+        self.assertEqual({k: v[-1]["type"] for k, v in resultados.items()},
+                         {"a": "end", "b": "end", "c": "end", "d": "end"}, resultados)
         self.assertEqual(len(self.residente.trocas), 1)
-        self.assertEqual(sorted(v[-1]["lote"]["vaga"] for v in resultados.values()), [0, 1, 2, 3])
+        self.assertEqual(sorted(v[-1]["batch"]["slot"] for v in resultados.values()), [0, 1, 2, 3])
 
         fim_a = resultados["a"][-1]
         self.assertEqual(chamadas_de(resultados["a"]), [("ler", {"caminho": "/b", "linhas": 3})])
-        self.assertEqual((fim_a["motivo"], tmr.texto_de(resultados["a"])), ("chamada", PREENCHIMENTO.rstrip()))
-        self.assertNotIn("diagnostico_ferramentas", fim_a)
+        self.assertEqual((fim_a["reason"], tmr.texto_de(resultados["a"])), ("tool_call", PREENCHIMENTO.rstrip()))
+        self.assertNotIn("tool_diagnostics", fim_a)
 
         fim_b = resultados["b"][-1]
         self.assertEqual(chamadas_de(resultados["b"]), [])
-        self.assertEqual(fim_b["motivo"], "fim_turno")
+        self.assertEqual(fim_b["reason"], "end_turn")
         self.assertEqual(tmr.texto_de(resultados["b"]), ROTEIRO["[[B]]"])
-        self.assertEqual(len(fim_b["diagnostico_ferramentas"]), 1)
-        self.assertIn("'ler'", fim_b["diagnostico_ferramentas"][0])
+        self.assertEqual(len(fim_b["tool_diagnostics"]), 1)
+        self.assertIn("'ler'", fim_b["tool_diagnostics"][0])
 
         fim_c = resultados["c"][-1]
         self.assertEqual(chamadas_de(resultados["c"]), [("buscar", {"termo": "vagas"})])
-        self.assertEqual(fim_c["motivo"], "chamada")
-        self.assertEqual(fim_c["diagnostico_ferramentas"],
+        self.assertEqual(fim_c["reason"], "tool_call")
+        self.assertEqual(fim_c["tool_diagnostics"],
                          ["call of function 'buscar' discarded: the request accepts at most one call"])
 
         fim_d = resultados["d"][-1]
         self.assertEqual(chamadas_de(resultados["d"]), [])
-        self.assertEqual((fim_d["motivo"], tmr.texto_de(resultados["d"])), ("fim_turno", ROTEIRO["[[D]]"]))
-        self.assertNotIn("diagnostico_ferramentas", fim_d)
+        self.assertEqual((fim_d["reason"], tmr.texto_de(resultados["d"])), ("end_turn", ROTEIRO["[[D]]"]))
+        self.assertNotIn("tool_diagnostics", fim_d)
 
         for chave, eventos in resultados.items():
             with self.subTest(vaga_do_pedido=chave):
                 fim = eventos[-1]
-                self.assertEqual(fim["motor_real"]["modo"], "lote")
-                self.assertIn("mtp_aceitacao", fim["metricas"])
-                self.assertEqual(fim["lote"]["fonte_mtp_aceitacao"], "stderr")
-        final = motor.desligar()
+                self.assertEqual(fim["real_engine"]["mode"], "batch")
+                self.assertIn("mtp_acceptance", fim["metrics"])
+                self.assertEqual(fim["batch"]["fonte_mtp_aceitacao"], "stderr")
+        final = motor.shut_down()
         self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
         self.assertTrue(self.trava_livre())
 
@@ -172,15 +172,15 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         """Escolha específica: o prefixo vai no fim dos IDs da vaga, sem raciocínio, e a contagem é a da geração."""
         tokenizador = tmr.TokenizadorFalso(raciocinio=True)
         motor = self.criar_producao_B4(tokenizador=tokenizador)
-        escolha = {"tipo": "especifica", "nome": "ler"}
-        pedido = tmr.pedido("[[F]] leia", id="f", ferramentas=tmr.FERRAMENTAS_REAL, escolha_ferramenta=escolha)
-        contado = motor.contar_tokens(pedido)
-        eventos = list(motor.gerar(pedido))
-        self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-        self.assertEqual(eventos[0]["tokens_prompt"], contado)
-        self.assertEqual(eventos[-1]["motivo"], "chamada")
+        escolha = {"type": "specific", "name": "ler"}
+        pedido = tmr.pedido("[[F]] leia", id="f", tools=tmr.FERRAMENTAS_REAL, tool_choice=escolha)
+        contado = motor.count_tokens(pedido)
+        eventos = list(motor.generate(pedido))
+        self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+        self.assertEqual(eventos[0]["prompt_tokens"], contado)
+        self.assertEqual(eventos[-1]["reason"], "tool_call")
         self.assertEqual(chamadas_de(eventos), [("ler", {"caminho": "/c"})])
-        self.assertFalse(any(e["tipo"] == "raciocinio" for e in eventos))
+        self.assertFalse(any(e["type"] == "thinking" for e in eventos))
         self.assertEqual(len(self.prompts), 1)
         self.assertTrue(self.prompts[0].endswith("<assistant><tool_call>\n<function=ler>\n"), self.prompts[0][-60:])
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], {"enable_thinking": False})
@@ -188,43 +188,43 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         self.assertEqual(int(entrar.split()[2]), contado)
 
     def test_recusas_antes_da_vaga(self):
-        """Ferramenta inválida, escolha fora da lista e mensagem `tool` órfã: erro antes do `inicio`, sem troca."""
+        """Ferramenta inválida, escolha fora da lista e mensagem `tool` órfã: erro antes do `start`, sem troca."""
         motor = self.criar_producao_B4()
         casos = (
-            tmr.pedido("x", id="r1", ferramentas=[{"type": "web"}]),
-            tmr.pedido("x", id="r2", ferramentas=tmr.FERRAMENTAS_REAL,
-                       escolha_ferramenta={"tipo": "especifica", "nome": "outra"}),
-            tmr.pedido("x", id="r3", mensagens=[{"papel": "user", "conteudo": "x"},
-                                               {"papel": "tool", "conteudo": "r", "id_chamada": "c9"}]),
+            tmr.pedido("x", id="r1", tools=[{"type": "web"}]),
+            tmr.pedido("x", id="r2", tools=tmr.FERRAMENTAS_REAL,
+                       tool_choice={"type": "specific", "name": "outra"}),
+            tmr.pedido("x", id="r3", messages=[{"role": "user", "content": "x"},
+                                               {"role": "tool", "content": "r", "tool_call_id": "c9"}]),
         )
         for pedido in casos:
             with self.subTest(id=pedido["id"]):
                 with self.assertRaises(ValueError):
-                    motor.conferir_pedido(pedido)
-                eventos = list(motor.gerar(pedido))
-                self.assertEqual([e["tipo"] for e in eventos], ["erro"], eventos)
+                    motor.check_request(pedido)
+                eventos = list(motor.generate(pedido))
+                self.assertEqual([e["type"] for e in eventos], ["error"], eventos)
         self.assertEqual(self.residente.trocas, [])
 
     def test_segundo_turno_com_resultado_reaproveita_o_prefixo_da_vaga(self):
         """Turno com chamada e turno seguinte com o resultado (`tool`): o segundo reaproveita o prefixo guardado."""
         motor = self.criar_producao_B4()
         primeiro_texto = "[[A]] " + "contexto longo " * 400
-        primeiro = tmr.pedido(primeiro_texto, id="t1", max_tokens=2000, ferramentas=tmr.FERRAMENTAS_REAL)
-        eventos1 = list(motor.gerar(primeiro))
-        self.assertEqual(eventos1[-1]["motivo"], "chamada", eventos1[-1])
-        chamada, = [e for e in eventos1 if e["tipo"] == "chamada"]
-        guarda = (eventos1[0]["tokens_prompt"] // 2048) * 2048
+        primeiro = tmr.pedido(primeiro_texto, id="t1", max_tokens=2000, tools=tmr.FERRAMENTAS_REAL)
+        eventos1 = list(motor.generate(primeiro))
+        self.assertEqual(eventos1[-1]["reason"], "tool_call", eventos1[-1])
+        chamada, = [e for e in eventos1 if e["type"] == "tool_call"]
+        guarda = (eventos1[0]["prompt_tokens"] // 2048) * 2048
         self.assertGreaterEqual(guarda, 4096)
-        historico = [{"papel": "user", "conteudo": primeiro_texto},
-                     {"papel": "assistant", "conteudo": PREENCHIMENTO.rstrip(), "chamadas": [
-                         {"id": chamada["id"], "nome": chamada["nome"], "argumentos": chamada["argumentos"]}]},
-                     {"papel": "tool", "conteudo": "linha 1\nlinha 2\nlinha 3", "id_chamada": chamada["id"]}]
-        segundo = tmr.pedido("", id="t2", max_tokens=200, mensagens=historico, ferramentas=tmr.FERRAMENTAS_REAL)
-        eventos2 = list(motor.gerar(segundo))
-        self.assertEqual(eventos2[-1]["tipo"], "fim", eventos2[-1])
-        self.assertEqual(eventos2[0]["tokens_reaproveitados"], guarda)
-        self.assertEqual(eventos2[-1]["motor_real"]["tokens_reaproveitados"], guarda)
-        self.assertEqual(eventos2[-1]["lote"]["vaga"], eventos1[-1]["lote"]["vaga"])
+        historico = [{"role": "user", "content": primeiro_texto},
+                     {"role": "assistant", "content": PREENCHIMENTO.rstrip(), "tool_calls": [
+                         {"id": chamada["id"], "name": chamada["name"], "arguments": chamada["arguments"]}]},
+                     {"role": "tool", "content": "linha 1\nlinha 2\nlinha 3", "tool_call_id": chamada["id"]}]
+        segundo = tmr.pedido("", id="t2", max_tokens=200, messages=historico, tools=tmr.FERRAMENTAS_REAL)
+        eventos2 = list(motor.generate(segundo))
+        self.assertEqual(eventos2[-1]["type"], "end", eventos2[-1])
+        self.assertEqual(eventos2[0]["reused_tokens"], guarda)
+        self.assertEqual(eventos2[-1]["real_engine"]["reused_tokens"], guarda)
+        self.assertEqual(eventos2[-1]["batch"]["slot"], eventos1[-1]["batch"]["slot"])
         self.assertEqual(len(self.residente.trocas), 1)
 
     def test_tradutores_e_fila_com_duas_vagas_e_ferramentas(self):
@@ -233,7 +233,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
 
         motor = self.criar_producao_B4()
         registro = tl.RegistroMemoria()
-        fila = FilaMultiplexada(motor, registro)
+        fila = MultiplexedQueue(motor, registro)
 
         ferramenta_anthropic = {"name": "ler", "input_schema": tmr.FERRAMENTAS_REAL[0]["function"]["parameters"]}
         corpo_anthropic = {"model": "Qwen3.8-Flash-Next", "max_tokens": 2000, "tools": [ferramenta_anthropic],
@@ -252,7 +252,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
             @llmdoc Corpo da thread; a exceção fica em `erros` para aparecer no teste com a causa original.
             """
             try:
-                saidas["anthropic"] = anthropic.tratar_mensagens(contexto_da_rota(corpo_anthropic, fila))
+                saidas["anthropic"] = anthropic.handle_messages(contexto_da_rota(corpo_anthropic, fila))
             except BaseException as erro:
                 erros["anthropic"] = erro
 
@@ -274,7 +274,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
             @return bool
             @llmdoc Prova que as duas requisições ocuparam vagas ao mesmo tempo, não uma depois da outra.
             """
-            ocupadas = len(motor.estado().get("sequencias") or [])
+            ocupadas = len(motor.state().get("sequences") or [])
             maximo_simultaneas[0] = max(maximo_simultaneas[0], ocupadas)
             return ocupadas >= 2
 
@@ -307,12 +307,12 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         self.assertEqual([d["choices"][0]["finish_reason"] for d in dados if d.get("choices")
                           and d["choices"][0].get("finish_reason")], ["tool_calls"])
 
-        self.assertEqual([(linha["status"], linha["motivo"]) for linha in registro.linhas],
-                         [(200, "chamada"), (200, "chamada")])
-        diagnosticos = [linha.get("diagnostico_ferramentas") for linha in registro.linhas]
+        self.assertEqual([(linha["status"], linha["reason"]) for linha in registro.linhas],
+                         [(200, "tool_call"), (200, "tool_call")])
+        diagnosticos = [linha.get("tool_diagnostics") for linha in registro.linhas]
         self.assertEqual(sorted(diagnosticos, key=lambda d: d is None),
                          [["call of function 'buscar' discarded: the request accepts at most one call"], None])
-        self.assertTrue(all(linha["vaga"] in range(4) for linha in registro.linhas), registro.linhas)
+        self.assertTrue(all(linha["slot"] in range(4) for linha in registro.linhas), registro.linhas)
         self.assertEqual(len(self.residente.trocas), 1)
 
 
@@ -341,42 +341,42 @@ class TestesFerramentasLoteSimulado(unittest.TestCase):
 
     def test_contagem_e_geracao_com_ferramentas(self):
         """Ferramentas e prefixo forçado entram no prompt; a contagem é igual ao `tokens_prompt` da geração."""
-        escolha = {"tipo": "especifica", "nome": "ler"}
-        sem = self.motor.contar_tokens(tl.pedido_lote("leia", "s"))
-        com = self.motor.contar_tokens(tl.pedido_lote("leia", "s", ferramentas=tmr.FERRAMENTAS_REAL))
-        forcada = self.motor.contar_tokens(tl.pedido_lote("leia", "s", ferramentas=tmr.FERRAMENTAS_REAL,
-                                                            escolha_ferramenta=escolha))
+        escolha = {"type": "specific", "name": "ler"}
+        sem = self.motor.count_tokens(tl.pedido_lote("leia", "s"))
+        com = self.motor.count_tokens(tl.pedido_lote("leia", "s", tools=tmr.FERRAMENTAS_REAL))
+        forcada = self.motor.count_tokens(tl.pedido_lote("leia", "s", tools=tmr.FERRAMENTAS_REAL,
+                                                            tool_choice=escolha))
         self.assertLess(sem, com)
         self.assertLess(com, forcada)
-        for extra, esperado in (({"ferramentas": tmr.FERRAMENTAS_REAL}, com),
-                                ({"ferramentas": tmr.FERRAMENTAS_REAL, "escolha_ferramenta": escolha}, forcada)):
-            with self.subTest(escolha="escolha_ferramenta" in extra):
-                eventos = list(self.motor.gerar(tl.pedido_lote("leia", "s", **extra)))
-                self.assertEqual(eventos[0]["tokens_prompt"], esperado)
-                self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
-                self.assertEqual(eventos[-1]["motivo"], "fim_turno")
+        for extra, esperado in (({"tools": tmr.FERRAMENTAS_REAL}, com),
+                                ({"tools": tmr.FERRAMENTAS_REAL, "tool_choice": escolha}, forcada)):
+            with self.subTest(escolha="tool_choice" in extra):
+                eventos = list(self.motor.generate(tl.pedido_lote("leia", "s", **extra)))
+                self.assertEqual(eventos[0]["prompt_tokens"], esperado)
+                self.assertEqual(eventos[-1]["type"], "end", eventos[-1])
+                self.assertEqual(eventos[-1]["reason"], "end_turn")
                 self.assertEqual(chamadas_de(eventos), [])
 
     def test_historico_e_recusas(self):
         """Histórico com `chamadas` e `tool` é aceito; ferramenta inválida e `tool` órfã são recusadas antes da vaga."""
-        historico = [{"papel": "user", "conteudo": "leia"},
-                     {"papel": "assistant", "conteudo": "", "chamadas": [
-                         {"id": "c1", "nome": "ler", "argumentos": {"caminho": "/a"}}]},
-                     {"papel": "tool", "conteudo": "ok", "id_chamada": "c1"}]
-        valido = tl.pedido_lote("", "h", mensagens=historico, ferramentas=tmr.FERRAMENTAS_REAL)
-        self.motor.conferir_pedido(valido)
-        self.assertEqual(list(self.motor.gerar(valido))[-1]["tipo"], "fim")
-        orfa = tl.pedido_lote("", "o", mensagens=[{"papel": "tool", "conteudo": "r", "id_chamada": "x"}])
-        invalida = tl.pedido_lote("x", "i", ferramentas=[{"type": "web"}])
+        historico = [{"role": "user", "content": "leia"},
+                     {"role": "assistant", "content": "", "tool_calls": [
+                         {"id": "c1", "name": "ler", "arguments": {"caminho": "/a"}}]},
+                     {"role": "tool", "content": "ok", "tool_call_id": "c1"}]
+        valido = tl.pedido_lote("", "h", messages=historico, tools=tmr.FERRAMENTAS_REAL)
+        self.motor.check_request(valido)
+        self.assertEqual(list(self.motor.generate(valido))[-1]["type"], "end")
+        orfa = tl.pedido_lote("", "o", messages=[{"role": "tool", "content": "r", "tool_call_id": "x"}])
+        invalida = tl.pedido_lote("x", "i", tools=[{"type": "web"}])
         for pedido in (orfa, invalida):
             with self.subTest(id=pedido["id"]):
                 with self.assertRaises(ValueError):
-                    self.motor.conferir_pedido(pedido)
+                    self.motor.check_request(pedido)
                 with self.assertRaises(ValueError):
-                    self.motor.contar_tokens(pedido)
-                self.assertEqual([e["tipo"] for e in self.motor.gerar(pedido)], ["erro"])
-        with self.assertRaises(PedidoInvalido):
-            self.motor.conferir_pedido(tl.pedido_lote("x" * 40000, "grande", ferramentas=tmr.FERRAMENTAS_REAL))
+                    self.motor.count_tokens(pedido)
+                self.assertEqual([e["type"] for e in self.motor.generate(pedido)], ["error"])
+        with self.assertRaises(InvalidRequest):
+            self.motor.check_request(tl.pedido_lote("x" * 40000, "grande", tools=tmr.FERRAMENTAS_REAL))
 
 
 for _nome in [n for n in dir(tl.TestesMotorRealLote) if n.startswith("test_")]:

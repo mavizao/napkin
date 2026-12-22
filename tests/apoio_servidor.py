@@ -11,36 +11,36 @@ Responsabilidades:
 
 from typing import Any
 
-from llm_http_server.contract import Marca, SemTroca
-from llm_http_server.core.routes import Rotas
-from llm_http_server.core.security import Politica
-from llm_http_server.core.server import ServidorInferencia, criar_servidor
+from llm_http_server.contract import Brand, NoSwitch
+from llm_http_server.core.routes import Routes
+from llm_http_server.core.security import Policy
+from llm_http_server.core.server import InferenceServer, create_server
 from llm_http_server.translators import anthropic, openai
 
-MARCA = Marca(nome="NAPKIN", letra="N", prefixo_armazenamento="mk395", chave_extensao="x_napkin")
+MARCA = Brand(name="NAPKIN", letter="N", storage_prefix="mk395", extension_key="x_napkin")
 
 
-def montar_servidor(motor: Any, registro: Any, troca: Any = None) -> ServidorInferencia:
+def montar_servidor(motor: Any, registro: Any, troca: Any = None) -> InferenceServer:
     """Servidor pronto para `serve_forever`, em porta efêmera de loopback e sem log de acesso.
 
     @param motor motor do contrato. @param registro registro de métricas.
     @param troca controlador de troca, ou None para o servidor de um modelo só.
     @return ServidorInferencia com as rotas das duas APIs e as do painel.
-    @llmdoc A fila fica em `servidor.motor`.
+    @llmdoc A fila fica em `servidor.engine`.
     """
-    return criar_servidor("127.0.0.1", 0, motor=motor, registro=registro, troca=troca or SemTroca(), marca=MARCA,
-                          politica=Politica.criar("127.0.0.1"), silencioso=True)
+    return create_server("127.0.0.1", 0, engine=motor, registry=registro, switch=troca or NoSwitch(), brand=MARCA,
+                          policy=Policy.create("127.0.0.1"), quiet=True)
 
 
-def rotas_das_apis() -> Rotas:
+def rotas_das_apis() -> Routes:
     """Tabela com as rotas da OpenAI e da Anthropic.
 
     @return Rotas
     @llmdoc Para chamar uma rota sem HTTP, com `contexto_da_rota`.
     """
-    rotas = Rotas()
-    openai.registrar_rotas(rotas)
-    anthropic.registrar_rotas(rotas)
+    rotas = Routes()
+    openai.register_routes(rotas)
+    anthropic.register_routes(rotas)
     return rotas
 
 
@@ -51,14 +51,14 @@ def contexto_da_rota(corpo: dict, motor: Any, troca: Any = None) -> dict[str, An
     @return dict com os campos lidos pelos tradutores.
     @llmdoc Registro None, porque os tradutores não o usam; o cliente nunca desiste.
     """
-    return {"corpo": corpo, "cabecalhos": {}, "consulta": {}, "motor": motor, "registro": None,
-            "troca": troca or SemTroca(), "marca": MARCA, "cliente_desconectou": lambda: False}
+    return {"body": corpo, "headers": {}, "query": {}, "engine": motor, "registry": None,
+            "switch": troca or NoSwitch(), "brand": MARCA, "client_disconnected": lambda: False}
 
 
 class ControleFixo:
     """Controle do servidor com um estado de motor fixo, para chamar o controlador de troca sem servidor.
 
-    @llmdoc A reserva sempre é aceita; quem precisa da reserva de verdade vincula uma `FilaMultiplexada`.
+    @llmdoc A reserva sempre é aceita; quem precisa da reserva de verdade vincula uma `MultiplexedQueue`.
     """
 
     def __init__(self, estado: dict[str, Any]) -> None:
@@ -70,25 +70,25 @@ class ControleFixo:
         """
         self._estado = estado
 
-    def estado(self) -> dict[str, Any]:
+    def state(self) -> dict[str, Any]:
         """Estado do motor.
 
         @return dict cópia do estado dado.
-        @llmdoc Contrato `ControleServidor`.
+        @llmdoc Contrato `ServerControl`.
         """
         return dict(self._estado)
 
-    def reservar_troca(self) -> bool:
+    def reserve_switch(self) -> bool:
         """Aceita a reserva.
 
         @return bool True.
-        @llmdoc Contrato `ControleServidor`.
+        @llmdoc Contrato `ServerControl`.
         """
         return True
 
-    def liberar_troca(self) -> None:
+    def release_switch(self) -> None:
         """Nada a soltar.
 
         @return None
-        @llmdoc Contrato `ControleServidor`.
+        @llmdoc Contrato `ServerControl`.
         """

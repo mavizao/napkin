@@ -17,6 +17,11 @@ The HTTP server, the dashboard and the web chat now come from the `llm-http-serv
   the token. The default, `127.0.0.1`, needs nothing.
 - Behind a reverse proxy, list its host name in `--allowed-hosts`: a request with another `Host` header is refused.
 - `python -m napkin.server`, if you call it directly, has English options only, the same as `napkin serve`.
+- **The metrics file and the saved conversations are converted once.** It happens on the first start and on the
+  first visit of each browser, and nothing is lost. An older version of NAPKIN cannot read them afterwards: keep a
+  copy of the metrics file if you may go back.
+- **The routes under `/api/` have English names**, and so do their fields. The OpenAI and Anthropic APIs did not
+  change. If you have a script that calls the dashboard routes, use the table below.
 
 ### New
 
@@ -36,4 +41,19 @@ The HTTP server, the dashboard and the web chat now come from the `llm-http-serv
 - During a model switch, a streamed request gets status 503 (OpenAI) or 529 (Anthropic), not an error inside a 200.
 - A client that disconnects while waiting leaves the queue.
 
-The changelog of the `llm-http-server` package has the complete list.
+### Renamed routes
+
+| Before | Now |
+|---|---|
+| `GET /api/estado` | `GET /api/state` |
+| `GET /api/metricas` (events `metricas` and `fim`) | `GET /api/metrics` (events `metrics` and `end`) |
+| `GET /api/historico?janela=` | `GET /api/history?window=` |
+| `GET /api/requisicoes?limite=` | `GET /api/requests?limit=` |
+| `GET /api/modelos` | `GET /api/models` |
+| `GET /api/modelo/troca` | `GET /api/model/switch` |
+| `POST /api/modelo/trocar` (`modelo`, `perfil`) | `POST /api/model/switch` (`model`, `profile`) |
+| `POST /api/motor/iniciar` | `POST /api/engine/start` |
+| `POST /api/anexos/extrair` (`nome`, `conteudo_base64`, `tipo_mime`) | `POST /api/attachments/extract` (`name`, `content_base64`, `mime_type`) |
+| header `X-Solicitacao-Local` | header `X-Local-Request` |
+
+The changelog of the `llm-http-server` package has the complete list, with the renamed fields.

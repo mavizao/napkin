@@ -67,7 +67,7 @@ HOST só com `serve_lote`; sem a opção, tudo acima vale como está):
 Imagem (contrato do residente da V3, `/tmp/visao/CONTRATO-RESIDENTE-PREFILL-V3.md`, e o lado HTTP em
 `/tmp/visao/CONTRATO-HTTP-RESIDENTE.md`):
 - A troca aceita imagem com `imagem_linhas_max=<N>` no argv (OPCAO_IMAGEM); sem a opção o servidor nunca manda imagem
-  e recusa o pedido com 400 `visao_ausente`; com mais de N tokens de imagem, 400 `imagem_excedida`.
+  e recusa o pedido com 400 `vision_missing`; com mais de N tokens de imagem, 400 `media_exceeded`.
 - `imagem <s> <inicio> <t> <h> <w> <hash> pixels <seção> <deslocamento> <bytes>` → `imagem <s> <linhas>`, entre o
   `entrou <s>` e a primeira linha do prompt, uma por imagem, em ordem de slot; grade do LLM (depois da fusão 2×2) e
   hash de 64 bits; os `pixel_values` BF16 ficam na seção de memória compartilhada do Windows. A imagem que termina
@@ -161,7 +161,7 @@ class RecusaSequencia(Exception):
     """O motor recusou limpo uma linha de uma vaga (`recusado_seq <s> <motivo>`).
 
     @llmdoc Não afeta a troca nem as outras sequências. No `entrar` e na primeira linha do prompt a vaga fica livre
-            no motor e o pedido sai como 400 (`recusa_motor`) para o cliente dele (no motor real, como `RecusaMotor`
+            no motor e o pedido sai como 400 (`engine_refusal`) para o cliente dele (no motor real, como `RecusaMotor`
             da vaga); no `fim` e nas linhas seguintes do prompt o condutor trata como fatal.
     """
 
@@ -465,7 +465,7 @@ def linhas_imagem_max(argv: list[str]) -> int | None:
     @return int N de `imagem_linhas_max=<N>`, ou None sem a opção (a troca recusa toda linha `imagem`).
     @throws ValueError opção repetida ou com valor que não é inteiro positivo.
     @llmdoc O argv é montado pelo servidor a partir do manifesto do perfil, então a capacidade de imagem é conhecida
-            antes de abrir a troca: sem a opção, o pedido com imagem é recusado com 400 `visao_ausente` sem tocar no
+            antes de abrir a troca: sem a opção, o pedido com imagem é recusado com 400 `vision_missing` sem tocar no
             residente.
     """
     valores = [a.partition("=")[2] for a in argv if a.partition("=")[0] == OPCAO_IMAGEM]

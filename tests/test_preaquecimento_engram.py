@@ -386,22 +386,22 @@ class TestesThreadDaRequisicao(unittest.TestCase):
             time.sleep(0.01)
         recibo = requisicao.encerrar()
         self.assertEqual(feitos, [2])
-        self.assertEqual(recibo["pedacos"], 4)
-        self.assertEqual(recibo["pedacos_feitos"], 4)
-        self.assertFalse(recibo["cancelado"])
-        self.assertIsNone(recibo["erro"])
-        for i, item in enumerate(recibo["por_pedaco"]):
-            self.assertEqual(item["indice"], i)
-            self.assertLessEqual(item["liberado_ms"], item["inicio_ms"])
-            esperado = pe.ids_ngram_trecho(self.mapa.constantes, self.tokens, item["inicio"], item["fim"],
+        self.assertEqual(recibo["chunks"], 4)
+        self.assertEqual(recibo["chunks_done"], 4)
+        self.assertFalse(recibo["cancelled"])
+        self.assertIsNone(recibo["error"])
+        for i, item in enumerate(recibo["per_chunk"]):
+            self.assertEqual(item["index"], i)
+            self.assertLessEqual(item["released_ms"], item["start_ms"])
+            esperado = pe.ids_ngram_trecho(self.mapa.constantes, self.tokens, item["start"], item["end"],
                                            self.mapa.eos)
-            self.assertEqual(item["ids_distintos"], len(esperado))
-            self.assertEqual(item["paginas"], self.mapa.faixas(esperado)[1])
-            self.assertEqual(item["fatias_recusadas"], 0)
-        self.assertEqual(recibo["por_pedaco"][0]["liberado_ms"], 0.0)
-        self.assertEqual(recibo["por_pedaco"][1]["liberado_ms"], 0.0)
-        self.assertGreater(recibo["por_pedaco"][2]["liberado_ms"], 0.0)
-        total_paginas = sum(item["paginas"] for item in recibo["por_pedaco"])
+            self.assertEqual(item["distinct_ids"], len(esperado))
+            self.assertEqual(item["pages"], self.mapa.faixas(esperado)[1])
+            self.assertEqual(item["refused_slices"], 0)
+        self.assertEqual(recibo["per_chunk"][0]["released_ms"], 0.0)
+        self.assertEqual(recibo["per_chunk"][1]["released_ms"], 0.0)
+        self.assertGreater(recibo["per_chunk"][2]["released_ms"], 0.0)
+        total_paginas = sum(item["pages"] for item in recibo["per_chunk"])
         self.assertEqual(sum(b for _, _, b in pedido.faixas) // 4096, total_paginas)
         self.assertEqual(requisicao.encerrar(), recibo)
 
@@ -413,9 +413,9 @@ class TestesThreadDaRequisicao(unittest.TestCase):
         while time.time() < prazo and len(requisicao._recibos) < 2:
             time.sleep(0.01)
         recibo = requisicao.encerrar()
-        self.assertEqual(recibo["pedacos_feitos"], 2)
-        self.assertTrue(recibo["cancelado"])
-        self.assertIsNone(recibo["erro"])
+        self.assertEqual(recibo["chunks_done"], 2)
+        self.assertTrue(recibo["cancelled"])
+        self.assertIsNone(recibo["error"])
 
     def test_erro_da_thread_vai_no_recibo(self):
         """Prioridade recusada: a thread termina, o erro vai no recibo e encerrar não lança."""
@@ -423,9 +423,9 @@ class TestesThreadDaRequisicao(unittest.TestCase):
                                                  pe.pedacos_do_plano(self.plano)).iniciar()
         requisicao._fio.join(10)
         recibo = requisicao.encerrar()
-        self.assertEqual(recibo["pedacos_feitos"], 0)
-        self.assertFalse(recibo["cancelado"])
-        self.assertIn("SetThreadPriority", recibo["erro"])
+        self.assertEqual(recibo["chunks_done"], 0)
+        self.assertFalse(recibo["cancelled"])
+        self.assertIn("SetThreadPriority", recibo["error"])
 
     def test_recusa_consultiva_contada(self):
         """Pedido recusado pelo sistema (código ≠ 0) não é erro: vai contado no recibo."""
@@ -435,9 +435,9 @@ class TestesThreadDaRequisicao(unittest.TestCase):
         while time.time() < prazo and not requisicao._recibos:
             time.sleep(0.01)
         recibo = requisicao.encerrar()
-        self.assertIsNone(recibo["erro"])
-        self.assertEqual(recibo["por_pedaco"][0]["codigo_recusa"], 1455)
-        self.assertEqual(recibo["por_pedaco"][0]["fatias_recusadas"], recibo["por_pedaco"][0]["fatias"])
+        self.assertIsNone(recibo["error"])
+        self.assertEqual(recibo["per_chunk"][0]["refusal_code"], 1455)
+        self.assertEqual(recibo["per_chunk"][0]["refused_slices"], recibo["per_chunk"][0]["slices"])
 
     def test_posix_real_e_iniciar(self):
         """PreaquecimentoEngram com o pedido POSIX real (posix_fadvise) no checkpoint sintético."""
@@ -454,8 +454,8 @@ class TestesThreadDaRequisicao(unittest.TestCase):
             while time.time() < prazo and len(requisicao._recibos) < 4:
                 time.sleep(0.01)
             recibo = requisicao.encerrar()
-            self.assertEqual(recibo["pedacos_feitos"], 4, recibo)
-            self.assertTrue(all(item["codigo_recusa"] == 0 for item in recibo["por_pedaco"]))
+            self.assertEqual(recibo["chunks_done"], 4, recibo)
+            self.assertTrue(all(item["refusal_code"] == 0 for item in recibo["per_chunk"]))
         finally:
             preaquecimento.fechar()
 

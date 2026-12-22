@@ -29,7 +29,7 @@ Unidades: memória em GiB (2^30 bytes), disco em MB/s decimais (10^6 bytes), uso
 100), temperatura em °C e potência em W inteiros como o ADL entrega.
 
 @package napkin.server.metricas
-@llmdoc `LeitorWindows` cumpre `llm_http_server.contract.LeitorMetricas`. Só leitura: typeperf (PDH) e ADL PMLog; não
+@llmdoc `LeitorWindows` cumpre `llm_http_server.contract.MetricsReader`. Só leitura: typeperf (PDH) e ADL PMLog; não
         altera relógio, perfil nem driver. Parser de typeperf separado em funções puras (`interpretar_cabecalho`,
         `classificar_adaptadores`, `interpretar_linha`) testadas sobre uma amostra real gravada em `tests/dados/`.
 """
@@ -266,18 +266,18 @@ def interpretar_linha(descritores: list[Optional[dict]], adaptadores: dict, camp
                 familias["gpu_uso_compute_pct"] = familias.get("gpu_uso_compute_pct", 0.0) + valor
         elif objeto == "GPU Adapter Memory" and gpu and descritor.get("luid") == gpu:
             if contador == "Dedicated Usage":
-                metricas["gpu_mem_dedicada_gb"] = valor / GIB
+                metricas["gpu_mem_dedicated_gb"] = valor / GIB
             elif contador == "Shared Usage":
-                metricas["gpu_mem_compartilhada_gb"] = valor / GIB
+                metricas["gpu_mem_shared_gb"] = valor / GIB
         elif objeto == "Processor" and contador == "% Processor Time":
             metricas["cpu_pct"] = valor
         elif objeto == "Memory" and contador == "Available MBytes":
             metricas["ram_disponivel_gb"] = valor * (1 << 20) / GIB
         elif objeto == "PhysicalDisk" and contador == "Disk Read Bytes/sec":
-            metricas["disco_leitura_mb_s"] = valor / MB
+            metricas["disk_read_mb_s"] = valor / MB
         elif objeto == "PhysicalDisk" and contador == "Disk Write Bytes/sec":
-            metricas["disco_escrita_mb_s"] = valor / MB
-    for nome, luid in (("gpu_uso_pct", gpu), ("npu_uso_pct", npu)):
+            metricas["disk_write_mb_s"] = valor / MB
+    for nome, luid in (("gpu_usage_pct", gpu), ("npu_usage_pct", npu)):
         valores = [v for (l, _), v in motores.items() if luid and l == luid]
         if valores:
             metricas[nome] = min(max(valores), 100.0)
@@ -362,7 +362,7 @@ class LeitorTypeperf:
         @param agora instante Unix de referência.
         @return texto curto: o erro guardado; senão, quantas linhas de dados chegaram com colunas diferentes do
                 cabeçalho; senão, a idade da última amostra (ou que nenhuma chegou ainda).
-        @llmdoc Usado como `motivo` de `LeitorWindows.fontes()`; antes o motivo era sempre "typeperf sem amostra
+        @llmdoc Usado como `motivo` de `LeitorWindows.sources()`; antes o motivo era sempre "typeperf sem amostra
                 recente", sem dizer se o processo morria, se as linhas eram rejeitadas ou se chegavam atrasadas.
         """
         if self.erro:
@@ -504,7 +504,7 @@ class TermometroADL:
         if sensores.get(SENSOR_TEMPERATURA_ADL, "") != "":
             resultado["gpu_temp_c"] = float(sensores[SENSOR_TEMPERATURA_ADL])
         if sensores.get(SENSOR_POTENCIA_ADL, "") != "":
-            resultado["potencia_w"] = float(sensores[SENSOR_POTENCIA_ADL])
+            resultado["power_w"] = float(sensores[SENSOR_POTENCIA_ADL])
         return resultado
 
     def encerrar(self) -> None:
@@ -540,7 +540,7 @@ def ram_total_windows_gb() -> float:
 
 
 class LeitorWindows:
-    """Leitor do contrato (`llm_http_server.contract.LeitorMetricas`) para o Windows: typeperf, ADL e memória total.
+    """Leitor do contrato (`llm_http_server.contract.MetricsReader`) para o Windows: typeperf, ADL e memória total.
 
     @llmdoc O coletor do pacote o consulta uma vez por intervalo e publica o que ele mediu. Amostra do typeperf mais
             velha que 3 intervalos não é devolvida (o valor some do painel em vez de congelar). Fonte que falha na
@@ -570,7 +570,7 @@ class LeitorWindows:
         self._erro_ram_total = ""
         self._ultimos: dict[str, float] = {}
 
-    def iniciar(self) -> None:
+    def start(self) -> None:
         """Abre o typeperf, o ADL e lê a memória total."""
         self._typeperf.iniciar()
         try:
@@ -583,14 +583,14 @@ class LeitorWindows:
         except OSError as erro:
             self._erro_ram_total = str(erro)
 
-    def parar(self) -> None:
+    def stop(self) -> None:
         """Encerra o typeperf e fecha o ADL."""
         self._typeperf.parar()
         if self._termometro:
             self._termometro.encerrar()
             self._termometro = None
 
-    def amostrar(self) -> dict[str, float]:
+    def sample(self) -> dict[str, float]:
         """Junta a última amostra do typeperf, a memória e os sensores do ADL.
 
         @return dict nome → valor só com as métricas medidas agora.
@@ -604,7 +604,7 @@ class LeitorWindows:
         if self._ram_total is not None:
             metricas["ram_total_gb"] = self._ram_total
             if disponivel is not None:
-                metricas["ram_usada_gb"] = self._ram_total - disponivel
+                metricas["ram_used_gb"] = self._ram_total - disponivel
         if self._termometro:
             try:
                 metricas.update(self._termometro.amostrar())
@@ -613,7 +613,7 @@ class LeitorWindows:
         self._ultimos = metricas
         return dict(metricas)
 
-    def fontes(self) -> dict:
+    def sources(self) -> dict:
         """Diz de onde vem cada métrica e se ela está disponível agora.
 
         @return dict nome → {"fonte": str, "disponivel": bool, "motivo": str}.
@@ -627,31 +627,31 @@ class LeitorWindows:
         gpu, npu = adaptadores.get("gpu"), adaptadores.get("npu")
         tp = "persistent typeperf (PDH)"
         origem = {
-            "gpu_uso_pct": (f"{tp} \\GPU Engine(*)\\Utilization Percentage on LUID {gpu}: each engine summed across "
+            "gpu_usage_pct": (f"{tp} \\GPU Engine(*)\\Utilization Percentage on LUID {gpu}: each engine summed across "
                             "processes, busiest engine (Task Manager rule; mk395_host uses Compute)",
                             adaptadores.get("motivo_gpu", "")),
-            "gpu_mem_dedicada_gb": (f"{tp} \\GPU Adapter Memory(LUID {gpu})\\Dedicated Usage",
+            "gpu_mem_dedicated_gb": (f"{tp} \\GPU Adapter Memory(LUID {gpu})\\Dedicated Usage",
                                     adaptadores.get("motivo_gpu", "")),
-            "gpu_mem_compartilhada_gb": (f"{tp} \\GPU Adapter Memory(LUID {gpu})\\Shared Usage",
+            "gpu_mem_shared_gb": (f"{tp} \\GPU Adapter Memory(LUID {gpu})\\Shared Usage",
                                          adaptadores.get("motivo_gpu", "")),
-            "npu_uso_pct": (f"{tp} \\GPU Engine(*engtype_Compute)\\Utilization Percentage on LUID {npu} (NPU), "
+            "npu_usage_pct": (f"{tp} \\GPU Engine(*engtype_Compute)\\Utilization Percentage on LUID {npu} (NPU), "
                             "busiest engine summed across processes",
                             adaptadores.get("motivo_npu", "")),
             "cpu_pct": (f"{tp} \\Processor(_Total)\\% Processor Time", ""),
-            "ram_usada_gb": (f"GlobalMemoryStatusEx total − {tp} \\Memory\\Available MBytes", self._erro_ram_total),
+            "ram_used_gb": (f"GlobalMemoryStatusEx total − {tp} \\Memory\\Available MBytes", self._erro_ram_total),
             "ram_total_gb": ("GlobalMemoryStatusEx ullTotalPhys", self._erro_ram_total),
-            "disco_leitura_mb_s": (f"{tp} \\PhysicalDisk(_Total)\\Disk Read Bytes/sec", ""),
-            "disco_escrita_mb_s": (f"{tp} \\PhysicalDisk(_Total)\\Disk Write Bytes/sec", ""),
+            "disk_read_mb_s": (f"{tp} \\PhysicalDisk(_Total)\\Disk Read Bytes/sec", ""),
+            "disk_write_mb_s": (f"{tp} \\PhysicalDisk(_Total)\\Disk Write Bytes/sec", ""),
         }
         if self._descricao_adl:
             origem["gpu_temp_c"] = (self._descricao_adl.format(SENSOR_TEMPERATURA_ADL), self._erro_adl)
-            origem["potencia_w"] = (self._descricao_adl.format(SENSOR_POTENCIA_ADL), self._erro_adl)
+            origem["power_w"] = (self._descricao_adl.format(SENSOR_POTENCIA_ADL), self._erro_adl)
         else:
             origem["gpu_temp_c"] = (f"ADL PMLog sensor {SENSOR_TEMPERATURA_ADL} (GFX temperature)", self._erro_adl)
-            origem["potencia_w"] = (f"ADL PMLog sensor {SENSOR_POTENCIA_ADL} (ASIC power)", self._erro_adl)
+            origem["power_w"] = (f"ADL PMLog sensor {SENSOR_POTENCIA_ADL} (ASIC power)", self._erro_adl)
         resultado = {}
         for nome, (fonte, motivo) in origem.items():
             disponivel = nome in ultimos
-            resultado[nome] = {"fonte": fonte, "disponivel": disponivel,
-                               "motivo": "" if disponivel else (motivo or erro_tp)}
+            resultado[nome] = {"source": fonte, "available": disponivel,
+                               "reason": "" if disponivel else (motivo or erro_tp)}
         return resultado

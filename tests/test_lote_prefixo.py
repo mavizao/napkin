@@ -92,7 +92,7 @@ class TestesProtocoloPrefixo(unittest.TestCase):
         sem = argv_troca_lote(argv, 2, "C:\\p")
         self.assertEqual(sem, argv + ["serve_lote=2", "lote_programas=C:\\p"])
         self.assertEqual(argv_troca_lote(argv, 2, "C:\\p", prefixo="vaga"), sem + ["lote_prefixo_reaproveitado=vaga"])
-        for ruim in ("sessao", ""):
+        for ruim in ("session", ""):
             with self.subTest(prefixo=ruim), self.assertRaises(ValueError):
                 argv_troca_lote(argv, 2, prefixo=ruim)
         with self.assertRaises(ValueError):
@@ -225,7 +225,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
         a = ids_de(1, 5000)
         seq_a, itens_a = self.correr("a", a)
         self.assertEqual((seq_a.vaga, seq_a.base, itens_a[-1][0]), (0, 0, "concluida"))
-        self.assertEqual(self.condutor.telemetria_prefixo()["posicoes_por_vaga"], [4096, 0])
+        self.assertEqual(self.condutor.telemetria_prefixo()["positions_per_slot"], [4096, 0])
         b = a + ids_de(2, 3000)
         inicio = len(self.motor.linhas)
         self.assertEqual(self.condutor.prever_base(b), 4096)
@@ -238,13 +238,13 @@ class TestesCondutorPrefixo(unittest.TestCase):
         self.assertEqual(seq_b.plano, [2048, 1856])
         self.assertEqual(tokens_de(itens_b), esperados(b, self.FAIXA))
         metricas, detalhe = itens_b[-1][1], itens_b[-1][2]
-        self.assertEqual(detalhe["tokens_reaproveitados"], 4096)
+        self.assertEqual(detalhe["reused_tokens"], 4096)
         self.assertAlmostEqual(metricas["prefill_tok_s"] * metricas["ttft_ms"] / 1000, 8000 - 4096, delta=1e-6)
         prefixo = self.condutor.telemetria_prefixo()
-        self.assertEqual((prefixo["posicoes_por_vaga"], prefixo["reaproveitamentos"], prefixo["tokens_reaproveitados"]),
+        self.assertEqual((prefixo["positions_per_slot"], prefixo["reuses"], prefixo["reused_tokens"]),
                          ([6144, 0], 1, 4096))
         self.assertEqual(self.motor.prefixos[0], b[:6144])
-        self.assertEqual(self.condutor.telemetria()["lote"]["prefixo"]["posicoes_por_vaga"], [6144, 0])
+        self.assertEqual(self.condutor.telemetria()["batch"]["prefix"]["positions_per_slot"], [6144, 0])
 
     def test_requisicao_diferente_vai_para_outra_vaga_livre(self):
         """Um prompt sem relação vai para a vaga livre sem prefixo e não destrói o prefixo da primeira."""
@@ -253,7 +253,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
         seq_c, _itens = self.correr("c", c)
         self.assertEqual((seq_c.vaga, seq_c.base), (1, 0))
         self.assertEqual(self.motor.prefixos, [a[:4096], c[:2048]])
-        self.assertEqual(self.condutor.telemetria_prefixo()["invalidacoes"], 0)
+        self.assertEqual(self.condutor.telemetria_prefixo()["invalidations"], 0)
 
     def test_todas_com_prefixo_escolhe_a_de_uso_mais_antigo_e_base_zero_esquece(self):
         """Com as duas vagas guardando prefixo, um prompt novo vai para a de uso mais antigo e esquece o prefixo dela."""
@@ -268,8 +268,8 @@ class TestesCondutorPrefixo(unittest.TestCase):
         self.assertEqual(self.linhas_desde(inicio)[0], "entrar 1 2500 50")
         self.assertEqual(tokens_de(itens_d), esperados(d, self.FAIXA))
         prefixo = self.condutor.telemetria_prefixo()
-        self.assertEqual((prefixo["invalidacoes"], prefixo["ultimo_motivo_invalidacao"]), (1, "base_zero"))
-        self.assertEqual(prefixo["posicoes_por_vaga"], [6144, 2048])
+        self.assertEqual((prefixo["invalidations"], prefixo["last_invalidation_reason"]), (1, "base_zero"))
+        self.assertEqual(prefixo["positions_per_slot"], [6144, 2048])
         self.assertEqual(self.motor.prefixos[1], d[:2048])
 
     def test_recusa_do_entrar_esquece_o_prefixo(self):
@@ -295,8 +295,8 @@ class TestesCondutorPrefixo(unittest.TestCase):
         seq_r, itens_r = self.correr("r", b)
         self.assertEqual((seq_r.base, itens_r[-1][0]), (4096, "recusa"))
         prefixo = self.condutor.telemetria_prefixo()
-        self.assertEqual((prefixo["posicoes_por_vaga"], prefixo["invalidacoes"], prefixo["ultimo_motivo_invalidacao"],
-                          prefixo["reaproveitamentos"]), ([0, 0], 1, "recusa", 0))
+        self.assertEqual((prefixo["positions_per_slot"], prefixo["invalidations"], prefixo["last_invalidation_reason"],
+                          prefixo["reuses"]), ([0, 0], 1, "refusal", 0))
         self.assertEqual(self.motor.prefixos[0], a[:4096], "the refusal does not change the prefix on the HOST")
         inicio = len(self.motor.linhas)
         seq_n, itens_n = self.correr("n", b)
@@ -304,7 +304,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
         self.assertEqual(self.linhas_desde(inicio)[0], "entrar 0 8000 50")
         self.assertEqual(tokens_de(itens_n), esperados(b, self.FAIXA))
         self.assertEqual(self.motor.prefixos[0], b[:6144])
-        self.assertEqual(itens_n[-1][2]["tokens_reaproveitados"], 0)
+        self.assertEqual(itens_n[-1][2]["reused_tokens"], 0)
 
     def test_falha_do_preaquecer_na_readmissao_derruba_so_a_requisicao(self):
         """`entrar` pela árvore Radix recusado e `preaquecer` da readmissão que levanta: só a requisição dona cai.
@@ -363,7 +363,7 @@ class TestesCondutorPrefixo(unittest.TestCase):
         self.assertEqual((chamadas, len(recusadas)), ([4096, 0], 1))
         self.assertTrue(seq_b.concluida)
         self.assertIsNone(self.condutor.falha)
-        self.assertEqual(self.condutor.telemetria_prefixo()["reaproveitamentos_radix_cross_vaga"], 0)
+        self.assertEqual(self.condutor.telemetria_prefixo()["radix_cross_slot_reuses"], 0)
         self.interceptar = None
         seq_n, itens_n = self.correr("n", c + ids_de(5, 100))
         self.assertEqual(itens_n[-1][0], "concluida")
@@ -433,8 +433,8 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
         c1 = "a" * 4983
         primeiro = tl.tmr.pedido(c1, id="p1")
         segundo = tl.tmr.pedido(c1, id="p2")
-        segundo["mensagens"] = [{"papel": "user", "conteudo": c1}, {"papel": "assistant", "conteudo": "r" * 10},
-                                {"papel": "user", "conteudo": "b" * 3000}]
+        segundo["messages"] = [{"role": "user", "content": c1}, {"role": "assistant", "content": "r" * 10},
+                                {"role": "user", "content": "b" * 3000}]
         return primeiro, segundo
 
     def test_perfil_sem_a_chave_manda_as_linhas_de_antes(self):
@@ -444,24 +444,24 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
         self.assertFalse(motor.reaproveitar_prefixo)
         primeiro, segundo = self.pedidos_encadeados()
         for pedido in (primeiro, segundo):
-            self.assertEqual(list(motor.gerar(pedido))[-1]["tipo"], "fim")
+            self.assertEqual(list(motor.generate(pedido))[-1]["type"], "end")
         esperado = []
         for pedido in (primeiro, segundo):
             ids = self.ids_do_pedido(pedido)
             esperado += self.linhas_esperadas(0, ids, 256, plano_prefill(len(ids), 2048, True, PEDACO))
         self.assertEqual(self.linhas_do_prompt(), esperado)
-        estado = motor.estado()["cache_prefixo"]
-        self.assertFalse(estado["disponivel"])
-        self.assertNotIn("posicoes_por_vaga", estado)
+        estado = motor.state()["prefix_cache"]
+        self.assertFalse(estado["available"])
+        self.assertNotIn("positions_per_slot", estado)
 
     def test_chave_com_valor_invalido_recusada_no_start(self):
         """`lote_prefixo_reaproveitado` só aceita "vaga": outro valor é ValueError antes de qualquer pedido."""
-        for valor in ("sessao", "VAGA", True, None):
+        for valor in ("session", "VAGA", True, None):
             perfil = dict(tl.gravar_perfil(self.pasta, 2, 131072), lote_prefixo_reaproveitado=valor)
             with self.subTest(valor=valor), self.assertRaises(ValueError):
                 conferir_perfis_vagas({"2": perfil})
         with self.assertRaises(ValueError):
-            self.criar_prefixo("sessao")
+            self.criar_prefixo("session")
         self.assertEqual(self.residente.pedidos, [])
 
     def test_argv_e_prontidao_com_o_sufixo(self):
@@ -471,12 +471,12 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
             "prefill_pedaco_M8B=8192", "serve_lote=2", "lote_programas=C:\\mk395\\build\\CABIMENTO-T131072-J2",
             "lote_prefixo_reaproveitado=vaga"])
         self.assertTrue(motor.reaproveitar_prefixo)
-        estado = motor.estado()["cache_prefixo"]
-        self.assertEqual((estado["disponivel"], estado["posicoes_por_vaga"], estado["posicao_guardada"]),
+        estado = motor.state()["prefix_cache"]
+        self.assertEqual((estado["available"], estado["positions_per_slot"], estado["saved_position"]),
                          (True, [0, 0], 0))
-        self.assertEqual((estado["modo"], estado["origem"], estado["nos_radix"],
-                          estado["reaproveitamentos_radix_cross_vaga"]),
-                         ("vaga", "perfis_vagas.2.lote_prefixo_reaproveitado=vaga", 0, 0))
+        self.assertEqual((estado["mode"], estado["origin"], estado["radix_nodes"],
+                          estado["radix_cross_slot_reuses"]),
+                         ("slot", "perfis_vagas.2.lote_prefixo_reaproveitado=vaga", 0, 0))
 
     def conferir_prontidao_divergente(self, prontidao: bool, prefixo: str | None) -> None:
         """Abre uma troca com a prontidão divergente do perfil e confere que nenhuma linha sai.
@@ -488,9 +488,9 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
         """
         self.trocar_residente(prefixo_na_prontidao=prontidao)
         motor = self.criar_prefixo(prefixo)
-        eventos = list(motor.gerar(tl.tmr.pedido("Oi", id="x")))
-        self.assertEqual(eventos[-1]["tipo"], "erro")
-        self.assertIn("prefixo", eventos[-1]["mensagem"])
+        eventos = list(motor.generate(tl.tmr.pedido("Oi", id="x")))
+        self.assertEqual(eventos[-1]["type"], "error")
+        self.assertIn("prefix", eventos[-1]["message"])
         tl.esperar(lambda: self.residente.trocas and self.residente.trocas[0]["codigo"] is not None)
         self.assertEqual(self.residente.trocas[0]["linhas"], [])
         self.assertEqual((self.residente.trocas[0]["codigo"], self.residente.contaminado), (0, False))
@@ -509,14 +509,14 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
         primeiro, segundo = self.pedidos_encadeados()
         ids1, ids2 = self.ids_do_pedido(primeiro), self.ids_do_pedido(segundo)
         self.assertEqual(len(ids1), 5000)
-        eventos1 = list(motor.gerar(primeiro))
-        self.assertEqual((eventos1[0]["tokens_reaproveitados"], eventos1[-1]["motor_real"]["tokens_reaproveitados"]),
+        eventos1 = list(motor.generate(primeiro))
+        self.assertEqual((eventos1[0]["reused_tokens"], eventos1[-1]["real_engine"]["reused_tokens"]),
                          (0, 0))
-        eventos2 = list(motor.gerar(segundo))
+        eventos2 = list(motor.generate(segundo))
         fim = eventos2[-1]
-        self.assertEqual(fim["tipo"], "fim")
-        self.assertEqual((eventos2[0]["tokens_reaproveitados"], fim["motor_real"]["tokens_reaproveitados"],
-                          fim["lote"]["tokens_reaproveitados"], fim["lote"]["vaga"]), (4096, 4096, 4096, 0))
+        self.assertEqual(fim["type"], "end")
+        self.assertEqual((eventos2[0]["reused_tokens"], fim["real_engine"]["reused_tokens"],
+                          fim["batch"]["reused_tokens"], fim["batch"]["slot"]), (4096, 4096, 4096, 0))
         guarda2 = len(ids2) // 2048 * 2048
         plano1 = [n for _p, n in plano_prefill_reaproveitado(len(ids1), 0, PEDACO)]
         plano2 = [n for _p, n in plano_prefill_reaproveitado(len(ids2), 4096, PEDACO)]
@@ -526,20 +526,20 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
         resposta = resposta_da_sequencia(ids2, (30, 60))
         self.assertEqual(tl.tmr.texto_de(eventos2),
                          tl.tmr.TokenizadorFalso().decodificar(resposta[:resposta.index(EOS_SIMULADO)]))
-        metricas = fim["metricas"]
+        metricas = fim["metrics"]
         self.assertAlmostEqual(metricas["prefill_tok_s"] * metricas["ttft_ms"] / 1000, len(ids2) - 4096, delta=1e-6)
-        cache = motor.estado()["cache_prefixo"]
-        self.assertEqual((cache["disponivel"], cache["motivo"], cache["posicao_guardada"], cache["posicoes_por_vaga"],
-                          cache["reaproveitamentos"], cache["tokens_reaproveitados"], cache["invalidacoes"]),
+        cache = motor.state()["prefix_cache"]
+        self.assertEqual((cache["available"], cache["reason"], cache["saved_position"], cache["positions_per_slot"],
+                          cache["reuses"], cache["reused_tokens"], cache["invalidations"]),
                          (True, None, guarda2, [guarda2, 0], 1, 4096, 0))
-        self.assertEqual(cache["nos_radix"], 2)
-        final = motor.desligar()
+        self.assertEqual(cache["radix_nodes"], 2)
+        final = motor.shut_down()
         self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
-        cache = motor.estado()["cache_prefixo"]
-        self.assertEqual((cache["posicoes_por_vaga"], cache["reaproveitamentos"], cache["tokens_reaproveitados"],
-                          cache["invalidacoes"], cache["ultimo_motivo_invalidacao"]),
-                         ([0, 0], 1, 4096, 1, "fim_troca"))
-        self.assertEqual(cache["nos_radix"], 0)
+        cache = motor.state()["prefix_cache"]
+        self.assertEqual((cache["positions_per_slot"], cache["reuses"], cache["reused_tokens"],
+                          cache["invalidations"], cache["last_invalidation_reason"]),
+                         ([0, 0], 1, 4096, 1, "exchange_end"))
+        self.assertEqual(cache["radix_nodes"], 0)
 
     def test_linha_do_registro_e_telemetria_levam_a_base_efetiva(self):
         """A continuação passa pela fila: a linha registra a base efetiva e a telemetria da vaga traz `base`.
@@ -548,7 +548,7 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
         @llmdoc A fila prefere `motor_real.tokens_reaproveitados` do `fim` à base prevista do `inicio`; a vazão ao
                 vivo do painel lê `consumidos − base` da telemetria.
         """
-        from llm_http_server.core.queue import FilaMultiplexada
+        from llm_http_server.core.queue import MultiplexedQueue
 
         class RegistroLinhas:
             """Registro mínimo que guarda as linhas.
@@ -564,7 +564,7 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
                 """
                 self.linhas: list[dict] = []
 
-            def publicar(self, nome: str, valor: float, instante: float | None = None) -> None:
+            def publish(self, nome: str, valor: float, instante: float | None = None) -> None:
                 """Ignora as métricas publicadas.
 
                 @param nome métrica. @param valor valor. @param instante instante.
@@ -572,7 +572,7 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
                 @llmdoc Auxiliar.
                 """
 
-            def registrar_requisicao(self, linha: dict) -> None:
+            def record_request(self, linha: dict) -> None:
                 """Guarda a linha.
 
                 @param linha linha da requisição.
@@ -583,16 +583,16 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
 
         motor = self.criar_prefixo("vaga")
         registro = RegistroLinhas()
-        fila = FilaMultiplexada(motor, registro)
+        fila = MultiplexedQueue(motor, registro)
         primeiro, segundo = self.pedidos_encadeados()
-        list(fila.gerar(primeiro))
+        list(fila.generate(primeiro))
         bases = []
-        for evento in fila.gerar(segundo):
-            if evento["tipo"] == "fase" and evento.get("fase") == "gerando":
-                bases = [s["base"] for s in motor.estado()["sequencias"]]
-        self.assertEqual([linha["reaproveitado"] for linha in registro.linhas], [0, 4096])
+        for evento in fila.generate(segundo):
+            if evento["type"] == "phase" and evento.get("phase") == "generating":
+                bases = [s["base"] for s in motor.state()["sequences"]]
+        self.assertEqual([linha["reused"] for linha in registro.linhas], [0, 4096])
         self.assertEqual(bases, [4096])
-        motor.desligar()
+        motor.shut_down()
 
 
 for _nome in [n for n in dir(tl.TestesMotorRealLote) if n.startswith("test_")]:

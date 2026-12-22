@@ -177,20 +177,20 @@ def test_agrupar_prefill_d0_nunca_intercala_blocos_de_duas_vagas_e_preserva_rota
             t1.join(timeout=5.0)
             t2.join(timeout=5.0)
 
-            telemetria = condutor.telemetria()["lote"]
+            telemetria = condutor.telemetria()["batch"]
             if politica == "sempre":
-                assert "politica_lote_npu" not in telemetria
+                assert "npu_batch_policy" not in telemetria
             else:
-                assert telemetria["politica_lote_npu"] == "agrupar_prefill_d0"
-                assert telemetria["blocos_agrupados_d0"] >= 4
+                assert telemetria["npu_batch_policy"] == "agrupar_prefill_d0"
+                assert telemetria["grouped_blocks_d0"] >= 4
         finally:
             condutor.parar(prazo=2.0)
 
         linhas_por_politica[politica] = list(canal.linhas)
         resultados_por_politica[politica] = {
-            "req-0": "".join(e["delta"] for e in t0_ev if e["tipo"] == "texto"),
-            "req-1": "".join(e["delta"] for e in t1_ev if e["tipo"] == "texto"),
-            "req-2": "".join(e["delta"] for e in t2_ev if e["tipo"] == "texto"),
+            "req-0": "".join(e["delta"] for e in t0_ev if e["type"] == "text"),
+            "req-1": "".join(e["delta"] for e in t1_ev if e["type"] == "text"),
+            "req-2": "".join(e["delta"] for e in t2_ev if e["type"] == "text"),
         }
 
     # 1) Invariante de bits: exatamente o mesmo texto/tokens em todos os pedidos nas duas políticas.
