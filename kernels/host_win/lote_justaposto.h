@@ -564,6 +564,7 @@ public:
     void enfileirar_publicacao_ple(const int32_t* bonus) override;
     bool suporta_publicacao_verify_fundida() const noexcept override;
     void definir_publicar_no_verify_proximo(bool ativo) noexcept override;
+    void definir_amostragem_proximo(const megakernel::amostragem::ParamAmostragemDev* params,size_t n) noexcept override;
     bool enfileirar_leitura_resumo_verify(void* destino_36b) override;
     /** @copydoc ExecutorServe::depois_do_passo @llmdoc Ao alias (despejo e registro do passo). */
     void depois_do_passo(int32_t posicao) override { alias_.depois_do_passo(posicao); }
@@ -581,6 +582,7 @@ private:
     ExecutorSequenciaLote* publicador_=nullptr;
     uint32_t bonus_=0;
     double kernel_ms_=0;
+    megakernel::amostragem::ParamAmostragemDev amostragem_prox_{};
 };
 
 /**
@@ -1171,6 +1173,9 @@ private:
     void lancar_sozinho(Pedido& p) {
         try {
             auto& a=p.origem->alias_;
+            const auto am=p.origem->amostragem_prox_;
+            p.origem->amostragem_prox_={};
+            a.definir_amostragem_proximo(&am,1u);
             switch(p.tipo) {
                 case TipoLancamento::SINCRONO: a.executar();break;
                 case TipoLancamento::LOTE: a.enfileirar_execucao();break;
@@ -1194,6 +1199,12 @@ private:
     void lancar_conjunto(ProgramaConjuntoLote& p,const std::vector<Fio*>& L) {
         try {
             auto& ex=*p.executor;
+            std::vector<megakernel::amostragem::ParamAmostragemDev> params_am(L.size());
+            for(size_t i=0;i<L.size();++i) {
+                params_am[i]=L[i]->pedido->origem->amostragem_prox_;
+                L[i]->pedido->origem->amostragem_prox_={};
+            }
+            ex.definir_amostragem_proximo(params_am.data(),params_am.size());
             std::vector<EscritaImediataMTP> escritas;
             std::vector<CopiaDispositivoMTP> copias;
             std::vector<uint32_t> seqs;
@@ -1417,6 +1428,14 @@ inline bool ExecutorSequenciaLote::suporta_publicacao_verify_fundida() const noe
  */
 inline void ExecutorSequenciaLote::definir_publicar_no_verify_proximo(bool ativo) noexcept {
     if(c_.sequencias()==1u) alias_.definir_publicar_no_verify_proximo(ativo);
+}
+/**
+ * @copydoc ExecutorServe::definir_amostragem_proximo
+ * @llmdoc Guarda o parâmetro da vaga para repasse ao alias (sozinho) ou ao executor conjunto (lote B2..B4).
+ */
+inline void ExecutorSequenciaLote::definir_amostragem_proximo(const megakernel::amostragem::ParamAmostragemDev* params,
+                                                              size_t n) noexcept {
+    amostragem_prox_=(params && n>=1u) ? params[0] : megakernel::amostragem::ParamAmostragemDev{};
 }
 /**
  * @copydoc ExecutorServe::enfileirar_leitura_resumo_verify
@@ -1852,19 +1871,34 @@ private:
      *   vaga despejá-lo antes; a recusa do gancho admitir solta a fixação.
      */
     std::string atender_entrar(uint32_t vaga,const std::string& argumentos) {
-        long long total=-1,maximo=-1;char resto=0;
+        long long total=-1,maximo=-1;
         uint64_t base=0,fnv=0;
-        std::string numeros=argumentos;
-        const size_t marca=argumentos.find(" reaproveitar=");
-        if(marca!=std::string::npos) {
+        megakernel::amostragem::ConfigAmostragemReq cfg_am{};
+        uint32_t masc_am=0u;
+        std::istringstream iss(argumentos);
+        std::string s_total,s_max,tok;
+        if(!(iss>>s_total>>s_max))
+            return recusar_vaga(vaga,"entrar requires <total> <maximo>");
+        {
+            char c_extra=0;
+            if(std::sscanf((s_total+" "+s_max).c_str(),"%lld %lld %c",&total,&maximo,&c_extra)!=2)
+                return recusar_vaga(vaga,"entrar requires <total> <maximo>");
+        }
+        std::vector<std::string> extras_reap;
+        while(iss>>tok) {
+            std::string erro_am;
+            if(megakernel::amostragem::analisar_campo_amostragem(tok,cfg_am,masc_am,erro_am)) continue;
+            if(!erro_am.empty()) return recusar_vaga(vaga,erro_am);
+            extras_reap.push_back(tok);
+        }
+        if(!extras_reap.empty()) {
             if(!plano_.prefixo_por_vaga)
                 return recusar_vaga(vaga,"prefix reuse unavailable in this exchange (no lote_prefixo_reaproveitado=vaga)");
-            numeros=argumentos.substr(0,marca);
-            const std::string erro=ler_reaproveitamento_lote(argumentos.substr(marca+1),base,fnv);
+            if(extras_reap.size()!=2u)
+                return recusar_vaga(vaga,"entrar requires <total> <maximo> [reaproveitar=<G> fnv=<hex>]");
+            const std::string erro=ler_reaproveitamento_lote(extras_reap[0]+" "+extras_reap[1],base,fnv);
             if(!erro.empty()) return recusar_vaga(vaga,erro);
         }
-        if(std::sscanf(numeros.c_str(),"%lld %lld %c",&total,&maximo,&resto)!=2)
-            return recusar_vaga(vaga,"entrar requires <total> <maximo>");
         if(vagas_[vaga].aberta || lacos_[vaga]->requisicao_aberta()) return recusar_vaga(vaga,"slot occupied");
         if(total<1 || maximo<1 || total+maximo>(long long)plano_.contexto)
             return recusar_vaga(vaga,"prompt and output outside the slot context ("+std::to_string(plano_.contexto)+" tokens)");
@@ -1906,6 +1940,7 @@ private:
         vagas_[vaga]=std::move(nova);
         if constexpr(std::is_same_v<Laco,LacoServeMTP>) {
             lacos_[vaga]->definir_limites_requisicao(uint32_t(total),uint32_t(maximo));
+            lacos_[vaga]->definir_amostragem(cfg_am);
         }
         return "entrou "+std::to_string(vaga);
     }

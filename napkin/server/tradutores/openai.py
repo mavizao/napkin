@@ -73,8 +73,10 @@ antes de abrir a resposta; a recusa (`PedidoInvalido`) sai como 400
 fila reservada para uma troca de modelo ou de perfil, o pedido recebe 503
 `model_switch_in_progress`.
 
-Campos aceitos e ignorados de propósito: `user` e `seed` (o pedido do motor não
-tem campo para eles), `stream_options` fora de fluxo, `model` (qualquer nome é
+Campos de amostragem (`temperature`, `top_p`, `top_k`, `seed`): validados aqui e repassados ao `MotorReal` na GPU
+(Philox-4x32-10 + rejection sampling exato quando `temperature >= 1e-5`; `temperature = 0` ativa o caminho rápido
+determinístico `δ = 0` com triagem 2-planos e cascata `DFlash2 T=8`). Campos aceitos e ignorados de propósito: `user`,
+`stream_options` fora de fluxo, `model` (qualquer nome é
 servido pelo modelo ativo, cujo id real volta em `model` da resposta; só o id
 aposentado `mk395` é recusado com 404 `model_not_found` e a lista dos ids válidos, por
 `catalogo_modelos.recusa_modelo_legado`). Campos desconhecidos também são
@@ -107,9 +109,9 @@ MODELO = MODELO_PADRAO
 """Identificador padrão de fallback quando o motor não expõe nome próprio."""
 
 TEMPERATURA_PADRAO = 0.7
-"""Temperatura padrão da API OpenAI (`0.7`) validada e gravada em `pedido["temperatura"]` quando `temperature` não vem
-no corpo (ou vem `null`); o `MotorReal` nativo (`mk395_motor.dll`) decodifica de forma determinística (`argmax`/MTP/DFlash2)
-e não consome `temperatura`, enquanto o contrato HTTP permanece alinhado ao modo Non-thinking."""
+"""Temperatura padrão da API OpenAI (`0.7`) aplicada quando `temperature` não vem no corpo (ou vem `null`); ativa a
+amostragem estocástica real na GPU (com semente aleatória de 64 bits se `seed` for omitido). Para decodificação
+determinística bit-exata (`δ = 0`, triagem 2-planos e `DFlash2 T=8` em `B=1`), envie `temperature: 0`."""
 
 MAX_PARADAS = 4
 """Número máximo de sequências em `stop`, igual ao da API OpenAI."""
@@ -467,12 +469,12 @@ def _parametros_comuns(corpo: dict) -> dict:
 
     @param corpo Corpo da requisição.
     @return Dicionário com `max_tokens` (None quando o cliente não manda nenhum dos dois campos), `temperatura`,
-        `parar`, `fluxo` e `incluir_uso`.
-    @throws ErroOpenAI 400 para valores fora do aceito (`n` diferente de 1, `stop` inválido ...).
-    @llmdoc `max_completion_tokens` tem prioridade sobre `max_tokens`; `user` e `seed`
-        são aceitos e ignorados. Sem limite do cliente, quem decide é o motor (`orcamento_saida`: até
-        `MAX_TOKENS_PADRAO`, limitado ao que o prompt deixa livre no contexto), como a API OpenAI, que sem
-        `max_tokens` gera até o fim do contexto.
+        `top_p`, `top_k`, `seed`, `parar`, `fluxo`, `incluir_uso`, `thinking_budget` e `anti_loop`.
+    @throws ErroOpenAI 400 para valores fora do aceito (`n` diferente de 1, `stop` inválido, `top_p`/`top_k`/`seed` ...).
+    @llmdoc `max_completion_tokens` tem prioridade sobre `max_tokens`; `user` é aceito e ignorado; `temperature`,
+        `top_p`, `top_k` (`0..2^32-1`) e `seed` são validados e repassados ao motor nativo na GPU. Sem limite do
+        cliente, quem decide é o motor (`orcamento_saida`: até `MAX_TOKENS_PADRAO`, limitado ao que o prompt deixa
+        livre no contexto), como a API OpenAI, que sem `max_tokens` gera até o fim do contexto.
     """
     n = _ler_inteiro_positivo(corpo, "n")
     if n is not None and n != 1:
@@ -492,6 +494,23 @@ def _parametros_comuns(corpo: dict) -> dict:
         temperatura = TEMPERATURA_PADRAO
     if isinstance(temperatura, bool) or not isinstance(temperatura, (int, float)) or not 0 <= temperatura <= 2:
         raise ErroOpenAI(400, "`temperature` must be a number between 0 and 2.", codigo="invalid_value", parametro="temperature")
+
+    top_p = corpo.get("top_p")
+    if top_p is not None:
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not 0 < top_p <= 1:
+            raise ErroOpenAI(400, "`top_p` must be a number in (0, 1].", codigo="invalid_value", parametro="top_p")
+        top_p = float(top_p)
+
+    top_k = corpo.get("top_k")
+    if top_k is not None:
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or not (0 <= top_k <= 0xFFFFFFFF):
+            raise ErroOpenAI(400, "`top_k` must be an integer between 0 and 4294967295.",
+                             codigo="invalid_value", parametro="top_k")
+
+    seed = corpo.get("seed")
+    if seed is not None:
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ErroOpenAI(400, "`seed` must be an integer.", codigo="invalid_type", parametro="seed")
 
     parar = corpo.get("stop")
     if parar is None:
@@ -519,9 +538,9 @@ def _parametros_comuns(corpo: dict) -> dict:
         raise ErroOpenAI(400, "`stream_options.include_usage` must be a boolean.",
                          codigo="invalid_type", parametro="stream_options.include_usage")
 
-    return {"max_tokens": max_tokens, "temperatura": float(temperatura), "parar": parar,
-            "fluxo": fluxo, "incluir_uso": incluir_uso, "thinking_budget": thinking_budget,
-            "anti_loop": anti_loop}
+    return {"max_tokens": max_tokens, "temperatura": float(temperatura), "top_p": top_p, "top_k": top_k,
+            "seed": seed, "parar": parar, "fluxo": fluxo, "incluir_uso": incluir_uso,
+            "thinking_budget": thinking_budget, "anti_loop": anti_loop}
 
 
 def _traduzir_ferramentas(corpo: dict) -> dict:
@@ -841,6 +860,12 @@ def _montar_pedido(identificador: str, sistema: str, mensagens: list[dict], para
     """
     pedido = {"id": identificador, "sistema": sistema, "mensagens": mensagens,
               "temperatura": parametros["temperatura"], "parar": parametros["parar"], "modelo": modelo_ativo}
+    if parametros.get("top_p") is not None:
+        pedido["top_p"] = parametros["top_p"]
+    if parametros.get("top_k") is not None:
+        pedido["top_k"] = parametros["top_k"]
+    if parametros.get("seed") is not None:
+        pedido["seed"] = parametros["seed"]
     if parametros["max_tokens"] is not None:
         pedido["max_tokens"] = parametros["max_tokens"]
     if parametros.get("thinking_budget") is not None:

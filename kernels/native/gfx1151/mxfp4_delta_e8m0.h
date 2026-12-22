@@ -537,7 +537,7 @@ __device__ __forceinline__ void ler_escalas_onda32_lote_delta_e8m0(const uint8_t
  * @return void
  * @llmdoc 8 waves por CTA (256 threads), usando histograma em LDS `[8][256]` (`uint32_t`, 8 KiB por CTA) e 0 B/lane spill.
  */
-__global__ void __launch_bounds__(256) analisar_superblocos_delta_e8m0_kernel(const uint8_t* __restrict__ bruto,
+static __global__ void __launch_bounds__(256) analisar_superblocos_delta_e8m0_kernel(const uint8_t* __restrict__ bruto,
                                                                               uint32_t n_bruto,
                                                                               uint32_t num_sb,
                                                                               uint32_t* __restrict__ hi_out,
@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(256) analisar_superblocos_delta_e8m0_kernel(co
  * @return void
  * @llmdoc 8 waves por CTA (1 wave32 por super-bloco), zero colisões entre super-blocos e 0 B/lane de spill.
  */
-__global__ void __launch_bounds__(256) empacotar_superblocos_delta_e8m0_kernel(const uint8_t* __restrict__ bruto,
+static __global__ void __launch_bounds__(256) empacotar_superblocos_delta_e8m0_kernel(const uint8_t* __restrict__ bruto,
                                                                                uint32_t n_bruto,
                                                                                uint32_t num_sb,
                                                                                uint32_t bytes_fluxo_exc,
@@ -711,7 +711,7 @@ __global__ void __launch_bounds__(256) empacotar_superblocos_delta_e8m0_kernel(c
  *   `ler_escala_delta_e8m0` (arbitrário por lane, usado nos ramos WMMA) e `ler_escala_onda32_visao_delta_e8m0`
  *   (escalar uniforme por `wave32`, usado nos ramos VALU).
  */
-__global__ void __launch_bounds__(256) verificar_roundtrip_delta_e8m0_kernel(const uint8_t* __restrict__ bruto,
+static __global__ void __launch_bounds__(256) verificar_roundtrip_delta_e8m0_kernel(const uint8_t* __restrict__ bruto,
                                                                              const uint8_t* __restrict__ banco_comp,
                                                                              uint32_t n_bruto,
                                                                              uint32_t* __restrict__ erros_dev) {

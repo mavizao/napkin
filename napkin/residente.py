@@ -197,29 +197,43 @@ class ResidenteVivo:
     log: Path
 
 
-def derrubar_residente_novo(processo: subprocess.Popen, controle: str, identidade: dict | None) -> None:
-    """Derruba um residente recém-criado que não passou na conferência.
+def derrubar_residente_novo(processo: subprocess.Popen, controle: str, identidade: dict | None,
+                            pronto: bool = False) -> None:
+    """Derruba um residente recém-criado que não passou na conferência ou foi interrompido.
 
     @param processo Processo do residente.
-    @param controle Nome do pipe de controle.
+    @param controle Nome do pipe/socket de controle.
     @param identidade Identidade lida (ou None, se nem isso deu).
+    @param pronto True somente quando o residente já publicou `MARCA_PRONTO` e abriu o canal de controle.
     @return None
-    @llmdoc Tenta `encerrar` pelo pipe, depois termina pelo HANDLE verificado (ou `kill` sem identidade) e espera o
-            processo sumir da lista do Windows, para nunca deixar um residente órfão segurando ~63 GiB da GPU.
+    @llmdoc Quando `pronto=True`, envia `encerrar` cooperativamente pelo canal de controle e aguarda até 15 s pela
+            saída ordenada antes de escalar para término forçado. Em `pronto=False` (ainda carregando, sem socket)
+            ou diante de `KeyboardInterrupt` repetido, protege o `kill()` contra novas interrupções para garantir que
+            nenhum residente órfão fique segurando VRAM.
     """
     if processo.poll() is not None:
         return
-    if identidade is not None:
+    interrompido: BaseException | None = None
+    if pronto and identidade is not None:
         try:
             comando_controle_residente(controle, identidade, {"comando": "encerrar"}, prazo=3.0)
+            processo.wait(timeout=15.0)
+        except KeyboardInterrupt as exc:
+            interrompido = exc
         except Exception:
             pass
     if processo.poll() is None:
         try:
-            if identidade is not None:
+            if identidade is not None and interrompido is None:
                 terminar_pid_verificado(processo.pid, int(identidade["criacao_FILETIME"]))
             else:
                 processo.kill()
+        except KeyboardInterrupt as exc:
+            interrompido = exc
+            try:
+                processo.kill()
+            except Exception:
+                pass
         except Exception:
             try:
                 processo.kill()
@@ -227,12 +241,31 @@ def derrubar_residente_novo(processo: subprocess.Popen, controle: str, identidad
                 pass
     try:
         processo.wait(timeout=15.0)
+    except KeyboardInterrupt as exc:
+        interrompido = exc
+        if processo.poll() is None:
+            try:
+                processo.kill()
+                processo.wait(timeout=5.0)
+            except Exception:
+                pass
     except Exception:
         pass
     for _ in range(20):
         if not pid_listado(processo.pid):
             break
-        time.sleep(0.5)
+        try:
+            time.sleep(0.5)
+        except KeyboardInterrupt as exc:
+            interrompido = exc
+            if processo.poll() is None:
+                try:
+                    processo.kill()
+                except Exception:
+                    pass
+            break
+    if interrompido is not None:
+        raise interrompido
 
 
 def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *, creationflags: int,
@@ -264,6 +297,7 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
             opcoes_popen["start_new_session"] = True
         processo = subprocess.Popen(argv, **opcoes_popen)
     identidade: dict | None = None
+    pronto_visto = False
     try:
         try:
             identidade = obter_identidade_pid(processo.pid)
@@ -280,6 +314,7 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
                 cauda = log.read_text(encoding="utf-8", errors="replace")[-2500:]
                 raise RuntimeError(f"the resident exited prematurely ({processo.returncode}):\n{cauda}")
             if MARCA_PRONTO in log.read_text(encoding="utf-8", errors="replace"):
+                pronto_visto = True
                 pronto_s = time.perf_counter() - inicio
                 estado = comando_controle_residente(controle, identidade, {"comando": "estado"}, prazo=15.0)
                 if estado.get("contaminado"):
@@ -294,7 +329,7 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
             time.sleep(0.5)
         raise RuntimeError(f"timed out after {prazo_s:.0f} s waiting for the resident to load the weights (log: {log})")
     except BaseException:
-        derrubar_residente_novo(processo, controle, identidade)
+        derrubar_residente_novo(processo, controle, identidade, pronto=pronto_visto)
         raise
 
 
@@ -410,21 +445,25 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
                                delta_esperado=delta_e8m0, gdn_esperado=gdn_mxfp4)
     except RuntimeError as erro:
         raise SystemExit(f"napkin resident: {erro}") from None
-    conteudo = {
-        "controle": controle,
-        "identidade_servidor_controle": vivo.identidade,
-        "contrato_carga": {"pesos": opcoes["pesos"], "contexto": opcoes["contexto"]},
-        "ambiente_diagnostico": {"GPU_RESOURCE_CACHE_SIZE": "0", "MK395_GDN_MXFP4": str(gdn_mxfp4)},
-        "comando_residente": argv,
-        "residente_exe": argv[0],
-        "residente_exe_sha256": hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest(),
-        "motor_dll": motor_dll,
-        "modelo": modelo["id"],
-        "estado": vivo.estado,
-        "pronto_s": vivo.pronto_s,
-        "carga_inicial": linhas_carga(log),
-    }
-    gravar_texto_atomico(registro, json.dumps(conteudo, indent=2, ensure_ascii=False) + "\n")
+    try:
+        conteudo = {
+            "controle": controle,
+            "identidade_servidor_controle": vivo.identidade,
+            "contrato_carga": {"pesos": opcoes["pesos"], "contexto": opcoes["contexto"]},
+            "ambiente_diagnostico": {"GPU_RESOURCE_CACHE_SIZE": "0", "MK395_GDN_MXFP4": str(gdn_mxfp4)},
+            "comando_residente": argv,
+            "residente_exe": argv[0],
+            "residente_exe_sha256": hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest(),
+            "motor_dll": motor_dll,
+            "modelo": modelo["id"],
+            "estado": vivo.estado,
+            "pronto_s": vivo.pronto_s,
+            "carga_inicial": linhas_carga(log),
+        }
+        gravar_texto_atomico(registro, json.dumps(conteudo, indent=2, ensure_ascii=False) + "\n")
+    except BaseException:
+        derrubar_residente_novo(vivo.processo, controle, vivo.identidade, pronto=True)
+        raise
     print(f"Resident ready in {vivo.pronto_s:.1f} s (PID {vivo.identidade['PID']}). Registry: {registro}", flush=True)
     if not primeiro_plano:
         print("The weights stay on the GPU in the background. Next: napkin serve --model "

@@ -13,4 +13,7 @@
  *   então todo estado estático do motor recomeça a cada troca, como num processo novo.
  */
 #define MK395_MOTOR_DLL 1
+#ifndef MK395_MODELO_MISTRAL5_NANO
+#define MK395_SO_DECLARAR_LANCADOR_DENSO 1
+#endif
 #include "mk395_host.cpp"

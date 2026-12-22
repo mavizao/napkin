@@ -22,6 +22,7 @@
 #include "moe_m16.h"
 #include "cabeca_triagem_m16.h"
 #include "draft_m16.h"
+#include "../amostragem_estocastica_m16.h"
 
 namespace megakernel::lote_real_m16 {
 
@@ -624,6 +625,85 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_adaptativo_b1
         int32_t argm[ADAPT_T8];
         for (uint32_t p = 0u; p < uint32_t(ADAPT_T8); ++p) {
             argm[p] = int32_t(saida[p].id);
+        }
+        bool rejeitado = false;
+        int32_t bonus_idx = -1;
+        for (uint32_t pos = 0u; pos + 1u < uint32_t(ADAPT_T8); ++pos) {
+            int32_t alvo = -1;
+            if (!rejeitado) {
+                const int32_t draft = entrada[pos + 1u];
+                alvo = argm[pos];
+                if (draft != alvo) rejeitado = true;
+                ++bonus_idx;
+            }
+            out[pos] = alvo;
+        }
+        int32_t bonus = -1;
+        if (!rejeitado) {
+            bonus = argm[ADAPT_T8 - 1u];
+            ++bonus_idx;
+        }
+        out[ADAPT_T8 - 1u] = bonus;
+        banco.sai->num_bonus = bonus_idx;
+        int32_t comp = bonus_idx + 1;
+        if (comp > banco.ent->limite_n) comp = banco.ent->limite_n;
+        if (comp < 1) comp = 1;
+        banco.sai->comprometidos = comp;
+    }
+}
+
+/**
+ * Amostra e verifica por rejection sampling exato (`q_k = delta`) cada uma das `T = 8` posições do verify adaptativo
+ * B1 (`Grid(8) × 256`).
+ *
+ * @param logits_t8 ponteiro FP32 `[8, VOCAB]` materializado por `cabeca_faixa_wmma_lote_m16<2, true>`
+ * @param banco descritor da vaga (para ler `ent->tokens[t + 1]` como rascunho em `t = 0..6`)
+ * @param param_dev parâmetros de amostragem `[1]` atualizados por H2D antes de `hipGraphLaunch`
+ * @param saida_tokens saída `[8]` int32 (`draft` se aceito, corretivo se rejeitado, ou `-1` em não-finito)
+ * @return void
+ * @llmdoc Executa rejection sampling exato no núcleo `top_k`/`top_p` com Philox-4x32-10 determinístico por
+ *   `(seed, pos_base + t)`. Mantém `0 B/lane` de spill reutilizando `amostrar_linha_nucleo_m16`.
+ */
+__global__ void __launch_bounds__(256) amostrar_verificar_mtp_adaptativo_b1(
+    const float* __restrict__ logits_t8,
+    BancoAdaptativoB1 banco,
+    const megakernel::amostragem::ParamAmostragemDev* __restrict__ param_dev,
+    int32_t* __restrict__ saida_tokens) {
+    const uint32_t t = blockIdx.x;
+    if (t >= uint32_t(ADAPT_T8)) return;
+    const megakernel::amostragem::ParamAmostragemDev p = *param_dev;
+    const int32_t draft_t = (t + 1u < uint32_t(ADAPT_T8)) ? banco.ent->tokens[t + 1u] : -1;
+    const int32_t tok = megakernel::amostragem::amostrar_linha_nucleo_m16(
+        logits_t8 + size_t(t) * size_t(dimensoes_modelo::VOCABULARIO),
+        uint32_t(dimensoes_modelo::VOCABULARIO), p, p.pos_base + uint64_t(t), draft_t);
+    if (threadIdx.x == 0u) saida_tokens[t] = tok;
+}
+
+/**
+ * Consolida os 8 tokens verificados por rejection sampling nas saídas padrão do verify adaptativo B1 (`sai->argmax`,
+ * `sai->mtp_tokens`, `sai->num_bonus` e `sai->comprometidos`), mantendo `publicar_ple_adaptativo_b1`,
+ * `publicar_gdn_anel_adaptativo_b1`, re-draft e `CORPO64` 100% compatíveis.
+ *
+ * @param banco descritor com `ent->tokens`, `ent->limite_n` e `sai`
+ * @param saida_tokens tokens `[8]` produzidos por `amostrar_verificar_mtp_adaptativo_b1`
+ * @return void
+ * @llmdoc Grid `(1) × 32` (1 wave32). Qualquer sentinela `-1` (logit não-finito) é preservada em `sai->argmax` para
+ *   fail-loud imediato no host, mantendo `comprometidos` em `1..limite_n` para que os kernels de publicação do grafo
+ *   nunca acessem fora dos limites antes da leitura D2H.
+ */
+__global__ void __launch_bounds__(32) consolidar_verificar_estocastico_adaptativo_b1(
+    BancoAdaptativoB1 banco,
+    const int32_t* __restrict__ saida_tokens) {
+    const uint32_t lane = threadIdx.x;
+    if (lane < uint32_t(ADAPT_T8)) {
+        banco.sai->argmax[lane] = saida_tokens[lane];
+    }
+    if (lane == 0u) {
+        const int32_t* entrada = banco.ent->tokens;
+        int32_t* out = banco.sai->mtp_tokens;
+        int32_t argm[ADAPT_T8];
+        for (uint32_t p = 0u; p < uint32_t(ADAPT_T8); ++p) {
+            argm[p] = saida_tokens[p];
         }
         bool rejeitado = false;
         int32_t bonus_idx = -1;

@@ -222,7 +222,7 @@ void dsa_indexador_pontuar_m16(
                     fmaf(bf16_para_f32(qj[2]), k2, bf16_para_f32(qj[3]) * k3)));
         #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        const float relu = fmaxf(dot, 0.0f);
+        const float relu = (dot > 0.0f || isnan(dot)) ? dot : 0.0f;
         total = fmaf(bf16_para_f32(idx_pesos[j]), relu, total);
     }
     if (lane == 0u) pontuacoes[pos] = total;
@@ -231,17 +231,18 @@ void dsa_indexador_pontuar_m16(
 /**
  * Atenção esparsa MQA `16:1` (`head_dim = 256`, NoPE, FP8 nativo) sobre `n_sel` posições selecionadas (`<= 2048`).
  *
- * @param q_in [16, 256] BF16 consultas das 16 cabeças Q do token atual
+ * @param q_in [M, 16, 256] BF16 consultas das 16 cabeças Q de cada token
  * @param tabela_paginas mapa de páginas físicas da vaga
- * @param indices_sel [n_sel] int32 posições absolutas selecionadas (ou nullptr para atenção densa `0..n_sel-1`)
+ * @param indices_sel [M, 2048] int32 posições absolutas selecionadas por token (ou nullptr para atenção densa
+ *   `0..n_sel-1`, só com `M = 1`)
  * @param k_fp8_pool [num_paginas, 16, 256] U8 chaves FP8
  * @param k_esc_pool [num_paginas, 16] FP32 escalas K
  * @param v_fp8_pool [num_paginas, 16, 256] U8 valores FP8
  * @param v_esc_pool [num_paginas, 16] FP32 escalas V
- * @param saida [16, 256] BF16 saída concatenada pronta para `wo`
- * @param n_sel quantidade de chaves atendidas (`min(comprimento, 2048)`)
+ * @param saida [M, 16, 256] BF16 saída concatenada pronta para `wo`
+ * @param n_sel quantidade de chaves atendidas por token (`min(comprimento, 2048)`, igual para os `M` tokens)
  * @return void
- * @llmdoc Grid: `(16)` (1 CTA = 1 cabeça Q, `16` cabeças em paralelo), Block: `(256)` (`8` waves32; cada thread
+ * @llmdoc Grid: `(16, M)` (1 CTA = 1 cabeça Q de 1 token, todos em paralelo), Block: `(256)` (`8` waves32; cada thread
  *   retém 1 dimensão `d` de `0..255` em FP32 com softmax online!). Como cada thread segura apenas `q_reg` + `acc_o`
  *   + `m_max` + `l_sum`, o kernel usa ~`32 VGPRs`, `0 B/lane` spill e escala até `2048` posições em ~`40 µs`.
  */
@@ -259,7 +260,15 @@ void dsa_atender_mqa16_fp8_m16(
 ) {
     const uint32_t h = blockIdx.x;
     if (h >= uint32_t(dimensoes_mistral5::DSA_CABECAS_Q)) return;
+    const uint32_t token = blockIdx.y;
+    q_in += uint64_t(token) * uint64_t(dimensoes_mistral5::DSA_DIM_Q);
+    saida += uint64_t(token) * uint64_t(dimensoes_mistral5::DSA_DIM_Q);
+    if (indices_sel) indices_sel += uint64_t(token) * uint64_t(dimensoes_mistral5::DSA_TOPK);
     const uint32_t tid = threadIdx.x;  // d = 0..255
+    if (indices_sel != nullptr && indices_sel[0] < 0) {
+        saida[h * 256u + tid] = 0x7FC0u;
+        return;
+    }
     const uint32_t lane = tid & 31u;
     const uint32_t onda = tid >> 5;
 

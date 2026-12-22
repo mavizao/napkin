@@ -11,12 +11,15 @@
  *   `UE8M0` na GPU via `Delta-E8M0` lossless (`δ = 0`, roundtrip verificado em
  *   `comprimir_um_banco_moe_delta_e8m0_hip<196608>`) com liberação segura do bruto;
  * - carregar os 4 shards em paralelo (1 thread por shard, janelas sequenciais de 64 MiB no Windows/bare-metal ou
- *   16 MiB com `pread` + `posix_fadvise(POSIX_FADV_DONTNEED)` por fatia no POSIX/WSL2 9p, e quantização CPU livre de
- *   lock, serializando apenas alocações/cópias H2D sob mutex; sem duplicar o checkpoint em RAM) quantizando `BF16` para:
+ *   16 MiB com `pread` + `posix_fadvise(POSIX_FADV_DONTNEED)` por fatia e retry com backoff em `ENOMEM` transitório do
+ *   9p no POSIX/WSL2, liberação imediata de `buf_host` após tensores `> 64 MiB`, sincronização periódica de `hipMemcpy`
+ *   no POSIX para conter `inactive_anon`, log de progresso por shard e quantização CPU livre de lock, serializando
+ *   apenas alocações/cópias H2D sob mutex; sem duplicar o checkpoint em RAM) quantizando `BF16` para:
  *   - modo `NormalINT8`: `INT8` simétrico por canal (`int8_t[N, K] + float escala[N]`, imune a subnormais);
  *   - modo `FastMXFP4` (`--fast`): `MXFP4 W4A16` (`uint8_t[N, K/2] + uint8_t escala_e8m0[N, K/32]`) em `GDP L1..31`,
- *     `DSA`, `FFN Densa` e `Shared Experts`, mantendo `GDP L0`, `Indexador`, `MoE Latente/Router` e `MTP Denso` em
- *     `INT8` e `tok_embeddings`/`output`/`normas`/`wide_residual` em `BF16` integral;
+ *     `DSA`, `FFN Densa` e `Shared Experts`, `INT8` em `GDP L0`, `Indexador`, `MoE Latente/Router`, `MTP Denso` e
+ *     `output` (`output_lm_head_int8`, deixando `output_lm_head = nullptr`), mantendo `tok_embeddings`/`normas`/`wide_residual`
+ *     em `BF16` integral;
  * - gerenciar toda memória HIP de forma estritamente RAII (`PesosMistral5GPU`) com `validar_completude()` exaustiva
  *   de 100% dos ponteiros usados por `ExecutorMistral5HIP` (tronco + `mtp_layers.0` DSA + MoE + fusão).
  *
@@ -40,8 +43,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -288,13 +293,13 @@ struct PesosMistral5GPU {
         bytes_alocados_total += bytes;
     }
 
-    /** @return void @llmdoc Libera todas as alocações em ordem inversa. */
+    /** @return void @llmdoc Libera todas as alocações em ordem inversa e zera os ponteiros/descritores. */
     void liberar() noexcept {
         for (auto it = alocacoes_.rbegin(); it != alocacoes_.rend(); ++it) {
             if (*it) (void)hipFree(*it);
         }
         alocacoes_.clear();
-        bytes_alocados_total = 0;
+        zerar_campos_();
     }
 
     /**
@@ -905,7 +910,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             if (::statfs(pasta_pesos.c_str(), &stfs) == 0 &&
                 static_cast<unsigned long>(stfs.f_type) == V9FS_MAGIC_WSL) {
                 tam_janela_seq = 16ull << 20;
-                pedido_max_posix = 2ull << 20;
+                pedido_max_posix = 512ull << 10;
             }
         }
 #endif
@@ -914,13 +919,42 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             throw std::runtime_error("hipGetDevice failed before parallel shard load");
         }
         std::mutex mtx_gpu;
+        std::mutex mtx_log;
+        std::mutex mtx_erro;
+        std::exception_ptr primeiro_erro;
         std::atomic<bool> cancelar{false};
+        auto registrar_erro_worker = [&](std::exception_ptr ep) noexcept {
+            cancelar.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(mtx_erro);
+            if (!primeiro_erro) primeiro_erro = ep;
+        };
+#if !defined(_WIN32)
+        size_t copias_h2d_desde_sync = 0u;
+        size_t bytes_h2d_desde_sync = 0u;
+        auto contabilizar_sync_posix_sob_lock = [&](size_t bytes_copiados) {
+            copias_h2d_desde_sync += 1u;
+            bytes_h2d_desde_sync += bytes_copiados;
+            if (bytes_copiados >= (64ull << 20) || copias_h2d_desde_sync >= 128u ||
+                bytes_h2d_desde_sync >= (128ull << 20)) {
+                const hipError_t es = hipDeviceSynchronize();
+                if (es != hipSuccess) {
+                    throw std::runtime_error(std::string("hipDeviceSynchronize failed during shard load: ") +
+                                             hipGetErrorString(es));
+                }
+                copias_h2d_desde_sync = 0u;
+                bytes_h2d_desde_sync = 0u;
+            }
+        };
+#else
+        auto contabilizar_sync_posix_sob_lock = [&](size_t) {};
+#endif
 
-        /** Leitor RAII de shard: `std::ifstream` no Windows; `pread` + `posix_fadvise(DONTNEED)` no POSIX. */
+        /** Leitor RAII de shard: `std::ifstream` no Windows; `open`/`fstat`/`pread` + `DONTNEED` + backoff `ENOMEM` no POSIX. */
         class LeitorShardMistral5 {
         public:
-            LeitorShardMistral5(const std::filesystem::path& caminho, uint64_t pedido_max)
-                : nome_(caminho.filename().string()), pedido_max_(pedido_max) {
+            LeitorShardMistral5(const std::filesystem::path& caminho, uint64_t pedido_max,
+                                const std::atomic<bool>& cancelar_ref)
+                : nome_(caminho.filename().string()), pedido_max_(pedido_max), cancelar_(cancelar_ref) {
 #if defined(_WIN32)
                 fs_.open(caminho, std::ios::binary | std::ios::ate);
                 if (!fs_) throw std::runtime_error("shard not found: " + caminho.string());
@@ -929,10 +963,55 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 tam_arq_ = uint64_t(off);
                 fs_.seekg(0, std::ios::beg);
 #else
-                fd_ = ::open(caminho.c_str(), O_RDONLY);
-                if (fd_ < 0) throw std::runtime_error("shard not found: " + caminho.string());
+                int tent_open = 0;
+                while (true) {
+                    if (cancelar_.load(std::memory_order_relaxed)) {
+                        cancelado_ = true;
+                        return;
+                    }
+                    fd_ = ::open(caminho.c_str(), O_RDONLY);
+                    if (fd_ >= 0) break;
+                    const int e = errno;
+                    if (e == EINTR) continue;
+                    if (e == ENOMEM && tent_open < 32 && !cancelar_.load(std::memory_order_relaxed)) {
+                        ++tent_open;
+                        const unsigned espera_ms = std::min<unsigned>(500u, 50u * unsigned(tent_open));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(espera_ms));
+                        continue;
+                    }
+                    if (cancelar_.load(std::memory_order_relaxed)) {
+                        cancelado_ = true;
+                        return;
+                    }
+                    throw std::runtime_error("open failed for " + caminho.string() + ": errno " + std::to_string(e));
+                }
                 struct stat st{};
-                if (::fstat(fd_, &st) != 0 || st.st_size < 8) {
+                int tent_stat = 0;
+                while (true) {
+                    if (cancelar_.load(std::memory_order_relaxed)) {
+                        ::close(fd_);
+                        fd_ = -1;
+                        cancelado_ = true;
+                        return;
+                    }
+                    if (::fstat(fd_, &st) == 0) break;
+                    const int e = errno;
+                    if (e == EINTR) continue;
+                    if (e == ENOMEM && tent_stat < 32 && !cancelar_.load(std::memory_order_relaxed)) {
+                        ++tent_stat;
+                        const unsigned espera_ms = std::min<unsigned>(500u, 50u * unsigned(tent_stat));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(espera_ms));
+                        continue;
+                    }
+                    ::close(fd_);
+                    fd_ = -1;
+                    if (cancelar_.load(std::memory_order_relaxed)) {
+                        cancelado_ = true;
+                        return;
+                    }
+                    throw std::runtime_error("fstat failed for " + nome_ + ": errno " + std::to_string(e));
+                }
+                if (st.st_size < 8) {
                     ::close(fd_);
                     fd_ = -1;
                     throw std::runtime_error("shard smaller than 8 bytes: " + nome_);
@@ -950,37 +1029,61 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 }
 #endif
             }
+            bool cancelado() const noexcept { return cancelado_; }
             uint64_t tamanho() const noexcept { return tam_arq_; }
-            void ler_em(uint64_t pos, void* destino, size_t n, const std::string& contexto) {
+            /** Lê `n` bytes em `pos`; retorna `false` sem lançar se outro worker sinalizou `cancelar_`. */
+            bool ler_em(uint64_t pos, void* destino, size_t n, const std::string& contexto) {
                 auto* dst = static_cast<uint8_t*>(destino);
 #if defined(_WIN32)
+                if (cancelar_.load(std::memory_order_relaxed)) return false;
                 fs_.clear();
                 fs_.seekg(std::streamoff(pos), std::ios::beg);
                 fs_.read(reinterpret_cast<char*>(dst), std::streamsize(n));
-                if (!fs_) throw std::runtime_error("truncated read in " + nome_ + " (" + contexto + ")");
+                if (!fs_) {
+                    if (cancelar_.load(std::memory_order_relaxed)) return false;
+                    throw std::runtime_error("truncated read in " + nome_ + " (" + contexto + ")");
+                }
+                return true;
 #else
                 size_t feitos = 0;
+                uint64_t ped_atual = pedido_max_;
+                int tentativas_enomem = 0;
                 while (feitos < n) {
-                    const size_t ped = size_t(std::min<uint64_t>(pedido_max_, uint64_t(n - feitos)));
+                    if (cancelar_.load(std::memory_order_relaxed)) return false;
+                    const size_t ped = size_t(std::min<uint64_t>(ped_atual, uint64_t(n - feitos)));
                     const ssize_t r = ::pread(fd_, dst + feitos, ped, off_t(pos + feitos));
                     if (r < 0) {
                         const int e = errno;
                         if (e == EINTR) continue;
+                        if (cancelar_.load(std::memory_order_relaxed)) return false;
+                        if (e == ENOMEM && tentativas_enomem < 32) {
+                            ++tentativas_enomem;
+                            if (ped_atual > 32768u) {
+                                ped_atual = std::max<uint64_t>(32768u, ped_atual / 2u);
+                            }
+                            const unsigned espera_ms = std::min<unsigned>(500u, 50u * unsigned(tentativas_enomem));
+                            std::this_thread::sleep_for(std::chrono::milliseconds(espera_ms));
+                            continue;
+                        }
                         throw std::runtime_error("read error in " + nome_ + " (" + contexto + "): errno " +
                                                  std::to_string(e));
                     }
                     if (r == 0) {
                         throw std::runtime_error("truncated read in " + nome_ + " (" + contexto + ")");
                     }
+                    tentativas_enomem = 0;
                     (void)::posix_fadvise(fd_, off_t(pos + feitos), off_t(r), POSIX_FADV_DONTNEED);
                     feitos += size_t(r);
                 }
+                return true;
 #endif
             }
         private:
             std::string nome_;
             uint64_t pedido_max_ = 64ull << 20;
             uint64_t tam_arq_ = 0;
+            const std::atomic<bool>& cancelar_;
+            bool cancelado_ = false;
 #if defined(_WIN32)
             std::ifstream fs_;
 #else
@@ -989,20 +1092,22 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
         };
 
         auto carregar_um_shard = [&](const std::string& nome_shard) {
+            if (cancelar.load(std::memory_order_relaxed)) return;
             if (hipSetDevice(dev_ativo) != hipSuccess) {
                 throw std::runtime_error("hipSetDevice failed in shard worker: " + nome_shard);
             }
             const auto arq_sh = pasta_pesos / nome_shard;
-            LeitorShardMistral5 leitor(arq_sh, pedido_max_posix);
+            LeitorShardMistral5 leitor(arq_sh, pedido_max_posix, cancelar);
+            if (leitor.cancelado()) return;
             const uint64_t tam_arq = leitor.tamanho();
 
             uint64_t tam_cab = 0;
-            leitor.ler_em(0u, &tam_cab, 8u, "header_len");
+            if (!leitor.ler_em(0u, &tam_cab, 8u, "header_len")) return;
             if (tam_cab == 0 || tam_cab > (64ull << 20) || 8ull + tam_cab > tam_arq) {
                 throw std::runtime_error("invalid safetensors header in " + nome_shard);
             }
             std::string cab_txt(size_t(tam_cab), '\0');
-            leitor.ler_em(8u, cab_txt.data(), size_t(tam_cab), "header");
+            if (!leitor.ler_em(8u, cab_txt.data(), size_t(tam_cab), "header")) return;
             const auto cab = json::analisar(cab_txt);
             const uint64_t base_dados = 8ull + tam_cab;
             const uint64_t max_dados = tam_arq - base_dados;
@@ -1044,6 +1149,12 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             janela_arq.reserve(size_t(tam_janela_seq));
             std::vector<uint8_t> buf_host;
             uint64_t jan_ini = 0u, jan_fim = 0u;
+            uint64_t bytes_itens_total = 0u;
+            for (const auto& it : itens_shard) bytes_itens_total += (it.fim - it.ini);
+            uint64_t bytes_itens_lidos = 0u;
+            unsigned proximo_marco_pct = 25u;
+            constexpr size_t TETO_CAPACIDADE_BUF_HOST = 64ull << 20;
+
             for (const auto& it : itens_shard) {
                 if (cancelar.load(std::memory_order_relaxed)) return;
                 const size_t k = it.idx_cab;
@@ -1052,19 +1163,45 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 const auto& meta = cab.valores[k];
                 const uint64_t ini = it.ini;
                 const size_t tam = size_t(it.fim - it.ini);
+                struct LiberarBufGrande {
+                    std::vector<uint8_t>& buf;
+                    ~LiberarBufGrande() {
+                        if (buf.capacity() > TETO_CAPACIDADE_BUF_HOST) {
+                            std::vector<uint8_t>().swap(buf);
+                        }
+                    }
+                } liberar_buf_grande{buf_host};
                 buf_host.resize(tam);
                 if (tam <= tam_janela_seq) {
                     if (ini < jan_ini || it.fim > jan_fim) {
                         const uint64_t ler_tam = std::min<uint64_t>(tam_janela_seq, max_dados - ini);
                         janela_arq.resize(size_t(ler_tam));
-                        leitor.ler_em(base_dados + ini, janela_arq.data(), size_t(ler_tam), nome);
+                        if (!leitor.ler_em(base_dados + ini, janela_arq.data(), size_t(ler_tam), nome)) return;
                         jan_ini = ini;
                         jan_fim = ini + ler_tam;
                     }
                     std::memcpy(buf_host.data(), janela_arq.data() + size_t(ini - jan_ini), tam);
                 } else {
-                    leitor.ler_em(base_dados + ini, buf_host.data(), tam, nome);
+                    if (!leitor.ler_em(base_dados + ini, buf_host.data(), tam, nome)) return;
                 }
+                if (cancelar.load(std::memory_order_relaxed)) return;
+
+                auto registrar_progresso_pos_upload = [&]() {
+                    bytes_itens_lidos += uint64_t(tam);
+                    if (bytes_itens_total > 0u) {
+                        const unsigned pct = unsigned((bytes_itens_lidos * 100u) / bytes_itens_total);
+                        if (pct >= proximo_marco_pct) {
+                            while (proximo_marco_pct <= pct && proximo_marco_pct < 100u) proximo_marco_pct += 25u;
+                            if (pct >= 100u) proximo_marco_pct = 101u;
+                            std::lock_guard<std::mutex> lk(mtx_log);
+                            std::fprintf(stderr, "resident load %s: %u%% (%.2f/%.2f GiB)\n",
+                                         nome_shard.c_str(), pct,
+                                         double(bytes_itens_lidos) / double(1ull << 30),
+                                         double(bytes_itens_total) / double(1ull << 30));
+                            std::fflush(stderr);
+                        }
+                    }
+                };
 
                 auto gravar_densa = [&](MatrizDensaGPU& dst, uint32_t n_esp, uint32_t k_esp, bool permite_fast) {
                     validar_meta_tensor(meta, nome, "BF16", {n_esp, k_esp}, tam);
@@ -1074,12 +1211,14 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                         std::lock_guard<std::mutex> lk(mtx_gpu);
                         if (dst.pronta()) throw std::runtime_error("tensor denso duplicado: " + nome);
                         dst = subir_matriz_mxfp4_gpu(pesos, host, n_esp, k_esp, nome);
+                        contabilizar_sync_posix_sob_lock(host.dados.size() + host.escalas.size());
                     } else {
                         const auto host = quantizar_bf16_para_int8_host(
                             reinterpret_cast<const uint16_t*>(buf_host.data()), n_esp, k_esp, nome);
                         std::lock_guard<std::mutex> lk(mtx_gpu);
                         if (dst.pronta()) throw std::runtime_error("tensor denso duplicado: " + nome);
                         dst = subir_matriz_int8_gpu(pesos, host, n_esp, k_esp, nome);
+                        contabilizar_sync_posix_sob_lock(host.dados.size() + host.escalas.size() * sizeof(float));
                     }
                 };
 
@@ -1088,6 +1227,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     std::lock_guard<std::mutex> lk(mtx_gpu);
                     if (dst != nullptr) throw std::runtime_error("tensor BF16 duplicado: " + nome);
                     dst = static_cast<uint16_t*>(enviar_bruto_gpu(pesos, buf_host.data(), tam, nome));
+                    contabilizar_sync_posix_sob_lock(tam);
                 };
 
                 auto gravar_f32 = [&](float*& dst, std::initializer_list<uint32_t> shp_esp) {
@@ -1095,6 +1235,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     std::lock_guard<std::mutex> lk(mtx_gpu);
                     if (dst != nullptr) throw std::runtime_error("tensor F32 duplicado: " + nome);
                     dst = static_cast<float*>(enviar_bruto_gpu(pesos, buf_host.data(), tam, nome));
+                    contabilizar_sync_posix_sob_lock(tam);
                 };
 
                 // 1) Globais
@@ -1110,6 +1251,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     else if (nome == "norm.weight") gravar_bf16(pesos.norm_final, {OCULTO});
                     else if (nome == "wide_residual_readout.read_logit") gravar_bf16(pesos.wide_readout_logit, {WIDE_RESIDUAL_RAMOS});
                     else throw std::runtime_error("tensor global inesperado: " + nome);
+                    registrar_progresso_pos_upload();
                     continue;
                 }
 
@@ -1144,14 +1286,18 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     } else {
                         throw std::runtime_error("subtensor expert inesperado: " + nome);
                     }
-                    std::lock_guard<std::mutex> lk(mtx_gpu);
-                    if ((exp_mask[m_idx][exp_id] & bit) != 0u) {
-                        throw std::runtime_error("subtensor expert duplicado: " + nome);
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_gpu);
+                        if ((exp_mask[m_idx][exp_id] & bit) != 0u) {
+                            throw std::runtime_error("subtensor expert duplicado: " + nome);
+                        }
+                        if (hipMemcpy(alvo, buf_host.data(), tam, hipMemcpyHostToDevice) != hipSuccess) {
+                            throw std::runtime_error("expert hipMemcpy failed at " + nome);
+                        }
+                        exp_mask[m_idx][exp_id] |= bit;
+                        contabilizar_sync_posix_sob_lock(tam);
                     }
-                    if (hipMemcpy(alvo, buf_host.data(), tam, hipMemcpyHostToDevice) != hipSuccess) {
-                        throw std::runtime_error("expert hipMemcpy failed at " + nome);
-                    }
-                    exp_mask[m_idx][exp_id] |= bit;
+                    registrar_progresso_pos_upload();
                     continue;
                 }
 
@@ -1160,6 +1306,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     if (nome == "mtp_layers.0.shared_experts.w1.weight") gravar_densa(pesos.mtp.moe.shared_w1, SHARED_INTERMEDIARIO, OCULTO, false);
                     else if (nome == "mtp_layers.0.shared_experts.w2.weight") gravar_densa(pesos.mtp.moe.shared_w2, OCULTO, SHARED_INTERMEDIARIO, false);
                     else throw std::runtime_error("subtensor MTPCompartilhado inesperado: " + nome);
+                    registrar_progresso_pos_upload();
                     continue;
                 }
                 if (cls.grupo == GrupoTensorMistral5::MTPDenso) {
@@ -1187,6 +1334,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     else if (nome == "mtp_layers.0.routed_expert_norm.weight") gravar_bf16(pesos.mtp.moe.routed_norm, {MOE_LATENTE});
                     else if (nome == "mtp_layers.0.routed_expert_up_proj.weight") gravar_densa(pesos.mtp.moe.up_proj, OCULTO, MOE_LATENTE, false);
                     else throw std::runtime_error("subtensor MTPDenso inesperado: " + nome);
+                    registrar_progresso_pos_upload();
                     continue;
                 }
 
@@ -1208,6 +1356,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                             if ((gdp_in_mask[gi] & bit) != 0u) throw std::runtime_error("tensor GDP duplicado: " + nome);
                             subir_faixa_mxfp4_gpu(g.w_in_proj, lin_ini, host, n_lin, OCULTO, nome);
                             gdp_in_mask[gi] |= bit;
+                            contabilizar_sync_posix_sob_lock(host.dados.size() + host.escalas.size());
                         } else {
                             const auto host = quantizar_bf16_para_int8_host(
                                 reinterpret_cast<const uint16_t*>(buf_host.data()), n_lin, OCULTO, nome);
@@ -1215,6 +1364,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                             if ((gdp_in_mask[gi] & bit) != 0u) throw std::runtime_error("tensor GDP duplicado: " + nome);
                             subir_faixa_int8_gpu(g.w_in_proj, lin_ini, host, n_lin, OCULTO, nome);
                             gdp_in_mask[gi] |= bit;
+                            contabilizar_sync_posix_sob_lock(host.dados.size() + host.escalas.size() * sizeof(float));
                         }
                     };
                     auto gravar_bd_faixa = [&](uint32_t lin_ini, uint32_t n_lin, uint8_t bit) {
@@ -1225,6 +1375,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                         if ((gdp_in_mask[gi] & bit) != 0u) throw std::runtime_error("tensor GDP duplicado: " + nome);
                         subir_faixa_int8_gpu(g.w_beta_decay, lin_ini, host, n_lin, OCULTO, nome);
                         gdp_in_mask[gi] |= bit;
+                        contabilizar_sync_posix_sob_lock(host.dados.size() + host.escalas.size() * sizeof(float));
                     };
                     auto gravar_conv_faixa = [&](uint32_t canal_ini, uint32_t n_canais, uint8_t bit) {
                         validar_meta_tensor(meta, nome, "BF16", {n_canais, GDP_CONV}, tam);
@@ -1235,6 +1386,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                             throw std::runtime_error("hipMemcpy failed at " + nome);
                         }
                         gdp_conv_mask[gi] |= bit;
+                        contabilizar_sync_posix_sob_lock(tam);
                     };
                     if (sub == "attention.wq.weight") gravar_in_faixa(0u, GDP_DIM_Q, 0x01u);
                     else if (sub == "attention.wk.weight") gravar_in_faixa(GDP_DIM_Q, GDP_DIM_K, 0x02u);
@@ -1320,6 +1472,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 } else {
                     throw std::runtime_error("unhandled tensor group: " + nome);
                 }
+                registrar_progresso_pos_upload();
             }
         };
 
@@ -1327,7 +1480,6 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             carregar_um_shard(shards[0]);
         } else {
             // 1 thread por shard (4 threads no checkpoint oficial): I/O 64 MiB e quantização CPU 100% paralelos.
-            std::vector<std::exception_ptr> erros(shards.size());
             std::vector<std::thread> workers;
             workers.reserve(shards.size());
             auto juntar_workers = [&]() noexcept {
@@ -1341,20 +1493,17 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                         try {
                             carregar_um_shard(shards[i]);
                         } catch (...) {
-                            cancelar.store(true, std::memory_order_relaxed);
-                            erros[i] = std::current_exception();
+                            registrar_erro_worker(std::current_exception());
                         }
                     });
                 }
             } catch (...) {
-                cancelar.store(true, std::memory_order_relaxed);
+                registrar_erro_worker(std::current_exception());
                 juntar_workers();
                 throw;
             }
             juntar_workers();
-            for (const auto& e : erros) {
-                if (e) std::rethrow_exception(e);
-            }
+            if (primeiro_erro) std::rethrow_exception(primeiro_erro);
         }
 
         // Verifica que todas as 32 camadas GDP receberam os 6 subtensores de entrada e os 3 de conv1d.

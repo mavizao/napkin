@@ -238,6 +238,8 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
     uint32_t maximoM8B_ = 0;                  ///< maior prefixo M8B aceito numa linha; 0 = só bloco base 2048
     uint16_t* tapsDFlash2Prefill_ = nullptr;  ///< buffer BF16 [<=2048, 5*H] para semear SWA-2048 do DFlash2 (nullptr = desligado)
     const OverlayDeltaE8M0Prefill* deltaE8M0_ = nullptr;  ///< overlay opcional de bancos comprimidos Delta-E8M0 da sessão
+    megakernel::amostragem::ConfigAmostragemReq amostragem_{};  ///< amostragem ativa da vaga (`temperatura == 0` = greedy)
+    float* logitsAmostragem_ = nullptr;  ///< scratch F32[VOCABULARIO] alocado sob demanda no primeiro pedido `T > 0`
 
     /**
      * Grava o resíduo final do bloco recém-concluído (despejo_residuo_prefill).
@@ -509,7 +511,16 @@ public:
      * @throws Nenhuma; gatefatal conserva o Host externo e todos os pais.
      * @llmdoc Não libera o owner emprestado, chamaHIP ou presume fence doSO. */
     ~ExecutorPrefillGrandeHIP() override {
+        if (logitsAmostragem_) {
+            (void)hipFree(logitsAmostragem_);
+            logitsAmostragem_ = nullptr;
+        }
         if (donoHCAtencao_) donoHCAtencao_->reter_se_pendente();
+    }
+
+    /** @copydoc ExecutorPrefillGrandeServe::definir_amostragem */
+    void definir_amostragem(const megakernel::amostragem::ConfigAmostragemReq& cfg) noexcept override {
+        amostragem_ = cfg;
     }
 
     /**
@@ -993,6 +1004,17 @@ public:
         const bool materializarLogits=despejarLogits_ && (!logitsLoteSeletivos_ || posicaoFinal==de_);
         configuracao.logitsDiagnostico = materializarLogits ? logits_ : nullptr;
         configuracao.pularCabeca = pularCabeca && !materializarLogits;
+        if (!configuracao.pularCabeca && amostragem_.ativa()) {
+            if (!logits_ && !logitsAmostragem_) {
+                const size_t bytesLogits = size_t(dimensoes_modelo::VOCABULARIO) * sizeof(float);
+                if (hipMalloc(reinterpret_cast<void**>(&logitsAmostragem_), bytesLogits) != hipSuccess || !logitsAmostragem_) {
+                    logitsAmostragem_ = nullptr;
+                    throw std::runtime_error("ExecutorPrefillGrandeHIP: hipMalloc failed for sampling logits buffer");
+                }
+            }
+            configuracao.amostragem = megakernel::amostragem::montar_param_amostragem(amostragem_, uint64_t(posicaoFinal));
+            configuracao.logitsAmostragem = logits_ ? logits_ : logitsAmostragem_;
+        }
         configuracao.inicioMedicao = inicio_; configuracao.fimMedicao = fim_;
         configuracao.npu = (comNPU || M8B) ? plugE3_ : nullptr;
         configuracao.perfil = perfil_.get();

@@ -832,7 +832,7 @@ def garantir_residente_modo(
             reg_novo["carga_inicial"] = carga
         gravar_texto_atomico(caminho_compartilhado, json.dumps(reg_novo, indent=2, ensure_ascii=False) + "\n")
     except BaseException:
-        derrubar_residente_novo(vivo.processo, ctrl_novo, id_novo)
+        derrubar_residente_novo(vivo.processo, ctrl_novo, id_novo, pronto=True)
         raise
 
     print(f"[RESIDENT] {modo.upper()} resident ready in {pronto_s:.2f}s (PID={id_novo['PID']}).", flush=True)
@@ -2597,7 +2597,7 @@ def gerar_relatorio_markdown(dados: dict, *, incluir_referencia_qwen4: bool = Tr
             "# Run both --fast and Normal modes (144 cells total: 2 modes x 3 batch sizes x 4 contexts x 6 workloads):",
             "python -u benchmarks\\run_benchmarks.py --modes fast,normal --manage-http-8080 --restore-production `",
             "  --output-json benchmarks\\results_ryzen_ai_max_395_85w.json `",
-            "  --output-markdown BENCHMARKS.md",
+            "  --output-markdown benchmarks\\BENCHMARKS_144.md",
             "",
             "# Compare Cold Prefill vs Warm Radix Prefix Reuse at greedy T=0.0:",
             "python -u benchmarks\\run_benchmarks.py --modes fast --cache-modes cold,warm `",
@@ -2605,10 +2605,10 @@ def gerar_relatorio_markdown(dados: dict, *, incluir_referencia_qwen4: bool = Tr
             "  --output-json benchmarks\\results_radix_sweep.json `",
             "  --output-markdown benchmarks\\BENCHMARKS_RADIX.md",
             "",
-            "# Re-render BENCHMARKS.md on CPU from an existing JSON run without touching the GPU:",
+            "# Re-render the core 144-cell report (Sections 1-12.2) on CPU from an existing JSON without overwriting BENCHMARKS.md:",
             "python benchmarks\\run_benchmarks.py --render-only `",
             "  --output-json benchmarks\\results_ryzen_ai_max_395_85w.json `",
-            "  --output-markdown BENCHMARKS.md",
+            "  --output-markdown benchmarks\\BENCHMARKS_144.md",
             "```",
             "",
         ]

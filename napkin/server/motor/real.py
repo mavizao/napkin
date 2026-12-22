@@ -119,6 +119,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -138,11 +139,11 @@ from .montador import MontadorTexto
 from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao
 from .prefixo_kv import CachePrefixoSessao, plano_prefill_reaproveitado
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, ROTAS_LOTE,
-                             ErroProtocoloLote, ImagemLinha, RecusaLinha, RecusaSequencia, argv_troca_lote,
-                             conferir_prontidao_lote, ler_kv_pool_paginas, ler_programas_justapostos,
-                             ler_suporte_subbloco_prefill, linhas_imagem_max, pedaco_M8B)
+                             TEMPERATURA_MINIMA_ESTOCASTICA, ErroProtocoloLote, ImagemLinha, RecusaLinha,
+                             RecusaSequencia, argv_troca_lote, conferir_prontidao_lote, ler_kv_pool_paginas,
+                             ler_programas_justapostos, ler_suporte_subbloco_prefill, linhas_imagem_max, pedaco_M8B)
 from .visao import (IdsVisao, ImagemPreparada, PromptTokenizado, carregar_tokenizador_texto_comum, chave_identidade,
-                    ids_visao_do_tokenizador, montar_ids_prompt)
+                    ids_visao_do_tokenizador, limpar_cache_imagens, montar_ids_prompt)
 
 MARCA_PRONTO = b"serve MTP pronto k=3 "
 BLOCO_FIM_STDERR = 65536
@@ -2233,6 +2234,10 @@ class _PromptPreparado:
     chave: list | None = None
     anti_loop: bool = False
     thinking_budget: int | None = None
+    temperatura: float = 0.0
+    top_p: float = 1.0
+    top_k: int = 0
+    seed: int | None = None
 
 
 def _chave_pedido(pedido: dict) -> str:
@@ -3054,12 +3059,14 @@ class MotorReal(Motor):
                 final = self._liberar_lote()
                 self._fechar_preaquecimento()
                 self._soltar_trava()
+                limpar_cache_imagens()
                 return final
         with self._trava_geracao:
             self._cancelar_temporizador()
             final = self._liberar_sessao()
             self._fechar_preaquecimento()
             self._soltar_trava()
+            limpar_cache_imagens()
             return final
 
     # ------------------------------------------------------------------ internos
@@ -3292,15 +3299,41 @@ class MotorReal(Motor):
         anti_loop = pedido.get("anti_loop") is not False
         tb = pedido.get("thinking_budget")
         thinking_budget = int(tb) if isinstance(tb, int) and not isinstance(tb, bool) and tb > 0 else None
+        temp_bruta = pedido.get("temperatura")
+        temperatura = (float(temp_bruta)
+                       if isinstance(temp_bruta, (int, float)) and not isinstance(temp_bruta, bool)
+                       and float(temp_bruta) >= TEMPERATURA_MINIMA_ESTOCASTICA
+                       else 0.0)
+        if temperatura > 100.0:
+            raise ValueError("temperature above the engine limit (100): %r" % (temp_bruta,))
+        top_p_bruto = pedido.get("top_p")
+        top_p = float(top_p_bruto) if isinstance(top_p_bruto, (int, float)) and not isinstance(top_p_bruto, bool) and 0.0 < float(top_p_bruto) <= 1.0 else 1.0
+        top_k_bruto = pedido.get("top_k")
+        if top_k_bruto is not None:
+            if isinstance(top_k_bruto, bool) or not isinstance(top_k_bruto, int) or not (0 <= top_k_bruto <= 0xFFFFFFFF):
+                raise ValueError("top_k must be an integer between 0 and 4294967295: %r" % (top_k_bruto,))
+            top_k = top_k_bruto
+        else:
+            top_k = 0
+        seed_bruta = pedido.get("seed")
+        if temperatura >= TEMPERATURA_MINIMA_ESTOCASTICA:
+            if isinstance(seed_bruta, int) and not isinstance(seed_bruta, bool):
+                seed = int(seed_bruta) & ((1 << 64) - 1)
+            else:
+                seed = secrets.randbits(64)
+        else:
+            seed = None
         if tokenizado is not None:
             return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
                                     raciocinio=tokenizador.raciocinio_ligado(variaveis), preparo=preparo,
                                     imagens=tokenizado.imagens, deslocamento_rope=tokenizado.deslocamento_rope,
                                     chave=chave_identidade(ids, tokenizado.imagens),
-                                    anti_loop=anti_loop, thinking_budget=thinking_budget)
+                                    anti_loop=anti_loop, thinking_budget=thinking_budget,
+                                    temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed)
         return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
                                 raciocinio=tokenizador.raciocinio_ligado(variaveis), preparo=preparo,
-                                anti_loop=anti_loop, thinking_budget=thinking_budget)
+                                anti_loop=anti_loop, thinking_budget=thinking_budget,
+                                temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed)
 
     def _exigir_visao(self, tokens_imagem: int) -> None:
         """Recusa o pedido com imagem quando esta configuração do motor não lê imagem ou não cabe tantas.
@@ -3734,6 +3767,7 @@ class MotorReal(Motor):
         @llmdoc Atualiza o detalhe com a contaminação informada pelo residente. O prefixo guardado morre com a troca.
         """
         self._cache_prefixo.invalidar("fim_troca")
+        limpar_cache_imagens()
         sessao, self._sessao = self._sessao, None
         if sessao is None:
             return None
@@ -4163,7 +4197,9 @@ class MotorReal(Motor):
             publicar = (lambda base: self._publicar_imagens(prompt, base)) if prompt.imagens else None
             sequencia = condutor.admitir(id_requisicao, prompt.ids, prompt.plano, prompt.maximo,
                                          preaquecimento.admitir if preaquecimento is not None else None,
-                                         chave=prompt.chave, publicar=publicar)
+                                         chave=prompt.chave, publicar=publicar,
+                                         temperatura=prompt.temperatura, top_p=prompt.top_p,
+                                         top_k=prompt.top_k, seed=prompt.seed)
             from .raciocinio import FIM_RACIOCINIO, FIM_RACIOCINIO_MISTRAL
             fmt = self._formato_modelo()
             fim_rac = FIM_RACIOCINIO_MISTRAL if fmt == "mistral" else FIM_RACIOCINIO
@@ -4384,6 +4420,7 @@ class MotorReal(Motor):
         condutor, sessao = self._condutor, self._sessao_lote
         self._condutor = self._sessao_lote = None
         self._acumular_prefixo_lote(condutor, "fim_troca")
+        limpar_cache_imagens()
         if sessao is None:
             return None
         try:

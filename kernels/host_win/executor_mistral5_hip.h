@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "../native/gfx1151/amostragem_estocastica_m16.h"
 #include "../native/gfx1151/mistral5/cabeca_triagem_m5.h"
 #include "../native/gfx1151/mistral5/dsa_m16.h"
 #include "../native/gfx1151/mistral5/gdp_m16.h"
@@ -967,11 +968,13 @@ void mistral5_dsa_topk_selecionar_m16(
     __shared__ uint32_t lds_prefixo;
     __shared__ uint32_t lds_faltam;
     __shared__ uint32_t lds_gravados;
+    __shared__ uint32_t lds_nao_finito;
 
     if (tid == 0u) {
         lds_prefixo = 0u;
         lds_faltam = k_sel;
         lds_gravados = 0u;
+        lds_nao_finito = 0u;
     }
     __syncthreads();
 
@@ -983,13 +986,20 @@ void mistral5_dsa_topk_selecionar_m16(
         __syncthreads();
 
         for (uint32_t i = tid; i < comprimento; i += 256u) {
-            const uint32_t chave = float_para_ordenavel_u32(pontuacoes[i]);
+            const float v = pontuacoes[i];
+            if (passo == 0 && !isfinite(v)) atomicOr(&lds_nao_finito, 1u);
+            const uint32_t chave = float_para_ordenavel_u32(v);
             if ((chave & mascara_acima) == pref) {
                 const uint32_t balde = (chave >> shift) & 0xFFu;
                 atomicAdd(&lds_hist[balde], 1u);
             }
         }
         __syncthreads();
+
+        if (passo == 0 && lds_nao_finito != 0u) {
+            if (tid == 0u) indices_out[0] = -1;
+            return;
+        }
 
         if (tid == 0u) {
             uint32_t acum = 0u;
@@ -1139,13 +1149,16 @@ struct EstadoVagaMistral5HIP {
     std::vector<int32_t> historico_tokens;  ///< Histórico confirmado `[0 .. posicao_atual)` para Prompt Lookup CPU
     uint32_t lookup_falhas_seguidas = 0u;
     uint32_t lookup_pular_restantes = 0u;
+    megakernel::amostragem::ConfigAmostragemReq amostragem{}; ///< Amostragem da requisição (`temperatura==0` = greedy)
 
     // Stream dedicado não-bloqueante + grafos HIP capturados para contexto curto (`pos + M <= 2048`)
     hipStream_t stream_exec = nullptr;
-    hipGraphExec_t grafo_m_curto[4] = {nullptr, nullptr, nullptr, nullptr};  ///< M = 1, 2, 3, 4
+    hipGraphExec_t grafo_m_curto[4] = {nullptr, nullptr, nullptr, nullptr};       ///< M = 1..4 greedy (`T == 0`)
+    hipGraphExec_t grafo_m_curto_stoch[4] = {nullptr, nullptr, nullptr, nullptr}; ///< M = 1..4 estocástico (`T > 0`)
     hipGraphExec_t grafo_mtp_curto = nullptr;
     uint32_t* d_pos_atual = nullptr;      ///< [1] uint32 posição base atual (para nós DSA no grafo HIP)
     uint32_t* d_pos_mtp = nullptr;        ///< [1] uint32 posição MTP atual (para nós DSA do MTP no grafo HIP)
+    megakernel::amostragem::ParamAmostragemDev* d_param_amostragem = nullptr; ///< [1] parâmetros de amostragem (32 B)
 
     // 32 camadas GDP em blocos contíguos + 3 snapshots (t=0,1,2) para rollback O(1) no MTP M=4
     static constexpr uint64_t FLOATS_S_POR_CAMADA =
@@ -1198,8 +1211,6 @@ struct EstadoVagaMistral5HIP {
     uint16_t* buf_idx_q = nullptr;         ///< [M, 512] BF16
     uint16_t* buf_idx_k = nullptr;         ///< [M, 128] BF16
     uint16_t* buf_idx_w = nullptr;         ///< [M, 4] BF16
-    float* buf_scores_dsa = nullptr;       ///< [contexto_max] FP32
-    int32_t* buf_topk_dsa = nullptr;       ///< [2048] int32
     uint16_t* buf_ffn_inter = nullptr;     ///< [M, 12288] BF16 (Dense FFN / Shared 4096 / DSA out 4096)
     float* buf_router_logits = nullptr;    ///< [M, 512] FP32
     int32_t* buf_expert_ids = nullptr;     ///< [M, 10] int32
@@ -1227,6 +1238,15 @@ struct EstadoVagaMistral5HIP {
     uint16_t* buf_visao_emb = nullptr;     ///< [max_linhas_visao, 3072] BF16 embeddings Pixtral da requisição
     int32_t* buf_visao_idx = nullptr;      ///< [M] int32 índices em buf_visao_emb (-1 para texto)
     uint32_t max_linhas_visao = 0u;
+
+    // Bloco host fixado (pinned via hipHostMalloc) para H2D/D2H assíncronos sem staging de memória paginada
+    void* bloco_host_fixado_ = nullptr;
+    int32_t* h_tokens_in = nullptr;
+    int32_t* h_visao_idx = nullptr;
+    int32_t* h_token_out = nullptr;
+    uint32_t* h_pos_atual = nullptr;
+    uint32_t* h_pos_mtp = nullptr;
+    megakernel::amostragem::ParamAmostragemDev* h_param_amostragem = nullptr;
 
     std::vector<void*> alocacoes_;
 
@@ -1261,6 +1281,7 @@ struct EstadoVagaMistral5HIP {
         historico_tokens.clear();
         lookup_falhas_seguidas = 0u;
         lookup_pular_restantes = 0u;
+        amostragem = {};
 
         if (hipStreamCreateWithFlags(&stream_exec, hipStreamNonBlocking) != hipSuccess) {
             stream_exec = nullptr;
@@ -1282,6 +1303,8 @@ struct EstadoVagaMistral5HIP {
         using namespace dimensoes_mistral5;
         d_pos_atual = static_cast<uint32_t*>(alocar_z(sizeof(uint32_t)));
         d_pos_mtp = static_cast<uint32_t*>(alocar_z(sizeof(uint32_t)));
+        d_param_amostragem = static_cast<megakernel::amostragem::ParamAmostragemDev*>(
+            alocar_z(sizeof(megakernel::amostragem::ParamAmostragemDev)));
 
         gdp_estado_s_bloco = static_cast<float*>(alocar_z(size_t(FLOATS_S_TOTAL) * sizeof(float)));
         gdp_conv_bloco = static_cast<float*>(alocar_z(size_t(FLOATS_CONV_TOTAL) * sizeof(float)));
@@ -1331,8 +1354,6 @@ struct EstadoVagaMistral5HIP {
         buf_idx_q = static_cast<uint16_t*>(alocar_z(M * DSA_IDX_DIM_Q * sizeof(uint16_t)));
         buf_idx_k = static_cast<uint16_t*>(alocar_z(M * DSA_IDX_DIM * sizeof(uint16_t)));
         buf_idx_w = static_cast<uint16_t*>(alocar_z(M * DSA_IDX_CABECAS * sizeof(uint16_t)));
-        buf_scores_dsa = static_cast<float*>(alocar_z(size_t(contexto) * sizeof(float)));
-        buf_topk_dsa = static_cast<int32_t*>(alocar_z(size_t(DSA_TOPK) * sizeof(int32_t)));
         buf_ffn_inter = static_cast<uint16_t*>(alocar_z(M * DENSA_INTERMEDIARIO * sizeof(uint16_t)));
         buf_router_logits = static_cast<float*>(alocar_z(M * EXPERTS * sizeof(float)));
         buf_expert_ids = static_cast<int32_t*>(alocar_z(M * TOPK * sizeof(int32_t)));
@@ -1368,15 +1389,47 @@ struct EstadoVagaMistral5HIP {
             buf_visao_emb = static_cast<uint16_t*>(alocar_z(size_t(max_linhas_visao) * OCULTO * sizeof(uint16_t)));
             buf_visao_idx = static_cast<int32_t*>(alocar_z(M * sizeof(int32_t)));
         }
+
+        const auto alinhar64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
+        const size_t tam_tok_in = std::max<size_t>(M, 4u) * sizeof(int32_t);
+        const size_t off_tok_in = 0u;
+        const size_t off_vis_idx = alinhar64(off_tok_in + tam_tok_in);
+        const size_t tam_vis_idx = (max_linhas_visao > 0u) ? (M * sizeof(int32_t)) : 0u;
+        const size_t off_tok_out = alinhar64(off_vis_idx + tam_vis_idx);
+        const size_t off_pos_at = alinhar64(off_tok_out + 4u * sizeof(int32_t));
+        const size_t off_pos_mtp = alinhar64(off_pos_at + sizeof(uint32_t));
+        const size_t off_param_am = alinhar64(off_pos_mtp + sizeof(uint32_t));
+        const size_t total_fixado = alinhar64(off_param_am + sizeof(megakernel::amostragem::ParamAmostragemDev));
+        if (hipHostMalloc(&bloco_host_fixado_, total_fixado, hipHostMallocDefault) != hipSuccess) {
+            bloco_host_fixado_ = nullptr;
+            throw std::runtime_error("EstadoVagaMistral5HIP: hipHostMalloc failure");
+        }
+        std::memset(bloco_host_fixado_, 0, total_fixado);
+        auto* base_h = static_cast<uint8_t*>(bloco_host_fixado_);
+        h_tokens_in = reinterpret_cast<int32_t*>(base_h + off_tok_in);
+        h_visao_idx = (max_linhas_visao > 0u) ? reinterpret_cast<int32_t*>(base_h + off_vis_idx) : nullptr;
+        h_token_out = reinterpret_cast<int32_t*>(base_h + off_tok_out);
+        h_pos_atual = reinterpret_cast<uint32_t*>(base_h + off_pos_at);
+        h_pos_mtp = reinterpret_cast<uint32_t*>(base_h + off_pos_mtp);
+        h_param_amostragem = reinterpret_cast<megakernel::amostragem::ParamAmostragemDev*>(base_h + off_param_am);
     }
 
-    /** @return void @llmdoc Destrói grafos HIP capturados, stream dedicado e libera todos os buffers da vaga sem lançar. */
+    /** @return void @llmdoc Sincroniza o stream da vaga, destrói grafos HIP capturados, stream dedicado, bloco host fixado e libera todos os buffers da vaga sem lançar. */
     void liberar() noexcept {
+        if (stream_exec) { (void)hipStreamSynchronize(stream_exec); }
         for (int i = 0; i < 4; ++i) {
             if (grafo_m_curto[i]) { (void)hipGraphExecDestroy(grafo_m_curto[i]); grafo_m_curto[i] = nullptr; }
+            if (grafo_m_curto_stoch[i]) { (void)hipGraphExecDestroy(grafo_m_curto_stoch[i]); grafo_m_curto_stoch[i] = nullptr; }
         }
         if (grafo_mtp_curto) { (void)hipGraphExecDestroy(grafo_mtp_curto); grafo_mtp_curto = nullptr; }
         if (stream_exec) { (void)hipStreamDestroy(stream_exec); stream_exec = nullptr; }
+        if (bloco_host_fixado_) { (void)hipHostFree(bloco_host_fixado_); bloco_host_fixado_ = nullptr; }
+        h_tokens_in = nullptr;
+        h_visao_idx = nullptr;
+        h_token_out = nullptr;
+        h_pos_atual = nullptr;
+        h_pos_mtp = nullptr;
+        h_param_amostragem = nullptr;
         for (auto it = alocacoes_.rbegin(); it != alocacoes_.rend(); ++it) {
             if (*it) (void)hipFree(*it);
         }
@@ -1387,6 +1440,8 @@ struct EstadoVagaMistral5HIP {
         gdp_snap_conv_bloco = nullptr;
         d_pos_atual = nullptr;
         d_pos_mtp = nullptr;
+        d_param_amostragem = nullptr;
+        amostragem = {};
         buf_visao_emb = nullptr;
         buf_visao_idx = nullptr;
         max_linhas_visao = 0u;
@@ -1403,11 +1458,14 @@ struct EstadoVagaMistral5HIP {
 };
 
 /**
- * Arena compartilhada única (`~163 MiB`, independente do número de vagas) para prefill WMMA ladrilhado em blocos
- * de até `M_PREFILL_MAX = 512` tokens no `ExecutorMistral5HIP` (alocada sob demanda na primeira chamada).
+ * Arena compartilhada única (`~180 MiB`, independente do número de vagas) para prefill WMMA ladrilhado em blocos
+ * de até `M_PREFILL_MAX = 512` tokens no `ExecutorMistral5HIP`, reservada na abertura por `reservar_arena` quando o
+ * contexto passa de `2048` (senão, alocada na primeira chamada de prefill).
  *
  * @llmdoc Mantém `EstadoVagaMistral5HIP` compacto para decode/verify (`M <= 16`) enquanto libera blocos de até 512
- *   tokens com reuso `64×`/`128×` em GEMM WMMA e `~10×` nos experts Delta-E8M0 do Latent MoE.
+ *   tokens com reuso `64×`/`128×` em GEMM WMMA e `~10×` nos experts Delta-E8M0 do Latent MoE. Os buffers `*_dsa_lote`
+ *   também servem o decode e o draft MTP acima de `2048` tokens; é seguro porque o motor executa uma vaga por vez e
+ *   sincroniza o fluxo ao fim de cada passo.
  */
 struct ArenaPrefillMistral5HIP {
     static constexpr uint32_t M_MAX = 512u;
@@ -1458,7 +1516,7 @@ struct ArenaPrefillMistral5HIP {
     ArenaPrefillMistral5HIP& operator=(const ArenaPrefillMistral5HIP&) = delete;
     ~ArenaPrefillMistral5HIP() { liberar(); }
 
-    /** @return void @llmdoc Aloca sob demanda os buffers de prefill de 512 tokens. */
+    /** @return void @llmdoc Aloca os buffers de prefill de 512 tokens na primeira chamada; nas seguintes não faz nada. */
     void garantir() {
         if (pronta) return;
         using namespace dimensoes_mistral5;
@@ -1603,6 +1661,19 @@ public:
     bool mtp_habilitado() const noexcept { return usar_mtp_; }
 
     /**
+     * Reserva a arena compartilhada na abertura do motor quando alguma vaga pode passar de `DSA_TOPK` tokens.
+     *
+     * @param contexto capacidade em tokens de cada vaga
+     * @return void
+     * @throws std::runtime_error se faltar memória na GPU
+     * @llmdoc O decode acima de `2048` usa a arena mesmo sem prefill WMMA; reservá-la antes da linha de prontidão faz a
+     *   falta de memória aparecer na abertura, e não no meio de uma geração com outras vagas ativas.
+     */
+    void reservar_arena(uint32_t contexto) const {
+        if (contexto > dimensoes_mistral5::DSA_TOPK) arena_prefill_.garantir();
+    }
+
+    /**
      * Confere erro pendente do runtime HIP após um lançamento de kernel (`fail-loud`).
      *
      * @param contexto nome do kernel ou etapa para diagnóstico
@@ -1729,6 +1800,70 @@ public:
     }
 
     /**
+     * Despacha a DSA esparsa de `tokens` posições consecutivas (Lightning Indexer -> top-2048 -> atenção) em sub-lotes
+     * paralelos, usando os `16 MiB` fixos de escores da arena compartilhada.
+     *
+     * @tparam ATENCAO_WMMA verdadeiro no prefill (WMMA BF16, 1 grupo de trabalho por token, para blocos grandes); falso
+     *   no decode/draft (FP32, 16 grupos por token, que ocupam a GPU mesmo com `M=1`; exige `pos_base >= 2048`)
+     * @param vaga estado da vaga (somente leitura: tabela de páginas e bancos KV já gravados até `pos_base + tokens`)
+     * @param di índice do banco KV em `vaga.dsa_*` (`0..7` para tronco, `8` para MTP)
+     * @param q [tokens, 16, 256] BF16 consultas
+     * @param idx_q [tokens, 4, 128] BF16 consultas do indexador
+     * @param idx_pesos [tokens, 4] BF16 pesos por cabeça do indexador
+     * @param saida [tokens, 16, 256] BF16 saída da atenção
+     * @param pos_base posição absoluta do primeiro token
+     * @param tokens quantidade de tokens
+     * @param st fluxo HIP
+     * @return void
+     * @llmdoc Único ponto de despacho do indexador e da seleção em lote, usado pelo prefill e pelo decode/draft acima de
+     *   `2048`. O resultado de cada token depende só da posição dele, não da divisão em sub-lotes, o que sustenta `δ = 0`
+     *   entre `M=1` e verify `M=2..4`. A arena já vem reservada da abertura do motor (`reservar_arena`).
+     */
+    template <bool ATENCAO_WMMA>
+    void lancar_dsa_esparsa_lote(const EstadoVagaMistral5HIP& vaga, int di, const uint16_t* q, const uint16_t* idx_q,
+                                 const uint16_t* idx_pesos, uint16_t* saida, uint32_t pos_base, uint32_t tokens,
+                                 hipStream_t st) const {
+        using namespace megakernel::mistral5;
+        using namespace dimensoes_mistral5;
+        arena_prefill_.garantir();
+        auto& ar = arena_prefill_;
+        const uint32_t sub_cap = std::min<uint32_t>(
+            ArenaPrefillMistral5HIP::DSA_LOTE_MAX_M,
+            std::max<uint32_t>(1u, ArenaPrefillMistral5HIP::DSA_LOTE_SCORES_FLOATS / (pos_base + tokens)));
+        for (uint32_t t0 = 0u; t0 < tokens; ) {
+            const uint32_t pos_sub = pos_base + t0;
+            const uint32_t sub_m = std::min<uint32_t>(tokens - t0, sub_cap);
+            const uint32_t comp_max = pos_sub + sub_m;
+            if (comp_max > DSA_TOPK) {
+                hipLaunchKernelGGL(dsa_indexador_pontuar_lote_m5,
+                                   dim3((comp_max + 7u) / 8u, (sub_m + 7u) / 8u), dim3(256u), 0, st,
+                                   idx_q + uint64_t(t0) * DSA_IDX_DIM_Q, idx_pesos + uint64_t(t0) * DSA_IDX_CABECAS,
+                                   vaga.tabela_paginas, vaga.dsa_idx_k_fp8[di], vaga.dsa_idx_k_esc[di],
+                                   ar.buf_scores_dsa_lote, pos_sub, sub_m, comp_max);
+                checar_lancamento_hip("dsa_indexador_pontuar_lote_m5");
+                hipLaunchKernelGGL(mistral5_dsa_topk_selecionar_lote_m5, dim3(sub_m), dim3(256u), 0, st,
+                                   ar.buf_scores_dsa_lote, ar.buf_topk_dsa_lote, pos_sub, sub_m, comp_max);
+                checar_lancamento_hip("mistral5_dsa_topk_selecionar_lote_m5");
+            }
+            if constexpr (ATENCAO_WMMA) {
+                hipLaunchKernelGGL(dsa_atender_mqa16_fp8_wmma_esparso_lote_m5, dim3(sub_m), dim3(64u), 0, st,
+                                   q + uint64_t(t0) * DSA_DIM_Q, vaga.tabela_paginas, ar.buf_topk_dsa_lote,
+                                   vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di], vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di],
+                                   saida + uint64_t(t0) * DSA_DIM_Q, pos_sub, sub_m);
+                checar_lancamento_hip("dsa_atender_mqa16_fp8_wmma_esparso_lote_m5");
+            } else {
+                hipLaunchKernelGGL(dsa_atender_mqa16_fp8_m16, dim3(DSA_CABECAS_Q, sub_m), dim3(256u), 0, st,
+                                   q + uint64_t(t0) * DSA_DIM_Q, vaga.tabela_paginas,
+                                   static_cast<const int32_t*>(ar.buf_topk_dsa_lote),
+                                   vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di], vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di],
+                                   saida + uint64_t(t0) * DSA_DIM_Q, uint32_t(DSA_TOPK));
+                checar_lancamento_hip("dsa_atender_mqa16_fp8_m16(lote)");
+            }
+            t0 += sub_m;
+        }
+    }
+
+    /**
      * Executa uma camada DSA Sparse-MQA `16:1` + Lightning Indexer (modo eager ou capturável por `pos_dev`).
      *
      * @param d pesos da camada DSA (tronco `0..7` ou `mtp.dsa`)
@@ -1741,6 +1876,9 @@ public:
      * @param tokens quantidade M de tokens
      * @param stream fluxo HIP
      * @return void
+     * @llmdoc No modo eager a seleção é decidida por token, nunca pela rodada: comprimento `<= 2048` atende todas as
+     *   posições (bit-idêntico ao grafo) e `> 2048` atende as `2048` escolhidas em lote. A atenção é o mesmo kernel FP32
+     *   nos dois casos e em qualquer `M`, o que sustenta `δ = 0` entre `M=1` e verify `M=2..4`.
      */
     void executar_dsa_camada(const PesosCamadaDSAGPU& d, int di, const uint16_t* x_in, EstadoVagaMistral5HIP& vaga,
                              uint16_t* saida, uint32_t pos_base, const uint32_t* pos_dev,
@@ -1781,27 +1919,22 @@ public:
                                vaga.dsa_idx_k_esc[di], pos_base, tokens);
             checar_lancamento_hip("dsa_preparar_fp8_m16");
 
-            for (uint32_t t = 0; t < tokens; ++t) {
-                const uint32_t comp = pos_base + t + 1u;
-                const uint32_t k_sel = std::min<uint32_t>(comp, DSA_TOPK);
-                const int32_t* ptr_sel = nullptr;
-                if (comp > DSA_TOPK) {
-                    hipLaunchKernelGGL(dsa_indexador_pontuar_m16, dim3((comp + 7u) / 8u), dim3(256u), 0, stream,
-                                       vaga.buf_idx_q + uint64_t(t) * DSA_IDX_DIM_Q,
-                                       vaga.buf_idx_w + uint64_t(t) * DSA_IDX_CABECAS,
-                                       vaga.tabela_paginas, vaga.dsa_idx_k_fp8[di], vaga.dsa_idx_k_esc[di],
-                                       vaga.buf_scores_dsa, comp);
-                    checar_lancamento_hip("dsa_indexador_pontuar_m16");
-                    hipLaunchKernelGGL(mistral5_dsa_topk_selecionar_m16, dim3(1u), dim3(256u), 0, stream,
-                                       vaga.buf_scores_dsa, vaga.buf_topk_dsa, comp, k_sel);
-                    checar_lancamento_hip("mistral5_dsa_topk_selecionar_m16");
-                    ptr_sel = vaga.buf_topk_dsa;
-                }
+            // Tokens com comprimento (`pos_base + t + 1`) até 2048 ficam no caminho denso; os demais vão em lote.
+            const uint32_t densos = (pos_base < DSA_TOPK) ? std::min<uint32_t>(tokens, DSA_TOPK - pos_base) : 0u;
+            for (uint32_t t = 0u; t < densos; ++t) {
                 hipLaunchKernelGGL(dsa_atender_mqa16_fp8_m16, dim3(DSA_CABECAS_Q), dim3(256u), 0, stream,
-                                   vaga.buf_q + uint64_t(t) * DSA_DIM_Q, vaga.tabela_paginas, ptr_sel,
+                                   vaga.buf_q + uint64_t(t) * DSA_DIM_Q, vaga.tabela_paginas,
+                                   static_cast<const int32_t*>(nullptr),
                                    vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di], vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di],
-                                   vaga.buf_ffn_inter + uint64_t(t) * DSA_DIM_Q, k_sel);
+                                   vaga.buf_ffn_inter + uint64_t(t) * DSA_DIM_Q, pos_base + t + 1u);
                 checar_lancamento_hip("dsa_atender_mqa16_fp8_m16");
+            }
+            if (densos < tokens) {
+                lancar_dsa_esparsa_lote<false>(vaga, di, vaga.buf_q + uint64_t(densos) * DSA_DIM_Q,
+                                               vaga.buf_idx_q + uint64_t(densos) * DSA_IDX_DIM_Q,
+                                               vaga.buf_idx_w + uint64_t(densos) * DSA_IDX_CABECAS,
+                                               vaga.buf_ffn_inter + uint64_t(densos) * DSA_DIM_Q,
+                                               pos_base + densos, tokens - densos, stream);
             }
         }
         if (cx_wide_out != nullptr) {
@@ -2024,18 +2157,23 @@ public:
     }
 
     /**
-     * Despacha a cabeça de vocabulário `lm_head` (`INT8` em `--fast` ou `BF16` em `Normal`) + `argmax` para `n_logits`.
+     * Despacha a cabeça de vocabulário `lm_head` (`INT8` em `--fast` ou `BF16` em `Normal`) + `argmax` (quando
+     * `temperatura == 0` ou `forcar_greedy == true`) ou amostragem estocástica/rejection sampling GPU (quando
+     * `vaga.amostragem.ativa()` e `!forcar_greedy`).
      *
      * @param x [n_logits, 3072] BF16 estados ocultos finais pós-norm
      * @param vaga estado da vaga (saídas em `buf_logits_vocab` e `buf_token_out`)
      * @param n_logits quantidade de posições (`1` ou `2..4`)
      * @param st fluxo HIP
+     * @param forcar_greedy verdadeiro para manter sempre `argmax` + triagem 2-planos (ex.: draft MTP)
      * @return void
      */
-    void lancar_lm_head(const uint16_t* x, EstadoVagaMistral5HIP& vaga, uint32_t n_logits, hipStream_t st) const {
+    void lancar_lm_head(const uint16_t* x, EstadoVagaMistral5HIP& vaga, uint32_t n_logits, hipStream_t st,
+                        bool forcar_greedy = false) const {
         using namespace megakernel::mistral5;
         using namespace dimensoes_mistral5;
-        if (lm_alto_ != nullptr && lm_par_ != nullptr && pesos_.output_lm_head_int8.pronta()) {
+        const bool estocastico = !forcar_greedy && vaga.amostragem.ativa();
+        if (!estocastico && lm_alto_ != nullptr && lm_par_ != nullptr && pesos_.output_lm_head_int8.pronta()) {
             const auto* w_i8 = reinterpret_cast<const int8_t*>(pesos_.output_lm_head_int8.dados);
             const float* esc = pesos_.output_lm_head_int8.escalas_f32;
             if (n_logits == 1u) {
@@ -2082,9 +2220,16 @@ public:
                 checar_lancamento_hip("mistral5_gemv_bf16_m16<4>");
             }
         }
-        hipLaunchKernelGGL(mistral5_argmax_vocab_m16, dim3(n_logits), dim3(256u), 0, st,
-                           vaga.buf_logits_vocab, vaga.buf_token_out, n_logits);
-        checar_lancamento_hip("mistral5_argmax_vocab_m16");
+        if (estocastico) {
+            hipLaunchKernelGGL(megakernel::amostragem::amostrar_verificar_mtp_m5_m16, dim3(n_logits), dim3(256u), 0, st,
+                               vaga.buf_logits_vocab, uint32_t(VOCABULARIO), n_logits,
+                               vaga.buf_tokens_in, vaga.d_param_amostragem, vaga.buf_token_out);
+            checar_lancamento_hip("amostrar_verificar_mtp_m5_m16");
+        } else {
+            hipLaunchKernelGGL(mistral5_argmax_vocab_m16, dim3(n_logits), dim3(256u), 0, st,
+                               vaga.buf_logits_vocab, vaga.buf_token_out, n_logits);
+            checar_lancamento_hip("mistral5_argmax_vocab_m16");
+        }
     }
 
     /**
@@ -2313,7 +2458,7 @@ public:
         float ms_lm_tri = 0.0f, ms_lm_ref = 0.0f;
         unsigned int vivos_h = 0u;
         float ms_lm = 0.0f;
-        if (lm_alto_ != nullptr && lm_par_ != nullptr && pesos_.output_lm_head_int8.pronta()) {
+        if (!vaga.amostragem.ativa() && lm_alto_ != nullptr && lm_par_ != nullptr && pesos_.output_lm_head_int8.pronta()) {
             struct GuardaDevU32 {
                 unsigned int* p = nullptr;
                 ~GuardaDevU32() { if (p) (void)hipFree(p); }
@@ -2537,35 +2682,8 @@ public:
                                        vaga.posicao_atual, n_tokens);
                     checar_lancamento_hip("dsa_atender_mqa16_fp8_wmma_prefill_m5");
                 } else {
-                    // Sub-lotes paralelos saturando todas as 40 CUs dentro dos 16 MiB fixos de buf_scores_dsa_lote
-                    for (uint32_t t0 = 0u; t0 < n_tokens; ) {
-                        const uint32_t pos_sub = vaga.posicao_atual + t0;
-                        const uint32_t comp_teto_sub = vaga.posicao_atual + n_tokens;
-                        const uint32_t sub_cap = std::min<uint32_t>(
-                            ArenaPrefillMistral5HIP::DSA_LOTE_MAX_M,
-                            std::max<uint32_t>(1u, ArenaPrefillMistral5HIP::DSA_LOTE_SCORES_FLOATS / comp_teto_sub));
-                        const uint32_t sub_m = std::min<uint32_t>(n_tokens - t0, sub_cap);
-                        const uint32_t comp_max = pos_sub + sub_m;
-                        if (comp_max > DSA_TOPK) {
-                            hipLaunchKernelGGL(dsa_indexador_pontuar_lote_m5,
-                                               dim3((comp_max + 7u) / 8u, (sub_m + 7u) / 8u), dim3(256u), 0, st,
-                                               ar.buf_idx_q + uint64_t(t0) * DSA_IDX_DIM_Q,
-                                               ar.buf_idx_w + uint64_t(t0) * DSA_IDX_CABECAS,
-                                               vaga.tabela_paginas, vaga.dsa_idx_k_fp8[di], vaga.dsa_idx_k_esc[di],
-                                               ar.buf_scores_dsa_lote, pos_sub, sub_m, comp_max);
-                            checar_lancamento_hip("dsa_indexador_pontuar_lote_m5");
-                            hipLaunchKernelGGL(mistral5_dsa_topk_selecionar_lote_m5, dim3(sub_m), dim3(256u), 0, st,
-                                               ar.buf_scores_dsa_lote, ar.buf_topk_dsa_lote, pos_sub, sub_m, comp_max);
-                            checar_lancamento_hip("mistral5_dsa_topk_selecionar_lote_m5");
-                        }
-                        hipLaunchKernelGGL(dsa_atender_mqa16_fp8_wmma_esparso_lote_m5, dim3(sub_m), dim3(64u), 0, st,
-                                           ar.buf_q + uint64_t(t0) * DSA_DIM_Q, vaga.tabela_paginas,
-                                           ar.buf_topk_dsa_lote, vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di],
-                                           vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di],
-                                           ar.buf_ffn_inter + uint64_t(t0) * DSA_DIM_Q, pos_sub, sub_m);
-                        checar_lancamento_hip("dsa_atender_mqa16_fp8_wmma_esparso_lote_m5");
-                        t0 += sub_m;
-                    }
+                    lancar_dsa_esparsa_lote<true>(vaga, di, ar.buf_q, ar.buf_idx_q, ar.buf_idx_w, ar.buf_ffn_inter,
+                                                  vaga.posicao_atual, n_tokens, st);
                 }
                 lancar_densa_wmma(d.wo, ar.buf_ffn_inter, ar.y_bloco, nullptr, n_tokens, 0u, 0u, st);
                 hipLaunchKernelGGL(wide_residual_escrever_m16, dim3(12u, n_tokens), dim3(256u), 0, st,
@@ -2668,11 +2786,21 @@ public:
 
         int32_t prox = -1;
         if (calcular_logits) {
+            if (vaga.amostragem.ativa()) {
+                *vaga.h_param_amostragem = megakernel::amostragem::montar_param_amostragem(
+                    vaga.amostragem, uint64_t(vaga.posicao_atual) + uint64_t(n_tokens - 1u));
+                if (hipMemcpyAsync(vaga.d_param_amostragem, vaga.h_param_amostragem, sizeof(*vaga.h_param_amostragem),
+                                   hipMemcpyHostToDevice, st) != hipSuccess) {
+                    throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: H2D of d_param_amostragem failed");
+                }
+            }
             lancar_lm_head(ult_readout, vaga, 1u, st);
-            if (hipMemcpyAsync(&prox, vaga.buf_token_out, sizeof(int32_t), hipMemcpyDeviceToHost, st) != hipSuccess ||
+            *vaga.h_token_out = -1;
+            if (hipMemcpyAsync(vaga.h_token_out, vaga.buf_token_out, sizeof(int32_t), hipMemcpyDeviceToHost, st) != hipSuccess ||
                 hipStreamSynchronize(st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: token sync failed");
             }
+            prox = vaga.h_token_out[0];
             if (prox < 0 || prox >= VOCABULARIO) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_prefill_bloco: non-finite logits (token=" +
                                          std::to_string(prox) + ")");
@@ -2736,33 +2864,47 @@ public:
             }
         }
         hipStream_t st = stream ? stream : vaga.stream_exec;
-        if (hipMemcpyAsync(vaga.buf_tokens_in, tokens_ids_host, size_t(n_tokens) * sizeof(int32_t),
+        std::memcpy(vaga.h_tokens_in, tokens_ids_host, size_t(n_tokens) * sizeof(int32_t));
+        if (hipMemcpyAsync(vaga.buf_tokens_in, vaga.h_tokens_in, size_t(n_tokens) * sizeof(int32_t),
                            hipMemcpyHostToDevice, st) != hipSuccess) {
             throw std::runtime_error("ExecutorMistral5HIP: hipMemcpyAsync of tokens failed");
         }
-        if (tem_visao && hipMemcpyAsync(vaga.buf_visao_idx, visao_idx_host, size_t(n_tokens) * sizeof(int32_t),
-                                        hipMemcpyHostToDevice, st) != hipSuccess) {
-            throw std::runtime_error("ExecutorMistral5HIP: hipMemcpyAsync of visao_idx failed");
+        if (tem_visao) {
+            std::memcpy(vaga.h_visao_idx, visao_idx_host, size_t(n_tokens) * sizeof(int32_t));
+            if (hipMemcpyAsync(vaga.buf_visao_idx, vaga.h_visao_idx, size_t(n_tokens) * sizeof(int32_t),
+                               hipMemcpyHostToDevice, st) != hipSuccess) {
+                throw std::runtime_error("ExecutorMistral5HIP: hipMemcpyAsync of visao_idx failed");
+            }
         }
 
         const bool tinha_anterior = vaga.ultimo_oculto_pronto;
         vaga.contaminada = true;
         vaga.ultimo_oculto_pronto = false;
 
+        if (vaga.amostragem.ativa()) {
+            *vaga.h_param_amostragem = megakernel::amostragem::montar_param_amostragem(
+                vaga.amostragem, uint64_t(vaga.posicao_atual) + uint64_t(n_tokens - 1u));
+            if (hipMemcpyAsync(vaga.d_param_amostragem, vaga.h_param_amostragem, sizeof(*vaga.h_param_amostragem),
+                               hipMemcpyHostToDevice, st) != hipSuccess) {
+                throw std::runtime_error("ExecutorMistral5HIP: H2D of d_param_amostragem failed");
+            }
+        }
+
         if (perfil_ativo_ && n_tokens == 1u && !tem_visao && !perfil_impresso_) {
             perfil_impresso_ = true;
             executar_tronco_perfilado(vaga, n_tokens, st);
         } else if (usar_grafo_ && n_tokens == 1u && !tem_visao && (vaga.posicao_atual + 1u) <= DSA_TOPK) {
-            const uint32_t pos_u = vaga.posicao_atual;
-            if (hipMemcpyAsync(vaga.d_pos_atual, &pos_u, sizeof(uint32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
+            *vaga.h_pos_atual = vaga.posicao_atual;
+            if (hipMemcpyAsync(vaga.d_pos_atual, vaga.h_pos_atual, sizeof(uint32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP: H2D of d_pos_atual failed");
             }
-            if (!vaga.grafo_m_curto[0]) {
-                capturar_grafo_hip(st, vaga.grafo_m_curto[0], [&](hipStream_t sc) {
+            hipGraphExec_t& g_ref = vaga.amostragem.ativa() ? vaga.grafo_m_curto_stoch[0] : vaga.grafo_m_curto[0];
+            if (!g_ref) {
+                capturar_grafo_hip(st, g_ref, [&](hipStream_t sc) {
                     enfileirar_tronco_e_cabeca(vaga, 1u, 1u, vaga.d_pos_atual, false, sc, false);
                 });
             }
-            if (hipGraphLaunch(vaga.grafo_m_curto[0], st) != hipSuccess) {
+            if (hipGraphLaunch(g_ref, st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP: hipGraphLaunch(m1) failed");
             }
         } else {
@@ -2778,11 +2920,12 @@ public:
             throw std::runtime_error("ExecutorMistral5HIP: D2D of buf_oculto_ultimo failed");
         }
 
-        int32_t prox = -1;
-        if (hipMemcpyAsync(&prox, vaga.buf_token_out, sizeof(int32_t), hipMemcpyDeviceToHost, st) != hipSuccess ||
+        *vaga.h_token_out = -1;
+        if (hipMemcpyAsync(vaga.h_token_out, vaga.buf_token_out, sizeof(int32_t), hipMemcpyDeviceToHost, st) != hipSuccess ||
             hipStreamSynchronize(st) != hipSuccess) {
             throw std::runtime_error("ExecutorMistral5HIP: token synchronization/read failed");
         }
+        const int32_t prox = vaga.h_token_out[0];
         if (prox < 0 || prox >= VOCABULARIO) {
             throw std::runtime_error("ExecutorMistral5HIP: non-finite logits detected in argmax (token=" +
                                      std::to_string(prox) + ")");
@@ -2845,7 +2988,7 @@ public:
         hipLaunchKernelGGL(mistral5_rmsnorm_vetor_m16, dim3(1u), dim3(256u), 0, st,
                            vaga.buf_mtp_h, pesos_.mtp.norm_final, vaga.buf_mtp_h, 1u, OCULTO, NORM_EPS);
         checar_lancamento_hip("mistral5_rmsnorm_vetor_m16(mtp_norm)");
-        lancar_lm_head(vaga.buf_mtp_h, vaga, 1u, st);
+        lancar_lm_head(vaga.buf_mtp_h, vaga, 1u, st, true);
     }
 
     /**
@@ -2894,12 +3037,14 @@ public:
             if (tok_atual < 0 || tok_atual >= VOCABULARIO) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_draft_mtp: invalid draft token");
             }
-            if (hipMemcpyAsync(vaga.buf_tokens_in, &tok_atual, sizeof(int32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
+            vaga.h_tokens_in[0] = tok_atual;
+            if (hipMemcpyAsync(vaga.buf_tokens_in, vaga.h_tokens_in, sizeof(int32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_draft_mtp: token H2D failed");
             }
             const uint32_t pos_mtp = vaga.mtp_kv_posicao + uint32_t(passo);
             if (usar_grafo_ && (pos_mtp + 1u) <= DSA_TOPK) {
-                if (hipMemcpyAsync(vaga.d_pos_mtp, &pos_mtp, sizeof(uint32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
+                *vaga.h_pos_mtp = pos_mtp;
+                if (hipMemcpyAsync(vaga.d_pos_mtp, vaga.h_pos_mtp, sizeof(uint32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
                     throw std::runtime_error("ExecutorMistral5HIP::executar_draft_mtp: H2D of d_pos_mtp failed");
                 }
                 if (!vaga.grafo_mtp_curto) {
@@ -2914,10 +3059,12 @@ public:
                 enfileirar_um_passo_mtp(vaga, pos_mtp, nullptr, st);
             }
 
-            if (hipMemcpyAsync(&tok_atual, vaga.buf_token_out, sizeof(int32_t), hipMemcpyDeviceToHost, st) != hipSuccess ||
+            vaga.h_token_out[0] = -1;
+            if (hipMemcpyAsync(vaga.h_token_out, vaga.buf_token_out, sizeof(int32_t), hipMemcpyDeviceToHost, st) != hipSuccess ||
                 hipStreamSynchronize(st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_draft_mtp: synchronization failed");
             }
+            tok_atual = vaga.h_token_out[0];
             if (tok_atual < 0 || tok_atual >= VOCABULARIO) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_draft_mtp: non-finite logits in draft argmax (token=" +
                                          std::to_string(tok_atual) + ")");
@@ -2946,6 +3093,15 @@ public:
                                        int32_t (&tokens_aceitos_out)[4], hipStream_t stream = nullptr) const {
         using namespace megakernel::mistral5;
         using namespace dimensoes_mistral5;
+        if (vaga.contaminada) {
+            throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: slot contaminated");
+        }
+        if (!pesos_.tok_embeddings) {
+            throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: weights were moved or released");
+        }
+        if (token_ancora < 0 || token_ancora >= VOCABULARIO) {
+            throw std::invalid_argument("ExecutorMistral5HIP::executar_verificar_mtp_m4: token_ancora outside [0, 262144)");
+        }
         auto recuar_para_m1 = [&]() -> uint32_t {
             tokens_aceitos_out[0] = executar_passo_alvo(vaga, &token_ancora, 1u, stream);
             if (vaga.lookup_pular_restantes > 0u) --vaga.lookup_pular_restantes;
@@ -2986,6 +3142,10 @@ public:
         if (m_verif <= 1u) {
             return recuar_para_m1();
         }
+        if (!vaga.ultimo_oculto_pronto || vaga.posicao_atual == 0u ||
+            vaga.mtp_kv_posicao != vaga.posicao_atual - 1u) {
+            throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: requires a synchronized executar_passo_alvo first");
+        }
 
         hipStream_t st = stream ? stream : vaga.stream_exec;
         GuardaEventoHIP ev_a, ev_b, ev_c, ev_d;
@@ -3006,8 +3166,11 @@ public:
         }
         if (medir_mtp) (void)hipEventRecord(ev_b.ev, st);
 
-        int32_t entrada[4] = {token_ancora, drafts[0], drafts[1], drafts[2]};
-        if (hipMemcpyAsync(vaga.buf_tokens_in, entrada, size_t(m_verif) * sizeof(int32_t),
+        vaga.h_tokens_in[0] = token_ancora;
+        vaga.h_tokens_in[1] = drafts[0];
+        vaga.h_tokens_in[2] = drafts[1];
+        vaga.h_tokens_in[3] = drafts[2];
+        if (hipMemcpyAsync(vaga.buf_tokens_in, vaga.h_tokens_in, size_t(m_verif) * sizeof(int32_t),
                            hipMemcpyHostToDevice, st) != hipSuccess) {
             throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: H2D of entrada failed");
         }
@@ -3015,12 +3178,21 @@ public:
         vaga.contaminada = true;
         vaga.ultimo_oculto_pronto = false;
 
+        if (vaga.amostragem.ativa()) {
+            *vaga.h_param_amostragem = megakernel::amostragem::montar_param_amostragem(
+                vaga.amostragem, uint64_t(vaga.posicao_atual));
+            if (hipMemcpyAsync(vaga.d_param_amostragem, vaga.h_param_amostragem, sizeof(*vaga.h_param_amostragem),
+                               hipMemcpyHostToDevice, st) != hipSuccess) {
+                throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: H2D of d_param_amostragem failed");
+            }
+        }
+
         if (usar_grafo_ && m_verif >= 2u && m_verif <= 4u && (vaga.posicao_atual + m_verif) <= DSA_TOPK) {
-            const uint32_t pos_u = vaga.posicao_atual;
-            if (hipMemcpyAsync(vaga.d_pos_atual, &pos_u, sizeof(uint32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
+            *vaga.h_pos_atual = vaga.posicao_atual;
+            if (hipMemcpyAsync(vaga.d_pos_atual, vaga.h_pos_atual, sizeof(uint32_t), hipMemcpyHostToDevice, st) != hipSuccess) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: H2D of d_pos_atual failed");
             }
-            hipGraphExec_t& g_ref = vaga.grafo_m_curto[m_verif - 1u];
+            hipGraphExec_t& g_ref = vaga.amostragem.ativa() ? vaga.grafo_m_curto_stoch[m_verif - 1u] : vaga.grafo_m_curto[m_verif - 1u];
             if (!g_ref) {
                 capturar_grafo_hip(st, g_ref, [&](hipStream_t sc) {
                     enfileirar_tronco_e_cabeca(vaga, m_verif, m_verif, vaga.d_pos_atual, true, sc);
@@ -3034,12 +3206,13 @@ public:
         }
         if (medir_mtp) (void)hipEventRecord(ev_c.ev, st);
 
-        int32_t alvo[4] = {-1, -1, -1, -1};
-        if (hipMemcpyAsync(alvo, vaga.buf_token_out, size_t(m_verif) * sizeof(int32_t),
+        for (uint32_t k = 0u; k < 4u; ++k) vaga.h_token_out[k] = -1;
+        if (hipMemcpyAsync(vaga.h_token_out, vaga.buf_token_out, size_t(m_verif) * sizeof(int32_t),
                            hipMemcpyDeviceToHost, st) != hipSuccess ||
             hipStreamSynchronize(st) != hipSuccess) {
             throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: verify sync failed");
         }
+        int32_t alvo[4] = {vaga.h_token_out[0], vaga.h_token_out[1], vaga.h_token_out[2], vaga.h_token_out[3]};
         for (uint32_t k = 0u; k < m_verif; ++k) {
             if (alvo[k] < 0 || alvo[k] >= VOCABULARIO) {
                 throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: non-finite logits in verify argmax (pos=" +
@@ -3082,8 +3255,12 @@ public:
             throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: commit D2D failed");
         }
         if (medir_mtp) (void)hipEventRecord(ev_d.ev, st);
-        if (hipStreamSynchronize(st) != hipSuccess) {
-            throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: commit sync failed");
+        // O commit (rollback GDP + alimentar_kv_mtp + buf_oculto_ultimo) toca apenas buffers exclusivos da vaga no
+        // mesmo stream FIFO `vaga.stream_exec`; sem perfil nem stream externo, evita a barreira redundante no host.
+        if (medir_mtp || stream != nullptr) {
+            if (hipStreamSynchronize(st) != hipSuccess) {
+                throw std::runtime_error("ExecutorMistral5HIP::executar_verificar_mtp_m4: commit sync failed");
+            }
         }
         if (medir_mtp) {
             float ms_draft = 0.0f, ms_verif = 0.0f, ms_commit = 0.0f;
@@ -3161,7 +3338,7 @@ public:
 
         vaga.posicao_atual += aceitos;
         vaga.mtp_kv_posicao += aceitos;
-        vaga.historico_tokens.insert(vaga.historico_tokens.end(), entrada, entrada + aceitos);
+        vaga.historico_tokens.insert(vaga.historico_tokens.end(), vaga.h_tokens_in, vaga.h_tokens_in + aceitos);
         vaga.ultimo_oculto_pronto = true;
         vaga.contaminada = false;
         return aceitos;

@@ -686,6 +686,104 @@
     return botao;
   }
 
+  const estadoRenderMarkdown = new WeakMap();
+
+  /**
+   * Avança a fronteira segura de blocos Markdown já concluídos fora de cercas de código abertas.
+   *
+   * @param {string} texto Texto Markdown completo acumulado até o quadro atual.
+   * @param {number} inicio Índice a partir do qual retomar a varredura (sempre fora de cerca aberta).
+   * @return {number} Índice logo após a última linha em branco fora de cerca (ou `inicio` se não houver nova fronteira).
+   * @llmdoc Em `markdown.js`, toda linha em branco fora de bloco cercado (```` ``` ```` ou `~~~`) fecha parágrafo,
+   *         lista e tabela de forma independente, garantindo que o HTML do prefixo `[0, fronteira)` seja idêntico ao
+   *         da renderização completa e permitindo anexar blocos em O(N) durante o streaming.
+   */
+  function avancarFronteiraMarkdown(texto, inicio) {
+    let fronteira = inicio;
+    let cercaAberta = null;
+    let pos = inicio;
+    const total = texto.length;
+    while (pos < total) {
+      const nl = texto.indexOf('\n', pos);
+      if (nl === -1) break;
+      const linha = texto.slice(pos, nl).replace(/\r$/, '');
+      if (cercaAberta === null) {
+        const mCerca = linha.match(/^\s*(```|~~~)\s*([\w+#.-]*)\s*$/);
+        if (mCerca) {
+          cercaAberta = mCerca[1];
+        } else if (/^\s*$/.test(linha)) {
+          fronteira = nl + 1;
+        }
+      } else if (linha.trim() === cercaAberta) {
+        cercaAberta = null;
+      }
+      pos = nl + 1;
+    }
+    return fronteira;
+  }
+
+  /**
+   * Anexa nós HTML gerados por `renderizarMarkdown` a um elemento sem tocar os nós já existentes.
+   *
+   * @param {HTMLElement} elemento Contêiner alvo.
+   * @param {string} html HTML já sanitizado por `renderizarMarkdown`.
+   * @return {void}
+   * @llmdoc Usa `<template>` para manter a árvore DOM plana (preservando seletores diretos e seleção de texto).
+   */
+  function anexarHTMLSeguro(elemento, html) {
+    if (!html) return;
+    const modelo = document.createElement('template');
+    modelo.innerHTML = html;
+    elemento.appendChild(modelo.content);
+  }
+
+  /**
+   * Atualiza um contêiner Markdown incrementalmente durante o streaming, evitando reparse O(n²) por quadro.
+   *
+   * @param {HTMLElement} elemento Contêiner alvo (`.texto-raciocinio` ou `.texto-resposta`).
+   * @param {string} texto Texto Markdown atual.
+   * @param {boolean} emCurso Verdadeiro enquanto novos deltas continuam chegando.
+   * @return {void}
+   * @llmdoc Em curso, mantém fixos no DOM os nós dos blocos já fechados (`nosFixos`) e só reparseia a cauda ativa;
+   *         quando o texto não muda (ex.: raciocínio concluído enquanto a resposta ainda chega), retorna em O(1).
+   */
+  function atualizarMarkdownIncremental(elemento, texto, emCurso) {
+    const bruto = String(texto || '');
+    const anterior = estadoRenderMarkdown.get(elemento);
+    if (anterior && anterior.texto === bruto && (!anterior.emCurso || emCurso)) {
+      return;
+    }
+    if (!emCurso || !anterior || !anterior.emCurso || !bruto.startsWith(anterior.prefixo)) {
+      elemento.innerHTML = renderizarMarkdown(bruto);
+      if (emCurso) {
+        const fronteira = avancarFronteiraMarkdown(bruto, 0);
+        if (fronteira > 0) {
+          elemento.innerHTML = '';
+          anexarHTMLSeguro(elemento, renderizarMarkdown(bruto.slice(0, fronteira)));
+          const nosFixos = elemento.childNodes.length;
+          anexarHTMLSeguro(elemento, renderizarMarkdown(bruto.slice(fronteira)));
+          estadoRenderMarkdown.set(elemento, { texto: bruto, prefixo: bruto.slice(0, fronteira), nosFixos: nosFixos, emCurso: true });
+          return;
+        }
+      }
+      estadoRenderMarkdown.set(elemento, { texto: bruto, prefixo: '', nosFixos: 0, emCurso: Boolean(emCurso) });
+      return;
+    }
+    let prefixoLen = anterior.prefixo.length;
+    let nosFixos = anterior.nosFixos;
+    while (elemento.childNodes.length > nosFixos) {
+      elemento.lastChild.remove();
+    }
+    const novaFronteira = avancarFronteiraMarkdown(bruto, prefixoLen);
+    if (novaFronteira > prefixoLen) {
+      anexarHTMLSeguro(elemento, renderizarMarkdown(bruto.slice(prefixoLen, novaFronteira)));
+      nosFixos = elemento.childNodes.length;
+      prefixoLen = novaFronteira;
+    }
+    anexarHTMLSeguro(elemento, renderizarMarkdown(bruto.slice(prefixoLen)));
+    estadoRenderMarkdown.set(elemento, { texto: bruto, prefixo: bruto.slice(0, prefixoLen), nosFixos: nosFixos, emCurso: true });
+  }
+
   /**
    * Atualiza as regiões independentes de resposta e raciocínio.
    *
@@ -695,8 +793,9 @@
    * @param {boolean} [emCurso=false] A resposta ainda está chegando; sem resposta final, o rótulo vira "Thinking…".
    * @return {void}
    * @llmdoc Mantém o mesmo `details` para preservar a expansão escolhida durante o fluxo. Markdown é seguro em
-   *         ambas as regiões. Em curso, a caixa do raciocínio (rolagem própria) continua colada no fim enquanto o
-   *         usuário não a rolar para cima; rolando de volta ao fim, ela volta a acompanhar.
+   *         ambas as regiões e incremental durante o streaming (`atualizarMarkdownIncremental`). Em curso, a caixa do
+   *         raciocínio (rolagem própria) continua colada no fim enquanto o usuário não a rolar para cima; rolando de
+   *         volta ao fim, ela volta a acompanhar.
    */
   function renderizarPartesResposta(corpo, partes, emCurso = false) {
     const secao = corpo.querySelector('details');
@@ -706,9 +805,9 @@
     secao.hidden = !partes.raciocinio.trim();
     secao.classList.toggle('pensando', pensando);
     secao.querySelector('summary').textContent = pensando ? 'Thinking…' : 'Thoughts';
-    caixa.innerHTML = renderizarMarkdown(partes.raciocinio);
+    atualizarMarkdownIncremental(caixa, partes.raciocinio, emCurso);
     if (emCurso && colada) caixa.scrollTop = caixa.scrollHeight;
-    corpo.querySelector('.texto-resposta').innerHTML = renderizarMarkdown(partes.resposta);
+    atualizarMarkdownIncremental(corpo.querySelector('.texto-resposta'), partes.resposta, emCurso);
   }
 
   /**

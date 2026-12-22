@@ -25,7 +25,10 @@ Responsabilidades:
 
 from __future__ import annotations
 
+from array import array
+from itertools import islice
 import struct
+import sys
 
 from .visao import MarcaImagem, MarcaRequisicao, ids_da_chave
 
@@ -34,6 +37,52 @@ CAUDA_MINIMA = 16
 _FNV_BASE = 0xCBF29CE484222325
 _FNV_PRIMO = 0x100000001B3
 _MASCARA_64 = 0xFFFFFFFFFFFFFFFF
+_FNV_PRIMO_2 = (_FNV_PRIMO * _FNV_PRIMO) & _MASCARA_64
+_FNV_PRIMO_3 = (_FNV_PRIMO_2 * _FNV_PRIMO) & _MASCARA_64
+_FNV_PRIMO_4 = (_FNV_PRIMO_3 * _FNV_PRIMO) & _MASCARA_64
+_ARRAY_I32_NATIVO_LE = (array("i").itemsize == 4 and sys.byteorder == "little")
+
+
+def empacotar_ids_i32(ids: list) -> memoryview | None:
+    """Empacota uma sequência pura de inteiros int32 em um `memoryview` compacto para comparação zero-copy.
+
+    @param ids sequência de IDs (ou chave de identidade; devolve None se tiver marcas de imagem ou valor fora de int32).
+    @return memoryview | None visão de inteiros de 32 bits em C para `memcmp` sem alocação de fatias, ou None.
+    @llmdoc Em Python 3, comparar `ids[:pos] == prefixo` aloca e copia até 262k referências de lista; comparar dois
+            `memoryview` do tipo `'i'` executa `memcmp` em C sem copiar nenhum elemento.
+    """
+    if not ids or not _ARRAY_I32_NATIVO_LE or tem_marcas(ids):
+        return None
+    try:
+        return memoryview(array("i", ids))
+    except (TypeError, OverflowError):
+        return None
+
+
+def chave_igual_prefixo(alvo: list, prefixo: list, pos: int,
+                        alvo_mv: memoryview | None = None,
+                        pref_mv: memoryview | None = None) -> bool:
+    """Compara `alvo[:pos] == prefixo[:pos]` sem alocar fatias de lista.
+
+    @param alvo chave ou lista de IDs do prompt novo.
+    @param prefixo chave ou lista de IDs do prefixo guardado.
+    @param pos quantidade de elementos a comparar (0 <= pos).
+    @param alvo_mv `memoryview` opcional de `alvo` (de `empacotar_ids_i32`).
+    @param pref_mv `memoryview` opcional de `prefixo` (de `empacotar_ids_i32`).
+    @return bool True se os `pos` primeiros elementos forem exatamente iguais.
+    @llmdoc Rejeita divergências em O(1) checando início, meio e fim antes da varredura completa; quando ambos têm
+            `memoryview` int32, usa `memcmp` em C sem cópia; em chaves com imagens, percorre via `islice` sem alocar
+            lista intermediária.
+    """
+    if pos == 0:
+        return True
+    if len(alvo) < pos or len(prefixo) < pos:
+        return False
+    if alvo[pos - 1] != prefixo[pos - 1] or alvo[0] != prefixo[0] or alvo[pos >> 1] != prefixo[pos >> 1]:
+        return False
+    if alvo_mv is not None and pref_mv is not None:
+        return alvo_mv[:pos] == pref_mv[:pos]
+    return all(a == b for a, b in zip(islice(alvo, pos), islice(prefixo, pos)))
 
 
 def _fnv1a64_bytes(dados: bytes, anterior: int | None) -> int:
@@ -43,13 +92,19 @@ def _fnv1a64_bytes(dados: bytes, anterior: int | None) -> int:
     @param anterior None para começar da base do FNV, ou o hash dos bytes anteriores.
     @return int hash de 64 bits.
     @throws ValueError `anterior` fora de 64 bits sem sinal.
-    @llmdoc Laço comum a `fnv1a64_ids` e ao trecho das imagens de `fnv1a64_prefixo`.
+    @llmdoc Laço comum a `fnv1a64_ids` e ao trecho das imagens de `fnv1a64_prefixo`, desenrolado 4 bytes por iteração.
     """
     if anterior is not None and not 0 <= anterior <= _MASCARA_64:
         raise ValueError("previous FNV-1a hash outside 64 bits: %r" % (anterior,))
     h = _FNV_BASE if anterior is None else anterior
-    for byte in dados:
-        h = ((h ^ byte) * _FNV_PRIMO) & _MASCARA_64
+    p = _FNV_PRIMO
+    m = _MASCARA_64
+    n = len(dados)
+    fim_4 = n & ~3
+    for a, b, c, d in struct.iter_unpack("<BBBB", memoryview(dados)[:fim_4]):
+        h = (((((((((h ^ a) * p) & m) ^ b) * p) & m) ^ c) * p) & m ^ d) * p & m
+    for byte in dados[fim_4:]:
+        h = ((h ^ byte) * p) & m
     return h
 
 
@@ -63,10 +118,33 @@ def fnv1a64_ids(ids: list[int], anterior: int | None = None) -> int:
     @llmdoc Mesma conta do HOST (modo_serve.h::fnv1a64_ids): o cliente manda o hash na linha `retomar` e o HOST o
             confere contra o do prefixo guardado; a comparação exata dos ids fica no `CachePrefixoSessao`. O FNV-1a
             não tem passo de finalização: o estado depois de `ids[:p]` é o próprio hash deles, então
-            `fnv1a64_ids(ids[p:q], fnv1a64_ids(ids[:p]))` é igual a `fnv1a64_ids(ids[:q])` bit a bit, e quem já
-            guarda o hash de um prefixo só passa os ids novos. Prompt com imagem usa `fnv1a64_prefixo`.
+            `fnv1a64_ids(ids[p:q], fnv1a64_ids(ids[:p]))` é igual a `fnv1a64_ids(ids[:q])` bit a bit. Para tokens
+            positivos (< 2^24, caso de 100% dos vocabulários), colapsa os bytes altos nulos em potências exatas do
+            primo (`P^2`, `P^3`, `P^4` mod 2^64) sem alocar `struct.pack` para a lista inteira; inteiros negativos ou
+            fora da faixa rápida caem no empacotamento `<i` preservando `struct.error` e identidade bit a bit.
     """
-    return _fnv1a64_bytes(struct.pack("<%di" % len(ids), *ids), anterior)
+    if anterior is not None and not 0 <= anterior <= _MASCARA_64:
+        raise ValueError("previous FNV-1a hash outside 64 bits: %r" % (anterior,))
+    h = _FNV_BASE if anterior is None else anterior
+    p = _FNV_PRIMO
+    p2 = _FNV_PRIMO_2
+    p3 = _FNV_PRIMO_3
+    p4 = _FNV_PRIMO_4
+    m = _MASCARA_64
+    for v in ids:
+        if type(v) is int:
+            if 0 <= v < 65536:
+                if v < 256:
+                    h = ((h ^ v) * p4) & m
+                else:
+                    h = ((((h ^ (v & 255)) * p) & m ^ (v >> 8)) * p3) & m
+                continue
+            if 0 <= v < 16777216:
+                h = ((((((h ^ (v & 255)) * p) & m ^ ((v >> 8) & 255)) * p) & m ^ (v >> 16)) * p2) & m
+                continue
+        a, b, c, d = struct.pack("<i", v)
+        h = (((((((((h ^ a) * p) & m) ^ b) * p) & m) ^ c) * p) & m ^ d) * p & m
+    return h
 
 
 def tem_marcas(chave: list) -> bool:
@@ -350,7 +428,7 @@ class ArvorePrefixoRadix:
         if max_nos < 1:
             raise ValueError("max_nos of ArvorePrefixoRadix must be positive")
         self._max_nos = max_nos
-        self._nos: dict[tuple[int, int], tuple[list[int], int]] = {}
+        self._nos: dict[tuple[int, int], tuple[list[int], memoryview | None, int]] = {}
         self._relogio = 0
 
     @property
@@ -370,55 +448,79 @@ class ArvorePrefixoRadix:
         @param fnv fnv1a64_ids(ids).
         @return None
         @throws ValueError se guarda inválido ou tamanho divergente.
-        @llmdoc Atualiza relógio LRU; despeja o nó mais antigo quando excede `max_nos`. Chave já registrada com outros
-                ids (colisão do FNV-1a) é sobrescrita pelos ids novos: o HOST, na colisão, pula a guarda e marca o nó
-                antigo, cujo `fixar` passa a recusar a chave; o `entrar` que depende do radix volta recusado e
-                `esquecer_chave` a tira daqui. Limite: o reaproveitamento pelo prefixo local da vaga
-                (`atender_entrar`, `bateLocal` em host_win/lote_justaposto.h) casa só posição e fnv e não passa pelo
-                `fixar`. Se a vaga ainda guarda o outro prefixo da colisão, ela o reaproveita, como antes desta marca.
+        @llmdoc Atualiza relógio LRU; despeja o nó mais antigo quando excede `max_nos`. Guarda também o `memoryview`
+                int32 (quando texto puro) para comparação zero-copy em C. Chave já registrada com outros ids (colisão
+                do FNV-1a) é sobrescrita pelos ids novos: o HOST, na colisão, pula a guarda e marca o nó antigo, cujo
+                `fixar` passa a recusar a chave; o `entrar` que depende do radix volta recusado e `esquecer_chave` a
+                tira daqui. Limite: o reaproveitamento pelo prefixo local da vaga (`atender_entrar`, `bateLocal` em
+                host_win/lote_justaposto.h) casa só posição e fnv e não passa pelo `fixar`. Se a vaga ainda guarda o
+                outro prefixo da colisão, ela o reaproveita, como antes desta marca.
         """
         if guarda <= 0 or guarda % SUBBLOCO_PREFIXO or len(ids) != guarda:
             raise ValueError("radix record outside the contract")
         self._relogio += 1
         chave = (guarda, fnv)
-        self._nos[chave] = (list(ids), self._relogio)
+        copia = list(ids)
+        self._nos[chave] = (copia, empacotar_ids_i32(copia), self._relogio)
         while len(self._nos) > self._max_nos:
-            vitima = min(self._nos.items(), key=lambda kv: kv[1][1])[0]
+            vitima = min(self._nos.items(), key=lambda kv: kv[1][2])[0]
             if vitima == chave:
                 break
             del self._nos[vitima]
 
-    def consultar_melhor(self, ids: list[int]) -> tuple[int, int | None]:
+    def retrato_nos(self) -> list[tuple[int, int, list[int], memoryview | None]]:
+        """Devolve cópia rasa da lista de nós imutáveis para consulta fora de trava.
+
+        @return list[tuple[int, int, list[int], memoryview | None]] tuplas `(pos, fnv, prefixo_ids, prefixo_mv)`.
+        @llmdoc Cada `prefixo_ids` e `prefixo_mv` guardado em `_nos` nunca é mutado após `registrar`, permitindo rodar
+                comparações de prefixo fora de `CondutorLote._condicao`.
+        """
+        return [(pos, fnv, prefixo_ids, prefixo_mv) for (pos, fnv), (prefixo_ids, prefixo_mv, _uso) in self._nos.items()]
+
+    def marcar_uso(self, pos: int, fnv: int) -> None:
+        """Atualiza o relógio LRU de um nó específico após escolha confirmada sob trava.
+
+        @param pos posição G do nó.
+        @param fnv hash FNV-1a do nó.
+        @return None
+        @llmdoc No-op se o nó tiver sido despejado nesse meio tempo.
+        """
+        chave = (pos, fnv)
+        atual = self._nos.get(chave)
+        if atual is not None:
+            self._relogio += 1
+            self._nos[chave] = (atual[0], atual[1], self._relogio)
+
+    def consultar_melhor(self, ids: list[int], ids_mv: memoryview | None = None) -> tuple[int, int | None]:
         """Devolve o maior prefixo compartilhado (base, fnv) presente na árvore que seja prefixo exato de `ids`.
 
         @param ids IDs completos do novo prompt.
+        @param ids_mv `memoryview` opcional de `ids` para comparação zero-copy em C.
         @return tuple (base, fnv) ou (0, None) se nenhum nó casar.
         @llmdoc Exige len(ids) > base para sobrar ao menos um token novo após o prefixo.
         """
         melhor_base, melhor_fnv = 0, None
         total = len(ids)
-        for (pos, fnv), (prefixo_ids, _uso) in self._nos.items():
-            if pos > melhor_base and total > pos and ids[:pos] == prefixo_ids:
+        for (pos, fnv), (prefixo_ids, prefixo_mv, _uso) in self._nos.items():
+            if pos > melhor_base and total > pos and chave_igual_prefixo(ids, prefixo_ids, pos, ids_mv, prefixo_mv):
                 melhor_base, melhor_fnv = pos, fnv
         if melhor_base and melhor_fnv is not None:
-            self._relogio += 1
-            chave = (melhor_base, melhor_fnv)
-            if chave in self._nos:
-                self._nos[chave] = (self._nos[chave][0], self._relogio)
+            self.marcar_uso(melhor_base, melhor_fnv)
         return melhor_base, melhor_fnv
 
-    def hash_conhecido(self, ids: list[int], limite: int) -> tuple[int, int | None]:
+    def hash_conhecido(self, ids: list[int], limite: int, ids_mv: memoryview | None = None) -> tuple[int, int | None]:
         """Maior prefixo da árvore, até `limite` ids, que é prefixo exato de `ids`, com o hash guardado dele.
 
         @param ids IDs do prompt.
         @param limite maior posição aceita (a guarda do prompt).
+        @param ids_mv `memoryview` opcional de `ids` para comparação zero-copy em C.
         @return tuple (posição, fnv) ou (0, None) se nenhum nó casar.
         @llmdoc Só leitura, sem tocar no relógio LRU (a escolha de despejo continua igual à do HOST): serve de ponto
                 de partida para continuar o `fnv1a64_ids` da guarda em vez de recalculá-lo desde o início.
         """
         melhor_posicao, melhor_fnv = 0, None
-        for (posicao, fnv), (prefixo_ids, _uso) in self._nos.items():
-            if melhor_posicao < posicao <= limite and ids[:posicao] == prefixo_ids:
+        for (posicao, fnv), (prefixo_ids, prefixo_mv, _uso) in self._nos.items():
+            if melhor_posicao < posicao <= limite and chave_igual_prefixo(ids, prefixo_ids, posicao, ids_mv, prefixo_mv):
                 melhor_posicao, melhor_fnv = posicao, fnv
         return melhor_posicao, melhor_fnv
 

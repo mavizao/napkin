@@ -10,7 +10,7 @@
 //      da PLE, residual HC, P4 com 320 faixas), alocação e zeramento;
 //   3. carga do checkpoint cru (C:\mk395\pesos, NTFS) shard a shard e tensor a tensor, com o INT8 por canal e a
 //      reordenação MXFP4 feitos na subida para a GPU (shard que falta é erro);
-//   4. modo=serve (serve_lote=<1..8>): processo filho do servidor NAPKIN (laço LOTE-MUX v1 de servir_lote_justaposto.h
+//   4. modo=serve (serve_lote=<1..4>): processo filho do servidor NAPKIN (laço LOTE-MUX v1 de servir_lote_justaposto.h
 //      sobre os executores nativos hipGraph_t compilados na DLL — ExecutorPrefillGrandeHIP, ExecutorDraftPrefillBlocoHIP,
 //      ExecutorVerifyLoteHIP, ExecutorDraftLoteHIP, ExecutorRedraftAvulsoHIP e ExecutorPublicarLoteHIP — com ExecutorHIP
 //      fornecendo ligações de buffers, zeragem D2D, Engram síncrono/no fluxo e dispersão de entradas);
@@ -39,7 +39,7 @@
 //                  [despejo_residuo_prefill=<dir>] // diagnóstico: resíduo final F32 [linhas][10240] de cada chamada do prefill grande
 //                  [prefill_M8B=sim] // só com texto: prefixo do prefill grande acima de 2048 numa linha `bloco`, executor M8B
 //                  [prefill_pedaco_M8B=<4096..32768, múltiplo de 2048>] // com prefill_M8B=sim: o prefixo vai em linhas `bloco` sucessivas de até esse tamanho, que continuam o mesmo KV
-//                  [serve_lote=<1..8> [lote_programas=<dir>]] // LOTE-MUX v1; B4/262k exige plano-j4.tsv e os programas J4 que ele cita; 1 = uma vaga pelo lote (sem justaposto), a rota do modo -fast de uma vaga
+//                  [serve_lote=<1..4> [lote_programas=<dir>]] // LOTE-MUX v1; B4/262k exige plano-j4.tsv e os programas J4 que ele cita; 1 = uma vaga pelo lote (sem justaposto), a rota do modo -fast de uma vaga
 //                  [lote_prefixo_reaproveitado=vaga] // só com serve_lote (VAGAS-ADAPTATIVO): KVPREFIXO por vaga, `entrar <s> <total> <maximo> reaproveitar=<G> fnv=<hex>` e guarda no último múltiplo de 2048 de cada prompt
 //                  [lote_drafts_juntos=sim] // só com serve_lote (LOTE-PESOS-P3): re-draft avulso no lote e drafts unidos podados das vagas esperando o re-draft das outras para irem juntos
 //                  [lote_subconjuntos=j2j3] // só com serve_lote=4 (LOTE-PESOS-P6): J2 e J3 listados em plano-j2.tsv e plano-j3.tsv, um conjunto por par e trinca de vagas, lançamentos agrupados pela forma
@@ -564,6 +564,7 @@ void resetar_vaga_mistral5_inplace(EstadoVagaMistral5HIP& vaga,const BlocoZerosG
     vaga.historico_tokens.clear();
     vaga.lookup_falhas_seguidas=0u;
     vaga.lookup_pular_restantes=0u;
+    vaga.amostragem={};
 }
 
 /** Imagem Pixtral registrada numa vaga (grade pós-merge 2×2 e deslocamento no banco `buf_visao_emb`). */
@@ -738,6 +739,7 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
         zeros_gdp.inicializar();
         std::vector<SessaoVagaMistral5> sessoes(o.vagas);
         for(auto& s:sessoes) s.vaga.inicializar(o.contexto,16u,o.imagem_linhas_max);
+        executor.reservar_arena(o.contexto);
 
 #if !defined(__HIP_DEVICE_COMPILE__)
         try {
@@ -781,14 +783,26 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 if(!analisar_u64_estrito(s_slot,slot) || slot>=o.vagas) {
                     responder_recusado("invalid slot in entrar"); continue;
                 }
-                if((iss>>extra) || !analisar_u64_estrito(s_total,total) || !analisar_u64_estrito(s_max,maximo) ||
+                megakernel::amostragem::ConfigAmostragemReq cfg_am{};
+                uint32_t masc_am=0u;
+                bool extra_invalido=false;
+                std::string erro_am;
+                while(iss>>extra) {
+                    if(!megakernel::amostragem::analisar_campo_amostragem(extra,cfg_am,masc_am,erro_am)) {
+                        extra_invalido=true;
+                        break;
+                    }
+                }
+                if(extra_invalido || !analisar_u64_estrito(s_total,total) || !analisar_u64_estrito(s_max,maximo) ||
                    total<1ull || maximo<1ull || total>uint64_t(o.contexto) || maximo>uint64_t(o.contexto) ||
                    total+maximo>uint64_t(o.contexto)) {
-                    responder_recusado_seq(uint32_t(slot),"invalid parameters in entrar"); continue;
+                    responder_recusado_seq(uint32_t(slot),erro_am.empty() ? "invalid parameters in entrar" : erro_am);
+                    continue;
                 }
                 auto& s=sessoes[size_t(slot)];
                 if(s.ativa) { responder_recusado_seq(uint32_t(slot),"slot occupied"); continue; }
                 resetar_vaga_mistral5_inplace(s.vaga,zeros_gdp);
+                s.vaga.amostragem=cfg_am;
                 s.imagens.clear();
                 s.linhas_visao_usadas=0u;
                 s.total_prompt=uint32_t(total);
@@ -1087,15 +1101,10 @@ extern "C" MK395_M5_EXPORTAR int mk395_motor_executar(const megakernel::host_win
 #include "carimbo_parede_HOST.h"
 #include "fronteira_prefill_E3.h"
 #include "executor_prefill_grande_hip.h"
-#include "torre_visao_hip.h"
-#include "executor_verify_m16_hip.h"
-#include "executor_draft_m16_hip.h"
-#include "executor_verify_adaptativo_hip.h"
-#include "executor_dflash2_hip.h"
 #include "draft_prefill_bloco_hip.h"
 #include "banco_delta_e8m0_hip.h"
 #include "multimodal_hip.h"
-#include "torre_visao_serve_hip.h"
+#include "fabricas_executores_hip.h"
 #include "secao_pixels.h"
 #if defined(_WIN32) || defined(MK395_COM_NPU_E3)
 #include "../native/gfx1151/npu_e3_prefill/dono_HOST_prefill_e3.h"
@@ -1250,7 +1259,7 @@ struct Opcoes {
     uint32_t prefill_M8B_maximo=0;
     /// Pedaço M8B (4096..32768 múltiplo de 2048): fixa a arena M8B no pedaço.
     uint32_t prefill_pedaco_M8B=0;
-    /// serve_lote=<N>: serve MTP de produção para N sequências justapostas (0 = fora do lote; 1..8 = N vagas).
+    /// serve_lote=<N>: serve MTP de produção para N sequências justapostas (0 = fora do lote; 1..4 = N vagas).
     uint32_t serve_lote=0;
     /// lote_prefixo_reaproveitado=vaga: prefixo guardado por vaga + árvore Radix compartilhada.
     bool lote_prefixo_vaga=false;
@@ -1547,7 +1556,7 @@ void preparar_lote_prefill(Opcoes& o) {
  * @return Opcoes validadas
  * @throws std::runtime_error: ausência de argumentos, argumento sem '=', chave desconhecida ou combinação inválida
  * @llmdoc Valida capacidades e artefatos E3 antes de criar a sessão ou alocar memória. Recusa qualquer argumento
- *   posicional sem '=' (como um caminho `.hsaco` legado) e exige `serve_lote=<1..8>` para execução 100% nativa na DLL.
+ *   posicional sem '=' (como um caminho `.hsaco` legado) e exige `serve_lote=<1..4>` para execução 100% nativa na DLL.
  *   No texto, quente_linhas aceita de 1 a 100000000 (a igualdade com o S do programa MTP é conferida na carga) e
  *   prefill_estacionamento_bancos põe teto nos bancos do draft estacionado (MEMORIA262K: orçamento da GPU em 262144 tokens).
  */
@@ -1679,7 +1688,7 @@ Opcoes ler_opcoes(int argc,char** argv) {
             o.prefill_pedaco_M8B=pedaco;
         }
         else if(k=="serve_lote") {
-            if(o.serve_lote || v.size()!=1 || v[0]<'1' || v[0]>'8') throw std::runtime_error("serve_lote accepts only 1..8, once");
+            if(o.serve_lote || v.size()!=1 || v[0]<'1' || v[0]>'4') throw std::runtime_error("serve_lote accepts only 1..4, once");
             o.serve_lote=uint32_t(v[0]-'0');
         }
         else if(k=="engram_quente_stagings") {
@@ -1826,7 +1835,7 @@ Opcoes ler_opcoes(int argc,char** argv) {
         else throw std::runtime_error("unknown option: "+k);
     }
     if(!o.serve_lote)
-        throw std::runtime_error("native execution requires modo=serve with serve_lote=<1..8>");
+        throw std::runtime_error("native execution requires modo=serve with serve_lote=<1..4>");
     const bool temCamadasNPU=o.prefill_NPU_camadas_explicitas || o.prefill_NPU_camadas_entrada_explicitas ||
         o.prefill_NPU_camadas_saida_explicitas;
     const bool NPUDensaValida=!o.prefill_NPU.empty() && o.prefill_NPU.find("moe")==std::string::npos &&
@@ -1909,7 +1918,7 @@ Opcoes ler_opcoes(int argc,char** argv) {
     if(o.imagem_linhas_max && !o.serve_lote)
         throw std::runtime_error("imagem_linhas_max requires serve_lote");
     if(!o.serve_lote)
-        throw std::runtime_error("native execution requires modo=serve with serve_lote=<1..8>");
+        throw std::runtime_error("native execution requires modo=serve with serve_lote=<1..4>");
     if(!o.torre_visao.empty() && !o.imagem_linhas_max)
         throw std::runtime_error("torre_visao requires imagem_linhas_max (the tower only serves the `pixels` source of imagem lines)");
     if(o.prefill_total_tokens) {

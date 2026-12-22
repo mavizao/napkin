@@ -67,6 +67,7 @@
 #include <functional>
 #include <istream>
 #include <map>
+#include "../native/gfx1151/amostragem_estocastica_m16.h"
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -310,21 +311,25 @@ struct ExecutorAdaptativoB1Serve {
      */
     virtual void aquecer_engram_ancora(int32_t /*ancora*/, const std::array<int64_t, 2>& /*contexto_engram*/) {}
     /**
-     * Executa verify T = 8 (V = 1, VALU δ = 0) + publicação PLE/GDN + re-draft das linhas aceitas + cópia da âncora.
+     * Executa verify T = 8 (V = 1, VALU δ = 0 em T = 0 ou rejection sampling exato em T > 0) + publicação PLE/GDN +
+     * re-draft das linhas aceitas + cópia da âncora.
      * @param tokens âncora + 7 propostas
      * @param contexto_engram dois tokens anteriores à âncora
      * @param posicao posição da âncora
      * @param controles_gdn controles {ini, w, modo, p} das 36 camadas GDN
      * @param limite_n máximo de tokens a comprometer (1..8)
      * @param destino_hidden_ancora endereço GPU de a4_.hidden (recebe linha comprometidos - 1 em [0])
+     * @param amostragem configuração de amostragem estocástica da requisição (nullptr ou temperatura == 0 -> greedy δ = 0)
      * @return ResultadoVerifyAdaptativoB1 resultados validados
      */
-    virtual ResultadoVerifyAdaptativoB1 executar_verify_t8(const std::array<int64_t, 8>& tokens,
-                                                           const std::array<int64_t, 2>& contexto_engram,
-                                                           int32_t posicao,
-                                                           const std::vector<ControleGDN>& controles_gdn,
-                                                           int32_t limite_n,
-                                                           uint64_t destino_hidden_ancora) = 0;
+    virtual ResultadoVerifyAdaptativoB1 executar_verify_t8(
+        const std::array<int64_t, 8>& tokens,
+        const std::array<int64_t, 2>& contexto_engram,
+        int32_t posicao,
+        const std::vector<ControleGDN>& controles_gdn,
+        int32_t limite_n,
+        uint64_t destino_hidden_ancora,
+        const megakernel::amostragem::ConfigAmostragemReq* amostragem = nullptr) = 0;
 };
 
 /**
@@ -695,6 +700,17 @@ struct ExecutorServe {
      */
     virtual void definir_publicar_no_verify_proximo(bool ativo) noexcept { (void)ativo; }
     /**
+     * Configura os parâmetros de amostragem estocástica para o próximo lançamento do verify (`inv_temp == 0` = greedy).
+     *
+     * @param params ponteiro para `n` entradas `ParamAmostragemDev` (1 por vaga do lançamento) ou `nullptr` (greedy)
+     * @param n quantidade de vagas no lançamento
+     * @return void
+     * @llmdoc Padrão vazio; sobrescrito por `ExecutorVerifyLoteHIP<V>` e `ExecutorSequenciaLote`.
+     */
+    virtual void definir_amostragem_proximo(const megakernel::amostragem::ParamAmostragemDev* params, size_t n) noexcept {
+        (void)params; (void)n;
+    }
+    /**
      * Enfileira leitura D2H compacta de 36 B (`verify_argmax[4]`, `verify_bonus`, `verify_saidas[4]`) em uma cópia só.
      *
      * @param destino_36b ponteiro para `AreaFixadaDecodeMTP::verify_argmax` (9 int32 contíguos)
@@ -919,6 +935,13 @@ struct ExecutorPrefillGrandeServe {
      *   grande começa pela parte M8B e o resto (até 64 tokens) vai numa chamada legada.
      */
     virtual uint32_t linhas_primeira_chamada(uint32_t linhas) const { return linhas; }
+    /**
+     * Define a configuração de amostragem estocástica da requisição atual (`temperatura == 0` = greedy bit-exato).
+     *
+     * @param cfg configuração de amostragem
+     * @return void
+     */
+    virtual void definir_amostragem(const megakernel::amostragem::ConfigAmostragemReq& cfg) noexcept { (void)cfg; }
     /**
      * Executa um bloco sobre os estados já compartilhados com decode.
      * @param requisicao identidade da requisição ativa, base zero
@@ -1766,6 +1789,8 @@ private:
     bool passoSolo_=false;
     uint32_t totalRequisicao_=0;
     uint32_t maximoRequisicao_=0;
+    megakernel::amostragem::ConfigAmostragemReq amostragem_{};
+    int32_t posicaoVerifyAtual_=0;
     std::vector<int32_t> historicoTokens_;
     int32_t streakAlta_=0;
     int32_t lookupCooldown_=0;
@@ -2190,6 +2215,8 @@ private:
                 const void* origemToken=i32 ? static_cast<const void*>(area.verify_token_i32) :
                                               static_cast<const void*>(area.verify_token_i64);
                 a.ex.definir_publicar_no_verify_proximo(e.publicarNoVerifyFundido);
+                const auto paramAm=megakernel::amostragem::montar_param_amostragem(amostragem_,uint64_t(posicaoVerifyAtual_));
+                a.ex.definir_amostragem_proximo(&paramAm,1u);
                 if(token_verify_imediato(a)) {
                     // ENTRADAS-IMEDIATAS-VERIFY: token e espelho nos argumentos do kernel de entradas, antes do grafo.
                     EscritaImediataMTP escritas[2]={{a.b.token->buffer,origemToken,uint32_t(bytesToken)},{}};
@@ -3220,6 +3247,7 @@ private:
     void verificar_em_lote(const std::vector<int64_t>& tokens,int32_t posicao,bool publicar_no_verify,bool ler_hidden,
                            bool entradas_antecipadas) {
         Alvo& a=a4_;
+        posicaoVerifyAtual_=posicao;
         (void)conferir_bloco_alvo(a,tokens,posicao);
         if(redraftAdiado_) throw std::runtime_error("verify with a deferred re-draft not consumed by the drafts");
         preparar_engram_alvo(a,tokens,true);
@@ -3375,14 +3403,15 @@ private:
 
         // 3) Executa verify T = 8 + publicação PLE/GDN + re-draft das (n-1) linhas aceitas + cópia da âncora para a4_.hidden[0].
         const auto t_verify=std::chrono::steady_clock::now();
-        const auto res=adaptativoB1_->executar_verify_t8(entradas,contexto_,posicao,controles,limite_t8,base_hid_a4);
+        const auto res=adaptativoB1_->executar_verify_t8(entradas,contexto_,posicao,controles,limite_t8,base_hid_a4,
+                                                         amostragem_.ativa() ? &amostragem_ : nullptr);
         const double verify_ms=ms_desde(t_verify);
 
-        // 4) Valida CORPO64 estrito nas 8 posições (100% δ = 0).
+        // 4) Valida CORPO64 estrito nas 8 posições (greedy δ = 0 em T = 0; rejection sampling exato em T > 0).
         for(int j=0;j<8;++j) validar_token(res.greedy[size_t(j)]);
         int32_t prefixo=0;
         while(prefixo<7 && entradas[size_t(prefixo+1)]==res.greedy[size_t(prefixo)]) ++prefixo;
-        if(prefixo!=res.bonus) throw std::runtime_error("adaptive T=8 CORPO64 diverged from the greedy prefix");
+        if(prefixo!=res.bonus) throw std::runtime_error("adaptive T=8 CORPO64 diverged from the verified prefix");
         for(int32_t j=0;j<8;++j)
             if(res.saidas[size_t(j)]!=(j<=res.bonus ? res.greedy[size_t(j)] : -1))
                 throw std::runtime_error("tokens CORPO64 adaptive T=8 mismatch");
@@ -3482,7 +3511,8 @@ private:
         auto& area=loteDecode_->area();
         relancamentos_passo_=0;
 
-        // Frente G + DFlash2 reativo por streak: ativa DFlash2 T=8 quando streakAlta >= 2 (substituindo neural T=8).
+        // Frente G + DFlash2 reativo por streak: ativa DFlash2 T=8, Prompt Lookup 7 ou neural T=8 em B=1 (greedy δ=0
+        // em T=0 e rejection sampling exato em T>0).
         if(!forcado && adaptativoB1_ && passoSolo_) {
             int32_t limite_t8=0;
             if(pode_adaptativo_t8(posicao,limite,limite_t8)) {
@@ -3521,10 +3551,13 @@ private:
         const bool hiddenAncoraNaGPU=linhaAnteriorNaGPU_>=0;
 
         // Frente G: Prompt Lookup B1 (pula draft-passo-m1x3 sempre que houver match N-gram exato).
+        // Com amostragem estocástica ativa, aplica o mesmo piso lookupMinNgramLote_ em B=1 e B=2..4 para
+        // evitar divergência de limiar entre vaga solo e lote.
         std::vector<int32_t> propostas;
         bool usouLookupPasso=false;
+        const int32_t minNgramB1=amostragem_.ativa() ? lookupMinNgramLote_ : min_ngram_lookup_b1();
         if(!forcado && !antecipados && passoSolo_ && adaptativoB1_ && lookupCooldown_==0) {
-            const auto lk3=buscar_lookup_ngram(historicoTokens_,ancora,3,min_ngram_lookup_b1(),8,vocab_);
+            const auto lk3=buscar_lookup_ngram(historicoTokens_,ancora,3,minNgramB1,8,vocab_);
             if(lk3.encontrou && lk3.quantidade>=3) {
                 if(loteDecode_ && loteDecode_->aberto()) concluir_lote("pendente_lk3");
                 (void)gravar_slot_ancora_lookup(ancora,posicao,"redraft_lk3");
@@ -3659,8 +3692,11 @@ private:
                                 (dflash2B1_->usar_dflash2() || dflash2B1_->pode_ativar_passo(streakAlta_));
             if(quer_t8 && (streakAlta_>=adaptativoStreakLimiar_ || df2_prox)) return;
             if(lookupCooldown_==0) {
-                const auto lk=buscar_lookup_ngram(historicoTokens_,ancora,quer_t8 ? 7 : 3,min_ngram_lookup_b1(),8,vocab_);
-                if(lk.encontrou) return;
+                const int32_t minNgramLk=quer_t8 ? min_ngram_lookup_b1()
+                    : (amostragem_.ativa() ? lookupMinNgramLote_ : min_ngram_lookup_b1());
+                const int32_t qtdMin=quer_t8 ? 7 : 3;
+                const auto lk=buscar_lookup_ngram(historicoTokens_,ancora,qtdMin,minNgramLk,8,vocab_);
+                if(lk.encontrou && lk.quantidade>=qtdMin) return;
             }
         }
         const bool pendente=loteDecode_->aberto() || redraftAdiado_>0;
@@ -3706,6 +3742,11 @@ public:
     void definir_limites_requisicao(uint32_t total,uint32_t maximo) noexcept {
         totalRequisicao_=total;
         maximoRequisicao_=maximo;
+    }
+    /** Configura a amostragem estocástica da requisição atual (repassando ao prefill grande). */
+    void definir_amostragem(const megakernel::amostragem::ConfigAmostragemReq& cfg) noexcept {
+        amostragem_=cfg;
+        if(prefillGrande_) prefillGrande_->definir_amostragem(cfg);
     }
     /**
      * Liga os programas target M1, verify M4 e draft M1 ao laço.
@@ -4460,6 +4501,7 @@ public:
                 statLookupHits_=statLookupAceitos_=statAdaptT8Passos_=statAdaptT8Tokens_=0;
             }
             aberta_=false;alcanceAberto_=0;totalRequisicao_=0;maximoRequisicao_=0;
+            definir_amostragem({});
             if(poolPaginas_) poolPaginas_->liberar_vaga(vagaPool_);
             filaVerificada_.limpar();historicoTokens_.clear();streakAlta_=0;lookupCooldown_=0;
             if(dflash2B1_) dflash2B1_->encerrar_requisicao();

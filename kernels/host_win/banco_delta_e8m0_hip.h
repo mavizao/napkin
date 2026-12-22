@@ -31,7 +31,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "executor_verify_m16_hip.h"
 #include "ligacao_prefill_grande.h"
 #include "../native/gfx1151/mxfp4_delta_e8m0.h"
 
@@ -355,6 +354,18 @@ public:
     const OverlayDeltaE8M0Prefill& overlay_prefill() const noexcept { return overlay_prefill_; }
 
     /**
+     * Resolve o ponteiro device comprimido `Delta-E8M0` correspondente a um banco `E8M0` bruto do residente.
+     *
+     * @param ptr_bruto ponteiro device original no residente
+     * @param contexto rótulo diagnóstico para mensagem de erro
+     * @return const uint8_t* ponteiro comprimido no pool da sessão
+     * @throws std::runtime_error quando `ptr_bruto` não pertence aos bancos MoE comprimidos
+     */
+    const uint8_t* mapear_escala_moe(const uint8_t* ptr_bruto, const char* contexto) const {
+        return exigir_por_endereco_(ptr_bruto, contexto).ptr;
+    }
+
+    /**
      * Vincula apenas os ponteiros de escala MoE (`moe_banco.{gate_s,up_s,down_s}`) de `PesosModeloVerifyM16` às fatias
      * `Delta-E8M0` e liga `usar_delta_e8m0` (mantendo `ent_escala_e8m0` e `sai_escala_e8m0` densas em `E8M0` bruto).
      *
@@ -363,7 +374,8 @@ public:
      * @throws std::runtime_error ponteiro MoE `E8M0` não encontrado no pool comprimido
      * @llmdoc Substitui in-place `gate_s`, `up_s` e `down_s` nas `CAMADAS` camadas do modelo alvo e habilita `usar_delta_e8m0`.
      */
-    void aplicar_verify(PesosModeloVerifyM16& p) const {
+    template <class PesosVerify>
+    void aplicar_verify(PesosVerify& p) const {
         for (int c = 0; c < int(dimensoes_modelo::CAMADAS); ++c) {
             auto& cam = p.camadas[size_t(c)];
             cam.moe_banco.gate_s = exigir_por_endereco_(cam.moe_banco.gate_s, "verify moe.gs").ptr;

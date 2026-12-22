@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include "contratos_dflash2.h"
+#include "captura_taps_dflash2.h"
 #include "../lote_real_m16/densas_hc_m16.h"
 
 namespace megakernel::dflash2 {
@@ -38,20 +39,6 @@ namespace megakernel::dflash2 {
  */
 __device__ __forceinline__ float df2_bf16_para_f32(uint16_t b) {
     return __uint_as_float(uint32_t(b) << 16);
-}
-
-/**
- * Converte FP32 para BF16 com arredondamento IEEE RNE.
- *
- * @param x valor FP32
- * @return uint16_t bits BF16
- * @llmdoc Preserva NaN canônico `0x7fc0`.
- */
-__device__ __forceinline__ uint16_t df2_f32_para_bf16_rne(float x) {
-    uint32_t bits = __float_as_uint(x);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
-    bits += 0x7fffu + ((bits >> 16) & 1u);
-    return uint16_t(bits >> 16);
 }
 
 /**
@@ -272,57 +259,8 @@ __device__ __forceinline__ void df2_norm_rope_cabeca128_regs_w32(const uint16_t*
 }
 
 // =================================================================================================
-// 1. Captura contínua dos 5 taps HC do modelo alvo (Flash-Next: hc_mean; Qwen4: hc_mix)
+// 1. Captura contínua dos 5 taps HC vem de captura_taps_dflash2.h
 // =================================================================================================
-
-/**
- * Captura um tap HC médio FP32 dos 4 ramos residuais `[M, 4, H]` para a fatia `tap_idx` de `taps_brutos [M, 5*H]`.
- *
- * @param res_hc resíduo pós-MoE FP32 `[M, 4, H]`
- * @param taps_brutos destino BF16 `[M, 5*H]`
- * @param tap_idx índice da fatia em `0..4`
- * @param M número de linhas (4 no verify T=4, 8 no verify T=8 ou sub-bloco de prefill)
- * @return void
- * @llmdoc Grid `(M)` × `256`. Usado na captura de cauda do prefill no Flash-Next nas camadas `{5, 15, 25, 35, 45}`
- *   (no decode verify, os 5 taps são fundidos no epílogo de `densa_hc_cima_*_lote_m16`).
- */
-__global__ void __launch_bounds__(256) dflash2_capturar_tap_hc_mean_bf16(const float* __restrict__ res_hc,
-                                                                         uint16_t* __restrict__ taps_brutos,
-                                                                         int tap_idx,
-                                                                         int M) {
-    const int m = int(blockIdx.x);
-    if (m >= M) return;
-    const float* base = res_hc + size_t(m) * size_t(f3_qsahc::HC) * size_t(OCULTO_DF2);
-    uint16_t* dst = taps_brutos + size_t(m) * size_t(DIM_CONTEXTO_DF2) + size_t(tap_idx) * size_t(OCULTO_DF2);
-    for (int d = int(threadIdx.x); d < OCULTO_DF2; d += 256) {
-        const float soma = base[d] + base[OCULTO_DF2 + d] + base[2 * OCULTO_DF2 + d] + base[3 * OCULTO_DF2 + d];
-        dst[d] = df2_f32_para_bf16_rne(soma * 0.25f);
-    }
-}
-
-/**
- * Captura um tap direto `hc_mix` BF16 `[M, H]` para a fatia `tap_idx` de `taps_brutos [M, 5*H]`.
- *
- * @param hc_mix saída misturada de atenção BF16 `[M, H]`
- * @param taps_brutos destino BF16 `[M, 5*H]`
- * @param tap_idx índice da fatia em `0..4`
- * @param M número de linhas
- * @return void
- * @llmdoc Grid `(M)` × `256`. Usado na captura de cauda do prefill no Qwen4 nas camadas `{20, 24, 28, 32, 36}`
- *   (no decode verify, os 5 taps são fundidos no epílogo de `densa_hc_cima_*_lote_m16`). Cópia vetorizada `uint4`.
- */
-__global__ void __launch_bounds__(256) dflash2_capturar_tap_mix_bf16(const uint16_t* __restrict__ hc_mix,
-                                                                     uint16_t* __restrict__ taps_brutos,
-                                                                     int tap_idx,
-                                                                     int M) {
-    const int m = int(blockIdx.x);
-    if (m >= M) return;
-    constexpr int N_U4 = OCULTO_DF2 / 8;
-    const uint4* src = reinterpret_cast<const uint4*>(hc_mix + size_t(m) * size_t(OCULTO_DF2));
-    uint4* dst = reinterpret_cast<uint4*>(taps_brutos + size_t(m) * size_t(DIM_CONTEXTO_DF2) +
-                                          size_t(tap_idx) * size_t(OCULTO_DF2));
-    for (int v = int(threadIdx.x); v < N_U4; v += 256) dst[v] = src[v];
-}
 
 // =================================================================================================
 // 2. Preparo de entrada do bloco `[ancora_id, MASK × 7]` via gather INT8→BF16 em `embed_tokens`

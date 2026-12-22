@@ -3,7 +3,8 @@
 > **Models & Modes Tested:** `Qwen3.8-Flash-Next` in **Normal Mode** (`INT8` GDN/QSA/MTP dense) and **Opt-in `--fast` Mode** (`MK395_GDN_MXFP4=6` W4A16 GDN/QSA/MTP dense), both with lossless `Delta-E8M0` SMEM MoE scale compression (`δ = 0`) and `0 B/lane` register spill  
 > **Hardware:** AMD Ryzen AI Max+ 395 (Strix Halo, gfx1151 Radeon 8060S 40 RDNA 3.5 CUs + XDNA 2 NPU, 128 GB unified LPDDR5X-8000, 64 GB assigned to iGPU)  
 > **OS & Power Envelope:** Windows 11, verified High performance plan, G-Helper mode 1, 85 W (SPL = sPPT = fPPT = 85 W), unlocked session  
-> **Decoding Policy:** Temperature `0.0` (greedy), Non-thinking (`enable_thinking = false`), `100%` cold prefill (`cached_tokens = 0`)  
+> **Decoding Policy (144-cell matrix below):** Temperature `0.0` (greedy `argmax`, bit-exact 2-plane WMMA triage, and `B=1` `DFlash2 T=8` bursts), Non-thinking (`enable_thinking = false`), `100%` cold prefill (`cached_tokens = 0`). *(NAPKIN also supports real GPU stochastic sampling with `temperature`, `top_p`, `top_k`, and `seed` via deterministic Philox-4x32-10 + unified `M=4` (`k=3`) exact speculative rejection sampling; omitting `temperature` on OpenAI/Anthropic uses the standard `0.7` API default with a random 64-bit seed and disables `B=1` `DFlash2 T=8`, while passing `temperature: 0` selects the greedy fast path measured across all 144 cells below. Passing `seed` guarantees exact target-distribution sampling under any concurrency and bit-exact reproducibility under the same batch/draft trajectory.)*  
+> **NPU & Precision Scope:** On Windows with XRT, the XDNA 2 NPU overlaps on prefill chunks **`>= 2,048` tokens** for **`37.3%`** (Flash-Next) / **`33.2%`** (Qwen4) of the **Layer-0 GDN input projection**; all remaining layers, short prompts, decode, and Linux Phase 1A run 100% on the `gfx1151` GPU. In **Normal mode**, dense projections use `INT8` per-channel quantization (our `δ = 0` baseline against the unpruned reference path) while MoE experts remain official AMD Quark `MXFP4` with lossless **`Delta-E8M0`** scale compression (`δ = 0`, `−2.88 GiB`); opt-in **`--fast`** moves dense GDN/QSA/MTP projections to `MXFP4 W4A16`, delivering **`+5.1%`** (`B=1`), **`+6.2%`** (`B=2`), and **`+13.1%`** (`B=4`) median decode gains across the 144 cells below.  
 > **Engine Commit & Date:** `v1.0.0` · Measured `2026-12-18 23:48:43 UTC`
 
 ---
@@ -499,7 +500,7 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Quantization & Scale Compression** | **Normal `INT8` Dense** & **Opt-in `MK395_GDN_MXFP4=6` (`--fast`)** + **Lossless `Delta-E8M0` v2.2** SMEM MoE scale compression | Cuts dense & MoE DRAM reads while shrinking 144 MoE scale banks by **−2.88 GiB** (`δ = 0` bit-exact) via `address_space(4)` scalar K$ prefetch in SGPRs. |
 | **Heterogeneous NPU + iGPU Prefill** | **XDNA 2 NPU E3 Bridge (`NPU_entrada`)** + **`128×256×64` WMMA (`Occ=8`)** + **`f4_moe_grande` VOPD (`Occ=8..10`)** + **`hipExtAnyOrderLaunch` GDN overlap** | Runs NPU prefill projections concurrently with RDNA 3.5 CUs; `pularCabeca` skips `finalHC + lm_head` on intermediate chunks; adaptive `2,048`-token slicing protects concurrent decode latency. |
 | **3-Tier Speculative Decoding (`B=1`)** | **Counter-Aware `Prompt Lookup`** (`n`-gram suffix disambiguation) + **`DFlash2 T=8` (`γ=7`)** 5-layer MXFP4 Split-K4 block-diffusion drafter + **`MTP k=3`** | Fills `8`-token WMMA verification tiles (`verify_t8`) in a single target forward pass; fused 5-tap target capture inside `densa_hc_cima` feeds `DFlash2` with zero extra launches. |
-| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `724` Flash-Next / `720` Qwen4 / `96` Mistral 5 Nano compiled `gfx1151` kernels (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes and amortizing MoE expert reads across concurrent slots. |
+| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `734` Windows COFF / `714` Linux ELF Flash-Next, `730` / `710` Qwen4, and `98` Mistral 5 Nano compiled `gfx1151` engine kernels (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes (`T = 0`) and amortizing MoE expert reads across concurrent slots. |
 | **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (`2,048`-token checkpoints) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
 
 ---
@@ -524,7 +525,7 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 
 ### 12.3 Experimental Catalog Model — `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B-Preview`) at `85 W`
 
-Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, `96` compiled `gfx1151` engine kernels + `4` resident kernels (`0 B/lane` spill audited on both Windows COFF and Linux ELF), Wave 4/5 decode optimizations (2-plane tile-contiguous `512 B` WMMA `lm_head` triage, fused `wide_pre+RMSNorm` / `wide_pos+out_proj`, fused GDP `w_in_proj`/`qkv_conv1d`, high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs, 1-wave32 warp-parallel top-10 router, GPU MoE expert deduplication for `M=2..4` verify, and CPU `Prompt Lookup` + hybrid `M=2 ↔ M=4` MTP), tiled WMMA `64×128×64` + grouped MoE + batched sparse DSA prefill (`512`-token macro-blocks), and the 30-layer **Pixtral WMMA Vision Tower** (`imagem_linhas_max=2048`):
+Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, `98` compiled `gfx1151` engine kernels + `4` resident kernels (`0 B/lane` spill audited on both Windows COFF and Linux ELF), Wave 4/5 decode optimizations (2-plane tile-contiguous `512 B` WMMA `lm_head` triage, fused `wide_pre+RMSNorm` / `wide_pos+out_proj`, fused GDP `w_in_proj`/`qkv_conv1d`, high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs, 1-wave32 warp-parallel top-10 router, GPU MoE expert deduplication for `M=2..4` verify, and CPU `Prompt Lookup` + hybrid `M=2 ↔ M=4` MTP), tiled WMMA `64×128×64` + grouped MoE + batched sparse DSA prefill (`512`-token macro-blocks), and the 30-layer **Pixtral WMMA Vision Tower** (`imagem_linhas_max=2048`):
 
 **Unified Memory Matrix (`DXCore` & Host Private RAM — Measured in `models/engines/mistral-5-nano.json`, Pixtral 30L active):**
 
@@ -585,6 +586,16 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 | **Wave 5 `MTP M=2 ↔ M=4` Hybrid (without lookup)** | **`49.88–49.98`** | **`58.85–59.39`** | `draft1=4.66–4.76 ms`, `verif2=28.87–29.16 ms`; `62.86–65.14` code edit / `61.45–62.63` JSON rep. / `68.66–68.93` code rep. (`δ = 0`) |
 | **Wave 5 `MTP M=2 ↔ M=4` + `Prompt Lookup` (NEW DEFAULT, `lookup=sim`)** | **`49.47–50.40`** | **`57.50–58.55`** | **`15/15 δ = 0` bit-exact (`contaminado=False`)**: **`80.62–81.86 tok/s`** code edit (`3.70 tok/rod`, **`+92.6%` vs `M=1`**), **`78.03–79.48 tok/s`** rep. code (`80.16` fixed `M=4`), **`67.22–69.07 tok/s`** rep. JSON |
 
+**Long-Context Decode Above `2,048` Tokens (`4,096`-Token Prompt, `--fast`, `B=1`, `85 W`, Windows 11) — Per-Token Serial vs Batched Sparse DSA:**
+
+| Decode Regime | Before (`tok/s`) | After (`tok/s`) | Change | Before → After (`ms/step`) | Tokens / Step |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Default (`MTP M=2 ↔ M=4` + `Prompt Lookup`)** | `27.94` | **`35.22`** | **`+26%`** | `61.26 → 48.59` | `1.71` |
+| **Fixed `MTP M=4` (`depth=3`, no lookup)** | `21.15` | **`29.63`** | **`+40%`** | `98.01 → 69.96` | `2.07` |
+| **`M=1` (`mtp=nao`)** | `29.11` | `29.07` | unchanged | `34.35 → 34.40` | `1.00` |
+
+*(Above `2,048` tokens, decode now scores the Lightning Indexer and selects the top-`2,048` positions for all `M` tokens in one batch, and runs the `FP32` attention for every token in a single `(16 heads × M)` dispatch instead of one dispatch per token. `M=1` has a single token per step, so it does not gain. Conditions: one run per regime on a single English prose prompt, `256` greedy output tokens, no concurrent build; the baseline was measured about 30 minutes earlier on the same prompt and machine. Parity: `M=1`, `M=4`, and the default regime produced identical text at `4,096` tokens; `M=1` and `M=4` also matched on prompts of `2,044–2,047` tokens, which cross the `2,048` boundary during decode; all five outputs are identical to the baseline build.)*
+
 | Operator (`M=1` Profiled w/ `hipEvent` syncs) | Pre-Wave 4 (`ms`) | Wave 4 (`ms`) | Wave 5 (`ms`) | Notes |
 | :--- | :---: | :---: | :---: | :--- |
 | **`moe` (28 Latent MoE, 512E top-10, Delta-E8M0)** | `14.546` | `13.124–13.614` | **`13.65–14.41`** *(w/ 6× sub-syncs; **`rot` `4.33 → 1.02–1.41 ms`**)* | Sub-profile breakdown: `rot=1.02–1.41 ms` (`3–4×` faster via 1-wave32 warp router + `64`-CTA `gate`), `down=0.77–1.05 ms`, `w1=3.12–3.25 ms` (`49` VGPRs), `w2=3.41–3.57 ms` (`52` VGPRs, `480` expert-parallel CTAs), `up=1.29–1.42 ms`, `shared=3.56–3.63 ms` |
@@ -598,7 +609,7 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 ### 12.4 Native Linux (ROCm 10.2), Zero-`.mkg1` Dynamic KV Pool (`--kv-pool` / `--yarn`) & `--no-npu` Validation Summary
 
-- **Native Linux (Phase 1A GPU-only, zero `.hsaco`, zero `.mkg1`):** **`1,512` Linux ELF `gfx1151` kernels** (`704+4` `qwen3.8-flash-next`, `700+4` `qwen4-35b-a3b`, and `96+4` `mistral-5-nano`) and **`1,552` Windows COFF kernels** (`724+4` + `720+4` + `96+4`) compiled natively and audited at **`0 B/lane` spill** (`0` spills across all 3 catalog models). Validated end-to-end on WSL2 ROCm 10.2 running both `Qwen4-35B-A3B` (text + vision) and `Mistral 5 Nano` (`--fast`, `331.1 s` parallel load) without PyTorch, plus POSIX `AF_UNIX`/`flock`/`SO_PEERCRED`/`/dev/shm`/`sysfs` harness.
+- **Native Linux (Phase 1A GPU-only, zero `.hsaco`, zero `.mkg1`):** **`1,534` Linux ELF `gfx1151` kernels** (`714+4` `qwen3.8-flash-next`, `710+4` `qwen4-35b-a3b`, and `98+4` `mistral-5-nano`) and **`1,574` Windows COFF kernels** (`734+4` + `730+4` + `98+4`) compiled natively and audited at **`0 B/lane` spill** (`0` spills across all 3 catalog models). Validated end-to-end on WSL2 ROCm 10.2 running both `Qwen4-35B-A3B` (text + vision) and `Mistral 5 Nano` (`--fast`, `331.1 s` parallel load) without PyTorch, plus POSIX `AF_UNIX`/`flock`/`SO_PEERCRED`/`/dev/shm`/`sysfs` harness.
 - **Zero-`.mkg1` In-Memory Synthesis (`−2.50 GB` Release Savings) & Dynamic Shared QSA KV Pool (`--kv-pool` / `--yarn`):**
   - Removed `programa_mkg1.h`, `napkin programs`, and all `435` `programs/*.mkg1/.tsv` release artifacts (`qwen4-35b-a3b`: `1,159.09 MB → 3.40 MB`; `qwen3.8-flash-next`: `2,547.19 MB → 1,206.80 MB` in 1 part), verified **`δ = 0` bit-exact** against legacy `.mkg1` on GPU in both Qwen models.
   - Raised QSA tile selection ceiling to **`32` tiles = `1M` (`1,048,576`) tokens per slot** (`1.17 KiB` fusion LDS, reading tile candidates directly from GL2) with atomic admission reservation, idle local prefix eviction and FIFO zero-HTTP-400 backpressure queue (`CondutorLote`), validated on GPU (`contaminado=False`):
@@ -623,18 +634,18 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 ## 13. Reproducing the Official Suite
 
-> **Harness Note:** `benchmarks/run_benchmarks.py` live execution currently targets the maintainer's `C:\mk395` 85 W campaign harness (`NAPKIN_BENCH_ROOT`, checking for the pre-packaging binary name `residente_pesos.exe` and `mk395_motor.dll`). On any `napkin pull` / `napkin build` checkout, use `--render-only` to regenerate `BENCHMARKS.md` on CPU from the recorded JSON.
+> **Harness Note:** `benchmarks/run_benchmarks.py` live execution currently targets the maintainer's `C:\mk395` 85 W campaign harness (`NAPKIN_BENCH_ROOT`, checking for the pre-packaging binary name `residente_pesos.exe` and `mk395_motor.dll`). On any `napkin pull` / `napkin build` checkout, `--render-only` regenerates only the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON — write to a separate target file (such as `benchmarks\BENCHMARKS_144.md`) so Sections 12.3–12.4 and header scope notes in `BENCHMARKS.md` are preserved.
 
 ```powershell
-# Re-render BENCHMARKS.md on CPU from the recorded JSON without touching the GPU:
+# Re-render the core 144-cell report (Sections 1–12.2) on CPU without overwriting BENCHMARKS.md:
 python benchmarks\run_benchmarks.py --render-only `
   --output-json benchmarks\results_ryzen_ai_max_395_85w.json `
-  --output-markdown BENCHMARKS.md
+  --output-markdown benchmarks\BENCHMARKS_144.md
 
 # Maintainer 85 W live run (144 cells: 2 modes x 3 batch sizes x 4 contexts x 6 workloads):
 python -u benchmarks\run_benchmarks.py --modes fast,normal --manage-http-8080 --restore-production `
   --output-json benchmarks\results_ryzen_ai_max_395_85w.json `
-  --output-markdown BENCHMARKS.md
+  --output-markdown benchmarks\BENCHMARKS_144.md
 
 # Compare Cold Prefill vs Warm Radix Prefix Reuse at greedy T=0.0:
 python -u benchmarks\run_benchmarks.py --modes fast --cache-modes cold,warm `

@@ -920,12 +920,55 @@
   }
 
   /**
+   * Redesenha apenas os dois canvas do gráfico ao vivo usando o retrato `painel.vivo` já montado.
+   * @returns {void}
+   * @llmdoc Usado no hover do mouse (`mostrarDicaVivo` / `esconderDicaVivo`) para mover a linha guia sem refazer
+   *         `montarVivo()`, subtítulos, legenda ou tabela DOM a cada `mousemove`.
+   */
+  function desenharCanvasesVivo() {
+    const vivo = painel.vivo;
+    if (!vivo) return;
+    const base = { inicio: vivo.inicio, fim: vivo.fim, buracoS: Math.max(2.2, vivo.intervaloS * 2.2), destaqueT: painel.destaqueVivo };
+    painel.geometriaVivo = {
+      prefill: Graficos.desenharPaineis(el('grafico-vivo-prefill'), { ...base, paineis: [{ titulo: 'Prefill tok/s', series: vivo.prefill }] }),
+      decode: Graficos.desenharPaineis(el('grafico-vivo-decode'), { ...base, paineis: [{ titulo: 'Decode tok/s', series: vivo.decode }] }),
+    };
+  }
+
+  /**
+   * Agenda o redesenho leve dos canvas ao vivo num único quadro `requestAnimationFrame`.
+   * @returns {void}
+   * @llmdoc Coalesce eventos `mousemove` rápidos em no máximo um redesenho por quadro.
+   */
+  function agendarDesenhoVivo() {
+    if (painel.rafVivo) return;
+    painel.rafVivo = requestAnimationFrame(() => {
+      painel.rafVivo = 0;
+      desenharCanvasesVivo();
+    });
+  }
+
+  /**
+   * Agenda o redesenho do gráfico histórico de vazão num único quadro `requestAnimationFrame`.
+   * @returns {void}
+   * @llmdoc Coalesce eventos `mousemove` rápidos em no máximo um redesenho por quadro.
+   */
+  function agendarDesenhoVazao() {
+    if (painel.rafVazao) return;
+    painel.rafVazao = requestAnimationFrame(() => {
+      painel.rafVazao = 0;
+      renderizarVazao();
+    });
+  }
+
+  /**
    * Mostra a dica do gráfico ao vivo no segundo mais próximo do mouse e sincroniza a linha guia nos dois gráficos.
    * @param {'prefill'|'decode'} lado Qual dos dois canvas recebeu o movimento do mouse.
    * @param {MouseEvent} evento Movimento do mouse sobre o canvas.
    * @returns {void}
    * @llmdoc Lista hora, prefill e decode no segundo apontado (no lote, total e cada vaga). Posiciona a dica dentro da
-   *         moldura comum para não cortar nas bordas da coluna.
+   *         moldura comum para não cortar nas bordas da coluna. Só redesenha os canvas (sem reconstruir `montarVivo`)
+   *         quando o segundo destacado muda, coalescido via `requestAnimationFrame`.
    */
   function mostrarDicaVivo(lado, evento) {
     const g = painel.geometriaVivo && painel.geometriaVivo[lado];
@@ -949,8 +992,9 @@
     });
     const tRef = linhas.map((l) => l.tRef).find((x) => x !== null);
     if (tRef === undefined) { esconderDicaVivo(); return; }
+    const mudouRef = painel.destaqueVivo !== tRef;
     painel.destaqueVivo = tRef;
-    renderizarVivo();
+    if (mudouRef) agendarDesenhoVivo();
     let htmlDica = `<div class="num" style="color: var(--texto-3)">${formatarHora(tRef)}</div>`;
     if (vivo.multi) {
       const linhaTotal = linhas.find((l) => l.s.total) || null;
@@ -971,8 +1015,11 @@
       htmlDica += `<div><span style="color: var(--serie-2)">●</span> Prefill ${htmlNumero(linhas[0].pf, 0, FONTES.live_throughput)} tok/s</div>` +
         `<div><span style="color: var(--serie-1)">●</span> Decode ${htmlNumero(linhas[0].dc, 1, FONTES.live_throughput)} tok/s</div>`;
     }
-    dica.innerHTML = htmlDica;
-    dica.style.display = 'block';
+    if (dica._ultimoHtml !== htmlDica || dica.style.display !== 'block') {
+      dica.innerHTML = htmlDica;
+      dica._ultimoHtml = htmlDica;
+      dica.style.display = 'block';
+    }
     const moldura = el('moldura-vivo').getBoundingClientRect();
     const xLocal = (caixa.left - moldura.left) + g.x(tRef);
     const yLocal = (caixa.top - moldura.top) + 8;
@@ -990,9 +1037,13 @@
    */
   function esconderDicaVivo() {
     el('dica-vivo').style.display = 'none';
+    if (painel.rafVivo) {
+      cancelAnimationFrame(painel.rafVivo);
+      painel.rafVivo = 0;
+    }
     if (painel.destaqueVivo !== null) {
       painel.destaqueVivo = null;
-      renderizarVivo();
+      desenharCanvasesVivo();
     }
   }
 
@@ -2174,13 +2225,18 @@
     const pp = proximo(h.series.prefill_tok_s);
     const ref = pd || pp;
     if (!ref || Math.abs(ref.t - t) > h.baldeS * 1.5) { esconderDicaVazao(); return; }
+    const mudouRef = painel.destaqueVazao !== ref.t;
     painel.destaqueVazao = ref.t;
-    renderizarVazao();
+    if (mudouRef) agendarDesenhoVazao();
     const quando = new Date(ref.t * 1000);
-    dica.innerHTML = `<div class="num" style="color: var(--texto-3)">${quando.toLocaleDateString(IDIOMA)} ${quando.toLocaleTimeString(IDIOMA, { hour: '2-digit', minute: '2-digit', hour12: false })}</div>
+    const htmlDica = `<div class="num" style="color: var(--texto-3)">${quando.toLocaleDateString(IDIOMA)} ${quando.toLocaleTimeString(IDIOMA, { hour: '2-digit', minute: '2-digit', hour12: false })}</div>
       <div><span style="color: var(--serie-1)">●</span> decode ${htmlNumero(pd && Math.abs(pd.t - ref.t) < 1 ? pd.v : null, 1, FONTES.decode_tok_s)} tok/s</div>
       <div><span style="color: var(--serie-2)">●</span> prefill ${htmlNumero(pp && Math.abs(pp.t - ref.t) < 1 ? pp.v : null, 0, FONTES.prefill_tok_s)} tok/s</div>`;
-    dica.style.display = 'block';
+    if (dica._ultimoHtml !== htmlDica || dica.style.display !== 'block') {
+      dica.innerHTML = htmlDica;
+      dica._ultimoHtml = htmlDica;
+      dica.style.display = 'block';
+    }
     const x = g.x(ref.t);
     dica.style.left = `${Math.min(x + 12, caixa.width - dica.offsetWidth - 4)}px`;
     dica.style.top = '12px';
@@ -2193,6 +2249,10 @@
    */
   function esconderDicaVazao() {
     el('dica-vazao').style.display = 'none';
+    if (painel.rafVazao) {
+      cancelAnimationFrame(painel.rafVazao);
+      painel.rafVazao = 0;
+    }
     if (painel.destaqueVazao !== null) {
       painel.destaqueVazao = null;
       renderizarVazao();

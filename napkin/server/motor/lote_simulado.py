@@ -375,17 +375,45 @@ class ResidenteLoteSimulado:
                 (`_imagem`). O fnv do `reaproveitar` é o `fnv1a64_prefixo` da chave guardada.
         """
         vaga = self._vaga_legivel(partes)
-        reaproveitar = len(partes) == 6
-        if (len(partes) not in (4, 6) or (reaproveitar and not self.prefixo_vaga)
-                or not all(p.isdecimal() for p in partes[2:4])):
+        if len(partes) < 4 or not all(p.isdecimal() for p in partes[2:4]):
             raise _RecusaVaga(vaga, "malformed entrar")
         total, maximo = int(partes[2]), int(partes[3])
+        extras_reap: list[str] = []
+        vistas_am: set[str] = set()
+        for campo in partes[4:]:
+            chave, sep, valor = campo.partition("=")
+            if sep == "=" and chave in ("temp", "top_p", "top_k", "seed"):
+                if chave in vistas_am or not valor:
+                    raise _RecusaVaga(vaga, "malformed entrar")
+                vistas_am.add(chave)
+                try:
+                    if chave == "temp":
+                        v = float(valor)
+                        if not (0.0 <= v <= 100.0):
+                            raise ValueError
+                    elif chave == "top_p":
+                        v = float(valor)
+                        if not (0.0 < v <= 1.0):
+                            raise ValueError
+                    elif chave == "top_k":
+                        if not valor.isdecimal() or int(valor) > 0xFFFFFFFF:
+                            raise ValueError
+                    else:
+                        if not valor.isdecimal() or int(valor) >= (1 << 64):
+                            raise ValueError
+                except ValueError:
+                    raise _RecusaVaga(vaga, "malformed entrar") from None
+            else:
+                extras_reap.append(campo)
+        reaproveitar = bool(extras_reap)
+        if reaproveitar and (not self.prefixo_vaga or len(extras_reap) != 2):
+            raise _RecusaVaga(vaga, "malformed entrar")
         base, fnv = 0, None
         if reaproveitar:
-            if (not partes[4].startswith("reaproveitar=") or not partes[4][13:].isdecimal()
-                    or not partes[5].startswith("fnv=") or len(partes[5]) != 20):
+            if (not extras_reap[0].startswith("reaproveitar=") or not extras_reap[0][13:].isdecimal()
+                    or not extras_reap[1].startswith("fnv=") or len(extras_reap[1]) != 20):
                 raise _RecusaVaga(vaga, "malformed entrar")
-            base, fnv = int(partes[4][13:]), partes[5][4:]
+            base, fnv = int(extras_reap[0][13:]), extras_reap[1][4:]
         if self._vagas[vaga] is not None:
             raise _RecusaVaga(vaga, "slot occupied")
         if total < 1 or maximo < 1:

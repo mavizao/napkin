@@ -404,7 +404,7 @@ __global__ void __launch_bounds__(128) draft_fc_lds_lote_m16(const uint16_t* __r
  * @llmdoc Grid (4, M) × 256 (blockIdx.x = ramo r, blockIdx.y = linha m). Elimina a releitura global de residuo_a entre
  *   draft_somar_prologo e hc_normar_lote_m16<false>, preservando bit a bit a adição FP32 RN e a redução hc_normar_ramo.
  */
-__global__ void __launch_bounds__(256) draft_somar_prologo_normar_hc_lote_m16(const float* __restrict__ fc_hid,
+static __global__ void __launch_bounds__(256) draft_somar_prologo_normar_hc_lote_m16(const float* __restrict__ fc_hid,
                                                                               const float* __restrict__ fc_emb,
                                                                               float* __restrict__ residuo,
                                                                               const float* __restrict__ w_norma,
@@ -1356,7 +1356,7 @@ __global__ void __launch_bounds__(256) draft_hc_combinar_normar_pos_moe_m16(
  * @return void
  * @llmdoc Grid (V) × 256. Mesma permutação SUB = 16 de f3s::carregar_ativacao_linhas (δ = 0).
  */
-__global__ void __launch_bounds__(256) draft_cabeca_converter_x_f16(const uint16_t* __restrict__ x,
+static __global__ void __launch_bounds__(256) draft_cabeca_converter_x_f16(const uint16_t* __restrict__ x,
                                                                     uint32_t* __restrict__ x_f16) {
     constexpr int K = dimensoes_modelo::OCULTO;
     const uint32_t m = blockIdx.x;

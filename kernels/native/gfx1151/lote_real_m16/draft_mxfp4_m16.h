@@ -247,7 +247,7 @@ __global__ void __launch_bounds__(128) draft_densa_w4a16_wmma_splitk4_m16(const 
  * @return void
  * @llmdoc Grid (n_base / 16) × 256 (16 linhas × 16 grupos em paralelo por CTA). Roda uma única vez na subida (~0,4 ms).
  */
-__global__ void __launch_bounds__(256) quantizar_cabeca_draft_mxfp4_n16(const uint8_t* __restrict__ peso_int8,
+static __global__ void __launch_bounds__(256) quantizar_cabeca_draft_mxfp4_n16(const uint8_t* __restrict__ peso_int8,
                                                                         const float* __restrict__ escala_f32,
                                                                         const int32_t* __restrict__ indices_orig,
                                                                         int n_base,

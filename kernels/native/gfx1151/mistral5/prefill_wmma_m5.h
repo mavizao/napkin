@@ -844,7 +844,7 @@ void dsa_indexador_pontuar_lote_m5(
                         fmaf(bf16_para_f32(qj[2]), k2, bf16_para_f32(qj[3]) * k3)));
             #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) dot += __shfl_xor(dot, off, 32);
-            const float relu = fmaxf(dot, 0.0f);
+            const float relu = (dot > 0.0f || isnan(dot)) ? dot : 0.0f;
             total = fmaf(bf16_para_f32(w_tok[j]), relu, total);
         }
         if (lane == 0u) pontuacoes[uint64_t(ti) * stride_scores + pos] = total;
@@ -886,11 +886,13 @@ void mistral5_dsa_topk_selecionar_lote_m5(
     __shared__ uint32_t lds_faltam;
     __shared__ uint32_t lds_gravados;
     __shared__ uint32_t lds_ondas[8];
+    __shared__ uint32_t lds_nao_finito;
 
     if (tid == 0u) {
         lds_prefixo = 0u;
         lds_faltam = K_SEL;
         lds_gravados = 0u;
+        lds_nao_finito = 0u;
     }
     __syncthreads();
 
@@ -902,13 +904,20 @@ void mistral5_dsa_topk_selecionar_lote_m5(
         __syncthreads();
 
         for (uint32_t i = tid; i < comprimento; i += 256u) {
-            const uint32_t chave = float_para_ordenavel_u32_m5(sc[i]);
+            const float v = sc[i];
+            if (passo == 0 && !isfinite(v)) atomicOr(&lds_nao_finito, 1u);
+            const uint32_t chave = float_para_ordenavel_u32_m5(v);
             if ((chave & mascara_acima) == pref) {
                 const uint32_t balde = (chave >> shift) & 0xFFu;
                 atomicAdd(&lds_hist[balde], 1u);
             }
         }
         __syncthreads();
+
+        if (passo == 0 && lds_nao_finito != 0u) {
+            if (tid == 0u) out[0] = -1;
+            return;
+        }
 
         if (tid == 0u) {
             uint32_t acum = 0u;
@@ -1018,6 +1027,10 @@ void dsa_atender_mqa16_fp8_wmma_esparso_lote_m5(
     const int32_t* indices_sel = (comp > K_TOPK) ? (indices_lote + uint64_t(ti) * K_TOPK) : nullptr;
     const uint16_t* q_tok = q_in + uint64_t(ti) * uint64_t(dimensoes_mistral5::DSA_DIM_Q);
     uint16_t* out_tok = saida + uint64_t(ti) * uint64_t(dimensoes_mistral5::DSA_DIM_Q);
+    if (indices_sel != nullptr && indices_sel[0] < 0) {
+        for (uint32_t idx = threadIdx.x; idx < 16u * D; idx += 64u) out_tok[idx] = 0x7FC0u;
+        return;
+    }
 
     alignas(16) __shared__ uint16_t lds_q[16 * PASSO_D];      // 8.25 KiB
     alignas(16) __shared__ uint16_t lds_k[BKV * PASSO_D];     // 8.25 KiB

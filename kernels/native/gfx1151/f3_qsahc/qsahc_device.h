@@ -1118,7 +1118,7 @@ __device__ __forceinline__ void qsa_preparar_item(const ParamPreparar& p, int it
  * @return void
  * @llmdoc Grid (33, M) × 32. O kernel persistente (INTEG) distribui os mesmos (item, m) pelas 4 waves do CTA.
  */
-__global__ void __launch_bounds__(32, 1) qsa_preparar(const ParamPreparar p) {
+static __global__ void __launch_bounds__(32, 1) qsa_preparar(const ParamPreparar p) {
     carimbar_inicio(p.carimbos);
     qsa_preparar_item(p, blockIdx.x, blockIdx.y);
     carimbar_fim(p.carimbos);
@@ -1146,7 +1146,7 @@ struct ParamIndexador {
  * @llmdoc Grid (⌈grupos_max/256⌉, M) × 256. Só roda quando grupos > 512 (abaixo disso a seleção pega tudo); IQ em
  *     LDS lido por broadcast; cada thread lê os 256 B da sua comprimida em uint4.
  */
-__global__ void __launch_bounds__(256, 1) qsa_indexador_escores(const ParamIndexador p);
+static __global__ void __launch_bounds__(256, 1) qsa_indexador_escores(const ParamIndexador p);
 
 #if defined(MK395_MOTOR_DLL)
 /**
@@ -1269,7 +1269,7 @@ __device__ __forceinline__ void qsa_escore_grupo(const ParamIndexador& p, const 
 #endif  // MK395_MOTOR_DLL
 }
 
-__global__ void __launch_bounds__(256, 1) qsa_indexador_escores(const ParamIndexador p) {
+static __global__ void __launch_bounds__(256, 1) qsa_indexador_escores(const ParamIndexador p) {
     carimbar_inicio(p.carimbos);
     __shared__ float iq[CAB_IDX * DIM_IDX];
     const int m = blockIdx.y;
@@ -1384,7 +1384,7 @@ __device__ __forceinline__ void selecionar_QSA_linha(const ParamIndexador& p, ui
  *     histograma de 256 baldes em LDS fixam a chave do 512º; o empate é resolvido pelo prefixo dos iguais na
  *     ordem dos índices, e a compactação dos marcados sai em ordem crescente. Até GRUPOS_SELECAO_MAX grupos.
  */
-__global__ void __launch_bounds__(1024, 1) qsa_selecionar(const ParamIndexador p) {
+static __global__ void __launch_bounds__(1024, 1) qsa_selecionar(const ParamIndexador p) {
     carimbar_inicio(p.carimbos);
     __shared__ uint32_t chaves[GRUPOS_SELECAO_MAX];
     __shared__ int hist[256];
@@ -1501,7 +1501,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_selecionar(const ParamIndexador p
  * @throws Não lança; o chamador admite a forma e as capacidades da seleção.
  * @llmdoc Grade (M) × 1024; contrato original da seleção separada, com até GRUPOS_SELECAO_MAX grupos.
  */
-__global__ void __launch_bounds__(1024, 1) qsa_selecionar(const ParamIndexador p) {
+static __global__ void __launch_bounds__(1024, 1) qsa_selecionar(const ParamIndexador p) {
     carimbar_inicio(p.carimbos);
     __shared__ uint32_t chaves[GRUPOS_SELECAO_MAX];
     __shared__ TrabalhoSelecaoQSA area;
@@ -1562,7 +1562,7 @@ struct ParamAtencao {
  *     (o tile de P passa por 1 KB de LDS; no persistente, o endereço da linha de V do token t vem da lane t por
  *     readlane; na DLL, os endereços dos 16 tokens também passam pela LDS). Logits em base 2 (escala log2(e)/16). Parte sem tile grava máximo −inf e denominador 0.
  */
-__global__ void __launch_bounds__(32 * ONDAS_ATENCAO, 1) qsa_atencao_parcial(const ParamAtencao p);
+static __global__ void __launch_bounds__(32 * ONDAS_ATENCAO, 1) qsa_atencao_parcial(const ParamAtencao p);
 
 /**
  * Cópia das 12 cabeças Q de (m, g) para a LDS [16][256] BF16 (4 linhas zeradas), por todas as threads do bloco.
@@ -1742,7 +1742,7 @@ __device__ __forceinline__ void qsa_atencao_onda(const ParamAtencao& p, uint16_t
     }
 }
 
-__global__ void __launch_bounds__(32 * ONDAS_ATENCAO, 1) qsa_atencao_parcial(const ParamAtencao p) {
+static __global__ void __launch_bounds__(32 * ONDAS_ATENCAO, 1) qsa_atencao_parcial(const ParamAtencao p) {
     carimbar_inicio(p.carimbos);
     __shared__ __attribute__((aligned(16))) uint16_t q_lds[TILE][DIM];
     __shared__ __attribute__((aligned(16))) float p_lds_bloco[ONDAS_ATENCAO][TILE][TILE];
@@ -1867,7 +1867,7 @@ __device__ __forceinline__ void qsa_combinar_cabeca(const ParamAtencao& p, float
  * @return void
  * @llmdoc Grid (24, M) × 256.
  */
-__global__ void __launch_bounds__(256, 1) qsa_combinar(const ParamAtencao p) {
+static __global__ void __launch_bounds__(256, 1) qsa_combinar(const ParamAtencao p) {
     carimbar_inicio(p.carimbos);
     __shared__ float peso_s[256];
     __shared__ float den_waves[8];

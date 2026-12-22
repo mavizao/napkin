@@ -40,11 +40,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
 import hashlib
 import io
 import math
 import re
 import secrets
+import threading
+import time
 import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator
@@ -227,10 +230,16 @@ class ImagemPreparada:
     def bytes_bf16(self) -> bytes:
         """`pixel_values` em BF16 little-endian, linha a linha, como entram no `patch_embed` da torre.
 
-        @return bytes patches × 1536 × 2 bytes.
+        @return bytes patches × 1536 × 2 bytes (ou patches × 588 × 2 bytes no Pixtral).
         @llmdoc Arredondamento ao par mais próximo do float32 (o `.to(torch.bfloat16)` da referência, que converte os
-                `pixel_values` antes da Conv3d); os valores são finitos, então não há NaN a tratar.
+                `pixel_values` antes da Conv3d). Consulta primeiro o cache LRU+TTL limitado `_CACHE_BF16` (alimentado
+                na passagem única de `_preparar_hash_e_bf16` sem prender BF16 nas instâncias de `ImagemPreparada`); em
+                miss (imagem > teto por item ou despejada), gera sob demanda faixa a faixa a partir de `rgb`.
         """
+        if self.hash:
+            em_cache = _buscar_bf16_cache(self.formato, self.grade, self.hash)
+            if em_cache is not None:
+                return em_cache
         return b"".join(_bf16_do_bloco(bloco) for bloco in self.blocos_pixel_values())
 
     def __repr__(self) -> str:
@@ -307,6 +316,40 @@ def _bf16_do_bloco(bloco: np.ndarray) -> bytes:
     return arredondado.astype("<u2").tobytes()
 
 
+def _preparar_hash_e_bf16(imagem: ImagemPreparada) -> tuple[bytes, bytes | None]:
+    """Calcula em passagem única o hash de conteúdo e, quando cabe no teto, os bytes BF16 prontos para `_CACHE_BF16`.
+
+    @param imagem imagem preparada (com `rgb` preenchido e `hash` ainda vazio).
+    @return tuple[bytes, bytes | None] `(hash_8b, bytes_bf16 | None)` — `hash_8b` traz CRC-32 dos bytes BF16 (4 B
+            baixos) e BLAKE2b de 4 B da grade + `pixel_values` float32 (4 B altos); `bytes_bf16` é montado em um único
+            `bytearray` pré-alocado (sem pico duplo de `b"".join()`) somente quando cabe em `_CACHE_BF16_MAX_ITEM_BYTES`,
+            senão retorna None (preservando o teto de RAM em imagens muito grandes como 4096×4096).
+    @llmdoc Elimina a dupla conversão NumPy → float32 → BF16 sem prender 4× a memória RGB em cada `ImagemPreparada`
+            nem inflar `MotorReal._preparados`.
+    """
+    import numpy as np
+
+    largura_patch = PIXTRAL_LARGURA_PATCH if imagem.formato == "pixtral" else LARGURA_PATCH
+    total_bf16 = imagem.patches * largura_patch * 2
+    guardar = 0 < total_bf16 <= _CACHE_BF16_MAX_ITEM_BYTES
+    buf = bytearray(total_bf16) if guardar else None
+    offset = 0
+
+    resumo = hashlib.blake2b(digest_size=BYTES_HASH // 2)
+    resumo.update(np.asarray(imagem.grade, dtype="<i4").tobytes())
+    crc = 0
+    for bloco in imagem.blocos_pixel_values():
+        resumo.update(bloco.astype("<f4", copy=False).tobytes())
+        bf16 = _bf16_do_bloco(bloco)
+        crc = zlib.crc32(bf16, crc)
+        if buf is not None:
+            fim = offset + len(bf16)
+            buf[offset:fim] = bf16
+            offset = fim
+    hash_b = crc.to_bytes(4, "little") + resumo.digest()
+    return hash_b, (bytes(buf) if buf is not None else None)
+
+
 def _hash_conteudo(imagem: ImagemPreparada) -> bytes:
     """Hash de conteúdo da imagem: CRC-32 dos pixels BF16 enviados e BLAKE2b de 32 bits da grade e dos `pixel_values`.
 
@@ -314,21 +357,9 @@ def _hash_conteudo(imagem: ImagemPreparada) -> bytes:
     @return bytes 8 bytes (o uint64 little-endian de `ImagemPreparada.hash_inteiro`): os 4 primeiros são o CRC-32
             (`zlib.crc32`) de `bytes_bf16`, os 32 bits baixos do inteiro; os 4 últimos, o BLAKE2b de 4 bytes da grade
             e dos `pixel_values` float32, os 32 bits altos.
-    @llmdoc A grade entra no BLAKE2b como três int32 little-endian antes dos `pixel_values` float32 little-endian, linha a
-            linha (por faixas, sem montar a matriz inteira). O residente confere o CRC-32 dos bytes que leu da seção
-            contra os 32 bits baixos do hash (lote_justaposto.h, fonte `pixels`) e recusa a imagem se diferir: o hash
-            que entra na assinatura e no fnv do prefixo é então função dos bytes que a torre recebe, e o fnv do
-            `entrar`, calculado aqui com o mesmo hash, casa com o do residente. É chave de identidade do prefixo.
+    @llmdoc Delega a `_preparar_hash_e_bf16` para manter ponto único de cálculo e compatibilidade com testes diretos.
     """
-    import numpy as np
-
-    resumo = hashlib.blake2b(digest_size=BYTES_HASH // 2)
-    resumo.update(np.asarray(imagem.grade, dtype="<i4").tobytes())
-    crc = 0
-    for bloco in imagem.blocos_pixel_values():
-        resumo.update(bloco.astype("<f4", copy=False).tobytes())
-        crc = zlib.crc32(_bf16_do_bloco(bloco), crc)
-    return crc.to_bytes(4, "little") + resumo.digest()
+    return _preparar_hash_e_bf16(imagem)[0]
 
 
 def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int) -> ImagemPreparada:
@@ -337,7 +368,7 @@ def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int) -
     @param rgb matriz H×W×3 uint8, com H e W múltiplos de 32.
     @param altura_original altura antes do redimensionamento.
     @param largura_original largura antes do redimensionamento.
-    @return ImagemPreparada com a grade (1, H/16, W/16) e o hash de conteúdo.
+    @return ImagemPreparada com a grade (1, H/16, W/16) e o hash de conteúdo (BF16 guardado no cache LRU limitado).
     @throws ErroImagem forma ou tipo fora do contrato.
     @llmdoc Ponto único da montagem: `imagem_de_bytes` passa por aqui depois da reamostragem.
     """
@@ -349,8 +380,12 @@ def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int) -
     if altura % FATOR_DIMENSAO or largura % FATOR_DIMENSAO:
         raise ErroImagem("internal error: resized image is not a multiple of %d" % FATOR_DIMENSAO)
     grade = (1, altura // TAMANHO_PATCH, largura // TAMANHO_PATCH)
-    provisoria = ImagemPreparada(np.ascontiguousarray(rgb), grade, b"", altura_original, largura_original)
-    return ImagemPreparada(provisoria.rgb, grade, _hash_conteudo(provisoria), altura_original, largura_original)
+    rgb_cont = np.ascontiguousarray(rgb)
+    provisoria = ImagemPreparada(rgb_cont, grade, b"", altura_original, largura_original)
+    hash_b, bf16_b = _preparar_hash_e_bf16(provisoria)
+    if bf16_b is not None:
+        _armazenar_bf16_cache("qwen", grade, hash_b, bf16_b)
+    return ImagemPreparada(rgb_cont, grade, hash_b, altura_original, largura_original)
 
 
 def redimensionamento_pixtral(altura: int, largura: int, fator: int = PIXTRAL_FATOR,
@@ -398,11 +433,13 @@ def preparar_rgb_pixtral(rgb: np.ndarray, altura_original: int, largura_original
     if altura % PIXTRAL_FATOR or largura % PIXTRAL_FATOR:
         raise ErroImagem("internal error: resized Pixtral image is not a multiple of %d" % PIXTRAL_FATOR)
     grade = (1, altura // PIXTRAL_PATCH, largura // PIXTRAL_PATCH)
-    provisoria = ImagemPreparada(
-        np.ascontiguousarray(rgb), grade, b"", altura_original, largura_original, formato="pixtral"
-    )
+    rgb_cont = np.ascontiguousarray(rgb)
+    provisoria = ImagemPreparada(rgb_cont, grade, b"", altura_original, largura_original, formato="pixtral")
+    hash_b, bf16_b = _preparar_hash_e_bf16(provisoria)
+    if bf16_b is not None:
+        _armazenar_bf16_cache("pixtral", grade, hash_b, bf16_b)
     return ImagemPreparada(
-        provisoria.rgb, grade, _hash_conteudo(provisoria), altura_original, largura_original, formato="pixtral"
+        rgb_cont, grade, hash_b, altura_original, largura_original, formato="pixtral"
     )
 
 
@@ -596,6 +633,179 @@ def _decodificar_rgb(dados: bytes, tipo_midia: str | None,
             raise ErroImagem("could not decode the image: %s: %s" % (type(erro).__name__, erro)) from erro
 
 
+_CACHE_VISAO_TTL_S = 300.0
+"""Prazo de retenção (5 min) de imagens e payloads BF16 nos caches LRU em memória."""
+
+_CACHE_VISAO_MAX_ITENS = 16
+"""Limite de imagens preparadas mantidas no cache LRU em memória."""
+
+_CACHE_VISAO_MAX_BYTES = 128 * 1024 * 1024
+"""Teto de memória (128 MiB de RGB) do cache LRU de imagens preparadas."""
+
+_CACHE_BF16_MAX_ITENS = 16
+"""Limite de payloads BF16 mantidos no cache LRU em memória."""
+
+_CACHE_BF16_MAX_BYTES = 128 * 1024 * 1024
+"""Teto total (128 MiB) do cache LRU de payloads BF16."""
+
+_CACHE_BF16_MAX_ITEM_BYTES = 64 * 1024 * 1024
+"""Teto por imagem (64 MiB) para reter BF16 no cache (imagens maiores seguem sob demanda)."""
+
+_CACHE_VISAO_TRAVA = threading.Lock()
+_CACHE_VISAO: OrderedDict[tuple[str, str | None, int, bytes], tuple[ImagemPreparada, int, float]] = OrderedDict()
+_CACHE_VISAO_BYTES = 0
+_CACHE_BF16: OrderedDict[tuple[str, tuple[int, int, int], bytes], tuple[bytes, int, float]] = OrderedDict()
+_CACHE_BF16_BYTES = 0
+_CACHE_VISAO_TIMER: threading.Timer | None = None
+
+
+def _reagendar_expiracao_sob_trava(agora: float) -> None:
+    """Agenda um único `threading.Timer` daemon para o vencimento mais próximo nos caches (sob `_CACHE_VISAO_TRAVA`).
+
+    @param agora instante monotônico atual (`time.monotonic()`).
+    @return None
+    @llmdoc Mantém zero timers ativos quando ambos os caches estão vazios; garante que imagens e BF16 sejam liberados
+            da RAM após `_CACHE_VISAO_TTL_S` mesmo sem nenhuma nova requisição de imagem.
+    """
+    global _CACHE_VISAO_TIMER
+    proximo_ts: float | None = None
+    if _CACHE_VISAO:
+        proximo_ts = next(iter(_CACHE_VISAO.values()))[2]
+    if _CACHE_BF16:
+        ts_b = next(iter(_CACHE_BF16.values()))[2]
+        proximo_ts = ts_b if proximo_ts is None else min(proximo_ts, ts_b)
+    if proximo_ts is None:
+        if _CACHE_VISAO_TIMER is not None:
+            _CACHE_VISAO_TIMER.cancel()
+            _CACHE_VISAO_TIMER = None
+        return
+    if _CACHE_VISAO_TIMER is not None:
+        return
+    atraso = max(0.05, (proximo_ts + _CACHE_VISAO_TTL_S) - agora + 0.05)
+    timer = threading.Timer(atraso, _varrer_expirados_timer)
+    timer.daemon = True
+    _CACHE_VISAO_TIMER = timer
+    timer.start()
+
+
+def _varrer_expirados_timer() -> None:
+    """Callback do timer daemon: remove entradas vencidas e reagenda somente se restar algum item vivo.
+
+    @return None
+    @llmdoc Executado em thread daemon leve; não retém recursos quando os caches esvaziam.
+    """
+    global _CACHE_VISAO_TIMER
+    agora = time.monotonic()
+    with _CACHE_VISAO_TRAVA:
+        _CACHE_VISAO_TIMER = None
+        _expirar_caches_sob_trava(agora)
+        _reagendar_expiracao_sob_trava(agora)
+
+
+def _expirar_caches_sob_trava(agora: float) -> None:
+    """Remove entradas vencidas (TTL > `_CACHE_VISAO_TTL_S`) dos dois caches LRU (chamada sob `_CACHE_VISAO_TRAVA`).
+
+    @param agora instante monotônico atual (`time.monotonic()`).
+    @return None
+    @llmdoc Como `OrderedDict` mantém acesso mais recente no fim, os itens mais antigos ficam no início.
+    """
+    global _CACHE_VISAO_BYTES, _CACHE_BF16_BYTES
+    limite = agora - _CACHE_VISAO_TTL_S
+    while _CACHE_VISAO:
+        chave, (_im, nbytes, ts) = next(iter(_CACHE_VISAO.items()))
+        if ts >= limite:
+            break
+        _CACHE_VISAO.pop(chave)
+        _CACHE_VISAO_BYTES -= nbytes
+    while _CACHE_BF16:
+        chave_b, (_bf, nbytes_b, ts_b) = next(iter(_CACHE_BF16.items()))
+        if ts_b >= limite:
+            break
+        _CACHE_BF16.pop(chave_b)
+        _CACHE_BF16_BYTES -= nbytes_b
+
+
+def _armazenar_bf16_cache(formato: str, grade: tuple[int, int, int], hash_b: bytes, dados_bf16: bytes) -> None:
+    """Armazena o payload BF16 no cache LRU+TTL limitado `_CACHE_BF16`.
+
+    @param formato `"qwen"` ou `"pixtral"`.
+    @param grade `(t, h, w)` da imagem.
+    @param hash_b hash de conteúdo de 8 bytes.
+    @param dados_bf16 bytes BF16 little-endian.
+    @return None
+    @llmdoc Não retém item acima de `_CACHE_BF16_MAX_ITEM_BYTES`; despeja os mais antigos se passar do teto.
+    """
+    custo = len(dados_bf16)
+    if custo == 0 or custo > _CACHE_BF16_MAX_ITEM_BYTES or custo > _CACHE_BF16_MAX_BYTES:
+        return
+    agora = time.monotonic()
+    chave = (formato, grade, hash_b)
+    global _CACHE_BF16_BYTES
+    with _CACHE_VISAO_TRAVA:
+        _expirar_caches_sob_trava(agora)
+        anterior = _CACHE_BF16.pop(chave, None)
+        if anterior is not None:
+            _CACHE_BF16_BYTES -= anterior[1]
+        _CACHE_BF16[chave] = (dados_bf16, custo, agora)
+        _CACHE_BF16_BYTES += custo
+        while len(_CACHE_BF16) > _CACHE_BF16_MAX_ITENS or _CACHE_BF16_BYTES > _CACHE_BF16_MAX_BYTES:
+            if len(_CACHE_BF16) <= 1:
+                break
+            _, (_, rem_bytes, _) = _CACHE_BF16.popitem(last=False)
+            _CACHE_BF16_BYTES -= rem_bytes
+        _reagendar_expiracao_sob_trava(agora)
+
+
+def _buscar_bf16_cache(formato: str, grade: tuple[int, int, int], hash_b: bytes) -> bytes | None:
+    """Busca o payload BF16 no cache LRU+TTL `_CACHE_BF16`.
+
+    @param formato `"qwen"` ou `"pixtral"`.
+    @param grade `(t, h, w)` da imagem.
+    @param hash_b hash de conteúdo de 8 bytes.
+    @return bytes | None payload BF16 em cache se vivo dentro do TTL, ou None.
+    @llmdoc Atualiza LRU e timestamp no hit.
+    """
+    agora = time.monotonic()
+    chave = (formato, grade, hash_b)
+    with _CACHE_VISAO_TRAVA:
+        _expirar_caches_sob_trava(agora)
+        item = _CACHE_BF16.get(chave)
+        if item is None:
+            return None
+        dados_bf16, custo, _ts = item
+        _CACHE_BF16[chave] = (dados_bf16, custo, agora)
+        _CACHE_BF16.move_to_end(chave)
+        return dados_bf16
+
+
+def _bytes_imagem_cache(imagem: ImagemPreparada) -> int:
+    """Estima os bytes RGB ocupados por uma `ImagemPreparada` no cache LRU.
+
+    @param imagem imagem preparada.
+    @return int total em bytes do array RGB.
+    @llmdoc Usado para controlar o orçamento de memória `_CACHE_VISAO_MAX_BYTES`.
+    """
+    return int(imagem.rgb.nbytes) if imagem.rgb is not None else 0
+
+
+def limpar_cache_imagens() -> None:
+    """Limpa os caches LRU de imagens preparadas e de payloads BF16, cancelando o timer de expiração.
+
+    @return None
+    @llmdoc Chamado na liberação da troca (ociosidade, troca de modelo ou `MotorReal.desligar`) e em testes para
+            liberar RAM unificada e evitar retenção de imagens de clientes após encerrar ou pausar o serviço.
+    """
+    global _CACHE_VISAO_BYTES, _CACHE_BF16_BYTES, _CACHE_VISAO_TIMER
+    with _CACHE_VISAO_TRAVA:
+        if _CACHE_VISAO_TIMER is not None:
+            _CACHE_VISAO_TIMER.cancel()
+            _CACHE_VISAO_TIMER = None
+        _CACHE_VISAO.clear()
+        _CACHE_VISAO_BYTES = 0
+        _CACHE_BF16.clear()
+        _CACHE_BF16_BYTES = 0
+
+
 def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[int], None] | None,
                     so_cabecalho: bool = False, formato: str = "qwen") -> ImagemPreparada:
     """Decodifica, converte em RGB, redimensiona e prepara uma imagem (ou só lê o tamanho, para a contagem).
@@ -613,7 +823,10 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
             `reservar` levantar (PedidoInvalido do motor); ImportError sem Pillow ou sem numpy.
     @llmdoc Sem orientação EXIF, `convert("RGB")` e reamostragem bicúbica em NumPy puro (`reamostrar_bicubico`). No
             formato `"pixtral"`, redimensiona diretamente do RGB original para múltiplo de 28 sem passar pelo
-            redimensionamento Qwen (evita dupla reamostragem e garante contagem de orçamento coerente).
+            redimensionamento Qwen (evita dupla reamostragem e garante contagem de orçamento coerente). Mantém um
+            cache LRU+TTL limitado (`_CACHE_VISAO`, 5 min / 16 itens / 128 MiB) indexado por
+            `(formato, tipo_midia, len, blake2b)` para evitar refazer decode + bicúbico quando o cliente reenvia a
+            mesma imagem em turnos sucessivos; mesmo no hit, confere `Image.MAX_IMAGE_PIXELS` e executa `reservar`.
     """
     if tipo_midia is not None and tipo_midia not in TIPOS_MIDIA:
         raise ErroImagem("unsupported media type %r; use %s" % (tipo_midia, ", ".join(TIPOS_MIDIA)))
@@ -628,17 +841,60 @@ def imagem_de_bytes(dados: bytes, tipo_midia: str | None, reservar: Callable[[in
         altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
         grade = (1, altura_nova // TAMANHO_PATCH, largura_nova // TAMANHO_PATCH)
         return ImagemPreparada(None, grade, b"", altura, largura)
+    chave_cache = (formato, tipo_midia, len(dados), hashlib.blake2b(dados, digest_size=16).digest())
+    agora = time.monotonic()
+    with _CACHE_VISAO_TRAVA:
+        _expirar_caches_sob_trava(agora)
+        item_cache = _CACHE_VISAO.get(chave_cache)
+        if item_cache is not None:
+            imagem_cache, custo_item, _ts = item_cache
+            _CACHE_VISAO[chave_cache] = (imagem_cache, custo_item, agora)
+            _CACHE_VISAO.move_to_end(chave_cache)
+        else:
+            imagem_cache = None
+    if imagem_cache is not None:
+        from PIL import Image
+        if (Image.MAX_IMAGE_PIXELS is not None
+                and imagem_cache.largura_original * imagem_cache.altura_original > Image.MAX_IMAGE_PIXELS):
+            raise ErroImagem(
+                "image of %dx%d pixels is above the decoder limit of %d pixels; send a smaller image"
+                % (imagem_cache.largura_original, imagem_cache.altura_original, Image.MAX_IMAGE_PIXELS)
+            )
+        if reservar is not None:
+            reservar(imagem_cache.tokens)
+        return imagem_cache
     rgb = _decodificar_rgb(dados, tipo_midia, reservar, formato_visao=formato)
     altura, largura = rgb.shape[:2]
     if formato == "pixtral":
         altura_nova, largura_nova = redimensionamento_pixtral(altura, largura)
         if (altura_nova, largura_nova) != (altura, largura):
             rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
-        return preparar_rgb_pixtral(rgb, altura, largura)
-    altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
-    if (altura_nova, largura_nova) != (altura, largura):
-        rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
-    return preparar_rgb(rgb, altura, largura)
+        preparada = preparar_rgb_pixtral(rgb, altura, largura)
+    else:
+        altura_nova, largura_nova = redimensionamento_inteligente(altura, largura)
+        if (altura_nova, largura_nova) != (altura, largura):
+            rgb = reamostrar_bicubico(rgb, altura_nova, largura_nova)
+        preparada = preparar_rgb(rgb, altura, largura)
+    custo_bytes = _bytes_imagem_cache(preparada)
+    if custo_bytes <= _CACHE_VISAO_MAX_BYTES:
+        if preparada.rgb is not None:
+            preparada.rgb.flags.writeable = False
+        agora_ins = time.monotonic()
+        global _CACHE_VISAO_BYTES
+        with _CACHE_VISAO_TRAVA:
+            _expirar_caches_sob_trava(agora_ins)
+            anterior = _CACHE_VISAO.pop(chave_cache, None)
+            if anterior is not None:
+                _CACHE_VISAO_BYTES -= anterior[1]
+            _CACHE_VISAO[chave_cache] = (preparada, custo_bytes, agora_ins)
+            _CACHE_VISAO_BYTES += custo_bytes
+            while len(_CACHE_VISAO) > _CACHE_VISAO_MAX_ITENS or _CACHE_VISAO_BYTES > _CACHE_VISAO_MAX_BYTES:
+                if len(_CACHE_VISAO) <= 1:
+                    break
+                _, (_, removido_bytes, _) = _CACHE_VISAO.popitem(last=False)
+                _CACHE_VISAO_BYTES -= removido_bytes
+            _reagendar_expiracao_sob_trava(agora_ins)
+    return preparada
 
 
 def _pesos_bicubico_aten_u8(in_size: int, out_size: int):

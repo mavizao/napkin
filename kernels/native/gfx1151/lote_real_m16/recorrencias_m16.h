@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(256) ple_reunir_lote_m16(BancoVagasVerifyM16<V
  * @llmdoc Grid (4·4·V) × 128. Reproduz exatamente executar_norma_ple_a16: 5 float4 por thread em 4j + 512i + e,
  *   __shfl_down 16..1, total = (s0 + s1) + (s2 + s3), média/inversa sem FMA.
  */
-__global__ void __launch_bounds__(128) ple_normar_lote_m16(const float* __restrict__ x,
+static __global__ void __launch_bounds__(128) ple_normar_lote_m16(const float* __restrict__ x,
                                                            const uint16_t* __restrict__ peso,
                                                            float* __restrict__ y) {
     __shared__ float parciais[4];
@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(128) ple_normar_conv_vagas_lote_m16(BancoVagas
  * @return void
  * @llmdoc Grid (4·V) × 128 (4 waves = 4 ramos do token blockIdx.x). Mesma ordem exata de executar_ple_gate_a16.
  */
-__global__ void __launch_bounds__(128) ple_porta_lote_m16(const float* __restrict__ chave,
+static __global__ void __launch_bounds__(128) ple_porta_lote_m16(const float* __restrict__ chave,
                                                           const float* __restrict__ consulta,
                                                           const float* __restrict__ valor,
                                                           float* __restrict__ saida) {
@@ -1302,7 +1302,7 @@ __global__ void __launch_bounds__(128, 1) qsa_atender_lote_m16(BancoVagasVerifyM
  * @llmdoc Grid (6, 4·V) × 128 (4 waves = 4 cabeças Q por bloco). Mesma conta de qsa_combinar_cabeca<32> com leitura em
  *   lote LOTE = 8 (idêntica ao ramo !MK395_MOTOR_DLL do persistente: δ = 0).
  */
-__global__ void __launch_bounds__(128) qsa_combinar_lote_m16(const float* __restrict__ qsa_parc_o,
+static __global__ void __launch_bounds__(128) qsa_combinar_lote_m16(const float* __restrict__ qsa_parc_o,
                                                              const float* __restrict__ qsa_parc_ml,
                                                              const int32_t* __restrict__ qsa_contagem,
                                                              const float* __restrict__ qsa_entrada,

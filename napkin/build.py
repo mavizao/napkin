@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -30,8 +31,10 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cli import (NOME_DLL_MOTOR, NOME_EXECUTAVEL_RESIDENTE, PASTA_KERNELS_PADRAO, RAIZ, modelo_por_id)
+from .cli import (NOME_DLL_MOTOR, NOME_EXECUTAVEL_RESIDENTE, PASTA_DADOS_RESIDENTE, PASTA_KERNELS_PADRAO, RAIZ,
+                  modelo_por_id)
 from .plataforma import eh_windows
+from .residente import NOME_REGISTRO, gravar_texto_atomico, residente_registrado_vivo
 
 FONTES = RAIZ / "kernels"
 """Raiz das fontes do motor (`host_win`, `native/gfx1151`, `referencias`)."""
@@ -56,6 +59,21 @@ SAIDAS = (
 
 CADEIAS = (("dll",), ("resident",))
 """Passos do build agrupados em cadeias independentes, que rodam em paralelo."""
+
+TUS_DLL_QWEN = (
+    ("dll-host", FONTES / "host_win" / "mk395_motor_hip.hip"),
+    ("dll-prefill-denso", FONTES / "host_win" / "tu" / "tu_prefill_denso.hip"),
+    ("dll-verify-v1", FONTES / "host_win" / "tu" / "tu_verify_v1.hip"),
+    ("dll-verify-v2", FONTES / "host_win" / "tu" / "tu_verify_v2.hip"),
+    ("dll-verify-v34", FONTES / "host_win" / "tu" / "tu_verify_v3_v4.hip"),
+    ("dll-draft-v1", FONTES / "host_win" / "tu" / "tu_draft_v1.hip"),
+    ("dll-draft-v2", FONTES / "host_win" / "tu" / "tu_draft_v2.hip"),
+    ("dll-draft-v3", FONTES / "host_win" / "tu" / "tu_draft_v3.hip"),
+    ("dll-draft-v4", FONTES / "host_win" / "tu" / "tu_draft_v4.hip"),
+    ("dll-adapt-df2", FONTES / "host_win" / "tu" / "tu_adaptativo_dflash2.hip"),
+    ("dll-visao", FONTES / "host_win" / "tu" / "tu_visao_qwen.hip"),
+)
+"""Unidades de tradução `.hip` independentes compiladas em paralelo para os modelos Qwen."""
 
 INSTALAR_MSVC_SDK = ('winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override '
                      '"--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"')
@@ -352,6 +370,62 @@ def argv_ligacao(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
             "--hip-link"]
 
 
+def argv_objeto_dll(f: Ferramentas, macros: list[str], fonte: Path, objeto: Path,
+                    sdk_hip: Path | None = None) -> list[str]:
+    """Argv do compilador para gerar um objeto relocável (`.obj`/`.o`) de uma TU `.hip` da DLL do motor.
+
+    @param f Ferramentas.
+    @param macros Macros do modelo.
+    @param fonte Arquivo `.hip` da unidade de tradução.
+    @param objeto Caminho do objeto `.obj` (Windows) ou `.o` (Linux) de saída.
+    @param sdk_hip Raiz opcional de shim para `--hip-path`/`--rocm-path` no Linux (padrão `f.sdk`).
+    @return list[str] Argv completo da compilação `-c`.
+    @llmdoc Cada TU embute seu próprio fatbin gfx1151 sem `-fgpu-rdc` e é ligada depois em `argv_ligar_dll`.
+    """
+    if eh_windows():
+        return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS),
+                f"-I{FONTES}", f"-I{f.sdk / 'include' / 'hipccl'}", "-idirafter", str(f.xrt / "include"),
+                *macros, "-c", str(fonte), "-o", str(objeto)]
+    return [*argv_comum_host(f, sdk_hip), f"-I{FONTES}", f"-I{f.sdk / 'include'}",
+            "-fPIC", "-fvisibility=hidden", *macros, "-c", str(fonte), "-o", str(objeto)]
+
+
+def argv_ligar_dll(f: Ferramentas, objetos: list[Path], saida: Path,
+                   sdk_hip: Path | None = None) -> list[str]:
+    """Argv do linker (`--hip-link -shared`) juntando os objetos `.obj`/`.o` na biblioteca compartilhada do motor.
+
+    @param f Ferramentas.
+    @param objetos Objetos compilados por `argv_objeto_dll`.
+    @param saida Caminho da biblioteca compartilhada (`mk395_motor.dll` ou `libnapkin-engine.so`).
+    @param sdk_hip Raiz opcional de shim para `--hip-path`/`--rocm-path` no Linux (padrão `f.sdk`).
+    @return list[str] Argv completo da ligação.
+    @llmdoc Mantém `/DELAYLOAD:xrt_coreutil.dll` e `/Brepro` no Windows e `-Wl,-rpath` para `f.sdk / 'lib'` no Linux.
+            Omite `-x hip` na ligação Linux para que os arquivos `.o` sejam passados direto ao linker.
+    """
+    if eh_windows():
+        return [str(f.sdk / "lib" / "llvm" / "bin" / "clang.exe"), "--driver-mode=g++",
+                f"--offload-arch={ALVO_GPU}", f"--hip-path={f.sdk}", f"--rocm-path={f.sdk}",
+                *argv_ligacao(f), "-shared", *(str(obj) for obj in objetos),
+                "-Wl,/DELAYLOAD:xrt_coreutil.dll",
+                str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
+                str(f.xrt / "lib" / "xrt_coreutil.lib"), str(f.msvc / "delayimp.lib"),
+                str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
+    raiz_hip = sdk_hip or f.sdk
+    return [str(f.sdk / "lib" / "llvm" / "bin" / "clang++"), f"--offload-arch={ALVO_GPU}",
+            f"--hip-path={raiz_hip}", f"--rocm-path={raiz_hip}",
+            *argv_ligacao(f, sdk_hip), "-shared", "-fPIC", "-fvisibility=hidden",
+            *(str(obj) for obj in objetos), "-lcrypto", "-lrt", "-ldl", "-pthread", "-o", str(saida)]
+
+
+def usa_build_paralelo_tu(macros: list[str]) -> bool:
+    """Indica se o modelo compila a biblioteca do motor fatiada em TUs `.hip` paralelas.
+
+    @param macros Macros de compilação do modelo (`build_macros` do catálogo).
+    @return bool Verdadeiro para modelos Qwen (9 TUs paralelas); falso para Mistral 5 Nano (TU única leve).
+    """
+    return not any("MK395_MODELO_MISTRAL5_NANO" in m for m in macros)
+
+
 def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None) -> list[str]:
     """Argv do compilador que gera a biblioteca compartilhada do motor (`napkin-engine.dll` ou `libnapkin-engine.so`).
 
@@ -502,6 +576,118 @@ def anonimizar(texto: str) -> str:
     return texto
 
 
+def _exigir_sem_residente_em_uso(modelo_id: str, destino: Path) -> None:
+    """Recusa sobrescrever ou compilar sobre um modelo cujo residente registrado está vivo.
+
+    @param modelo_id Identificador do modelo em `models/catalog.json`.
+    @param destino Pasta pública de saída (`kernels/<id>`).
+    @return None
+    @throws SystemExit Se `dados/residente/compartilhado.json` registrar um residente vivo usando este modelo ou
+            qualquer um dos binários públicos em `destino`.
+    @llmdoc Evita desperdiçar minutos de compilação e impede que o motor novo seja pareado com um residente antigo
+            no Windows ou no Linux (onde `replace()` sobre executável aberto sucede e só quebraria na próxima troca).
+    """
+    registro = PASTA_DADOS_RESIDENTE / NOME_REGISTRO
+    vivo = residente_registrado_vivo(registro)
+    if vivo is None:
+        return
+    try:
+        dados = json.loads(registro.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    alvos_destino = {(destino / publico).resolve() for _, publico in SAIDAS}
+    caminhos_vivos = {
+        Path(str(dados[chave])).resolve()
+        for chave in ("residente_exe", "motor_dll")
+        if dados.get(chave)
+    }
+    if dados.get("modelo") == modelo_id or bool(alvos_destino & caminhos_vivos):
+        raise SystemExit(
+            f"cannot build {modelo_id} while its resident is running "
+            f"(PID {vivo['PID']}, registry {registro}): unload it first with 'napkin resident --stop'"
+        )
+
+
+def _instalar_saidas_com_rollback(modelo_id: str, preparo: Path, destino: Path, linhas_recibo: list[str]) -> None:
+    """Instala todas as saídas compiladas, logs e recibo em `destino` com rollback em caso de falha.
+
+    @param modelo_id Identificador do modelo em `models/catalog.json`.
+    @param preparo Pasta temporária `kernels/<id>.compilando` contendo as novas saídas e logs.
+    @param destino Pasta pública `kernels/<id>`.
+    @param linhas_recibo Cabeçalho e linhas `argv_*` do `build-receipt.tsv` (os `sha256` são apensados numa cópia).
+    @return None
+    @throws SystemExit Se um residente vivo usar o destino ou qualquer troca de arquivo falhar (após restaurar os
+            binários anteriores, mantendo `build-logs` e `build-receipt.tsv` intactos).
+    @llmdoc No Windows, testa abertura de escrita (`r+b`) nos binários existentes antes de mover qualquer arquivo,
+            bloqueando executáveis/DLLs mapeados mesmo fora do registro. Em seguida move os arquivos antigos para
+            `preparo/anterior` e instala os novos começando pelo residente; em `OSError`, reverte cada passo na ordem
+            inversa antes de falhar. Com todas as saídas novas instaladas, grava logo `build-receipt.tsv` via
+            `gravar_texto_atomico` (garantindo coerência entre binários e recibo mesmo se `build-logs` estiver aberto
+            por outro processo) e só então atualiza `build-logs` e remove `preparo` (tolerando `OSError` nos logs com
+            aviso em `stderr`).
+    """
+    _exigir_sem_residente_em_uso(modelo_id, destino)
+    hashes = [(interno, publico, sha256(preparo / interno)) for interno, publico in SAIDAS]
+    ordem = list(reversed(SAIDAS))
+    destino.mkdir(parents=True, exist_ok=True)
+    if eh_windows():
+        for _, publico in ordem:
+            alvo = destino / publico
+            if alvo.exists():
+                try:
+                    with open(alvo, "r+b"):
+                        pass
+                except OSError as erro:
+                    raise SystemExit(
+                        f"cannot replace {alvo} ({erro}); stop any running resident or server using {destino} and retry"
+                    ) from None
+    backup = preparo / "anterior"
+    backup.mkdir(exist_ok=True)
+    movidos_backup: list[str] = []
+    instalados: list[tuple[str, str]] = []
+    try:
+        for _, publico in ordem:
+            alvo = destino / publico
+            if alvo.exists():
+                alvo.replace(backup / publico)
+                movidos_backup.append(publico)
+        for interno, publico in ordem:
+            (preparo / interno).replace(destino / publico)
+            instalados.append((interno, publico))
+    except OSError as erro:
+        for interno, publico in reversed(instalados):
+            try:
+                (destino / publico).replace(preparo / interno)
+            except OSError:
+                pass
+        for publico in reversed(movidos_backup):
+            try:
+                (backup / publico).replace(destino / publico)
+            except OSError:
+                pass
+        raise SystemExit(
+            f"cannot install build outputs into {destino} ({erro}); stop any running resident or server using "
+            f"{destino} and retry"
+        ) from None
+    linhas_finais = list(linhas_recibo)
+    for _, publico, digest in hashes:
+        linhas_finais.append(f"sha256\t{digest}  {publico}")
+    gravar_texto_atomico(destino / NOME_RECIBO, "\n".join(linhas_finais) + "\n")
+    logs = destino / NOME_LOGS
+    try:
+        logs_novo = preparo / NOME_LOGS
+        logs_novo.mkdir(exist_ok=True)
+        for log in preparo.glob("compilar-*.log"):
+            log.replace(logs_novo / log.name)
+        if logs.exists():
+            shutil.rmtree(logs)
+        logs_novo.replace(logs)
+    except OSError as erro:
+        print(f"Warning: could not update {logs} ({erro}); build logs remain in {preparo}", file=sys.stderr)
+        return
+    shutil.rmtree(preparo, ignore_errors=True)
+
+
 def build(modelo_id: str, ensaio: bool) -> int:
     """Compila o motor de um modelo e instala a saída em `kernels\\<id>`.
 
@@ -523,54 +709,63 @@ def build(modelo_id: str, ensaio: bool) -> int:
     f = localizar_ferramentas()
     destino = PASTA_KERNELS_PADRAO / modelo["id"]
     preparo = PASTA_KERNELS_PADRAO / f"{modelo['id']}.compilando"
+    ext_obj = ".obj" if eh_windows() else ".o"
+    paralelo_tu = usa_build_paralelo_tu(macros)
+
+    def montar_passos(sdk_hip_ativo: Path | None) -> tuple[list[tuple[str, list[str]]], tuple[str, list[str]] | None]:
+        """Monta os passos paralelos (compilações `-c` + `resident`) e o passo opcional de ligação final `dll-link`."""
+        if not paralelo_tu:
+            return ([("dll", argv_dll(f, macros, preparo / SAIDAS[0][0], sdk_hip_ativo)),
+                     ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip_ativo))], None)
+        objetos: list[Path] = []
+        passos_comp: list[tuple[str, list[str]]] = []
+        for nome_tu, fonte_tu in TUS_DLL_QWEN:
+            obj = preparo / f"{nome_tu}{ext_obj}"
+            objetos.append(obj)
+            passos_comp.append((nome_tu, argv_objeto_dll(f, macros, fonte_tu, obj, sdk_hip_ativo)))
+        passos_comp.append(("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip_ativo)))
+        passo_link = ("dll-link", argv_ligar_dll(f, objetos, preparo / SAIDAS[0][0], sdk_hip_ativo))
+        return passos_comp, passo_link
+
     if ensaio:
         alvo_shim = None if eh_windows() else _resolver_alvo_libamdhip64_linux(f.sdk)
         sdk_hip = (preparo / "rocm-sdk-shim") if alvo_shim is not None else None
-        passos = [("dll", argv_dll(f, macros, preparo / SAIDAS[0][0], sdk_hip)),
-                  ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip))]
+        passos_comp, passo_link = montar_passos(sdk_hip)
+        todos_passos = passos_comp + ([passo_link] if passo_link else [])
         formatar = subprocess.list2cmdline if eh_windows() else shlex.join
         if alvo_shim is not None and sdk_hip is not None:
             print(f"shim\t{sdk_hip / 'lib' / 'libamdhip64.so'} -> {alvo_shim.resolve()}")
-        for nome, argv in passos:
+        for nome, argv in todos_passos:
             print(f"{nome}\t{formatar(argv)}")
         return 0
+    _exigir_sem_residente_em_uso(modelo["id"], destino)
     if preparo.exists():
         print(f"Removing the leftover of a previous build: {preparo}")
         shutil.rmtree(preparo)
     preparo.mkdir(parents=True)
     sdk_hip = None if eh_windows() else preparar_sdk_linux(f.sdk, preparo)
-    passos = [("dll", argv_dll(f, macros, preparo / SAIDAS[0][0], sdk_hip)),
-              ("resident", argv_residente(f, macros, preparo / SAIDAS[1][0], sdk_hip))]
-    argv_por_nome = dict(passos)
+    passos_comp, passo_link = montar_passos(sdk_hip)
+    todos_passos = passos_comp + ([passo_link] if passo_link else [])
 
-    def rodar_cadeia(cadeia: tuple[str, ...]) -> str | None:
-        """Compila uma cadeia de passos em sequência.
-
-        @param cadeia Nomes dos passos, na ordem.
-        @return str | None Mensagem da falha, ou None com a cadeia compilada.
-        @llmdoc Converte o SystemExit de `compilar` em mensagem, para a thread principal juntar as falhas.
-        """
+    def rodar_um(item: tuple[str, list[str]]) -> str | None:
+        """Executa um passo de compilação, convertendo `SystemExit` em mensagem para consolidação paralela."""
+        nome, argv = item
         try:
-            for nome in cadeia:
-                compilar(nome, argv_por_nome[nome], preparo)
+            compilar(nome, argv, preparo)
         except SystemExit as erro:
             return str(erro)
         return None
 
-    with ThreadPoolExecutor(max_workers=len(CADEIAS)) as executor:
-        falhas = [m for m in executor.map(rodar_cadeia, CADEIAS) if m is not None]
+    trabalhadores = min(len(passos_comp), max(2, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=trabalhadores) as executor:
+        falhas = [m for m in executor.map(rodar_um, passos_comp) if m is not None]
     if falhas:
         raise SystemExit("build failed:\n  " + "\n  ".join(falhas))
+    if passo_link is not None:
+        compilar(passo_link[0], passo_link[1], preparo)
     for interno, _ in SAIDAS:
         if not (preparo / interno).is_file() or (preparo / interno).stat().st_size == 0:
             raise SystemExit(f"{preparo / interno} was not written; see the logs in {preparo}")
-    destino.mkdir(parents=True, exist_ok=True)
-    logs = destino / NOME_LOGS
-    if logs.exists():
-        shutil.rmtree(logs)
-    logs.mkdir()
-    for log in preparo.glob("compilar-*.log"):
-        log.replace(logs / log.name)
     if eh_windows():
         rocm_sdk_ver = metadata.version("rocm-sdk-core")
         formatar_argv = subprocess.list2cmdline
@@ -585,11 +780,7 @@ def build(modelo_id: str, ensaio: bool) -> int:
               f"msvc\t{anonimizar(str(f.msvc)) if f.msvc else 'n/a'}",
               f"windows_sdk\t{anonimizar(str(f.kit_um)) if f.kit_um else 'n/a'}",
               f"xrt\t{anonimizar(str(f.xrt)) if f.xrt else 'n/a'}"]
-    linhas += [f"argv_{nome}\t{anonimizar(formatar_argv(argv))}" for nome, argv in passos]
-    for interno, publico in SAIDAS:
-        (preparo / interno).replace(destino / publico)
-        linhas.append(f"sha256\t{sha256(destino / publico)}  {publico}")
-    (destino / NOME_RECIBO).write_text("\n".join(linhas) + "\n", encoding="utf-8")
-    shutil.rmtree(preparo)
+    linhas += [f"argv_{nome}\t{anonimizar(formatar_argv(argv))}" for nome, argv in todos_passos]
+    _instalar_saidas_com_rollback(modelo["id"], preparo, destino, linhas)
     print(f"Build ready in {destino}")
     return 0

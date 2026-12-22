@@ -42,8 +42,8 @@ from dataclasses import replace
 from typing import Callable, Iterator
 
 from .montador import MontadorTexto
-from .prefixo_kv import (ArvorePrefixoRadix, deve_guardar_fronteira_prefixo, fnv1a64_ids, fnv1a64_prefixo_com_ids,
-                         guarda_prefixo, plano_prefill_reaproveitado, tem_marcas)
+from .prefixo_kv import (ArvorePrefixoRadix, chave_igual_prefixo, deve_guardar_fronteira_prefixo, empacotar_ids_i32,
+                         fnv1a64_ids, fnv1a64_prefixo_com_ids, guarda_prefixo, plano_prefill_reaproveitado, tem_marcas)
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocoloLote, ImagemLinha, RecusaLinha,
                              RecusaSequencia, ler_aceitos_lote, ler_argmax,
                              ler_entrada, ler_fim, ler_imagem, linha_bloco, linha_entrar, linha_fim, linha_imagem,
@@ -102,7 +102,8 @@ class SequenciaLote:
     def __init__(self, id_requisicao: str, vaga: int, ids: list[int], plano: list[int], maximo: int, ordem: int,
                  agora: float, base: int = 0, fnv_base: int | None = None, guarda: int = 0,
                  fnv_guarda: int | None = None, via_radix: bool = False, chave: list[int] | None = None,
-                 imagens: tuple = ()):
+                 imagens: tuple = (), temperatura: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+                 seed: int | None = None, chave_mv: memoryview | None = None):
         """Zera a sequência recém-admitida.
 
         @param id_requisicao ID do pedido.
@@ -141,7 +142,12 @@ class SequenciaLote:
         self.base, self.fnv_base, self.guarda, self.fnv_guarda = base, fnv_base, guarda, fnv_guarda
         self.via_radix = via_radix
         self.chave = self.ids if chave is None else list(chave)
+        self.chave_mv = chave_mv if chave_mv is not None else empacotar_ids_i32(self.chave)
         self.imagens = tuple(imagens)
+        self.temperatura = float(temperatura)
+        self.top_p = float(top_p)
+        self.top_k = int(top_k)
+        self.seed = seed
         self.publicar: Callable[[int], tuple[object, tuple]] | None = None
         self.imagens_prontas = True
         self.secao = None
@@ -242,10 +248,12 @@ class CondutorLote:
         self._blocos_npu_seguidos_com_decode = 0
         self._blocos_agrupados_d0 = 0
         self._prefixos: list[list[int]] = [[] for _ in range(capacidade)]
+        self._prefixos_mv: list[memoryview | None] = [None] * capacidade
         self._fnv_prefixos: list[int | None] = [None] * capacidade
         self._uso_prefixos = [0] * capacidade
         self._radix = ArvorePrefixoRadix()
-        self._hashes_ids: list[tuple[list[int], int]] = []
+        self._hashes_ids: list[tuple[list[int], memoryview | None, int]] = []
+        self._geracao_admissao = 0
         self._reaproveitamentos = self._tokens_reaproveitados = self._invalidacoes = 0
         self._reaproveitamentos_radix = 0
         self._esperas_pool_kv = 0
@@ -257,7 +265,9 @@ class CondutorLote:
 
     def admitir(self, id_requisicao: str, ids: list[int], plano: list[int], maximo: int,
                 preaquecer: Callable[[int, list[int]], object] | None = None, chave: list[int] | None = None,
-                imagens: tuple = (), publicar: Callable[[int], tuple[object, tuple]] | None = None) -> SequenciaLote:
+                imagens: tuple = (), publicar: Callable[[int], tuple[object, tuple]] | None = None,
+                temperatura: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+                seed: int | None = None) -> SequenciaLote:
         """Ocupa uma vaga livre com uma sequência nova, esperando a vaga se todas estiverem ocupadas.
 
         @param id_requisicao ID do pedido.
@@ -296,76 +306,121 @@ class CondutorLote:
             raise ValueError("identity key with %d positions for %d ids" % (len(chave), len(ids)))
         if publicar is not None and imagens:
             raise ValueError("admission with ready image rows and publicar at the same time")
+        ids_mv = empacotar_ids_i32(ids)
+        com_marcas = tem_marcas(chave)
+        chave_mv = None if com_marcas else ids_mv
         guarda = fnv_guarda = None
         if self.prefixo_por_vaga:
             guarda = guarda_prefixo(len(ids))
             if guarda:
-                if tem_marcas(chave):
+                if com_marcas:
                     # O fnv com imagens é o dos IDs [0, G) seguido da cauda (d e imagens antes de G): o dos IDs continua
-                    # o do maior prefixo de IDs já conhecido, e só a cauda é recalculada.
+                    # o do maior prefixo de IDs já conhecido (comparado fora de self._condicao sobre retrato raso).
                     with self._condicao:
-                        conhecido, fnv_conhecido = self._hash_ids_conhecido(ids, guarda)
+                        retrato_h = self._retrato_hashes_ids()
+                    conhecido, fnv_conhecido = self._buscar_hash_em_retrato(ids, guarda, ids_mv, retrato_h)
                     fnv_ids = fnv1a64_ids(ids[conhecido:guarda], fnv_conhecido)
                     fnv_guarda = fnv1a64_prefixo_com_ids(chave[:guarda], fnv_ids)
+                    ids_guarda = list(ids[:guarda])
+                    ids_guarda_mv = ids_mv[:guarda] if ids_mv is not None else empacotar_ids_i32(ids_guarda)
                     with self._condicao:
-                        self._lembrar_hash_ids(ids[:guarda], fnv_ids)
+                        self._lembrar_hash_ids(ids_guarda, fnv_ids, ids_guarda_mv)
                 else:
                     with self._condicao:
-                        conhecido, fnv_conhecido = self._hash_conhecido(chave, guarda)
+                        retrato_h = self._retrato_hashes_chave()
+                    conhecido, fnv_conhecido = self._buscar_hash_em_retrato(chave, guarda, chave_mv, retrato_h)
                     fnv_guarda = fnv1a64_ids(chave[conhecido:guarda], fnv_conhecido)
-        with self._condicao:
-            while True:
-                if self.falha is not None:
-                    raise ErroLote("batch conductor failed: %s: %s" % (type(self.falha).__name__, self.falha))
-                if self._parar:
-                    raise ErroLote("batch conductor stopped")
-                if self.prefixo_por_vaga:
-                    # Coalescência concorrente Radix: se outra vaga já está fazendo prefill do mesmo prefixo G>=2048
-                    # e ainda não concluiu a guarda, aguarda a conclusão dessa guarda para reaproveitar em ~3 ms.
-                    if self._prefill_mesmo_prefixo_em_curso(chave):
+        while True:
+            if self.prefixo_por_vaga:
+                with self._condicao:
+                    if self.falha is not None:
+                        raise ErroLote("batch conductor failed: %s: %s" % (type(self.falha).__name__, self.falha))
+                    if self._parar:
+                        raise ErroLote("batch conductor stopped")
+                    geracao = self._geracao_admissao
+                    livres = [v for v, s in enumerate(self._vagas) if s is None]
+                    vagas_prefill = [
+                        (s.guarda or 0, s.consumidos, s.chave, s.chave_mv)
+                        for s in self._vagas
+                        if s is not None and s.estado in ("entrando", "lendo")
+                    ]
+                    nos_radix = self._radix.retrato_nos()
+                    prefixos_livres = [
+                        (v, self._prefixos[v], self._prefixos_mv[v], self._fnv_prefixos[v], self._uso_prefixos[v])
+                        for v in livres
+                    ]
+                    retrato_ids_base = self._retrato_hashes_ids() if com_marcas else None
+                # Todas as varreduras O(N) de prefixo/Radix rodam fora de self._condicao para não causar jitter no decode.
+                em_curso, escolha = self._avaliar_admissao_retrato(
+                    chave, chave_mv, vagas_prefill, prefixos_livres, nos_radix
+                )
+                pos_c, fnv_c = (0, None)
+                if not em_curso and escolha is not None and escolha[1] and com_marcas and retrato_ids_base is not None:
+                    pos_c, fnv_c = self._buscar_hash_em_retrato(ids, escolha[1], ids_mv, retrato_ids_base)
+                with self._condicao:
+                    if self.falha is not None:
+                        raise ErroLote("batch conductor failed: %s: %s" % (type(self.falha).__name__, self.falha))
+                    if self._parar:
+                        raise ErroLote("batch conductor stopped")
+                    if self._geracao_admissao != geracao:
+                        continue
+                    if em_curso or escolha is None:
                         self._condicao.wait()
                         continue
-                    escolha = self._escolher_vaga(chave)
-                    livre, base, fnv_escolhido, via_radix = escolha if escolha is not None else (None, 0, None, False)
-                else:
-                    livre, base, fnv_escolhido, via_radix = (
-                        next((i for i, s in enumerate(self._vagas) if s is None), None), 0, None, False)
-                if livre is not None:
-                    break
-                self._condicao.wait()
-            plano_base = (list(plano) if not self.prefixo_por_vaga else
-                          [n for _posicao, n in plano_prefill_reaproveitado(len(ids), base, self.capacidade_linha)])
-            preaquecimento = preaquecer(base, plano_base) if preaquecer is not None else None
-            self._ordem += 1
-            if not self.prefixo_por_vaga:
-                sequencia = SequenciaLote(id_requisicao, livre, ids, plano, maximo, self._ordem, self._relogio(),
-                                          chave=chave, imagens=imagens)
-            else:
-                if base:
-                    fnv_base = fnv_escolhido
-                    if via_radix:
-                        self._esquecer_prefixo(livre, "radix_externo")
-                        self._reaproveitamentos_radix += 1
+                    livre, base, fnv_escolhido, via_radix = escolha
+                    plano_base = [n for _posicao, n in plano_prefill_reaproveitado(len(ids), base, self.capacidade_linha)]
+                    preaquecimento = preaquecer(base, plano_base) if preaquecer is not None else None
+                    self._ordem += 1
+                    if base:
+                        fnv_base = fnv_escolhido
+                        if via_radix:
+                            self._radix.marcar_uso(base, fnv_escolhido)
+                            self._esquecer_prefixo(livre, "radix_externo")
+                        else:
+                            self._uso_prefixos[livre] = self._ordem
                     else:
-                        self._uso_prefixos[livre] = self._ordem
-                else:
-                    fnv_base = None
-                    # O HOST descarta o prefixo da vaga ao aceitar a primeira linha de uma requisição de base 0.
-                    self._esquecer_prefixo(livre, "base_zero")
-                sequencia = SequenciaLote(id_requisicao, livre, ids, plano_base, maximo, self._ordem, self._relogio(),
-                                          base, fnv_base, guarda, fnv_guarda, via_radix=bool(base) and via_radix,
-                                          chave=chave, imagens=imagens)
-                if base and tem_marcas(sequencia.chave):
-                    pos_c, fnv_c = self._hash_ids_conhecido(sequencia.ids, base)
-                    if pos_c > 0:
+                        fnv_base = None
+                        # O HOST descarta o prefixo da vaga ao aceitar a primeira linha de uma requisição de base 0.
+                        self._esquecer_prefixo(livre, "base_zero")
+                    sequencia = SequenciaLote(id_requisicao, livre, ids, plano_base, maximo, self._ordem, self._relogio(),
+                                              base, fnv_base, guarda, fnv_guarda, via_radix=bool(base) and via_radix,
+                                              chave=chave, imagens=imagens, temperatura=temperatura, top_p=top_p,
+                                              top_k=top_k, seed=seed, chave_mv=chave_mv)
+                    if base and com_marcas and pos_c > 0:
                         sequencia.fnv_ids_pos, sequencia.fnv_ids_acum = pos_c, fnv_c
-            sequencia.preaquecimento, sequencia.preaquecer = preaquecimento, preaquecer
-            if publicar is not None:
-                sequencia.publicar, sequencia.imagens_prontas = publicar, False
-                sequencia.caixa.put(("publicar", sequencia.base))
-            self._vagas[livre] = sequencia
-            self._condicao.notify_all()
-            return sequencia
+                    sequencia.preaquecimento, sequencia.preaquecer = preaquecimento, preaquecer
+                    if publicar is not None:
+                        sequencia.publicar, sequencia.imagens_prontas = publicar, False
+                        sequencia.caixa.put(("publicar", sequencia.base))
+                    self._vagas[livre] = sequencia
+                    self._geracao_admissao += 1
+                    self._condicao.notify_all()
+                    return sequencia
+            else:
+                with self._condicao:
+                    while True:
+                        if self.falha is not None:
+                            raise ErroLote("batch conductor failed: %s: %s" % (type(self.falha).__name__, self.falha))
+                        if self._parar:
+                            raise ErroLote("batch conductor stopped")
+                        livre = next((i for i, s in enumerate(self._vagas) if s is None), None)
+                        if livre is not None:
+                            break
+                        self._condicao.wait()
+                    plano_base = list(plano)
+                    preaquecimento = preaquecer(0, plano_base) if preaquecer is not None else None
+                    self._ordem += 1
+                    sequencia = SequenciaLote(id_requisicao, livre, ids, plano, maximo, self._ordem, self._relogio(),
+                                              chave=chave, imagens=imagens, temperatura=temperatura, top_p=top_p,
+                                              top_k=top_k, seed=seed, chave_mv=chave_mv)
+                    sequencia.preaquecimento, sequencia.preaquecer = preaquecimento, preaquecer
+                    if publicar is not None:
+                        sequencia.publicar, sequencia.imagens_prontas = publicar, False
+                        sequencia.caixa.put(("publicar", sequencia.base))
+                    self._vagas[livre] = sequencia
+                    self._geracao_admissao += 1
+                    self._condicao.notify_all()
+                    return sequencia
 
     def prever_base(self, ids: list[int]) -> int:
         """Base que a admissão daria agora a este prompt, sem mudar nada.
@@ -378,9 +433,18 @@ class CondutorLote:
         """
         if not self.prefixo_por_vaga:
             return 0
+        ids_mv = empacotar_ids_i32(ids)
         with self._condicao:
-            escolha = self._escolher_vaga(ids)
-            return escolha[1] if escolha is not None else 0
+            livres = [v for v, s in enumerate(self._vagas) if s is None]
+            if not livres:
+                return 0
+            prefixos_livres = [
+                (v, self._prefixos[v], self._prefixos_mv[v], self._fnv_prefixos[v], self._uso_prefixos[v])
+                for v in livres
+            ]
+            nos_radix = self._radix.retrato_nos()
+        _em_curso, escolha = self._avaliar_admissao_retrato(ids, ids_mv, (), prefixos_livres, nos_radix)
+        return escolha[1] if escolha is not None else 0
 
     def esquecer_prefixos(self, motivo: str) -> None:
         """Esquece os prefixos de todas as vagas (fim da troca ou falha).
@@ -393,6 +457,7 @@ class CondutorLote:
             for vaga in range(self.capacidade):
                 self._esquecer_prefixo(vaga, motivo)
             self._radix.limpar()
+            self._geracao_admissao += 1
 
     def telemetria_prefixo(self) -> dict | None:
         """Retrato do prefixo por vaga e dos contadores.
@@ -497,7 +562,95 @@ class CondutorLote:
                 lote["blocos_agrupados_d0"] = self._blocos_agrupados_d0
             return {"sequencias": sequencias, "lote": lote}
 
-    # ------------------------------------------------------------------ prefixo por vaga (sob a condição)
+    # ------------------------------------------------------------------ prefixo por vaga (retratos e helpers)
+
+    def _retrato_hashes_chave(self) -> list[tuple[list[int], memoryview | None, int]]:
+        """Captura retrato raso dos prefixos com FNV conhecido (árvore Radix + vagas), sob `self._condicao`.
+
+        @return list[tuple[list[int], memoryview | None, int]] tuplas `(prefixo_ids, prefixo_mv, fnv)`.
+        @llmdoc O(nós + vagas), ~1 µs; permite comparar prefixos fora da trava de decode.
+        """
+        itens = [(prefixo_ids, prefixo_mv, fnv) for _pos, fnv, prefixo_ids, prefixo_mv in self._radix.retrato_nos()]
+        for guardados, mv, fnv in zip(self._prefixos, self._prefixos_mv, self._fnv_prefixos):
+            if fnv is not None and guardados:
+                itens.append((guardados, mv, fnv))
+        return itens
+
+    def _retrato_hashes_ids(self) -> list[tuple[list[int], memoryview | None, int]]:
+        """Captura retrato raso dos prefixos de IDs puros (árvore Radix + vagas + `_hashes_ids`), sob `self._condicao`.
+
+        @return list[tuple[list[int], memoryview | None, int]] tuplas `(prefixo_ids, prefixo_mv, fnv)`.
+        @llmdoc Usado para continuar `fnv1a64_ids` de prompts com imagem fora de `self._condicao`.
+        """
+        itens = self._retrato_hashes_chave()
+        itens.extend(self._hashes_ids)
+        return itens
+
+    @staticmethod
+    def _buscar_hash_em_retrato(alvo: list[int], limite: int, alvo_mv: memoryview | None,
+                                retrato: list[tuple[list[int], memoryview | None, int]]) -> tuple[int, int | None]:
+        """Encontra o maior prefixo de `alvo` até `limite` dentro de um retrato já capturado (fora de trava).
+
+        @param alvo chave ou lista de IDs do prompt.
+        @param limite maior posição aceita.
+        @param alvo_mv `memoryview` opcional de `alvo`.
+        @param retrato tuplas `(prefixo_ids, prefixo_mv, fnv)`.
+        @return tuple[int, int | None] `(melhor_posicao, melhor_fnv)` ou `(0, None)`.
+        @llmdoc Comparação zero-copy via `chave_igual_prefixo`, sem segurar `self._condicao`.
+        """
+        melhor_posicao, melhor_fnv = 0, None
+        for guardados, pref_mv, fnv in retrato:
+            g = len(guardados)
+            if melhor_posicao < g <= limite and chave_igual_prefixo(alvo, guardados, g, alvo_mv, pref_mv):
+                melhor_posicao, melhor_fnv = g, fnv
+        return melhor_posicao, melhor_fnv
+
+    @staticmethod
+    def _avaliar_admissao_retrato(
+        ids: list[int],
+        ids_mv: memoryview | None,
+        vagas_prefill,
+        prefixos_livres,
+        nos_radix,
+    ) -> tuple[bool, tuple[int, int, int | None, bool] | None]:
+        """Avalia coalescência Radix e escolha de vaga/base fora de `self._condicao` sobre um retrato imutável.
+
+        @param ids chave de identidade do novo prompt.
+        @param ids_mv `memoryview` int32 de `ids` (ou None com imagens).
+        @param vagas_prefill tuplas `(guarda, consumidos, chave_vaga, chave_vaga_mv)` das vagas em prefill.
+        @param prefixos_livres tuplas `(vaga, guardados, guardados_mv, fnv, uso)` das vagas livres.
+        @param nos_radix tuplas `(pos, fnv, prefixo_ids, prefixo_mv)` de `ArvorePrefixoRadix.retrato_nos()`.
+        @return tuple `(em_curso, escolha)` onde `em_curso` indica espera por coalescência e `escolha` é
+                `(vaga, base, fnv_base, via_radix)` ou None sem vaga livre.
+        @llmdoc Preserva exatamente a política anterior (`_prefill_mesmo_prefixo_em_curso` + `_escolher_vaga`), sem
+                alocar fatias `ids[:pos]` e sem bloquear o laço de decode durante a comparação.
+        """
+        total = len(ids)
+        base_radix, fnv_radix = 0, None
+        for pos, fnv, prefixo_ids, prefixo_mv in nos_radix:
+            if pos > base_radix and total > pos and chave_igual_prefixo(ids, prefixo_ids, pos, ids_mv, prefixo_mv):
+                base_radix, fnv_radix = pos, fnv
+        for g, consumidos, chave_vaga, chave_vaga_mv in vagas_prefill:
+            if g > base_radix and total > g and consumidos < g and chave_igual_prefixo(ids, chave_vaga, g, ids_mv, chave_vaga_mv):
+                return True, None
+        if not prefixos_livres:
+            return False, None
+        melhor_local, base_local, fnv_local = None, 0, None
+        for vaga, guardados, guardados_mv, fnv, _uso in prefixos_livres:
+            g = len(guardados)
+            if g > base_local and total > g and chave_igual_prefixo(ids, guardados, g, ids_mv, guardados_mv):
+                melhor_local, base_local, fnv_local = vaga, g, fnv
+        if base_radix > base_local and fnv_radix is not None:
+            sem_prefixo = [v for v, guardados, *_ in prefixos_livres if not guardados]
+            alvo = sem_prefixo[0] if sem_prefixo else min(prefixos_livres, key=lambda item: (item[4], item[0]))[0]
+            return False, (alvo, base_radix, fnv_radix, True)
+        if melhor_local is not None:
+            return False, (melhor_local, base_local, fnv_local, False)
+        sem_prefixo = [v for v, guardados, *_ in prefixos_livres if not guardados]
+        if sem_prefixo:
+            return False, (sem_prefixo[0], 0, None, False)
+        alvo_lru = min(prefixos_livres, key=lambda item: (item[4], item[0]))[0]
+        return False, (alvo_lru, 0, None, False)
 
     def _prefill_mesmo_prefixo_em_curso(self, ids: list[int]) -> bool:
         """Indica se alguma vaga ativa está calculando um prefixo G>=2048 que também é prefixo exato de `ids`.
@@ -506,13 +659,14 @@ class CondutorLote:
         @return bool True se compensa aguardar essa vaga finalizar a guarda G para reaproveitar via Radix.
         @llmdoc Evita que requisições concorrentes com o mesmo system prompt/documento façam prefill frio duplicado.
         """
+        ids_mv = empacotar_ids_i32(ids)
         total = len(ids)
-        base_radix, _ = self._radix.consultar_melhor(ids)
+        base_radix, _ = self._radix.consultar_melhor(ids, ids_mv)
         for s in self._vagas:
             if s is None or s.estado not in ("entrando", "lendo"):
                 continue
             g = s.guarda or 0
-            if g > base_radix and total > g and s.consumidos < g and ids[:g] == s.chave[:g]:
+            if g > base_radix and total > g and s.consumidos < g and chave_igual_prefixo(ids, s.chave, g, ids_mv, s.chave_mv):
                 return True
         return False
 
@@ -522,17 +676,10 @@ class CondutorLote:
         @param ids chave de identidade do prompt (os IDs, com o hash de cada imagem na primeira posição dela).
         @param limite maior posição aceita (a guarda do prompt).
         @return tuple (posição, fnv) ou (0, None) sem prefixo conhecido.
-        @llmdoc Chamada sob a condição; só leitura (não mexe em uso nem no LRU da árvore). Olha todas as vagas, livres
-                ou não: `_prefixos[v]` e `_fnv_prefixos[v]` andam juntos (anotados na mesma linha quando a guarda
-                responde) e cada nó da árvore guarda o fnv dos próprios ids, então o hash devolvido é o
-                `fnv1a64_ids(ids[:posição])`, e o par continua valendo depois que a condição é solta.
+        @llmdoc Chamada sob a condição; só leitura (não mexe em uso nem no LRU da árvore).
         """
-        melhor_posicao, melhor_fnv = self._radix.hash_conhecido(ids, limite)
-        for guardados, fnv in zip(self._prefixos, self._fnv_prefixos):
-            g = len(guardados)
-            if fnv is not None and melhor_posicao < g <= limite and ids[:g] == guardados:
-                melhor_posicao, melhor_fnv = g, fnv
-        return melhor_posicao, melhor_fnv
+        ids_mv = empacotar_ids_i32(ids)
+        return self._buscar_hash_em_retrato(ids, limite, ids_mv, self._retrato_hashes_chave())
 
     def _hash_ids_conhecido(self, ids: list[int], limite: int) -> tuple[int, int | None]:
         """Maior prefixo dos IDs puros de um prompt com imagens (até `limite`) cujo `fnv1a64_ids` já é conhecido.
@@ -540,30 +687,31 @@ class CondutorLote:
         @param ids IDs do prompt (sem as marcas da chave).
         @param limite maior posição aceita (a guarda do prompt).
         @return tuple (posição, `fnv1a64_ids(ids[:posição])`) ou (0, None).
-        @llmdoc Chamada sob a condição; só leitura. Duas fontes: os hashes de IDs lembrados das guardas com imagem
-                anteriores (`_lembrar_hash_ids`, o turno seguinte de uma conversa com imagem continua daqui) e os
-                prefixos só de texto das vagas e da árvore (`_hash_conhecido` com os IDs puros: só uma chave sem marcas
-                é igual a uma lista de IDs, e o fnv dela é o dos IDs).
+        @llmdoc Chamada sob a condição; só leitura.
         """
-        melhor_posicao, melhor_fnv = self._hash_conhecido(ids, limite)
-        for lembrados, fnv in self._hashes_ids:
-            g = len(lembrados)
-            if melhor_posicao < g <= limite and ids[:g] == lembrados:
-                melhor_posicao, melhor_fnv = g, fnv
-        return melhor_posicao, melhor_fnv
+        ids_mv = empacotar_ids_i32(ids)
+        return self._buscar_hash_em_retrato(ids, limite, ids_mv, self._retrato_hashes_ids())
 
-    def _lembrar_hash_ids(self, ids: list[int], fnv: int) -> None:
+    def _lembrar_hash_ids(self, ids: list[int], fnv: int, ids_mv: memoryview | None = None) -> None:
         """Lembra o `fnv1a64_ids` dos IDs [0, G) de uma guarda com imagem (chamada sob a condição).
 
         @param ids IDs puros [0, G).
         @param fnv `fnv1a64_ids(ids)`.
+        @param ids_mv `memoryview` opcional já empacotado fora da condição.
         @return None
         @llmdoc Lista curta, a mais recente por último, com no máximo `2 × capacidade` entradas: o hash é função só dos
                 IDs, então nunca fica velho, nem entre trocas; a mais antiga sai quando a lista enche.
         """
-        self._hashes_ids = [(l, f) for l, f in self._hashes_ids if len(l) != len(ids) or l != ids]
-        self._hashes_ids.append((list(ids), fnv))
+        copia = list(ids)
+        mv = ids_mv if ids_mv is not None else empacotar_ids_i32(copia)
+        self._hashes_ids = [
+            (l, l_mv, f)
+            for l, l_mv, f in self._hashes_ids
+            if len(l) != len(copia) or not chave_igual_prefixo(l, copia, len(copia), l_mv, mv)
+        ]
+        self._hashes_ids.append((copia, mv, fnv))
         del self._hashes_ids[:-2 * self.capacidade]
+        self._geracao_admissao += 1
 
     def _escolher_vaga(self, ids: list[int]) -> tuple[int, int, int | None, bool] | None:
         """Vaga livre e base para um prompt, combinando cache local por vaga e árvore Radix compartilhada.
@@ -574,26 +722,18 @@ class CondutorLote:
                 Radix compartilhada oferece prefixo maior (ex.: calculado por outra vaga ou turno anterior), escolhe
                 vaga livre sem prefixo ou LRU com `via_radix=True`.
         """
+        ids_mv = empacotar_ids_i32(ids)
         livres = [v for v, s in enumerate(self._vagas) if s is None]
         if not livres:
             return None
-        melhor_local, base_local = None, 0
-        for vaga in livres:
-            guardados = self._prefixos[vaga]
-            g = len(guardados)
-            if g > base_local and len(ids) > g and ids[:g] == guardados:
-                melhor_local, base_local = vaga, g
-        base_radix, fnv_radix = self._radix.consultar_melhor(ids)
-        if base_radix > base_local and fnv_radix is not None:
-            sem_prefixo = [v for v in livres if not self._prefixos[v]]
-            alvo = sem_prefixo[0] if sem_prefixo else min(livres, key=lambda v: (self._uso_prefixos[v], v))
-            return alvo, base_radix, fnv_radix, True
-        if melhor_local is not None:
-            return melhor_local, base_local, self._fnv_prefixos[melhor_local], False
-        sem_prefixo = [v for v in livres if not self._prefixos[v]]
-        if sem_prefixo:
-            return sem_prefixo[0], 0, None, False
-        return min(livres, key=lambda v: (self._uso_prefixos[v], v)), 0, None, False
+        prefixos_livres = [
+            (v, self._prefixos[v], self._prefixos_mv[v], self._fnv_prefixos[v], self._uso_prefixos[v])
+            for v in livres
+        ]
+        _em_curso, escolha = self._avaliar_admissao_retrato(ids, ids_mv, (), prefixos_livres, self._radix.retrato_nos())
+        if escolha is not None and escolha[3] and escolha[1] and escolha[2] is not None:
+            self._radix.marcar_uso(escolha[1], escolha[2])
+        return escolha
 
     def _esquecer_prefixo(self, vaga: int, motivo: str) -> None:
         """Esquece o prefixo de uma vaga, contando a invalidação se havia algum (chamada sob a condição).
@@ -606,31 +746,31 @@ class CondutorLote:
         if self._prefixos[vaga]:
             self._invalidacoes += 1
             self._ultimo_motivo_invalidacao = motivo
-        self._prefixos[vaga], self._fnv_prefixos[vaga] = [], None
+        self._prefixos[vaga], self._prefixos_mv[vaga], self._fnv_prefixos[vaga] = [], None, None
+        self._geracao_admissao += 1
 
     def _readmitir_sem_prefixo(self, s: SequenciaLote) -> None:
-        """Devolve a `entrando`, com base 0, a sequência cujo `entrar` pela árvore Radix foi recusado (sob a condição).
+        """Devolve a `entrando`, com base 0, a sequência cujo `entrar` com prefixo (`base > 0`) foi recusado (sob a condição).
 
-        @param s sequência admitida com `via_radix`, ainda sem `entrou` e sem encerramento pedido (quem chama confere
-               `s.encerrar` sob a mesma condição).
+        @param s sequência admitida com `base > 0` (local ou Radix), ainda sem `entrou` e sem encerramento pedido
+               (quem chama confere `s.encerrar` sob a mesma condição).
         @return None
         @throws o que o `preaquecer` da admissão levantar (antes de qualquer mudança na sequência).
-        @llmdoc O espelho Python não acompanha o despejo do HOST (limites e LRU diferentes, guardas puladas), então o
-                `entrar` pela árvore pode ser recusado sem culpa do cliente. A sequência fica na mesma vaga e com a
-                mesma ordem e é tratada como uma admissão de base 0: plano `plano_prefill_reaproveitado` da base 0,
-                sem fnv na linha `entrar`, e o pré-aquecimento E16 refeito com a base e o plano novos (o antigo fica
-                com quem o criou, que o junta no encerramento). O prefixo local da vaga já foi esquecido na admissão
-                pela árvore; o HOST descarta o dele ao aceitar a primeira linha, como em toda base 0. O reaproveitamento
-                cross-vaga contado na admissão é descontado, porque não aconteceu. Com imagens publicadas para a base
-                antiga (alguma com a fonte `prefixo`, sem pixels na seção), a seção é solta e a sequência volta a
-                esperar a publicação para a base 0 (item `publicar` da caixa).
+        @llmdoc O espelho Python não acompanha despejos assíncronos do HOST (nem na árvore Radix nem no prefixo local
+                da vaga sob pressão do pool KV compartilhado), então o `entrar` com `reaproveitar > 0` pode voltar
+                recusado sem culpa do cliente. A sequência fica na mesma vaga e com a mesma ordem e é tratada como uma
+                admissão de base 0: plano `plano_prefill_reaproveitado` da base 0, sem fnv na linha `entrar`, e o
+                pré-aquecimento E16 refeito com a base e o plano novos (o antigo fica com quem o criou, que o junta no
+                encerramento). Como `_reaproveitamentos_radix` só é contado quando `entrar` e imagens são aceitos, não
+                há desconto a desfazer aqui. Com imagens publicadas para a base antiga (alguma com a fonte `prefixo`,
+                sem pixels na seção), a seção é solta e a sequência volta a esperar a publicação para a base 0.
         """
         plano = [n for _posicao, n in plano_prefill_reaproveitado(len(s.ids), 0, self.capacidade_linha)]
         preaquecimento = s.preaquecer(0, plano) if s.preaquecer is not None else None
         s.base, s.fnv_base, s.consumidos, s.consumidos_item, s.via_radix, s.plano = 0, None, 0, 0, False, plano
         s.fnv_ids_pos, s.fnv_ids_acum = 0, None
         s.preaquecimento = preaquecimento
-        self._reaproveitamentos_radix -= 1
+        self._geracao_admissao += 1
         if s.publicar is not None and any(i.fonte == FONTE_IMAGEM_PREFIXO for i in s.imagens):
             # Com base 0 toda imagem leva pixels: quem conduz publica de novo, e o `entrar` espera a entrega.
             self._soltar_secao(s)
@@ -845,7 +985,8 @@ class CondutorLote:
                 self._liberar(alvo)
             return
         if acao == "entrar":
-            linha = linha_entrar(alvo.vaga, len(alvo.ids), alvo.maximo, alvo.base, alvo.fnv_base)
+            linha = linha_entrar(alvo.vaga, len(alvo.ids), alvo.maximo, alvo.base, alvo.fnv_base,
+                                 temperatura=alvo.temperatura, top_p=alvo.top_p, top_k=alvo.top_k, seed=alvo.seed)
             try:
                 ler_entrada(self._enviar(linha), alvo.vaga)
             except (RecusaSequencia, RecusaLinha) as recusa:
@@ -862,13 +1003,17 @@ class CondutorLote:
                         self._esquecer_prefixo(alvo.vaga, "recusa")
                         if alvo.base:
                             self._radix.esquecer_chave(alvo.base, alvo.fnv_base)
-                        if alvo.via_radix and not alvo.encerrar:
+                        recusa_prefixo_salvo = (
+                            isinstance(recusa, RecusaSequencia)
+                            and ("outside the saved prefix" in recusa.motivo
+                                 or "differs from the saved prefix" in recusa.motivo)
+                        )
+                        if (alvo.via_radix or (alvo.base > 0 and recusa_prefixo_salvo)) and not alvo.encerrar:
                             try:
                                 self._readmitir_sem_prefixo(alvo)
                                 return
                             except Exception as erro:
                                 # Só a requisição dona cai, como na admissão normal: o HOST não aceitou linha dela.
-                                self._reaproveitamentos_radix -= 1
                                 self._liberar(alvo)
                                 alvo.caixa.put(("falha_sequencia", erro))
                                 return
@@ -882,6 +1027,8 @@ class CondutorLote:
                 if alvo.base:
                     self._reaproveitamentos += 1
                     self._tokens_reaproveitados += alvo.base
+                    if alvo.via_radix:
+                        self._reaproveitamentos_radix += 1
             return
         if acao == "prefill":
             self._prefill(alvo)
@@ -942,8 +1089,6 @@ class CondutorLote:
                     with self._condicao:
                         if self.prefixo_por_vaga:
                             self._esquecer_prefixo(s.vaga, "recusa")
-                            if s.via_radix:
-                                self._reaproveitamentos_radix -= 1
                         self._liberar(s)
                         if recusa_imagem_do_pedido(recusa.motivo):
                             s.caixa.put(("recusa", recusa))
@@ -1045,10 +1190,12 @@ class CondutorLote:
                 self._vaga_bloco_npu_ativa = None
             if guardar_fronteira:
                 self._prefixos[s.vaga] = s.chave[:pos_novo]
+                self._prefixos_mv[s.vaga] = s.chave_mv[:pos_novo] if s.chave_mv is not None else None
                 self._fnv_prefixos[s.vaga] = fnv_pos
                 self._uso_prefixos[s.vaga] = s.ordem
                 if fnv_pos is not None:
                     self._radix.registrar(s.chave[:pos_novo], pos_novo, fnv_pos)
+                self._geracao_admissao += 1
                 self._condicao.notify_all()
             if not s.prompt_consumido():
                 s.caixa.put(("progresso", s.consumidos / len(s.ids)))
@@ -1058,6 +1205,8 @@ class CondutorLote:
             agora = self._relogio()
             s.posicao, s.ancora, s.primeiro_token_em = len(s.ids), token, agora
             s.estado = "gerando"
+            self._geracao_admissao += 1
+            self._condicao.notify_all()
             s.caixa.put(("progresso", 1.0))
             self._comprometer(s, [token], agora)
 
@@ -1159,6 +1308,7 @@ class CondutorLote:
         for outra in self._vagas:
             if outra is not None:
                 outra.aguardando_pool_kv = False
+        self._geracao_admissao += 1
         self._condicao.notify_all()
 
     def _falhar(self, erro: BaseException) -> None:
@@ -1180,6 +1330,7 @@ class CondutorLote:
                     self._soltar_secao(s)
                     s.caixa.put(("erro", erro))
                     self._vagas[i] = None
+            self._geracao_admissao += 1
             self._condicao.notify_all()
 
     def _soltar_secao(self, s: SequenciaLote) -> None:

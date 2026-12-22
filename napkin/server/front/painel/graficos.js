@@ -14,14 +14,35 @@
 'use strict';
 
 const Graficos = (() => {
+  let _temaCores = null;
+  const _cacheCores = new Map();
+
   /**
-   * Lê uma variável CSS do tema atual.
+   * Limpa o cache de cores CSS (útil após troca de tema ou alteração dinâmica de variáveis).
+   * @returns {void}
+   * @llmdoc Chamado automaticamente por `cor(nome)` sempre que `document.documentElement.dataset.tema` muda.
+   */
+  function limparCacheCores() {
+    _cacheCores.clear();
+    _temaCores = null;
+  }
+
+  /**
+   * Lê uma variável CSS do tema atual com cache por tema para evitar `getComputedStyle` repetido por quadro.
    * @param {string} nome Nome da variável, com os dois hífens (ex.: `--serie-1`).
    * @returns {string} Valor da variável sem espaços.
-   * @llmdoc Usado por todos os desenhos; chamado a cada quadro para acompanhar a troca de tema.
+   * @llmdoc Invalida automaticamente o cache quando `document.documentElement.dataset.tema` muda.
    */
   function cor(nome) {
-    return getComputedStyle(document.documentElement).getPropertyValue(nome).trim();
+    const temaAtual = document.documentElement.dataset.tema || '';
+    if (_temaCores !== temaAtual) {
+      _cacheCores.clear();
+      _temaCores = temaAtual;
+    }
+    if (_cacheCores.has(nome)) return _cacheCores.get(nome);
+    const valor = getComputedStyle(document.documentElement).getPropertyValue(nome).trim();
+    _cacheCores.set(nome, valor);
+    return valor;
   }
 
   /**
@@ -369,5 +390,5 @@ const Graficos = (() => {
       marcas;
   }
 
-  return { cor, comAlfa, desenharSparkline, desenharPaineis, pontosNaJanela, desenharArco };
+  return { cor, limparCacheCores, comAlfa, desenharSparkline, desenharPaineis, pontosNaJanela, desenharArco };
 })();

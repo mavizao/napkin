@@ -87,6 +87,8 @@ public:
           tabela_engram_(tabela_engram),
           quente_engram_(quente_engram),
           eos_(eos),
+          arena_base_(arena_base),
+          arena_bytes_(arena_bytes),
           arena_v_(lote_real_m16::fatiar_arena_verify_m16(arena_base, arena_bytes)),
           arena_d_(lote_real_m16::fatiar_arena_draft_m16(arena_base, arena_bytes, 1, 7, grupos_max_qsa)) {
         using namespace megakernel::lote_real_m16;
@@ -336,16 +338,24 @@ public:
      *   ficam em ordem no mesmo fluxo nulo até a espera do fim. Essa espera fica: ela libera ent_d_host_ para o
      *   próximo re-draft, que o reescreve no HOST sem esperar antes.
      */
-    ResultadoVerifyAdaptativoB1 executar_verify_t8(const std::array<int64_t, 8>& tokens,
-                                                   const std::array<int64_t, 2>& contexto_engram,
-                                                   int32_t posicao,
-                                                   const std::vector<ControleGDN>& controles_gdn,
-                                                   int32_t limite_n,
-                                                   uint64_t destino_hidden_ancora) override {
+    ResultadoVerifyAdaptativoB1 executar_verify_t8(
+        const std::array<int64_t, 8>& tokens,
+        const std::array<int64_t, 2>& contexto_engram,
+        int32_t posicao,
+        const std::vector<ControleGDN>& controles_gdn,
+        int32_t limite_n,
+        uint64_t destino_hidden_ancora,
+        const megakernel::amostragem::ConfigAmostragemReq* amostragem = nullptr) override {
         using namespace megakernel::lote_real_m16;
-        if (controles_gdn.size() != size_t(CAMADAS_GDN) || limite_n < 1 || limite_n > ADAPT_T8 || !destino_hidden_ancora)
+        if (controles_gdn.size() != size_t(CAMADAS_GDN) || posicao < 0 || limite_n < 1 || limite_n > ADAPT_T8 ||
+            !destino_hidden_ancora)
             throw std::runtime_error("adaptive B1: invalid arguments in executar_verify_t8");
-        if (!grafo_v8_exec_) capturar_verify_t8();
+        const bool estocastico = (amostragem != nullptr && amostragem->ativa());
+        if (estocastico) {
+            if (!grafo_v8_stoch_exec_) capturar_verify_t8_estocastico_();
+        } else {
+            if (!grafo_v8_exec_) capturar_verify_t8();
+        }
 
         // 1) Prepara entradas no buffer fixado (tokens, comprimentos, controles GDN, limite_n).
         for (int j = 0; j < ADAPT_T8; ++j) {
@@ -366,6 +376,12 @@ public:
                                              sizeof(ent_v_host_->gdn_controle) + sizeof(ent_v_host_->limite_n),
                                              hipMemcpyHostToDevice, nullptr),
                               "adapt v8 gdn+lim H2D");
+        if (estocastico) {
+            const auto p_am = megakernel::amostragem::montar_param_amostragem(*amostragem, uint64_t(posicao));
+            exigir_hip_verify_m16(hipMemcpyAsync(param_amostragem_dev_, &p_am, sizeof(p_am),
+                                                 hipMemcpyHostToDevice, nullptr),
+                                  "adapt v8 param_amostragem H2D");
+        }
 
         // 2) Engram no fluxo para os 8 tokens gravando direto em ent_v_dev_->engram_slots.
         const int32_t inicios[2] = {0, ADAPT_T8};
@@ -377,7 +393,8 @@ public:
         if (tri_sujo_) garantir_triagem_limpa_();
         try {
             exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "adapt v8 ev0");
-            exigir_hip_verify_m16(hipGraphLaunch(grafo_v8_exec_, nullptr), "adapt v8 launch");
+            exigir_hip_verify_m16(hipGraphLaunch(estocastico ? grafo_v8_stoch_exec_ : grafo_v8_exec_, nullptr),
+                                  estocastico ? "adapt v8 stoch launch" : "adapt v8 launch");
             exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "adapt v8 ev1");
             exigir_hip_verify_m16(hipMemcpyAsync(sai_v_host_, sai_v_dev_, sizeof(SaidasVerifyAdaptativoB1),
                                                  hipMemcpyDeviceToHost, nullptr),
@@ -399,6 +416,17 @@ public:
         res.bonus = sai_v_host_->num_bonus;
         res.comprometidos = sai_v_host_->comprometidos;
         res.gpu_ms = double(ms);
+
+        // Fail-loud antes do re-draft/cópia da âncora caso o núcleo estocástico sinalize logit não-finito (-1).
+        if (estocastico) {
+            for (int j = 0; j < ADAPT_T8; ++j) {
+                if (res.greedy[size_t(j)] < 0) {
+                    throw std::runtime_error(
+                        "adaptive verify B1: non-finite logits during stochastic sampling at position " +
+                        std::to_string(j));
+                }
+            }
+        }
 
         // 4) Atualiza o KV causal do draft com as (comprometidos - 1) linhas aceitas e copia linha (n-1) para a4_.hidden[0].
         const int32_t n = res.comprometidos;
@@ -484,7 +512,7 @@ private:
         try {
             exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal), "adapt begin cap v8");
             em_captura = true;
-            enfileirar_cadeia_verify_t8(cap);
+            enfileirar_cadeia_verify_t8(cap, false);
             em_captura = false;
             exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_v8_), "adapt end cap v8");
             exigir_hip_verify_m16(hipGraphInstantiate(&grafo_v8_exec_, grafo_v8_, nullptr, nullptr, 0),
@@ -506,8 +534,74 @@ private:
         exigir_hip_verify_m16(hipStreamDestroy(cap), "adapt destroy stream v8");
     }
 
-    /** Enfileira toda a cadeia de 48 camadas + PLE + lm_head + argmax + publicação para V = 1, T = 8 (δ = 0). */
-    void enfileirar_cadeia_verify_t8(hipStream_t fluxo) {
+    /**
+     * Captura sob demanda o hipGraphExec_t estocástico do verify T = 8 (`cabeca_faixa_wmma_lote_m16<2, true>` +
+     * `amostrar_verificar_mtp_adaptativo_b1` + `consolidar_verificar_estocastico_adaptativo_b1` + publicação PLE/GDN),
+     * reutilizando o rabo da `ArenaM8B` quando cabe ou alocando `logits_stoch_own_dev_`.
+     *
+     * @return void
+     * @throws std::runtime_error erro HIP na alocação ou na captura do grafo
+     * @llmdoc Nunca executa nem aloca em sessões puras `T = 0`, preservando `grafo_v8_exec_` 100% intacto (`δ = 0`).
+     */
+    void capturar_verify_t8_estocastico_() {
+        if (grafo_v8_stoch_exec_) return;
+        using namespace megakernel::lote_real_m16;
+        if (!param_amostragem_dev_) {
+            exigir_hip_verify_m16(
+                hipMalloc(reinterpret_cast<void**>(&param_amostragem_dev_),
+                          sizeof(megakernel::amostragem::ParamAmostragemDev)),
+                "adapt alloc param_amostragem_dev");
+            exigir_hip_verify_m16(
+                hipMemset(param_amostragem_dev_, 0, sizeof(megakernel::amostragem::ParamAmostragemDev)),
+                "adapt zero param_amostragem_dev");
+        }
+        if (!stoch_tokens_dev_) {
+            exigir_hip_verify_m16(
+                hipMalloc(reinterpret_cast<void**>(&stoch_tokens_dev_), size_t(ADAPT_T8) * sizeof(int32_t)),
+                "adapt alloc stoch_tokens_dev");
+        }
+        const uint64_t off = (arena_v_.bytes_usados + 255u) & ~uint64_t(255u);
+        const uint64_t need = uint64_t(ADAPT_T8) * uint64_t(dimensoes_modelo::VOCABULARIO) * sizeof(float);
+        if (off + need > arena_bytes_ && !logits_stoch_own_dev_) {
+            exigir_hip_verify_m16(
+                hipMalloc(reinterpret_cast<void**>(&logits_stoch_own_dev_), size_t(need)),
+                "adapt alloc logits_stoch_own_dev");
+        }
+        hipStream_t cap = nullptr;
+        bool em_captura = false;
+        exigir_hip_verify_m16(hipStreamCreateWithFlags(&cap, hipStreamNonBlocking), "adapt cap stream v8 stoch");
+        try {
+            exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal),
+                                  "adapt begin cap v8 stoch");
+            em_captura = true;
+            enfileirar_cadeia_verify_t8(cap, true);
+            em_captura = false;
+            exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_v8_stoch_), "adapt end cap v8 stoch");
+            exigir_hip_verify_m16(hipGraphInstantiate(&grafo_v8_stoch_exec_, grafo_v8_stoch_, nullptr, nullptr, 0),
+                                  "adapt inst cap v8 stoch");
+        } catch (...) {
+            if (em_captura) {
+                hipGraph_t parcial = nullptr;
+                if (hipStreamEndCapture(cap, &parcial) == hipSuccess && parcial) {
+                    (void)hipGraphDestroy(parcial);
+                }
+            }
+            if (grafo_v8_stoch_exec_) {
+                (void)hipGraphExecDestroy(grafo_v8_stoch_exec_);
+                grafo_v8_stoch_exec_ = nullptr;
+            }
+            if (grafo_v8_stoch_) {
+                (void)hipGraphDestroy(grafo_v8_stoch_);
+                grafo_v8_stoch_ = nullptr;
+            }
+            (void)hipStreamDestroy(cap);
+            throw;
+        }
+        exigir_hip_verify_m16(hipStreamDestroy(cap), "adapt destroy stream v8 stoch");
+    }
+
+    /** Enfileira toda a cadeia de 48 camadas + PLE + lm_head + argmax/amostragem + publicação para V = 1, T = 8. */
+    void enfileirar_cadeia_verify_t8(hipStream_t fluxo, bool estocastico = false) {
         using namespace megakernel::lote_real_m16;
         constexpr int V_EQ = 2;  // M = 4 * 2 = 8 (reutiliza densas VALU sem LDS, HC, QSA, MoE e triagem lm_head δ = 0)
         constexpr int M = ADAPT_T8;
@@ -822,8 +916,26 @@ private:
                            arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix);
         checar("adapt_hc_final_up");
 
-        // 5) Cabeça lm_head (triagem 2-planos WMMA 0-LDS + refino VALU 2-planos 0-LDS δ = 0) + argmax + MTP T = 8
-        if (pesos_v_.lm_head_planos && tri_sup_dev_) {
+        // 5) Cabeça lm_head + argmax/amostragem + verificação MTP T = 8
+        if (estocastico) {
+            const uint64_t off = (arena_v_.bytes_usados + 255u) & ~uint64_t(255u);
+            const uint64_t need = uint64_t(ADAPT_T8) * uint64_t(dimensoes_modelo::VOCABULARIO) * sizeof(float);
+            float* logits_dev = (off + need <= arena_bytes_)
+                ? reinterpret_cast<float*>(arena_base_ + off)
+                : logits_stoch_own_dev_;
+            hipLaunchKernelGGL((cabeca_faixa_wmma_lote_m16<V_EQ, true>), dim3(uint32_t(CABECA_FAIXAS_P4)), dim3(256),
+                               0, fluxo, arena_v_.hc_mix, pesos_v_.lm_head_peso, pesos_v_.lm_head_escala,
+                               arena_v_.argmax_val, arena_v_.argmax_idx, logits_dev);
+            checar("adapt_cabeca_faixa_wmma_stoch");
+
+            hipLaunchKernelGGL(amostrar_verificar_mtp_adaptativo_b1, dim3(uint32_t(ADAPT_T8)), dim3(256), 0, fluxo,
+                               logits_dev, banco_v_, param_amostragem_dev_, stoch_tokens_dev_);
+            checar("adapt_amostrar_mtp_t8");
+
+            hipLaunchKernelGGL(consolidar_verificar_estocastico_adaptativo_b1, dim3(1u), dim3(32), 0, fluxo,
+                               banco_v_, stoch_tokens_dev_);
+            checar("adapt_consolidar_stoch_t8");
+        } else if (pesos_v_.lm_head_planos && tri_sup_dev_) {
             hipLaunchKernelGGL((cabeca_triagem_wmma_lote_m16<V_EQ>), dim3(CABECA_TRIAGEM_BLOCOS), dim3(256), 0, fluxo,
                                pesos_v_.lm_head_planos->alto, pesos_v_.lm_head_planos->par,
                                arena_v_.hc_mix, int(dimensoes_modelo::VOCABULARIO), tri_z_,
@@ -1275,6 +1387,7 @@ private:
             g = nullptr;
         };
         destruir_grafo(grafo_v8_, grafo_v8_exec_);
+        destruir_grafo(grafo_v8_stoch_, grafo_v8_stoch_exec_);
         for (size_t i = 0; i < QUANTIDADES_DRAFT.size(); ++i) destruir_grafo(grafos_dk_[i], grafos_dk_exec_[i]);
         if (ev_ini_) { (void)hipEventDestroy(ev_ini_); ev_ini_ = nullptr; }
         if (ev_fim_) { (void)hipEventDestroy(ev_fim_); ev_fim_ = nullptr; }
@@ -1296,6 +1409,9 @@ private:
         if (tri_ticket_dev_) { (void)hipFree(tri_ticket_dev_); tri_ticket_dev_ = nullptr; }
         if (tri_saida_dev_) { (void)hipFree(tri_saida_dev_); tri_saida_dev_ = nullptr; }
         if (tri_vivos_dev_) { (void)hipFree(tri_vivos_dev_); tri_vivos_dev_ = nullptr; }
+        if (param_amostragem_dev_) { (void)hipFree(param_amostragem_dev_); param_amostragem_dev_ = nullptr; }
+        if (stoch_tokens_dev_) { (void)hipFree(stoch_tokens_dev_); stoch_tokens_dev_ = nullptr; }
+        if (logits_stoch_own_dev_) { (void)hipFree(logits_stoch_own_dev_); logits_stoch_own_dev_ = nullptr; }
     }
 
     PesosModeloVerifyM16 pesos_v_;
@@ -1304,6 +1420,8 @@ private:
     const engram::TabelaPLE& tabela_engram_;
     engram::NivelQuente& quente_engram_;
     int64_t eos_ = 0;
+    uint64_t arena_base_ = 0;
+    uint64_t arena_bytes_ = 0;
     lote_real_m16::ArenaVerifyM16 arena_v_;
     lote_real_m16::ArenaDraftM16 arena_d_;
     lote_real_m16::BancoAdaptativoB1 banco_v_{};
@@ -1334,6 +1452,11 @@ private:
 
     hipGraph_t grafo_v8_ = nullptr;
     hipGraphExec_t grafo_v8_exec_ = nullptr;
+    hipGraph_t grafo_v8_stoch_ = nullptr;
+    hipGraphExec_t grafo_v8_stoch_exec_ = nullptr;
+    megakernel::amostragem::ParamAmostragemDev* param_amostragem_dev_ = nullptr;
+    int32_t* stoch_tokens_dev_ = nullptr;
+    float* logits_stoch_own_dev_ = nullptr;
     hipGraph_t grafos_dk_[QUANTIDADES_DRAFT.size()] = {};
     hipGraphExec_t grafos_dk_exec_[QUANTIDADES_DRAFT.size()] = {};
     hipEvent_t ev_ini_ = nullptr;

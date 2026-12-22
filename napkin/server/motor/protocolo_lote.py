@@ -553,8 +553,14 @@ def ler_imagem(resposta: str, vaga: int, linhas: int) -> None:
                                 % (vaga, linhas, resposta))
 
 
-def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | None = None) -> str:
-    """Linha `entrar <s> <total> <maximo>`, com `reaproveitar=<G> fnv=<hex>` quando a base é positiva.
+TEMPERATURA_MINIMA_ESTOCASTICA = 1e-5
+"""Piso positivo para amostragem estocástica (temperaturas menores caem em greedy `T = 0`, evitando `1/T = +Inf`)."""
+
+
+def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | None = None,
+                 temperatura: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+                 seed: int | None = None) -> str:
+    """Linha `entrar <s> <total> <maximo>`, com `reaproveitar=<G> fnv=<hex>` e amostragem estocástica opcionais.
 
     @param vaga vaga livre do lote.
     @param total tokens do prompt (>= 1).
@@ -562,21 +568,42 @@ def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | N
     @param base 0 (recalcula desde o início) ou G, a posição do prefixo guardado na vaga (só com o prefixo por vaga).
     @param fnv `fnv1a64_prefixo` dos G primeiros elementos da chave do prompt (o `fnv1a64_ids` dos ids no texto puro);
            obrigatório com base positiva e proibido com base 0.
+    @param temperatura `< 1e-5` (greedy determinístico bit-exato, sem campos extras na linha) ou `[1e-5, 100]` (estocástico).
+    @param top_p núcleo de massa acumulada em (0, 1] (enviado somente com `temperatura >= 1e-5` e `top_p < 1`).
+    @param top_k corte top-K inteiro em `[0, 2^32-1]` (enviado somente com `temperatura >= 1e-5` e `top_k > 0`).
+    @param seed semente Philox-4x32-10 de 64 bits (enviada somente com `temperatura >= 1e-5` e `seed is not None`).
     @return str linha sem a quebra.
-    @throws ValueError valores fora do contrato (inclusive base que não é múltiplo positivo de 2048 abaixo de
-            `total`, ou fnv ausente, sobrando ou fora de 64 bits).
-    @llmdoc O motor dimensiona a partição do prefill da sequência por `total`. Com base 0 a linha é a de sempre, byte
-            a byte; o HOST confere G e o fnv contra o prefixo guardado e recusa limpo (`recusado_seq`) se divergirem.
+    @throws ValueError valores fora do contrato.
+    @llmdoc Com `temperatura < 1e-5` e `base == 0`, a linha é byte a byte idêntica ao contrato original.
     """
     if vaga < 0 or total < 1 or maximo < 1:
         raise ValueError("entrar outside the contract: vaga=%r total=%r maximo=%r" % (vaga, total, maximo))
+    if isinstance(temperatura, bool) or not isinstance(temperatura, (int, float)) or not (0.0 <= float(temperatura) <= 100.0):
+        raise ValueError("entrar temperature outside [0, 100]: %r" % (temperatura,))
+    if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not (0.0 < float(top_p) <= 1.0):
+        raise ValueError("entrar top_p outside (0, 1]: %r" % (top_p,))
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or not (0 <= top_k <= 0xFFFFFFFF):
+        raise ValueError("entrar top_k outside [0, 2^32-1]: %r" % (top_k,))
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or not (0 <= seed < (1 << 64))):
+        raise ValueError("entrar seed outside [0, 2^64-1]: %r" % (seed,))
     if not base:
         if fnv is not None:
             raise ValueError("entrar with base 0 does not take fnv")
-        return "entrar %d %d %d" % (vaga, total, maximo)
-    if base < 0 or base % 2048 or base >= total or fnv is None or not 0 <= fnv < 1 << 64:
-        raise ValueError("entrar with reuse outside the contract: base=%r total=%r fnv=%r" % (base, total, fnv))
-    return "entrar %d %d %d reaproveitar=%d fnv=%016x" % (vaga, total, maximo, base, fnv)
+        partes = ["entrar %d %d %d" % (vaga, total, maximo)]
+    else:
+        if base < 0 or base % 2048 or base >= total or fnv is None or not 0 <= fnv < 1 << 64:
+            raise ValueError("entrar with reuse outside the contract: base=%r total=%r fnv=%r" % (base, total, fnv))
+        partes = ["entrar %d %d %d reaproveitar=%d fnv=%016x" % (vaga, total, maximo, base, fnv)]
+    temp_f = float(temperatura)
+    if temp_f >= TEMPERATURA_MINIMA_ESTOCASTICA:
+        partes.append("temp=%.6g" % temp_f)
+        if float(top_p) < 1.0:
+            partes.append("top_p=%.6g" % float(top_p))
+        if top_k > 0:
+            partes.append("top_k=%d" % top_k)
+        if seed is not None:
+            partes.append("seed=%d" % seed)
+    return " ".join(partes)
 
 
 def linha_bloco(vaga: int, posicao: int, tokens: Iterable[int]) -> str:

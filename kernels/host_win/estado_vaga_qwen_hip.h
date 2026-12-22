@@ -585,7 +585,7 @@ inline std::vector<Ligacao> sintetizar_forma_publicar_qwen(const Plano& plano) {
     std::vector<BufferManifesto> man;
     adicionar_buf_manifesto(man, "L01.ple.conv.entrada", "f32", "temporario", 4ull * HC_LARGURA);
     adicionar_buf_manifesto(man, "L01.ple.ple_conv_state", "bf16", "estado", uint64_t(HC_LARGURA) * 9u);
-    adicionar_buf_manifesto(man, "mtp.num_bonus", "i32", "temporario", 1u);
+    adicionar_buf_manifesto(man, "mtp.num_bonus", "i32", "entrada", 1u);
     return ligar_programa(plano, man);
 }
 

@@ -668,10 +668,19 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         auto* cabeca = cursorCabeca.reservar<f3s::ResultadoCabeca>(1);
         prefill_denso::lancar_cabeca_prompt(int(m), configuracao.blocosCabeca, modelo.cabeca.peso,
             modelo.cabeca.escala, entrada, parciais, planoCabeca.bytesParciais, contador, cabeca, fluxo);
-        if (configuracao.logitsDiagnostico) {
+        const bool usarAmostragem = !configuracao.pularCabeca && configuracao.amostragem.inv_temp > 0.0f;
+        float* dstLogits = configuracao.logitsDiagnostico ? configuracao.logitsDiagnostico : configuracao.logitsAmostragem;
+        if (configuracao.logitsDiagnostico || usarAmostragem) {
+            if (!dstLogits) throw std::runtime_error("M8B prefill sampling requires a logits scratch buffer");
             materializar_logits_prefill<<<configuracao.blocosCabeca, f3s::CAB_BLOCO, 0, fluxo>>>(
                 reinterpret_cast<const uint8_t*>(modelo.cabeca.peso), modelo.cabeca.escala,
-                entrada + uint64_t(m - 1) * dimensoes_modelo::OCULTO, configuracao.logitsDiagnostico);
+                entrada + uint64_t(m - 1) * dimensoes_modelo::OCULTO, dstLogits);
+            moe_grande::exigir_HIP(hipGetLastError());
+        }
+        if (usarAmostragem) {
+            megakernel::amostragem::amostrar_vocab_unico_m16<<<dim3(1u), dim3(256u), 0, fluxo>>>(
+                dstLogits, uint32_t(dimensoes_modelo::VOCABULARIO), configuracao.amostragem,
+                reinterpret_cast<int32_t*>(&cabeca->id));
             moe_grande::exigir_HIP(hipGetLastError());
         }
         moe_grande::exigir_HIP(medir_HOST_prefill("argmax_D2H_submissao", [&] {

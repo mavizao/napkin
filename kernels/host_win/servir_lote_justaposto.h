@@ -101,9 +101,11 @@ struct ExecucaoSequenciaLoteHIP {
     std::unique_ptr<ExecutorPrefillGrandeHIP> grande;
     std::unique_ptr<LoteDraftPrefillHIP> loteDraft;
     std::unique_ptr<ExecutorDraftPrefillBlocoHIP> draftBloco;  ///< DRAFT-PREFILL-BLOCO; nulo sem a opção
-    std::unique_ptr<ExecutorAdaptativoB1HIP> adaptativoB1;     ///< Frente G: verify T = 8 + drafts K = {1, 7} + redraft R = 1..7
-    std::unique_ptr<ExecutorDFlash2HIP> dflash2;               ///< Proponente paralelo nativo DFlash2 (opcional via dflash2_pesos)
-    ExecutorVerifyLoteHIP<1>* verifyM16B1 = nullptr;           ///< Vista não-proprietária do verify M16 B1 (para ligar 5 taps HC)
+    std::unique_ptr<ExecutorAdaptativoB1Serve> adaptativoB1;   ///< Frente G: verify T = 8 + drafts K = {1, 7} + redraft R = 1..7
+    std::unique_ptr<ExecutorDFlash2Serve> dflash2;             ///< Proponente paralelo nativo DFlash2 (opcional via dflash2_pesos)
+    uint16_t* dflash2TapsBrutos = nullptr;                     ///< Buffer GPU `[8, 5*H]` para 5 taps HC no verify
+    uint16_t* dflash2TapsPrefill = nullptr;                    ///< Buffer GPU de taps HC do prefill grande
+    std::function<void(uint16_t*)> configurarTapsVerifyM16B1;  ///< Callback para ligar 5 taps HC no verify M16 B1
 };
 
 /**
@@ -309,8 +311,8 @@ inline std::function<void(const std::vector<int32_t>&)> preparar_cabeca_podada_l
     if(!o.draft_selecao_texto) return {};
     std::vector<int32_t> base(selecao.ids);
     if(base_mxfp4_ativa && selecao.ids.size()>=256u) {
-        const int32_t nBase=megakernel::host_win::cabeca_draft_mxfp4_linhas_alvo(int32_t(selecao.ids.size()));
-        const auto indices=megakernel::host_win::selecionar_indices_base_cabeca_mxfp4(selecao.ids,nBase);
+        const int32_t nBase=megakernel::host_win::cabeca_draft_mxfp4_linhas_alvo_hip(int32_t(selecao.ids.size()));
+        const auto indices=megakernel::host_win::selecionar_indices_base_cabeca_mxfp4_hip(selecao.ids,nBase);
         base.clear();
         base.reserve(indices.size());
         for(const int32_t idx:indices) base.push_back(selecao.ids[size_t(idx)]);
@@ -808,7 +810,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     }
     const int64_t vocab=cfg["vocab_size"].inteiro(),eos=cfg["eos_token_id"].inteiro();
     const bool baseCabecaMXFP4Ativa=temCabecaPodadaDraft && reservaGrande.arena!=0 && reservaGrande.bytes>0 &&
-                                    megakernel::host_win::cabeca_draft_mxfp4_ativa();
+                                    megakernel::host_win::cabeca_draft_mxfp4_ativa_hip();
     for(auto& q:seqs) {
         sequencia_lote_stderr=int(q.seq);
         q.cabecaTexto=preparar_cabeca_podada_lote(h,o,plano,Fd3,q.v.at(sd3),bytes_proprios,vocab,
@@ -837,9 +839,12 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     // VISAO-PREFILL (torre_visao): torre de visão comum às vagas, carregada do shard próprio nesta troca (a DLL é a
     // dona do banco) e com a memória da maior chamada (imagem_linhas_max) reservada aqui, antes do nível quente: sem
     // espaço, a troca falha na abertura. A fonte `pixels` vira vetores na publicação de cada vaga.
-    std::unique_ptr<TorreVisaoServeHIP> torreVisao;
+    std::unique_ptr<TorreVisaoServe> torreVisao;
+    std::function<std::string(const std::vector<std::array<uint32_t,3>>&)> motivoRecusaTorreVisao;
     if(!o.torre_visao.empty()) {
-        torreVisao=std::make_unique<TorreVisaoServeHIP>(o.torre_visao,o.imagem_linhas_max);
+        auto resTorre=criar_torre_visao_serve_hip(o.torre_visao,o.imagem_linhas_max);
+        torreVisao=std::move(resTorre.torre);
+        motivoRecusaTorreVisao=std::move(resTorre.motivo_recusa);
         for(auto& publicador:publicadoresMultimodal) publicador->ligar_torre(*torreVisao);
     }
     std::unique_ptr<megakernel::host_win::BancoDeltaE8M0SessaoHIP> bancoDeltaE8M0;
@@ -900,40 +905,44 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                     o.yarn_fator, uint32_t(dimensoes_modelo::CONTEXTO_NATIVO), double(yarnMscale));
     }
     // Verify dedicado hipGraph_t fatiado na ArenaM8B (V ∈ {1, 2, 3, 4}), sempre ativo.
-    std::unique_ptr<megakernel::host_win::PesosModeloVerifyM16> pesosVerifyM16;
+    std::shared_ptr<megakernel::host_win::PesosModeloVerifyM16> pesosVerifyM16;
     const bool usarVerifyM16 = reservaGrande.arena != 0 && reservaGrande.bytes > 0;
     const uint32_t paginasPoolFp8 = kvFp8 ? paginasPoolQSA : 0u;
     if(!usarVerifyM16)
         throw std::runtime_error("native execution requires an active ArenaM8B for ExecutorVerifyLoteHIP");
     if(usarVerifyM16) {
-        pesosVerifyM16=std::make_unique<megakernel::host_win::PesosModeloVerifyM16>(
-            megakernel::host_win::resolver_pesos_verify_m16(F4.ls,seqs.at(0).v.at(s4).end,&plano));
-        if(yarnFreqDev) {
-            for(int c=0;c<int(dimensoes_modelo::CAMADAS);++c) {
-                if(pesosVerifyM16->camadas[size_t(c)].qsa)
-                    pesosVerifyM16->camadas[size_t(c)].qsa_pesos.frequencias = yarnFreqDev;
-            }
+        std::function<const uint8_t*(const uint8_t*,const char*)> mapearDelta;
+        if(bancoDeltaE8M0) {
+            const auto* bDelta=bancoDeltaE8M0.get();
+            mapearDelta=[bDelta](const uint8_t* ptr,const char* ctx) { return bDelta->mapear_escala_moe(ptr,ctx); };
         }
-        if(bancoDeltaE8M0) bancoDeltaE8M0->aplicar_verify(*pesosVerifyM16);
+        pesosVerifyM16=criar_pesos_verify_m16_hip(
+            F4.ls,seqs.at(0).v.at(s4).end,&plano,yarnFreqDev,mapearDelta);
         // Substitui verify-m4 B1 (V = 1, M = 4) por ExecutorVerifyLoteHIP<1> δ = 0 puro.
         for(uint32_t k=0;k<N;++k) {
-            megakernel::lote_real_m16::BancoVagasVerifyM16<1> banco1{};
-            banco1.vagas[0]=megakernel::host_win::resolver_vaga_verify_m16(
-                F4.ls,seqs.at(k).v.at(s4).end,paginasPoolFp8);
-            banco1.nivel_quente=reinterpret_cast<const uint8_t*>(quente_end);
-            banco1.escala_engram=escala;
-            banco1.cap_gdn=cap;
-            banco1.grupos_max_qsa=int32_t(o.contexto/4u);
-            banco1.mscale_yarn=yarnMscale;
-            auto ptr=std::make_unique<megakernel::host_win::ExecutorVerifyLoteHIP<1>>(
-                h.s,F4.ls,seqs.at(k).v.at(s4).end,*pesosVerifyM16,banco1,reservaGrande.arena,reservaGrande.bytes,
-                false,exs[k].ex.at(s4).get());
-            auto* raw=ptr.get();
-            exs[k].verifyM16B1=raw;
+            ParamVerifyLoteFabrica pv{};
+            pv.sessao=h.s;
+            pv.ls_f4=&F4.ls;
+            pv.ls_conj=&F4.ls;
+            pv.end_conj=&seqs.at(k).v.at(s4).end;
+            pv.ends_vagas={&seqs.at(k).v.at(s4).end};
+            pv.pesos=pesosVerifyM16.get();
+            pv.nivel_quente=reinterpret_cast<const uint8_t*>(quente_end);
+            pv.escala_engram=escala;
+            pv.cap_gdn=cap;
+            pv.grupos_max_qsa=int32_t(o.contexto/4u);
+            pv.mscale_yarn=yarnMscale;
+            pv.paginas_pool_fp8=paginasPoolFp8;
+            pv.arena_base=reservaGrande.arena;
+            pv.arena_bytes=reservaGrande.bytes;
+            pv.usar_wmma=false;
+            pv.fallback_engram=exs[k].ex.at(s4).get();
+            auto res=criar_verify_lote_v1_hip(pv);
+            exs[k].configurarTapsVerifyM16B1=std::move(res.configurar_taps_dflash2);
             std::printf("serve lote verify_dedicated_m16=yes J1 wmma=no vagas=%u arena_bytes=%llu\n",
-                        k,(unsigned long long)raw->bytes_arena_usados());
-            exs[k].capturar_dedicados.push_back([raw] { raw->capturar(); });
-            exs[k].dedicados.emplace(s4,std::move(ptr));
+                        k,(unsigned long long)res.bytes_arena);
+            exs[k].capturar_dedicados.push_back(std::move(res.capturar));
+            exs[k].dedicados.emplace(s4,std::move(res.executor));
         }
     }
     const auto criarVerifyDedicado=[&]<int V>(const std::vector<Ligacao>& ls_conj,const std::vector<uint64_t>& end_conj,
@@ -941,30 +950,38 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                                               std::unique_ptr<ExecutorServe>& dstEx,
                                               std::function<void()>& dstCap,
                                               std::function<std::pair<uint64_t,double>()>& dstResumo) {
-        megakernel::lote_real_m16::BancoVagasVerifyM16<V> banco{};
-        for(int k=0;k<V;++k)
-            banco.vagas[k]=megakernel::host_win::resolver_vaga_verify_m16(
-                F4.ls,seqs.at(vagas.at(size_t(k))).v.at(s4).end,paginasPoolFp8);
-        banco.nivel_quente=reinterpret_cast<const uint8_t*>(quente_end);
-        banco.escala_engram=escala;
-        banco.cap_gdn=cap;
-        banco.grupos_max_qsa=int32_t(o.contexto/4u);
-        banco.mscale_yarn=yarnMscale;
-        const bool usarWmma = (o.lote_verify_m16_wmma == "sim") || (o.lote_verify_m16_wmma == "j3j4" && V >= 3);
-        auto ptr=std::make_unique<megakernel::host_win::ExecutorVerifyLoteHIP<V>>(
-            h.s,ls_conj,end_conj,*pesosVerifyM16,banco,reservaGrande.arena,reservaGrande.bytes,usarWmma);
-        auto* raw=ptr.get();
-        if(!vagas.empty() && vagas[0]==0u && !exs.empty() && exs[0].dflash2) {
-            raw->configurar_taps_dflash2(exs[0].dflash2->buffer_taps_brutos());
+        ParamVerifyLoteFabrica pv{};
+        pv.sessao=h.s;
+        pv.ls_f4=&F4.ls;
+        pv.ls_conj=&ls_conj;
+        pv.end_conj=&end_conj;
+        pv.ends_vagas.reserve(size_t(V));
+        for(int k=0;k<V;++k) pv.ends_vagas.push_back(&seqs.at(vagas.at(size_t(k))).v.at(s4).end);
+        pv.pesos=pesosVerifyM16.get();
+        pv.nivel_quente=reinterpret_cast<const uint8_t*>(quente_end);
+        pv.escala_engram=escala;
+        pv.cap_gdn=cap;
+        pv.grupos_max_qsa=int32_t(o.contexto/4u);
+        pv.mscale_yarn=yarnMscale;
+        pv.paginas_pool_fp8=paginasPoolFp8;
+        pv.arena_base=reservaGrande.arena;
+        pv.arena_bytes=reservaGrande.bytes;
+        pv.usar_wmma=(o.lote_verify_m16_wmma == "sim") || (o.lote_verify_m16_wmma == "j3j4" && V >= 3);
+        ResultadoFabricaExecutor res{};
+        if constexpr (V==2) res=criar_verify_lote_v2_hip(pv);
+        else if constexpr (V==3) res=criar_verify_lote_v3_hip(pv);
+        else res=criar_verify_lote_v4_hip(pv);
+        if(!vagas.empty() && vagas[0]==0u && !exs.empty() && exs[0].dflash2TapsBrutos && res.configurar_taps_dflash2) {
+            res.configurar_taps_dflash2(exs[0].dflash2TapsBrutos);
         }
         std::printf("serve lote verify_dedicated_m16=yes J%d wmma=%s vagas=%s arena_bytes=%llu\n",
-                    V,usarWmma ? "yes" : "no",rotulo_vagas(vagas).c_str(),(unsigned long long)raw->bytes_arena_usados());
-        dstCap=[raw] { raw->capturar(); };
-        dstResumo=[raw] { return std::pair<uint64_t,double>{raw->lancamentos,raw->captura_ms}; };
-        dstEx=std::move(ptr);
+                    V,pv.usar_wmma ? "yes" : "no",rotulo_vagas(vagas).c_str(),(unsigned long long)res.bytes_arena);
+        dstCap=std::move(res.capturar);
+        dstResumo=std::move(res.resumo);
+        dstEx=std::move(res.executor);
     };
     // Draft dedicado hipGraph_t fatiado na ArenaM8B (V ∈ {1, 2, 3, 4}) e redraft-m{1,2,3}, sempre ativo.
-    std::unique_ptr<megakernel::host_win::PesosModeloDraftM16> pesosDraftM16;
+    std::shared_ptr<megakernel::host_win::PesosModeloDraftM16> pesosDraftM16;
     const bool usarDraftM16 = temCabecaPodadaDraft && reservaGrande.arena != 0 && reservaGrande.bytes > 0;
     if(!usarDraftM16)
         throw std::runtime_error("native execution requires an active ExecutorDraftLoteHIP (pruned head + ArenaM8B)");
@@ -984,79 +1001,84 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     if(usarDraftM16) {
         const uint8_t* basePeso0=nullptr; const float* baseEscala0=nullptr; const int32_t* baseMapa0=nullptr;
         baseComumDraft(basePeso0,baseEscala0,baseMapa0);
-        int32_t pPod0=0,pCom0=0,pLar0=0,corteComum0=0;
+        uint64_t elemMapa0=0;
         for(const auto& l:Fd3.ls) {
             if(l.nome=="global.draft.cabeca_podada.mapa") {
-                (void)megakernel::host_win::parametros_cabeca_podada_draft(l.elementos,pPod0,pCom0,pLar0,corteComum0);
+                elemMapa0=l.elementos;
                 break;
             }
         }
-        pesosDraftM16=std::make_unique<megakernel::host_win::PesosModeloDraftM16>(
-            megakernel::host_win::resolver_pesos_draft_m16(
-                Fd3.ls,seqs.at(0).v.at(sd3).end,&plano,basePeso0,baseEscala0,baseMapa0,corteComum0));
-        if(yarnFreqDev) pesosDraftM16->qsa_pesos.frequencias = yarnFreqDev;
+        pesosDraftM16=criar_pesos_draft_m16_hip(
+            Fd3.ls,seqs.at(0).v.at(sd3).end,&plano,basePeso0,baseEscala0,baseMapa0,elemMapa0,yarnFreqDev);
         for(uint32_t k=0;k<N;++k) {
             // Substitui sd3 (V=1) e redraft-m{1,2,3} da vaga k pelo executor dedicado hipGraph_t. As propostas não
             // são δ = 0 com o persistente (HC por WMMA, fc_hidden do re-draft por WMMA com R ≥ 2); a saída não muda.
             {
-                megakernel::lote_real_m16::BancoVagasDraftM16<1> banco1{};
-                uint64_t nPod=0;
-                banco1.vagas[0]=megakernel::host_win::resolver_vaga_draft_m16<0>(
-                    Fd3.ls,seqs.at(k).v.at(sd3).end,nPod,deduparBaseCabeca && k>0u,paginasPoolFp8);
-                baseComumDraft(banco1.base_comum_peso,banco1.base_comum_escala,banco1.base_comum_mapa);
-                banco1.grupos_max_qsa=int32_t(o.contexto/4u);
-                banco1.mscale_yarn=yarnMscale;
-                banco1.vocab_podado=int32_t(nPod);
-                if(!megakernel::host_win::parametros_cabeca_podada_draft(
-                       nPod,banco1.partes_podadas,banco1.partes_comuns,banco1.largas_podadas,banco1.corte_comum))
-                    throw std::runtime_error("draft M16 B1: pruned head N outside the closed table");
-                auto ptr=std::make_unique<megakernel::host_win::ExecutorDraftLoteHIP<1,0>>(
-                    h.s,Fd3.ls,seqs.at(k).v.at(sd3).end,*pesosDraftM16,banco1,reservaGrande.arena,reservaGrande.bytes);
-                auto* raw=ptr.get();
-                exs[k].capturar_dedicados.push_back([raw] { raw->capturar(); });
-                exs[k].dedicados.emplace(sd3,std::move(ptr));
+                ParamDraftLoteFabrica pd{};
+                pd.sessao=h.s;
+                pd.R=0;
+                pd.ls_forma=&Fd3.ls;
+                pd.ls_conj=&Fd3.ls;
+                pd.end_conj=&seqs.at(k).v.at(sd3).end;
+                pd.ends_vagas={&seqs.at(k).v.at(sd3).end};
+                pd.dedupar_vagas={deduparBaseCabeca && k>0u};
+                pd.pesos=pesosDraftM16.get();
+                baseComumDraft(pd.base_comum_peso,pd.base_comum_escala,pd.base_comum_mapa);
+                pd.grupos_max_qsa=int32_t(o.contexto/4u);
+                pd.mscale_yarn=yarnMscale;
+                pd.paginas_pool_fp8=paginasPoolFp8;
+                pd.arena_base=reservaGrande.arena;
+                pd.arena_bytes=reservaGrande.bytes;
+                auto res=criar_draft_lote_v1_hip(pd);
+                exs[k].capturar_dedicados.push_back(std::move(res.capturar));
+                exs[k].dedicados.emplace(sd3,std::move(res.executor));
                 // Frente G: executor adaptativo B1 sempre ligado (Prompt Lookup + draft K = 7 + verify T = 8 δ = 0).
                 if(usarVerifyM16) {
-                    const auto vagaV=megakernel::host_win::resolver_vaga_verify_m16(
-                        F4.ls,seqs.at(k).v.at(s4).end,paginasPoolFp8);
-                    exs[k].adaptativoB1=std::make_unique<megakernel::host_win::ExecutorAdaptativoB1HIP>(
-                        *pesosVerifyM16,*pesosDraftM16,vagaV,banco1,tabela,quente,
-                        reinterpret_cast<const uint8_t*>(quente_end),escala,eos,cap,int32_t(o.contexto/4u),
-                        reservaGrande.arena,reservaGrande.bytes);
-                    auto* rawAd=exs[k].adaptativoB1.get();
+                    ParamAdaptativoB1Fabrica pa{};
+                    pa.pesos_v=pesosVerifyM16.get();
+                    pa.pesos_d=pesosDraftM16.get();
+                    pa.ls_f4=&F4.ls;
+                    pa.end_f4=&seqs.at(k).v.at(s4).end;
+                    pa.ls_fd3=&Fd3.ls;
+                    pa.end_fd3=&seqs.at(k).v.at(sd3).end;
+                    pa.dedupar_base=deduparBaseCabeca && k>0u;
+                    baseComumDraft(pa.base_comum_peso,pa.base_comum_escala,pa.base_comum_mapa);
+                    pa.tabela_engram=&tabela;
+                    pa.quente_engram=&quente;
+                    pa.nivel_quente_dev=reinterpret_cast<const uint8_t*>(quente_end);
+                    pa.escala_engram=escala;
+                    pa.eos=eos;
+                    pa.cap_gdn=cap;
+                    pa.grupos_max_qsa=int32_t(o.contexto/4u);
+                    pa.mscale_yarn=yarnMscale;
+                    pa.paginas_pool_fp8=paginasPoolFp8;
+                    pa.arena_base=reservaGrande.arena;
+                    pa.arena_bytes=reservaGrande.bytes;
+                    auto resAd=criar_adaptativo_b1_hip(pa);
+                    exs[k].adaptativoB1=std::move(resAd.executor);
                     // DFlash2 nativo (opt-in via dflash2_pesos=<dir>, vaga 0 em B1): MXFP4 + cabeça podada + HIP Graph + histerese.
                     if(k==0u && !o.dflash2_pesos.empty()) {
-                        megakernel::dflash2::ConfigHistereseDFlash2 cfgDf2{};
-                        cfgDf2.al_min=o.dflash2_al_min;
-                        const int8_t* cabPeso=reinterpret_cast<const int8_t*>(banco1.base_comum_peso);
-                        const float* cabEsc=banco1.base_comum_escala;
-                        const int32_t* cabMapa=banco1.base_comum_mapa;
-                        const int32_t cabLinhas=banco1.corte_comum>0 ? banco1.corte_comum : banco1.vocab_podado;
-                        megakernel::host_win::VinculosCabecaMXFP4DFlash2 cabMx{};
-                        if(pesosDraftM16 && pesosDraftM16->cabeca_base_mxfp4) {
-                            const auto& bm=*pesosDraftM16->cabeca_base_mxfp4;
-                            cabMx.peso_mx=bm.peso_mx;
-                            cabMx.escala_e8m0=bm.escala_mx;
-                            cabMx.mapa_mx=bm.mapa_mx;
-                            cabMx.linhas_mx=bm.n_base;
-                            if(!bm.sem_cauda && banco1.corte_comum>0 && banco1.vocab_podado>banco1.corte_comum) {
-                                cabMx.cauda_peso=reinterpret_cast<const int8_t*>(banco1.vagas[0].cabeca_cauda_peso);
-                                cabMx.cauda_escala=banco1.vagas[0].cabeca_cauda_escala;
-                                cabMx.cauda_mapa=banco1.vagas[0].cabeca_cauda_mapa;
-                                cabMx.cauda_linhas=banco1.vocab_podado-banco1.corte_comum;
-                            }
-                        }
-                        exs[k].dflash2=std::make_unique<megakernel::host_win::ExecutorDFlash2HIP>(
-                            o.dflash2_pesos,pesosVerifyM16->embed_peso,pesosVerifyM16->embed_escala,
-                            cabPeso,cabEsc,cabMapa,cabLinhas,cfgDf2,cabMx);
-                        uint16_t* tapsBuf=exs[k].dflash2->buffer_taps_brutos();
-                        if(exs[k].verifyM16B1) exs[k].verifyM16B1->configurar_taps_dflash2(tapsBuf);
-                        rawAd->configurar_taps_dflash2(tapsBuf);
+                        ParamDFlash2Fabrica pf{};
+                        pf.dir_checkpoint=o.dflash2_pesos;
+                        pf.pesos_v=pesosVerifyM16.get();
+                        pf.pesos_d=pesosDraftM16.get();
+                        pf.ls_fd3=&Fd3.ls;
+                        pf.end_fd3=&seqs.at(k).v.at(sd3).end;
+                        pf.dedupar_base=deduparBaseCabeca && k>0u;
+                        baseComumDraft(pf.base_comum_peso,pf.base_comum_escala,pf.base_comum_mapa);
+                        pf.paginas_pool_fp8=paginasPoolFp8;
+                        pf.al_min=o.dflash2_al_min;
+                        auto resDf=criar_dflash2_hip(pf);
+                        exs[k].dflash2=std::move(resDf.executor);
+                        exs[k].dflash2TapsBrutos=resDf.taps_brutos;
+                        exs[k].dflash2TapsPrefill=resDf.taps_prefill;
+                        if(exs[k].configurarTapsVerifyM16B1) exs[k].configurarTapsVerifyM16B1(resDf.taps_brutos);
+                        if(resAd.configurar_taps_dflash2) resAd.configurar_taps_dflash2(resDf.taps_brutos);
                         std::printf("serve lote dflash2=yes dir=%s al_min=%.2f head_rows=%d head_mxfp4=%d tail_rows=%d weights_gpu_mb=%.1f\n",
-                                    o.dflash2_pesos.c_str(),cfgDf2.al_min,cabLinhas,cabMx.linhas_mx,cabMx.cauda_linhas,
-                                    double(exs[k].dflash2->bytes_pesos_gpu())/(1024.0*1024.0));
+                                    o.dflash2_pesos.c_str(),pf.al_min,resDf.cab_linhas,resDf.mx_linhas,resDf.cauda_linhas,
+                                    double(resDf.bytes_pesos_gpu)/(1024.0*1024.0));
                     }
-                    exs[k].capturar_dedicados.push_back([rawAd] { rawAd->capturar(); });
+                    exs[k].capturar_dedicados.push_back(std::move(resAd.capturar));
                 }
             }
             const auto addDraftRedraftB1=[&]<int RR>() {
@@ -1064,46 +1086,57 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 if(itSr==sr.end()) return;
                 const std::string& stemR=itSr->second;
                 const auto& fR=formas.at(stemR);
-                megakernel::lote_real_m16::BancoVagasDraftM16<1> bancoR{};
-                uint64_t nPodR=0;
-                bancoR.vagas[0]=megakernel::host_win::resolver_vaga_draft_m16<RR>(
-                    fR.ls,seqs.at(k).v.at(stemR).end,nPodR,deduparBaseCabeca && k>0u,paginasPoolFp8);
-                baseComumDraft(bancoR.base_comum_peso,bancoR.base_comum_escala,bancoR.base_comum_mapa);
-                bancoR.grupos_max_qsa=int32_t(o.contexto/4u);
-                bancoR.mscale_yarn=yarnMscale;
-                bancoR.vocab_podado=int32_t(nPodR);
-                if(!megakernel::host_win::parametros_cabeca_podada_draft(
-                       nPodR,bancoR.partes_podadas,bancoR.partes_comuns,bancoR.largas_podadas,bancoR.corte_comum))
-                    throw std::runtime_error("draft M16 B1 redraft: pruned head N outside the closed table");
-                auto ptr=std::make_unique<megakernel::host_win::ExecutorDraftLoteHIP<1,RR>>(
-                    h.s,fR.ls,seqs.at(k).v.at(stemR).end,*pesosDraftM16,bancoR,reservaGrande.arena,reservaGrande.bytes);
-                auto* raw=ptr.get();
-                exs[k].capturar_dedicados.push_back([raw] { raw->capturar(); });
-                exs[k].dedicados.emplace(stemR,std::move(ptr));
+                ParamDraftLoteFabrica pd{};
+                pd.sessao=h.s;
+                pd.R=RR;
+                pd.ls_forma=&fR.ls;
+                pd.ls_conj=&fR.ls;
+                pd.end_conj=&seqs.at(k).v.at(stemR).end;
+                pd.ends_vagas={&seqs.at(k).v.at(stemR).end};
+                pd.dedupar_vagas={deduparBaseCabeca && k>0u};
+                pd.pesos=pesosDraftM16.get();
+                baseComumDraft(pd.base_comum_peso,pd.base_comum_escala,pd.base_comum_mapa);
+                pd.grupos_max_qsa=int32_t(o.contexto/4u);
+                pd.mscale_yarn=yarnMscale;
+                pd.paginas_pool_fp8=paginasPoolFp8;
+                pd.arena_base=reservaGrande.arena;
+                pd.arena_bytes=reservaGrande.bytes;
+                auto res=criar_draft_lote_v1_hip(pd);
+                exs[k].capturar_dedicados.push_back(std::move(res.capturar));
+                exs[k].dedicados.emplace(stemR,std::move(res.executor));
             };
             addDraftRedraftB1.template operator()<1>();
             addDraftRedraftB1.template operator()<2>();
             addDraftRedraftB1.template operator()<3>();
             const auto addRedraft=[&]<int RR>(const std::string& stemR) {
                 const auto& fR=formas.at(stemR);
-                const auto vagaR=megakernel::host_win::resolver_vaga_redraft_m16<RR>(
-                    fR.ls,seqs.at(k).v.at(stemR).end,paginasPoolFp8);
-                auto ptr=std::make_unique<megakernel::host_win::ExecutorRedraftAvulsoHIP<RR>>(
-                    h.s,fR.ls,seqs.at(k).v.at(stemR).end,*pesosDraftM16,vagaR,int32_t(o.contexto/4u),
-                    reservaGrande.arena,reservaGrande.bytes,yarnMscale);
-                auto* raw=ptr.get();
-                exs[k].capturar_dedicados.push_back([raw] { raw->capturar(); });
-                exs[k].dedicados.emplace(stemR,std::move(ptr));
+                ParamRedraftAvulsoFabrica pr{};
+                pr.sessao=h.s;
+                pr.R=RR;
+                pr.ls_forma=&fR.ls;
+                pr.end_forma=&seqs.at(k).v.at(stemR).end;
+                pr.pesos=pesosDraftM16.get();
+                pr.grupos_max_qsa=int32_t(o.contexto/4u);
+                pr.mscale_yarn=yarnMscale;
+                pr.paginas_pool_fp8=paginasPoolFp8;
+                pr.arena_base=reservaGrande.arena;
+                pr.arena_bytes=reservaGrande.bytes;
+                auto res=criar_redraft_avulso_hip(pr);
+                exs[k].capturar_dedicados.push_back(std::move(res.capturar));
+                exs[k].dedicados.emplace(stemR,std::move(res.executor));
             };
             addRedraft.template operator()<1>(sm.at(1));
             addRedraft.template operator()<2>(sm.at(2));
             addRedraft.template operator()<3>(sm.at(3));
             {
-                megakernel::lote_real_m16::BancoVagasPublicarM16<1> bp{};
-                megakernel::host_win::resolver_vaga_publicar_m16(Fp.ls,seqs.at(k).v.at(sp).end,
-                                                                 bp.conv_entrada[0],bp.ple_conv_state[0],bp.num_bonus[0]);
-                auto ptr=std::make_unique<megakernel::host_win::ExecutorPublicarLoteHIP<1>>(h.s,Fp.ls,seqs.at(k).v.at(sp).end,bp);
-                exs[k].dedicados.emplace(sp,std::move(ptr));
+                ParamPublicarLoteFabrica pp{};
+                pp.sessao=h.s;
+                pp.ls_fp=&Fp.ls;
+                pp.ls_conj=&Fp.ls;
+                pp.end_conj=&seqs.at(k).v.at(sp).end;
+                pp.ends_vagas={&seqs.at(k).v.at(sp).end};
+                auto res=criar_publicar_lote_v1_hip(pp);
+                exs[k].dedicados.emplace(sp,std::move(res.executor));
             }
         }
     }
@@ -1113,53 +1146,25 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                                                 std::unique_ptr<ExecutorServe>& dstEx,
                                                 std::function<void()>& dstCap,
                                                 std::function<std::pair<uint64_t,double>()>& dstResumo) {
-        megakernel::lote_real_m16::BancoVagasPublicarM16<V> bp{};
-        for(int k=0;k<V;++k)
-            megakernel::host_win::resolver_vaga_publicar_m16(Fp.ls,seqs.at(vagas.at(size_t(k))).v.at(sp).end,
-                                                             bp.conv_entrada[k],bp.ple_conv_state[k],bp.num_bonus[k]);
-        auto ptr=std::make_unique<megakernel::host_win::ExecutorPublicarLoteHIP<V>>(h.s,ls_conj,end_conj,bp);
-        auto* raw=ptr.get();
-        dstCap=[raw] { raw->capturar(); };
-        dstResumo=[raw] { return std::pair<uint64_t,double>{raw->lancamentos,raw->captura_ms}; };
-        dstEx=std::move(ptr);
+        ParamPublicarLoteFabrica pp{};
+        pp.sessao=h.s;
+        pp.ls_fp=&Fp.ls;
+        pp.ls_conj=&ls_conj;
+        pp.end_conj=&end_conj;
+        pp.ends_vagas.reserve(size_t(V));
+        for(int k=0;k<V;++k) pp.ends_vagas.push_back(&seqs.at(vagas.at(size_t(k))).v.at(sp).end);
+        ResultadoFabricaExecutor res{};
+        if constexpr (V==2) res=criar_publicar_lote_v2_hip(pp);
+        else if constexpr (V==3) res=criar_publicar_lote_v3_hip(pp);
+        else res=criar_publicar_lote_v4_hip(pp);
+        dstCap=std::move(res.capturar);
+        dstResumo=std::move(res.resumo);
+        dstEx=std::move(res.executor);
     };
     const auto redraftDoStem=[&](const std::string& stem)->int {
         if(stem==sd3) return 0;
         for(const auto& [r,srStem]:sr) if(stem==srStem) return int(r);
         return -1;
-    };
-    const auto criarDraftDedicadoVR=[&]<int V,int R>(const std::string& stem,
-                                                     const std::vector<Ligacao>& ls_conj,
-                                                     const std::vector<uint64_t>& end_conj,
-                                                     const std::vector<uint32_t>& vagas,
-                                                     std::unique_ptr<ExecutorServe>& dstEx,
-                                                     std::function<void()>& dstCap,
-                                                     std::function<std::pair<uint64_t,double>()>& dstResumo) {
-        megakernel::lote_real_m16::BancoVagasDraftM16<V> banco{};
-        uint64_t nPod = 0;
-        for(int k=0;k<V;++k) {
-            uint64_t nk = 0;
-            const uint32_t seqIdx = vagas.at(size_t(k));
-            banco.vagas[k]=megakernel::host_win::resolver_vaga_draft_m16<R>(
-                formas.at(stem).ls,seqs.at(seqIdx).v.at(stem).end,nk,deduparBaseCabeca && seqIdx>0u,paginasPoolFp8);
-            if(k==0) nPod=nk;
-            else if(nk!=nPod) throw std::runtime_error("draft M16: pruned head differs across slots");
-        }
-        baseComumDraft(banco.base_comum_peso,banco.base_comum_escala,banco.base_comum_mapa);
-        banco.grupos_max_qsa=int32_t(o.contexto/4u);
-        banco.mscale_yarn=yarnMscale;
-        banco.vocab_podado=int32_t(nPod);
-        if(!megakernel::host_win::parametros_cabeca_podada_draft(
-               nPod,banco.partes_podadas,banco.partes_comuns,banco.largas_podadas,banco.corte_comum))
-            throw std::runtime_error("draft M16: pruned head N outside the closed table");
-        auto ptr=std::make_unique<megakernel::host_win::ExecutorDraftLoteHIP<V,R>>(
-            h.s,ls_conj,end_conj,*pesosDraftM16,banco,reservaGrande.arena,reservaGrande.bytes);
-        auto* raw=ptr.get();
-        std::printf("serve lote draft_dedicated_m16=yes shape=%s J%d R%d vagas=%s arena_bytes=%llu\n",
-                    stem.c_str(),V,R,rotulo_vagas(vagas).c_str(),(unsigned long long)raw->bytes_arena_usados());
-        dstCap=[raw] { raw->capturar(); };
-        dstResumo=[raw] { return std::pair<uint64_t,double>{raw->lancamentos,raw->captura_ms}; };
-        dstEx=std::move(ptr);
     };
     const auto criarDraftDedicado=[&]<int V>(const std::string& stem,int r,
                                              const std::vector<Ligacao>& ls_conj,
@@ -1168,10 +1173,35 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                                              std::unique_ptr<ExecutorServe>& dstEx,
                                              std::function<void()>& dstCap,
                                              std::function<std::pair<uint64_t,double>()>& dstResumo) {
-        if(r==0) criarDraftDedicadoVR.template operator()<V,0>(stem,ls_conj,end_conj,vagas,dstEx,dstCap,dstResumo);
-        else if(r==1) criarDraftDedicadoVR.template operator()<V,1>(stem,ls_conj,end_conj,vagas,dstEx,dstCap,dstResumo);
-        else if(r==2) criarDraftDedicadoVR.template operator()<V,2>(stem,ls_conj,end_conj,vagas,dstEx,dstCap,dstResumo);
-        else criarDraftDedicadoVR.template operator()<V,3>(stem,ls_conj,end_conj,vagas,dstEx,dstCap,dstResumo);
+        ParamDraftLoteFabrica pd{};
+        pd.sessao=h.s;
+        pd.R=r;
+        pd.ls_forma=&formas.at(stem).ls;
+        pd.ls_conj=&ls_conj;
+        pd.end_conj=&end_conj;
+        pd.ends_vagas.reserve(size_t(V));
+        pd.dedupar_vagas.reserve(size_t(V));
+        for(int k=0;k<V;++k) {
+            const uint32_t seqIdx=vagas.at(size_t(k));
+            pd.ends_vagas.push_back(&seqs.at(seqIdx).v.at(stem).end);
+            pd.dedupar_vagas.push_back(deduparBaseCabeca && seqIdx>0u);
+        }
+        pd.pesos=pesosDraftM16.get();
+        baseComumDraft(pd.base_comum_peso,pd.base_comum_escala,pd.base_comum_mapa);
+        pd.grupos_max_qsa=int32_t(o.contexto/4u);
+        pd.mscale_yarn=yarnMscale;
+        pd.paginas_pool_fp8=paginasPoolFp8;
+        pd.arena_base=reservaGrande.arena;
+        pd.arena_bytes=reservaGrande.bytes;
+        ResultadoFabricaExecutor res{};
+        if constexpr (V==2) res=criar_draft_lote_v2_hip(pd);
+        else if constexpr (V==3) res=criar_draft_lote_v3_hip(pd);
+        else res=criar_draft_lote_v4_hip(pd);
+        std::printf("serve lote draft_dedicated_m16=yes shape=%s J%d R%d vagas=%s arena_bytes=%llu\n",
+                    stem.c_str(),V,r,rotulo_vagas(vagas).c_str(),(unsigned long long)res.bytes_arena);
+        dstCap=std::move(res.capturar);
+        dstResumo=std::move(res.resumo);
+        dstEx=std::move(res.executor);
     };
     for(auto& c:conjuntos) {
         const int rDraft = usarDraftM16 ? redraftDoStem(c.stem) : -1;
@@ -1315,7 +1345,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             laco.registrar_adaptativo_b1(*x.adaptativoB1);
             laco.configurar_frente_g(o.lote_lookup_min_ngram,o.lote_adaptativo_streak);
             if(x.dflash2) {
-                g.configurar_taps_dflash2(x.dflash2->buffer_taps_prefill());
+                g.configurar_taps_dflash2(x.dflash2TapsPrefill);
                 laco.registrar_dflash2(*x.dflash2, usarVerifyM16, N == 1u && usarDraftM16);
             }
             if(k==0u)
@@ -1437,9 +1467,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     planoTexto.imagem_linhas_max=o.imagem_linhas_max;
     if(o.imagem_linhas_max) planoTexto.ler_pixels=ler_secao_pixels;  // VISAO-PREFILL: fonte `pixels` do servidor (V2)
     if(torreVisao)
-        planoTexto.torre_visao=[t=torreVisao.get()](const std::vector<std::array<uint32_t,3>>& grades) {
-            return t->motivo_recusa(grades);
-        };
+        planoTexto.torre_visao=motivoRecusaTorreVisao;
     // Zeragem limitada ao alcance do `entrar` sempre ativa no lote; com pool KV compartilhado, confere capacidade já no `entrar`.
     if(poolPaginasQSA) {
         auto* pool=poolPaginasQSA.get();

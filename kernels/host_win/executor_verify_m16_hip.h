@@ -39,8 +39,9 @@
 #include "../native/gfx1151/lote_real_m16/recorrencias_m16.h"
 #include "../native/gfx1151/lote_real_m16/moe_m16.h"
 #include "../native/gfx1151/lote_real_m16/draft_m16.h"
+#include "../native/gfx1151/amostragem_estocastica_m16.h"
 #include "../native/gfx1151/lote_real_m16/cabeca_triagem_m16.h"
-#include "../native/gfx1151/dflash2/kernels_dflash2.h"
+#include "../native/gfx1151/dflash2/contratos_dflash2.h"
 
 namespace megakernel::host_win {
 
@@ -669,17 +670,36 @@ public:
     ExecutorVerifyLoteHIP(const ExecutorVerifyLoteHIP&) = delete;
     ExecutorVerifyLoteHIP& operator=(const ExecutorVerifyLoteHIP&) = delete;
 
-    /** Libera os grafos HIP capturados, buffer de resumo, scratch da triagem e eventos de temporização. */
+    /** Libera os grafos HIP capturados, buffer de resumo, scratch da triagem, buffers estocásticos e eventos. */
     ~ExecutorVerifyLoteHIP() override {
+        if (grafo_stoch_exec_pub_) (void)hipGraphExecDestroy(grafo_stoch_exec_pub_);
+        if (grafo_stoch_pub_) (void)hipGraphDestroy(grafo_stoch_pub_);
+        if (grafo_stoch_exec_) (void)hipGraphExecDestroy(grafo_stoch_exec_);
+        if (grafo_stoch_) (void)hipGraphDestroy(grafo_stoch_);
         if (grafo_exec_pub_) (void)hipGraphExecDestroy(grafo_exec_pub_);
         if (grafo_pub_) (void)hipGraphDestroy(grafo_pub_);
         if (grafo_exec_) (void)hipGraphExecDestroy(grafo_exec_);
         if (grafo_) (void)hipGraphDestroy(grafo_);
         if (ev_ini_) (void)hipEventDestroy(ev_ini_);
         if (ev_fim_) (void)hipEventDestroy(ev_fim_);
+        if (logits_stoch_own_dev_) (void)hipFree(logits_stoch_own_dev_);
+        if (stoch_tokens_dev_) (void)hipFree(stoch_tokens_dev_);
+        if (params_amostragem_dev_) (void)hipFree(params_amostragem_dev_);
         if (moe_ticket_dev_) (void)hipFree(moe_ticket_dev_);
         if (resumo_dev_) (void)hipFree(resumo_dev_);
         liberar_triagem_();
+    }
+
+    /** @copydoc ExecutorServe::definir_amostragem_proximo */
+    void definir_amostragem_proximo(const megakernel::amostragem::ParamAmostragemDev* params, size_t n) noexcept override {
+        proximo_estocastico_ = false;
+        params_amostragem_prox_.fill(megakernel::amostragem::ParamAmostragemDev{});
+        if (!params || n == 0u) return;
+        const size_t lim = (n < size_t(V)) ? n : size_t(V);
+        for (size_t i = 0u; i < lim; ++i) {
+            params_amostragem_prox_[i] = params[i];
+            if (params[i].inv_temp > 0.0f) proximo_estocastico_ = true;
+        }
     }
 
     /** Configura o buffer device `[8, 5*H]` BF16 para captura contínua dos 5 taps HC do DFlash2 em `V = 1` (chamar antes de `capturar`). */
@@ -941,11 +961,22 @@ public:
 
     /** @copydoc ExecutorServe::executar */
     void executar() override {
-        if (!grafo_exec_) capturar();
+        const bool stoch = proximo_estocastico_;
+        proximo_estocastico_ = false;
+        if (stoch) {
+            if (!grafo_stoch_exec_) capturar_estocastico_();
+            exigir_hip_verify_m16(
+                hipMemcpyAsync(params_amostragem_dev_, params_amostragem_prox_.data(),
+                               sizeof(params_amostragem_prox_), hipMemcpyHostToDevice, nullptr),
+                "H2D params_amostragem");
+        } else if (!grafo_exec_) {
+            capturar();
+        }
         garantir_triagem_limpa_();
         try {
             exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "event start");
-            exigir_hip_verify_m16(hipGraphLaunch(grafo_exec_, nullptr), "synchronous hipGraphLaunch");
+            exigir_hip_verify_m16(hipGraphLaunch(stoch ? grafo_stoch_exec_ : grafo_exec_, nullptr),
+                                  "synchronous hipGraphLaunch");
             exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "event end");
             exigir_hip_verify_m16(hipStreamSynchronize(nullptr), "synchronize stream");
             float ms = 0.0f;
@@ -960,12 +991,24 @@ public:
 
     /** @copydoc ExecutorServe::enfileirar_execucao */
     void enfileirar_execucao() override {
-        if (!grafo_exec_) capturar();
+        const bool stoch = proximo_estocastico_;
+        proximo_estocastico_ = false;
+        if (stoch) {
+            if (!grafo_stoch_exec_) capturar_estocastico_();
+            exigir_hip_verify_m16(
+                hipMemcpyAsync(params_amostragem_dev_, params_amostragem_prox_.data(),
+                               sizeof(params_amostragem_prox_), hipMemcpyHostToDevice, nullptr),
+                "H2D params_amostragem");
+        } else if (!grafo_exec_) {
+            capturar();
+        }
         garantir_triagem_limpa_();
-        const bool pub = (V == 1) && publicar_proximo_ && (grafo_exec_pub_ != nullptr);
+        hipGraphExec_t alvo_g = stoch ? grafo_stoch_exec_ : grafo_exec_;
+        hipGraphExec_t alvo_pub = stoch ? grafo_stoch_exec_pub_ : grafo_exec_pub_;
+        const bool pub = (V == 1) && publicar_proximo_ && (alvo_pub != nullptr);
         publicar_proximo_ = false;
         try {
-            exigir_hip_verify_m16(hipGraphLaunch(pub ? grafo_exec_pub_ : grafo_exec_, nullptr),
+            exigir_hip_verify_m16(hipGraphLaunch(pub ? alvo_pub : alvo_g, nullptr),
                                   "queued hipGraphLaunch");
             ++lancamentos;
         } catch (...) {
@@ -986,7 +1029,13 @@ public:
                                             const CopiaDispositivoMTP* copias, size_t n_copias) override {
         if (n_escritas > megakernel::lote::MAX_ESCRITAS_LOTE || n_copias > megakernel::lote::MAX_COPIAS_LOTE)
             throw std::runtime_error("verify M16: batch inputs exceed the EntradasLoteGPU capacity");
-        if (!grafo_exec_) capturar();
+        const bool stoch = proximo_estocastico_;
+        proximo_estocastico_ = false;
+        if (stoch) {
+            if (!grafo_stoch_exec_) capturar_estocastico_();
+        } else if (!grafo_exec_) {
+            capturar();
+        }
 
         megakernel::lote::EntradasLoteGPU pacote{};
         size_t iw = 0;
@@ -1011,23 +1060,31 @@ public:
                                    0u};
         }
         if (tri_sujo_) garantir_triagem_limpa_();
+        if (stoch) {
+            exigir_hip_verify_m16(
+                hipMemcpyAsync(params_amostragem_dev_, params_amostragem_prox_.data(),
+                               sizeof(params_amostragem_prox_), hipMemcpyHostToDevice, nullptr),
+                "H2D params_amostragem");
+        }
         if (iw > 0u || ic > 0u) {
             constexpr int M_TRI = megakernel::lote_real_m16::TOKENS_POR_VAGA * V;
             hipLaunchKernelGGL(aplicar_entradas_verify_m16_hip, dim3(1), dim3(256), 0, nullptr, pacote,
                                tri_inf_dev_, tri_inf_dev_ ? M_TRI : 0, tri_ticket_dev_);
             exigir_hip_verify_m16(hipGetLastError(), "aplicar_entradas_verify_m16_hip");
         }
-        const bool pub = (V == 1) && publicar_proximo_ && (grafo_exec_pub_ != nullptr);
+        hipGraphExec_t alvo_g = stoch ? grafo_stoch_exec_ : grafo_exec_;
+        hipGraphExec_t alvo_pub = stoch ? grafo_stoch_exec_pub_ : grafo_exec_pub_;
+        const bool pub = (V == 1) && publicar_proximo_ && (alvo_pub != nullptr);
         publicar_proximo_ = false;
         try {
-            if (perfil_ativo_ && lancamentos == 4u) {
+            if (perfil_ativo_ && !stoch && lancamentos == 4u) {
                 executar_perfil_uma_vez(pub);
                 ++lancamentos;
                 return;
             }
-            if (perfil_ativo_ && lancamentos == 5u) {
+            if (perfil_ativo_ && !stoch && lancamentos == 5u) {
                 exigir_hip_verify_m16(hipEventRecord(ev_ini_, nullptr), "profile graph start");
-                exigir_hip_verify_m16(hipGraphLaunch(pub ? grafo_exec_pub_ : grafo_exec_, nullptr),
+                exigir_hip_verify_m16(hipGraphLaunch(pub ? alvo_pub : alvo_g, nullptr),
                                       "hipGraphLaunch with inputs");
                 exigir_hip_verify_m16(hipEventRecord(ev_fim_, nullptr), "profile graph end");
                 exigir_hip_verify_m16(hipEventSynchronize(ev_fim_), "profile graph sync");
@@ -1038,7 +1095,7 @@ public:
                 ++lancamentos;
                 return;
             }
-            exigir_hip_verify_m16(hipGraphLaunch(pub ? grafo_exec_pub_ : grafo_exec_, nullptr),
+            exigir_hip_verify_m16(hipGraphLaunch(pub ? alvo_pub : alvo_g, nullptr),
                                   "hipGraphLaunch with inputs");
             if (!despejo_logits_dir_.empty() && lancamentos < 8u) {
                 despejar_logits_diagnostico(lancamentos);
@@ -1116,20 +1173,92 @@ private:
     }
 
     /**
+     * Captura sob demanda o grafo HIP estocástico (`GRAVAR_LOGITS=true` + `amostrar_verificar_mtp_qwen_m16<V>` +
+     * `consolidar_verificar_estocastico_lote_m16<V>`), reutilizando o rabo da `ArenaM8B` quando cabe ou alocando
+     * buffer dedicado de logits.
+     *
+     * @return void
+     * @throws std::runtime_error falha HIP na alocação ou captura do grafo
+     */
+    void capturar_estocastico_() {
+        if (grafo_stoch_exec_) return;
+        constexpr int M = megakernel::lote_real_m16::TOKENS_POR_VAGA * V;
+        if (!params_amostragem_dev_) {
+            exigir_hip_verify_m16(
+                hipMalloc(reinterpret_cast<void**>(&params_amostragem_dev_),
+                          size_t(V) * sizeof(megakernel::amostragem::ParamAmostragemDev)),
+                "alloc params_amostragem_dev");
+            exigir_hip_verify_m16(
+                hipMemset(params_amostragem_dev_, 0, size_t(V) * sizeof(megakernel::amostragem::ParamAmostragemDev)),
+                "zero params_amostragem_dev");
+        }
+        if (!stoch_tokens_dev_) {
+            exigir_hip_verify_m16(
+                hipMalloc(reinterpret_cast<void**>(&stoch_tokens_dev_), size_t(M) * sizeof(int32_t)),
+                "alloc stoch_tokens_dev");
+        }
+        const uint64_t off = (arena_.bytes_usados + 255u) & ~uint64_t(255u);
+        const uint64_t need = uint64_t(M) * uint64_t(dimensoes_modelo::VOCABULARIO) * sizeof(float);
+        if (off + need > arena_bytes_ && !logits_stoch_own_dev_) {
+            exigir_hip_verify_m16(
+                hipMalloc(reinterpret_cast<void**>(&logits_stoch_own_dev_), size_t(need)),
+                "alloc logits_stoch_own_dev");
+        }
+        hipStream_t cap = nullptr;
+        bool em_captura = false;
+        exigir_hip_verify_m16(hipStreamCreateWithFlags(&cap, hipStreamNonBlocking), "create stoch capture stream");
+        try {
+            if (!ev_ini_) exigir_hip_verify_m16(hipEventCreate(&ev_ini_), "create start event");
+            if (!ev_fim_) exigir_hip_verify_m16(hipEventCreate(&ev_fim_), "create end event");
+            exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal), "begin stoch capture");
+            em_captura = true;
+            enfileirar_cadeia(cap, false, true);
+            em_captura = false;
+            exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_stoch_), "end stoch capture");
+            exigir_hip_verify_m16(hipGraphInstantiate(&grafo_stoch_exec_, grafo_stoch_, nullptr, nullptr, 0),
+                                  "instantiate stoch graph");
+            if constexpr (V == 1) {
+                exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal),
+                                      "begin stoch pub capture");
+                em_captura = true;
+                enfileirar_cadeia(cap, true, true);
+                em_captura = false;
+                exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_stoch_pub_), "end stoch pub capture");
+                exigir_hip_verify_m16(hipGraphInstantiate(&grafo_stoch_exec_pub_, grafo_stoch_pub_, nullptr, nullptr, 0),
+                                      "instantiate stoch pub graph");
+            }
+        } catch (...) {
+            if (em_captura) {
+                hipGraph_t parcial = nullptr;
+                if (hipStreamEndCapture(cap, &parcial) == hipSuccess && parcial) (void)hipGraphDestroy(parcial);
+            }
+            if (grafo_stoch_exec_pub_) { (void)hipGraphExecDestroy(grafo_stoch_exec_pub_); grafo_stoch_exec_pub_ = nullptr; }
+            if (grafo_stoch_pub_) { (void)hipGraphDestroy(grafo_stoch_pub_); grafo_stoch_pub_ = nullptr; }
+            if (grafo_stoch_exec_) { (void)hipGraphExecDestroy(grafo_stoch_exec_); grafo_stoch_exec_ = nullptr; }
+            if (grafo_stoch_) { (void)hipGraphDestroy(grafo_stoch_); grafo_stoch_ = nullptr; }
+            (void)hipStreamDestroy(cap);
+            throw;
+        }
+        exigir_hip_verify_m16(hipStreamDestroy(cap), "destroy stoch capture stream");
+    }
+
+    /**
      * Enfileira todos os kernels das 48 camadas + PLE + HC final + cabeça + verificação MTP no stream de captura.
      *
      * @param fluxo stream HIP em modo captura
      * @param incluir_publicacao quando true em V == 1, funde publicar_ple_lote_m16<1> no fim da cadeia (δ = 0)
+     * @param estocastico quando true, materializa logits e executa rejection sampling GPU no lugar da triagem greedy
      * @return void
      * @throws std::runtime_error qualquer erro retornado por hipGetLastError
      */
-    void enfileirar_cadeia(hipStream_t fluxo, bool incluir_publicacao = false) {
+    void enfileirar_cadeia(hipStream_t fluxo, bool incluir_publicacao = false, bool estocastico = false) {
         auto sem_perfil = [](FamiliaPerfil, auto&& fn) { fn(); };
-        enfileirar_cadeia_impl(fluxo, sem_perfil, incluir_publicacao);
+        enfileirar_cadeia_impl(fluxo, sem_perfil, incluir_publicacao, estocastico);
     }
 
     template <class Envolver>
-    void enfileirar_cadeia_impl(hipStream_t fluxo, Envolver&& envolver, bool incluir_publicacao = false) {
+    void enfileirar_cadeia_impl(hipStream_t fluxo, Envolver&& envolver, bool incluir_publicacao = false,
+                                bool estocastico = false) {
         using namespace megakernel::lote_real_m16;
         constexpr int M = TOKENS_POR_VAGA * V;
         constexpr int R_DENSA = (M <= 8) ? 2 : 1;
@@ -1652,8 +1781,38 @@ private:
             }
         });
 
-        // 5) Cabeça lm_head + argmax + verificação MTP (triagem 2-planos INT8 em V = 1..4 ou fallback CORPO 64/WMMA)
+        // 5) Cabeça lm_head + argmax/amostragem + verificação MTP
         envolver(PF_LM_HEAD, [&] {
+            if (estocastico) {
+                const uint64_t off = (arena_.bytes_usados + 255u) & ~uint64_t(255u);
+                const uint64_t need = uint64_t(M) * uint64_t(dimensoes_modelo::VOCABULARIO) * sizeof(float);
+                float* logits_dev = (off + need <= arena_bytes_)
+                    ? reinterpret_cast<float*>(arena_base_ + off)
+                    : logits_stoch_own_dev_;
+                // Em V >= 3 com triagem ativa, o caminho greedy usa sempre refino WMMA BF16 (independente de usar_wmma_);
+                // com triagem desligada, obedece `wmma`. Espelhar a mesma condição preserva aritmética idêntica para
+                // vagas T=0 em lotes mistos J3/J4 em ambos os modos.
+                if (wmma || (V >= 3 && pesos_.lm_head_planos && tri_sup_dev_)) {
+                    hipLaunchKernelGGL((cabeca_faixa_wmma_lote_m16<V, true>), dim3(uint32_t(CABECA_FAIXAS_P4)), dim3(256), 0, fluxo,
+                                       arena_.hc_mix, pesos_.lm_head_peso, pesos_.lm_head_escala,
+                                       arena_.argmax_val, arena_.argmax_idx, logits_dev);
+                    checar("cabeca_faixa_wmma_lote_m16(stoch)");
+                } else {
+                    hipLaunchKernelGGL((cabeca_converter_x_f16_lote_m16<V>), dim3(uint32_t(M)), dim3(256), 0, fluxo,
+                                       arena_.hc_mix, arena_.cabeca_x_f16);
+                    checar("cabeca_converter_x_f16(stoch)");
+                    hipLaunchKernelGGL((cabeca_faixa_lote_m16<V, true>), dim3(uint32_t(CABECA_FAIXAS_P4)), dim3(128), 0, fluxo,
+                                       arena_.cabeca_x_f16, pesos_.lm_head_peso, pesos_.lm_head_escala,
+                                       arena_.argmax_val, arena_.argmax_idx, logits_dev);
+                    checar("cabeca_faixa_lote_m16(stoch)");
+                }
+                hipLaunchKernelGGL((amostrar_verificar_mtp_qwen_m16<V>), dim3(uint32_t(M)), dim3(256), 0, fluxo,
+                                   logits_dev, banco_, params_amostragem_dev_, stoch_tokens_dev_);
+                checar("amostrar_verificar_mtp_qwen_m16");
+                hipLaunchKernelGGL((consolidar_verificar_estocastico_lote_m16<V>), dim3(uint32_t(V)), dim3(32), 0, fluxo,
+                                   banco_, stoch_tokens_dev_, resumo_dev_);
+                checar("consolidar_verificar_estocastico_lote_m16");
+            } else {
             bool usou_triagem = false;
             if (pesos_.lm_head_planos && tri_sup_dev_) {
                 if constexpr (V == 1) {
@@ -1735,6 +1894,7 @@ private:
                 hipLaunchKernelGGL((argmax_verificar_mtp_lote_m16<V>), dim3(uint32_t(V)), dim3(128), 0, fluxo,
                                    banco_, arena_.argmax_val, arena_.argmax_idx, resumo_dev_);
                 checar("argmax_verificar_mtp");
+            }
             }
             if constexpr (V == 1) {
                 if (incluir_publicacao) {
@@ -1849,6 +2009,15 @@ private:
     hipGraphExec_t grafo_exec_ = nullptr;
     hipGraph_t grafo_pub_ = nullptr;
     hipGraphExec_t grafo_exec_pub_ = nullptr;
+    hipGraph_t grafo_stoch_ = nullptr;
+    hipGraphExec_t grafo_stoch_exec_ = nullptr;
+    hipGraph_t grafo_stoch_pub_ = nullptr;
+    hipGraphExec_t grafo_stoch_exec_pub_ = nullptr;
+    megakernel::amostragem::ParamAmostragemDev* params_amostragem_dev_ = nullptr;
+    int32_t* stoch_tokens_dev_ = nullptr;
+    float* logits_stoch_own_dev_ = nullptr;
+    std::array<megakernel::amostragem::ParamAmostragemDev, V> params_amostragem_prox_{};
+    bool proximo_estocastico_ = false;
     int32_t* resumo_dev_ = nullptr;
     unsigned int* moe_ticket_dev_ = nullptr;
     bool publicar_proximo_ = false;

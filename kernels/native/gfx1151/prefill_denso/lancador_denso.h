@@ -41,7 +41,12 @@
 #pragma once
 #include <cstdio>
 #include <string>
+#ifdef MK395_SO_DECLARAR_LANCADOR_DENSO
+#include <hip/hip_runtime.h>
+#include "contrato_denso.h"
+#else
 #include "gemm_denso.h"
+#endif
 #include "../dimensoes_modelo.h"
 #include <hip/hip_ext.h>
 
@@ -97,6 +102,28 @@ inline void enviar_fluxo_sem_espera(hipStream_t fluxo) {
     if (corrente != hipSuccess && corrente != hipErrorNotReady)
         exigir_densa_hip(corrente, "hipGetLastError of the no-wait submission");
 }
+
+#ifdef MK395_SO_DECLARAR_LANCADOR_DENSO
+
+void lancar_densa(const ParametrosDensos& entrada, ModoSaidaDensa modo,
+                  uint64_t capacidadeParciais, uint64_t capacidadeContadores, hipStream_t fluxo,
+                  bool contadoresJaZerados = false);
+void lancar_densa_saida_QSA_N256(const ParametrosDensos& entrada, hipStream_t fluxo);
+void lancar_densa_saida_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
+                                   bool semBarreira, hipStream_t fluxo, bool ladrilhoN256 = false);
+void lancar_densa_entrada_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
+                                     bool semBarreira, hipStream_t fluxo);
+void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int quantidadeN,
+                        int passoX, int passoY, hipStream_t fluxo,
+                        DiagnosticoLancamentoDenso* diagnostico = nullptr);
+
+#else
+
+#ifdef MK395_DEFINIR_LANCADOR_DENSO
+#define MK395_LINK_LANCADOR_DENSO
+#else
+#define MK395_LINK_LANCADOR_DENSO inline
+#endif
 
 /**
  * Inicializa na GPU os contadores do HC baixo após o memset aceito.
@@ -567,7 +594,7 @@ inline void lancar_HC_cima_N256(const ParametrosDensos& dados, const PlanoDenso&
  *   final restrito ao último ladrilho) seguem pelo principal (128x256 em m >= 128) e, com resto 1..64, por
  *   lancar_cauda_densa.
  */
-inline void lancar_densa(const ParametrosDensos& entrada, ModoSaidaDensa modo,
+MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, ModoSaidaDensa modo,
                          uint64_t capacidadeParciais, uint64_t capacidadeContadores, hipStream_t fluxo,
                          bool contadoresJaZerados = false) {
     ParametrosDensos dados = entrada;
@@ -747,7 +774,7 @@ inline void lancar_densa(const ParametrosDensos& entrada, ModoSaidaDensa modo,
  *   Cada elemento recebe os mesmos WMMA na mesma ordem em K e o mesmo produto pela escala da 128x128x64, então os
  *   bits são os dela. O chamador só pede esta rota fora da cessão NPU.
  */
-inline void lancar_densa_saida_QSA_N256(const ParametrosDensos& entrada, hipStream_t fluxo) {
+MK395_LINK_LANCADOR_DENSO void lancar_densa_saida_QSA_N256(const ParametrosDensos& entrada, hipStream_t fluxo) {
     if (!bloco_m_elegivel_mod256(entrada.m) || entrada.n != int(dimensoes_modelo::OCULTO) ||
         entrada.k != int(dimensoes_modelo::SAIDA_MISTURADOR))
         throw std::invalid_argument("QSA N256 output outside the model contracted shape");
@@ -794,7 +821,7 @@ inline void lancar_densa_saida_QSA_N256(const ParametrosDensos& entrada, hipStre
  *   gemm_denso_blocos<128,256,64,4,1,F32>: (quantidadeM/128)·(2560/256) CTAs de 512 threads, grupoM1. Cada elemento
  *   recebe os mesmos WMMA na mesma ordem em K e o mesmo produto pela escala, então os bits são os da 128x128.
  */
-inline void lancar_densa_saida_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
+MK395_LINK_LANCADOR_DENSO void lancar_densa_saida_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
                                           bool semBarreira, hipStream_t fluxo, bool ladrilhoN256 = false) {
     if (entrada.n != int(dimensoes_modelo::OCULTO) || entrada.k != int(dimensoes_modelo::GDN_DIM_V) ||
         inicioM < 0 || quantidadeM < 128 ||
@@ -905,7 +932,7 @@ inline void lancar_cauda_entrada_GDN_linhas(const ParametrosDensos& dados, int p
  *   lancar_cauda_entrada_GDN_linhas com o mesmo bit de barreira. É a divisão que lancar_densa faz no bloco inteiro,
  *   então cada linha sai da mesma instância que a calcularia na rota inteira. Em M2048 os lançamentos são os de antes.
  */
-inline void lancar_densa_entrada_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
+MK395_LINK_LANCADOR_DENSO void lancar_densa_entrada_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
                                             bool semBarreira, hipStream_t fluxo) {
     if (entrada.n != int(dimensoes_modelo::GDN_LINHAS_ENTRADA) || entrada.k != int(dimensoes_modelo::OCULTO))
         throw std::invalid_argument("GDN input row range outside the contract");
@@ -962,7 +989,7 @@ inline void lancar_densa_entrada_GDN_linhas(const ParametrosDensos& entrada, int
  *   valor; o vetor void** aponta para essa cópia já ajustada pelos offsets.
  *   PROPRIO=true distingue a especialização fonte; não garante ISA diferente.
  */
-inline void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int quantidadeN,
+MK395_LINK_LANCADOR_DENSO void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int quantidadeN,
                                int passoX, int passoY, hipStream_t fluxo,
                                DiagnosticoLancamentoDenso* diagnostico = nullptr) {
     validar_densa(entrada, ModoSaidaDensa::F32, 0, 0);
@@ -1003,7 +1030,7 @@ inline void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int
             throw std::invalid_argument("E3 diagnostic enabled outside the first contracted GDN range");
         par.funcao = reinterpret_cast<const void*>(
             gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32, true>);
-        par.simbolo = "void megakernel::prefill_denso::gemm_denso_blocos<128, 128, 32, 4, 1, (megakernel::prefill_denso::ModoSaidaDensa)0, true, false>(megakernel::prefill_denso::ParametrosDensos)";
+        par.simbolo = "void megakernel::prefill_denso::gemm_denso_blocos<128, 128, 32, 4, 1, (megakernel::prefill_denso::ModoSaidaDensa)0, true, false, false>(megakernel::prefill_denso::ParametrosDensos)";
         par.m = dados.m; par.n = dados.n; par.k = dados.k; par.canaisTotais = entrada.n;
         par.inicioN = inicioN; par.passoX = passoX; par.passoY = passoY;
         par.blocos = plano.blocos; par.tamanhoBloco = plano.threads;
@@ -1041,5 +1068,8 @@ inline void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int
     }
     exigir_densa_hip(hipGetLastError(), "launch GPU dense range");
 }
+
+#undef MK395_LINK_LANCADOR_DENSO
+#endif  // MK395_SO_DECLARAR_LANCADOR_DENSO
 
 }  // namespace megakernel::prefill_denso

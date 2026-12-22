@@ -4,4 +4,5 @@ Pillow>=10.0
 pypdf>=4.0
 pypdfium2>=4.30
 tokenizers>=0.22,<1
+regex>=2024.0
 Jinja2>=3.1

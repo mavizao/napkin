@@ -29,6 +29,7 @@
 #include "memoria_m16.h"
 #include "densas_hc_m16.h"
 #include "../dimensoes_modelo.h"
+#include "../amostragem_estocastica_m16.h"
 #include "../f3_saida/cabeca_w8a16.h"
 
 namespace megakernel::lote_real_m16 {
@@ -75,7 +76,7 @@ __device__ __host__ __forceinline__ uint32_t empacotar_8_nibbles_planos(uint32_t
  * @llmdoc Grid (ceil(vocab / 4)) × 128 (4 waves por CTA, 1 wave por linha do vocabulário). Cada grupo de 32 elementos
  *   gera 16 B (uint4) em alto e 16 B (uint4) em baixo; as estatísticas por linha são reduzidas em wave32 via DPP.
  */
-__global__ void __launch_bounds__(128) empacotar_planos_cabeca_int8(const uint8_t* __restrict__ peso_int8,
+static __global__ void __launch_bounds__(128) empacotar_planos_cabeca_int8(const uint8_t* __restrict__ peso_int8,
                                                                     const float* __restrict__ escala_f32,
                                                                     int vocab,
                                                                     uint8_t* __restrict__ alto,
@@ -799,6 +800,96 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_lote_m16(
         int32_t argm[TOKENS_POR_VAGA];
         for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) {
             argm[p] = int32_t(saida[v * uint32_t(TOKENS_POR_VAGA) + p].id);
+        }
+        bool rejeitado = false;
+        int32_t bonus_idx = -1;
+        int32_t saidas[TOKENS_POR_VAGA];
+        for (uint32_t pos = 0u; pos + 1u < uint32_t(TOKENS_POR_VAGA); ++pos) {
+            int32_t alvo = -1;
+            if (!rejeitado) {
+                const int32_t draft = entrada[pos + 1u];
+                alvo = argm[pos];
+                if (draft != alvo) rejeitado = true;
+                ++bonus_idx;
+            }
+            out[pos] = alvo;
+            saidas[pos] = alvo;
+        }
+        int32_t bonus = -1;
+        if (!rejeitado) {
+            bonus = argm[TOKENS_POR_VAGA - 1u];
+            ++bonus_idx;
+        }
+        out[TOKENS_POR_VAGA - 1u] = bonus;
+        saidas[TOKENS_POR_VAGA - 1u] = bonus;
+        banco.vagas[v].mtp_num_bonus[0] = bonus_idx;
+        banco.vagas[v].mtp_proximo_token[0] = saidas[bonus_idx];
+        if (resumo_dev) {
+            int32_t* r = resumo_dev + size_t(v) * 9u;
+            for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) r[p] = argm[p];
+            r[4] = bonus_idx;
+            for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) r[5u + p] = saidas[p];
+        }
+    }
+}
+
+/**
+ * Amostra e verifica por rejection sampling exato (`q_k = delta`) cada posição `(v, k)` do lote Qwen (`Grid(4*V) × 256`).
+ *
+ * @tparam V número de vagas do conjunto (`1..4`)
+ * @param logits_lote ponteiro FP32 `[4*V, VOCAB]` materializado por `cabeca_faixa_*_lote_m16<V, true>`
+ * @param banco ponteiros das vagas (para ler `token_entrada[k + 1]` como rascunho em `k = 0..2`)
+ * @param params_vagas parâmetros de amostragem `[V]` atualizados por H2D antes de `hipGraphLaunch`
+ * @param saida_tokens saída `[4*V]` int32 (`draft` se aceito, corretivo se rejeitado, ou `-1` em não-finito)
+ * @return void
+ * @llmdoc Suporta lotes mistos (`inv_temp == 0` executa `argmax` exato na vaga correspondente; `inv_temp > 0` executa
+ *   rejection sampling exato no núcleo `top_k`/`top_p` com Philox-4x32-10 determinístico por `(seed, pos_abs)`).
+ */
+template <int V>
+__global__ void __launch_bounds__(256) amostrar_verificar_mtp_qwen_m16(
+    const float* __restrict__ logits_lote,
+    BancoVagasVerifyM16<V> banco,
+    const megakernel::amostragem::ParamAmostragemDev* __restrict__ params_vagas,
+    int32_t* __restrict__ saida_tokens) {
+    const uint32_t m = blockIdx.x;
+    if (m >= uint32_t(TOKENS_POR_VAGA * V)) return;
+    const uint32_t v = m >> 2u;
+    const uint32_t k = m & 3u;
+    const megakernel::amostragem::ParamAmostragemDev p = params_vagas[v];
+    const int32_t draft_k = (k + 1u < uint32_t(TOKENS_POR_VAGA)) ? banco.vagas[v].token_entrada[k + 1u] : -1;
+    const int32_t tok = megakernel::amostragem::amostrar_linha_nucleo_m16(
+        logits_lote + size_t(m) * size_t(dimensoes_modelo::VOCABULARIO),
+        uint32_t(dimensoes_modelo::VOCABULARIO), p, p.pos_base + uint64_t(k), draft_k);
+    if (threadIdx.x == 0u) saida_tokens[m] = tok;
+}
+
+/**
+ * Consolida os tokens amostrados/verificados `[4*V]` nas saídas padrão do verify (`argmax`, `mtp_tokens`,
+ * `mtp_num_bonus`, `mtp_proximo_token` e `resumo_dev`), mantendo `CORPO64`, `publicar-m4` e rollback 100% compatíveis.
+ *
+ * @tparam V número de vagas do conjunto (`1..4`)
+ * @param banco ponteiros das vagas
+ * @param saida_tokens tokens `[4*V]` produzidos por `amostrar_verificar_mtp_qwen_m16<V>`
+ * @param resumo_dev opcional `[V][9]` para leitura D2H única de 36 B por vaga
+ * @return void
+ * @llmdoc Grid `(V) × 32`. Preserva integralmente o contrato downstream de `argmax_verificar_mtp_triagem_lote_m16<V>`.
+ */
+template <int V>
+__global__ void __launch_bounds__(32) consolidar_verificar_estocastico_lote_m16(
+    BancoVagasVerifyM16<V> banco,
+    const int32_t* __restrict__ saida_tokens,
+    int32_t* __restrict__ resumo_dev = nullptr) {
+    const uint32_t v = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    if (lane < uint32_t(TOKENS_POR_VAGA)) {
+        banco.vagas[v].argmax[lane] = saida_tokens[v * uint32_t(TOKENS_POR_VAGA) + lane];
+    }
+    if (lane == 0u) {
+        const int32_t* entrada = banco.vagas[v].token_entrada;
+        int32_t* out = banco.vagas[v].mtp_tokens;
+        int32_t argm[TOKENS_POR_VAGA];
+        for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) {
+            argm[p] = saida_tokens[v * uint32_t(TOKENS_POR_VAGA) + p];
         }
         bool rejeitado = false;
         int32_t bonus_idx = -1;

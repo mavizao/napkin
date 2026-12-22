@@ -111,9 +111,9 @@ STATUS_ERRO = {
 """Status HTTP de cada tipo de erro Anthropic."""
 
 TEMPERATURA_PADRAO = 0.7
-"""Temperatura padrão da API Anthropic (`0.7`) validada e gravada em `pedido["temperatura"]` quando o corpo não traz
-`temperature` (ou traz `null`); o `MotorReal` nativo (`mk395_motor.dll`) decodifica de forma determinística
-(`argmax`/MTP/DFlash2) e não consome `temperatura`, mantendo o contrato HTTP alinhado ao modo Non-thinking."""
+"""Temperatura padrão da API Anthropic (`0.7`) aplicada quando o corpo não traz `temperature` (ou traz `null`); ativa
+a amostragem estocástica real na GPU (com semente aleatória de 64 bits se `seed` for omitido). Para decodificação
+determinística bit-exata (`δ = 0`, triagem 2-planos e `DFlash2 T=8` em `B=1`), envie `temperature: 0`."""
 
 PREFIXO_ID_FERRAMENTA = "toolu_"
 """Prefixo do `id` dos blocos `tool_use` emitidos (o motor gera a parte hexadecimal)."""
@@ -762,12 +762,24 @@ def converter_corpo(corpo: Any, orcamento: OrcamentoImagens) -> dict:
         temperatura = TEMPERATURA_PADRAO
     if isinstance(temperatura, bool) or not isinstance(temperatura, (int, float)) or not 0 <= temperatura <= 1:
         raise ErroAnthropic("invalid_request_error", "temperature: must be a number between 0 and 1")
+    top_p = corpo.get("top_p")
+    if top_p is not None:
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not 0 < top_p <= 1:
+            raise ErroAnthropic("invalid_request_error", "top_p: must be a number in (0, 1]")
+        top_p = float(top_p)
+    top_k = corpo.get("top_k")
+    if top_k is not None:
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or not (0 <= top_k <= 0xFFFFFFFF):
+            raise ErroAnthropic("invalid_request_error", "top_k: must be an integer between 0 and 4294967295")
+    seed = corpo.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ErroAnthropic("invalid_request_error", "seed: must be an integer")
     parar = corpo.get("stop_sequences") or []
     if not isinstance(parar, list) or not all(isinstance(item, str) for item in parar):
         raise ErroAnthropic("invalid_request_error", "stop_sequences: must be a list of strings")
     mensagens, textos_sistema, adicoes = converter_mensagens(corpo.get("messages"), orcamento)
     ferramentas = converter_ferramentas(corpo, adicoes)
-    return {
+    pedido = {
         "id": "msg_" + uuid.uuid4().hex[:24],
         "sistema": sistema_do_pedido(corpo, textos_sistema),
         "mensagens": mensagens,
@@ -778,6 +790,13 @@ def converter_corpo(corpo: Any, orcamento: OrcamentoImagens) -> dict:
         **ferramentas,
         **converter_raciocinio(corpo.get("thinking"), "escolha_ferramenta" in ferramentas),
     }
+    if top_p is not None:
+        pedido["top_p"] = top_p
+    if top_k is not None:
+        pedido["top_k"] = top_k
+    if seed is not None:
+        pedido["seed"] = seed
+    return pedido
 
 
 def _sequencia_parada(evento_fim: dict, parar: list[str]) -> str | None:
