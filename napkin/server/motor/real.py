@@ -908,7 +908,42 @@ def sistema_tardio_como_usuario(mensagens: list[dict]) -> list[dict]:
             if indice and m["role"] == "system" else m for indice, m in enumerate(mensagens)]
 
 
-class TokenizadorCheckpoint:
+class VariaveisTemplate:
+    """Variáveis do template do servidor e as de cada requisição, iguais nos dois tokenizadores do checkpoint.
+
+    @llmdoc Quem herda preenche `variaveis` com os padrões do servidor, já validados.
+    """
+
+    variaveis: dict
+
+    def _variaveis_efetivas(self, variaveis_template: dict | None) -> dict:
+        """Variáveis do template valendo para uma requisição: as do servidor com as preferências do pedido por cima.
+
+        @param variaveis_template preferências validadas para esta requisição, ou None para manter os padrões.
+        @return dict variáveis passadas ao template.
+        @llmdoc Desligar descarta o esforço só no pedido atual; pedir esforço implica raciocínio ligado mesmo se a
+                configuração do servidor estiver desligada.
+        """
+        variaveis = dict(self.variaveis)
+        if variaveis_template:
+            variaveis |= variaveis_template
+            if variaveis_template.get("enable_thinking") is False:
+                variaveis.pop("reasoning_effort", None)
+            elif "reasoning_effort" in variaveis_template and variaveis.get("enable_thinking") is False:
+                variaveis["enable_thinking"] = True
+        return variaveis
+
+    def raciocinio_ligado(self, variaveis_template: dict | None) -> bool:
+        """Diz se o prompt desta requisição abre o raciocínio (`<think>`, ou `[THINK]` no Tekken).
+
+        @param variaveis_template preferências validadas para esta requisição, ou None.
+        @return bool falso só quando `enable_thinking` efetivo é falso (o template fecha o bloco vazio).
+        @llmdoc Regra do `add_generation_prompt` do template: `enable_thinking` ausente ou verdadeiro abre o bloco.
+        """
+        return self._variaveis_efetivas(variaveis_template).get("enable_thinking") is not False
+
+
+class TokenizadorCheckpoint(VariaveisTemplate):
     """Tokenizador e chat template reais do checkpoint, pelas funções de `napkin.server.serve_395`.
 
     @llmdoc Precisa dos pacotes `tokenizers` e `jinja2` (presentes no Python do Windows da bancada). O import é
@@ -954,32 +989,6 @@ class TokenizadorCheckpoint:
         if self._ids_visao is None:
             self._ids_visao = ids_visao_do_tokenizador(self._tokenizador)
         return self._ids_visao
-
-    def _variaveis_efetivas(self, variaveis_template: dict | None) -> dict:
-        """Variáveis do template valendo para uma requisição: as do servidor com as preferências do pedido por cima.
-
-        @param variaveis_template preferências validadas para esta requisição, ou None para manter os padrões.
-        @return dict variáveis passadas ao template.
-        @llmdoc Desligar descarta o esforço só no pedido atual; pedir esforço implica raciocínio ligado mesmo se a
-                configuração do servidor estiver desligada.
-        """
-        variaveis = dict(self.variaveis)
-        if variaveis_template:
-            variaveis |= variaveis_template
-            if variaveis_template.get("enable_thinking") is False:
-                variaveis.pop("reasoning_effort", None)
-            elif "reasoning_effort" in variaveis_template and variaveis.get("enable_thinking") is False:
-                variaveis["enable_thinking"] = True
-        return variaveis
-
-    def raciocinio_ligado(self, variaveis_template: dict | None) -> bool:
-        """Diz se o prompt desta requisição termina com `<think>` aberto.
-
-        @param variaveis_template preferências validadas para esta requisição, ou None.
-        @return bool falso só quando `enable_thinking` efetivo é falso (o template fecha o bloco vazio).
-        @llmdoc Regra do `add_generation_prompt` do template: `enable_thinking` ausente ou verdadeiro abre `<think>`.
-        """
-        return self._variaveis_efetivas(variaveis_template).get("enable_thinking") is not False
 
     def preparar_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
                         ferramentas: list | None = None, prefixo_resposta: str = "") -> PromptTokenizado:
@@ -1067,7 +1076,7 @@ class TokenizadorCheckpoint:
         return self._tokenizador.decode(ids, skip_special_tokens=False)
 
 
-class TokenizadorTekkenCheckpoint:
+class TokenizadorTekkenCheckpoint(VariaveisTemplate):
     """Adaptador do `TokenizadorTekken` (Tekken v15 puro Python) para o contrato de tokenizador do `MotorReal`.
 
     @llmdoc Carrega `tekken.json` sem PyTorch nem `tokenizers`/`jinja2`. Expõe `eos = {ID_EOS}`,
@@ -1106,29 +1115,6 @@ class TokenizadorTekkenCheckpoint:
             raise ValueError("unknown template variables: %s" % ", ".join(sorted(variaveis)))
         self._tekken = TokenizadorTekken(Path(pasta_pesos) / "tekken.json")
         self.eos = {ID_EOS}
-
-    def _variaveis_efetivas(self, variaveis_template: dict | None) -> dict:
-        """Mescla variáveis padrão do servidor com as da requisição.
-
-        @param variaveis_template preferências da requisição, ou None.
-        @return dict variáveis efetivas.
-        """
-        variaveis = dict(self.variaveis)
-        if variaveis_template:
-            variaveis |= variaveis_template
-            if variaveis_template.get("enable_thinking") is False:
-                variaveis.pop("reasoning_effort", None)
-            elif "reasoning_effort" in variaveis_template and variaveis.get("enable_thinking") is False:
-                variaveis["enable_thinking"] = True
-        return variaveis
-
-    def raciocinio_ligado(self, variaveis_template: dict | None) -> bool:
-        """Diz se o prompt desta requisição abre `[THINK]` (`ID_PENSAR`).
-
-        @param variaveis_template preferências da requisição, ou None.
-        @return bool falso quando `enable_thinking` efetivo é falso.
-        """
-        return self._variaveis_efetivas(variaveis_template).get("enable_thinking") is not False
 
     def ids_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
                    ferramentas: list | None = None, prefixo_resposta: str = "") -> list[int]:

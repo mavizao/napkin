@@ -44,7 +44,7 @@ from typing import Callable, Iterator
 from .montador import MontadorTexto
 from .prefixo_kv import (ArvorePrefixoRadix, chave_igual_prefixo, deve_guardar_fronteira_prefixo, empacotar_ids_i32,
                          fnv1a64_ids, fnv1a64_prefixo_com_ids, guarda_prefixo, plano_prefill_reaproveitado, tem_marcas)
-from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocoloLote, ImagemLinha, RecusaLinha,
+from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocoloLote, RecusaLinha,
                              RecusaSequencia, ler_aceitos_lote, ler_argmax,
                              ler_entrada, ler_fim, ler_imagem, linha_bloco, linha_entrar, linha_fim, linha_imagem,
                              linha_mtp_lote, linha_passo, recusa_imagem_do_pedido)

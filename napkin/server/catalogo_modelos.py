@@ -1392,7 +1392,7 @@ class ControladorTrocaModelo:
                                        "model and its profile.")
         if producao_pedida is not None and (pedido_perfil is not None or vagas is not None or contexto is not None):
             raise ModelSwitchError(400, "A production already chooses its profile; send production without profile, "
-                                       "vagas or contexto.")
+                                       "slots or context.")
         if not alvo:
             id_modelo, perfil_da_producao = self._destino_da_producao(producao_pedida, somente_cache=False)
             entrada = resolver_entrada_catalogo(id_modelo) if id_modelo else None
