@@ -121,14 +121,17 @@ def erro_de_carga(biblioteca: Path) -> str | None:
     @param biblioteca `libnapkin-engine.so` já extraída.
     @return str | None Mensagem do carregador do sistema, ou None se carregou.
     @llmdoc Pega o que a lista de requisitos não prevê (por exemplo, falta da `libcrypto.so.3`). Não abre a GPU: só
-            resolve as bibliotecas e os símbolos.
+            resolve as bibliotecas e os símbolos. A `libhiprtc` entra antes com RTLD_GLOBAL, como no residente
+            (`residente_pesos.hip`): a biblioteca do motor usa os símbolos dela sem declará-la como dependência.
     """
     from .residente import pastas_rocm_runtime
     ambiente = os.environ.copy()
     ambiente["LD_LIBRARY_PATH"] = os.pathsep.join(
         [*pastas_rocm_runtime(), *filter(None, [ambiente.get("LD_LIBRARY_PATH")])])
-    saida = subprocess.run([sys.executable, "-c", "import ctypes, os, sys; ctypes.CDLL(sys.argv[1], os.RTLD_NOW); os._exit(0)",
-                            str(biblioteca)], capture_output=True, text=True, env=ambiente, timeout=120, check=False)
+    programa = ("import ctypes, os, sys; ctypes.CDLL('libhiprtc.so.7', os.RTLD_NOW | os.RTLD_GLOBAL); "
+                "ctypes.CDLL(sys.argv[1], os.RTLD_NOW); os._exit(0)")
+    saida = subprocess.run([sys.executable, "-c", programa, str(biblioteca)], capture_output=True, text=True,
+                           env=ambiente, timeout=120, check=False)
     if saida.returncode == 0:
         return None
     return (saida.stderr.strip().splitlines() or [f"exit code {saida.returncode}"])[-1]
