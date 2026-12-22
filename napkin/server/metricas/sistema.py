@@ -5,7 +5,8 @@ Responsabilidades:
   saída CSV linha a linha: uso da GPU (maior motor, regra do Gerenciador de Tarefas, porque o mk395_host roda nos
   motores Compute e não no 3D), memória dedicada e compartilhada do adaptador da GPU, CPU, memória disponível,
   leitura e escrita de disco e uso do motor de computação da NPU, quando existir. Os nomes dos contadores são
-  traduzidos para o idioma do Windows na subida (o typeperf ignora em silêncio `\\Processor` no Windows em pt-BR);
+  traduzidos para o idioma do Windows na subida (o typeperf ignora em silêncio `\\Processor` no Windows em pt-BR).
+  O processo fica num Job Object e termina junto com o servidor, mesmo quando o servidor é morto à força;
 - ler temperatura e potência da GPU pela `FonteADL` do registrador instalado em
   `C:\\mk395\\build\\REGISTRADOR-RELOGIO-r1\\registrador_relogio.py` (o mesmo que o `termica_prefill.py` do T762 usa;
   ADL legado `atiadlxx.dll`, `ADL2_New_QueryPMLogData_Get`): sensor PMLog 28 (temperatura GFX, °C) e sensor 23
@@ -286,6 +287,71 @@ def interpretar_linha(descritores: list[Optional[dict]], adaptadores: dict, camp
     return metricas
 
 
+class GrupoEncerradoComServidor:
+    """Job Object do Windows que encerra os processos vinculados quando o servidor termina.
+
+    @llmdoc O servidor guarda o único handle do job, não herdável; o Windows o fecha quando o processo acaba, inclusive
+            morto à força, e `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` encerra então o que estiver no job. Sem isso, o
+            typeperf seguia rodando, com a pasta de trabalho do servidor presa, depois de um encerramento à força.
+    """
+
+    LIMITE_ENCERRAR_AO_FECHAR = 0x00002000
+    CLASSE_LIMITES_ESTENDIDOS = 9
+
+    def __init__(self):
+        """Cria o job com o limite de encerramento.
+
+        @return None
+        @throws OSError chamada do Windows sem sucesso.
+        """
+        import ctypes
+        from ctypes import wintypes
+
+        class LimitesBasicos(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class LimitesEstendidos(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", LimitesBasicos), ("IoInfo", ctypes.c_uint64 * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        nucleo = ctypes.WinDLL("kernel32", use_last_error=True)
+        nucleo.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        nucleo.CreateJobObjectW.restype = wintypes.HANDLE
+        nucleo.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        nucleo.SetInformationJobObject.restype = wintypes.BOOL
+        nucleo.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        nucleo.AssignProcessToJobObject.restype = wintypes.BOOL
+        nucleo.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._nucleo = nucleo
+        self._job = nucleo.CreateJobObjectW(None, None)
+        if not self._job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limites = LimitesEstendidos()
+        limites.BasicLimitInformation.LimitFlags = self.LIMITE_ENCERRAR_AO_FECHAR
+        if not nucleo.SetInformationJobObject(self._job, self.CLASSE_LIMITES_ESTENDIDOS, ctypes.byref(limites),
+                                              ctypes.sizeof(limites)):
+            erro = ctypes.get_last_error()
+            nucleo.CloseHandle(self._job)
+            raise ctypes.WinError(erro)
+
+    def vincular(self, processo: subprocess.Popen) -> None:
+        """Põe um processo filho no job.
+
+        @param processo processo aberto pelo servidor.
+        @return None
+        @throws OSError o Windows recusou o vínculo.
+        """
+        import ctypes
+
+        if not self._nucleo.AssignProcessToJobObject(self._job, int(processo._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
 class LeitorTypeperf:
     """Processo persistente do typeperf com leitura por linha numa thread.
 
@@ -322,6 +388,7 @@ class LeitorTypeperf:
         self.linhas_rejeitadas = 0
         self._parar = threading.Event()
         self._processo: Optional[subprocess.Popen] = None
+        self._grupo: Optional[GrupoEncerradoComServidor] = None
         self._thread: Optional[threading.Thread] = None
 
     def iniciar(self) -> None:
@@ -393,13 +460,26 @@ class LeitorTypeperf:
         """Abre um processo novo do typeperf.
 
         @return Popen com stdout binário.
-        @throws OSError typeperf ausente.
-        @llmdoc Sem janela e com a prioridade configurada; amostras infinitas (`-si` sem `-sc`).
+        @throws OSError typeperf ausente, ou job do Windows não criado ou recusado (o processo aberto é encerrado).
+        @llmdoc Sem janela e com a prioridade configurada; amostras infinitas (`-si` sem `-sc`). No Windows, o processo
+                entra no `GrupoEncerradoComServidor`, criado na primeira abertura e mantido até o servidor terminar.
         """
         argumentos = [self.executavel, *self.contadores, "-si", str(self.intervalo)]
-        bandeiras = (self.prioridade | CREATE_NO_WINDOW) if NO_WINDOWS else 0
-        return subprocess.Popen(argumentos, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL, creationflags=bandeiras)
+        if not NO_WINDOWS:
+            return subprocess.Popen(argumentos, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL)
+        if self._grupo is None:
+            self._grupo = GrupoEncerradoComServidor()
+        processo = subprocess.Popen(argumentos, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, creationflags=self.prioridade | CREATE_NO_WINDOW)
+        try:
+            self._grupo.vincular(processo)
+        except OSError:
+            processo.kill()
+            processo.stdout.close()
+            processo.wait()
+            raise
+        return processo
 
     def _laco(self) -> None:
         """Traduz os contadores, mantém o processo vivo, renova-o no período e interpreta as linhas.
