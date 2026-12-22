@@ -32,14 +32,12 @@ from unittest import mock
 
 import test_lote
 import test_perfil_vagas as tpv
+from apoio_servidor import montar_servidor
 
-from napkin.server.metricas.registro import Registro
-from napkin.server.nucleo import catalogo_modelos
-from napkin.server.nucleo.catalogo_modelos import ControladorTrocaModelo, motor_saudavel
-from napkin.server.nucleo.fila import FilaMultiplexada
-from napkin.server.nucleo.rotas import Rotas
-from napkin.server.nucleo.servidor import criar_servidor
-from napkin.server.tradutores import openai as tradutor_openai
+from llm_http_server.metrics.registry import Registro
+from napkin.server import catalogo_modelos
+from napkin.server.catalogo_modelos import ControladorTrocaModelo, motor_saudavel
+from llm_http_server.core.queue import FilaMultiplexada
 
 QWEN4 = tpv.QWEN4
 
@@ -90,16 +88,13 @@ class TestesSaudeNaReconciliacao(unittest.TestCase):
         self._pasta = tempfile.TemporaryDirectory()
         self.pasta = Path(self._pasta.name)
         self.registro = Registro(os.path.join(self._pasta.name, "m.sqlite"))
-        self.rotas = Rotas()
-        tradutor_openai.registrar_rotas(self.rotas)
         self.motor = _MotorSaudeFalso()
         self.trocas: list[str] = []
         self.controlador = ControladorTrocaModelo(
             caminho_catalogo=tpv.montar_catalogo(self.pasta), caminho_estado=self.pasta / "troca.json",
             executor=lambda entrada, rotulo, pasta, estado: self.trocas.append(entrada["producao"]),
             habilitar_troca=True)
-        self.servidor = criar_servidor("127.0.0.1", 0, self.motor, self.registro, self.rotas, silencioso=True,
-                                       controlador_modelos=self.controlador)
+        self.servidor = montar_servidor(self.motor, self.registro, self.controlador)
         self.fio = threading.Thread(target=self.servidor.serve_forever, daemon=True)
         self.fio.start()
 
@@ -129,7 +124,7 @@ class TestesSaudeNaReconciliacao(unittest.TestCase):
         """Fase da troca nas três rotas que a mostram.
 
         @return list `(em_andamento, fase)` de `/api/modelo/troca`, `/api/estado` e `/api/modelos`, nessa ordem.
-        @llmdoc As três têm de concordar (`estado_troca_vivo`).
+        @llmdoc As três têm de concordar (`estado_troca`).
         """
         _, troca = self.requisitar("GET", "/api/modelo/troca")
         _, estado = self.requisitar("GET", "/api/estado")
@@ -199,6 +194,7 @@ class TestesArquivoEExpiracao(unittest.TestCase):
                                                   caminho_estado=self.arquivo,
                                                   executor=lambda *argumentos: self.executor(*argumentos),
                                                   habilitar_troca=True)
+        self.controlador.vincular(self.fila)
 
     def tearDown(self) -> None:
         """Limpa a pasta.
@@ -246,25 +242,25 @@ class TestesArquivoEExpiracao(unittest.TestCase):
                  b'{"em_andamento": true, "producao": "QWEN435BA3B2", "atualizado_em": "ontem"}')
         for conteudo in casos:
             with self.subTest(conteudo=conteudo):
-                status, _ = self.controlador.solicitar_troca({"modelo": QWEN4, "vagas": 2}, self.fila)
+                status, _ = self.controlador.solicitar({"modelo": QWEN4, "vagas": 2})
                 self.assertEqual(status, 202)
-                self.assertFalse(self.fila.reservar_troca_modelo())
+                self.assertFalse(self.fila.reservar_troca())
                 self.arquivo.write_bytes(conteudo)
-                troca = self.controlador.estado_troca_vivo(self.fila.estado(), "4x131072")
+                troca = self.controlador.estado_troca(self.fila.estado())
                 self.assertEqual((troca["em_andamento"], troca["fase"]), (False, "erro"))
                 self.assertIn("Unreadable model switch state file", troca["erro"])
-                self.assertTrue(self.fila.reservar_troca_modelo())
-                self.fila.liberar_troca_modelo()
+                self.assertTrue(self.fila.reservar_troca())
+                self.fila.liberar_troca()
                 self.arquivo.unlink()
 
     def test_falha_de_leitura_sobe_e_mantem_a_reserva(self) -> None:
         """Erro do sistema ao ler o arquivo: a exceção sobe e a fila continua reservada."""
-        status, _ = self.controlador.solicitar_troca({"modelo": QWEN4, "vagas": 2}, self.fila)
+        status, _ = self.controlador.solicitar({"modelo": QWEN4, "vagas": 2})
         self.assertEqual(status, 202)
         with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("access denied")):
             with self.assertRaises(PermissionError):
-                self.controlador.estado_troca_vivo(self.fila.estado(), "4x131072")
-        self.assertFalse(self.fila.reservar_troca_modelo())
+                self.controlador.estado_troca(self.fila.estado())
+        self.assertFalse(self.fila.reservar_troca())
 
     def test_falha_ao_gravar_o_erro_do_disparo_apaga_o_estado_em_andamento(self) -> None:
         """Disparo que falha e gravação do erro que falha: 500 com as duas causas, arquivo apagado e fila solta."""
@@ -283,17 +279,17 @@ class TestesArquivoEExpiracao(unittest.TestCase):
         self.executor = falhar
         with mock.patch.object(self.controlador, "_gravar_estado_troca", side_effect=gravar_so_a_primeira):
             with self.assertRaises(catalogo_modelos.ErroTrocaModelo) as caso:
-                self.controlador.solicitar_troca({"modelo": QWEN4, "vagas": 2}, self.fila)
+                self.controlador.solicitar({"modelo": QWEN4, "vagas": 2})
         self.assertEqual(caso.exception.status, 500)
         self.assertIn("switch launcher refused", caso.exception.mensagem)
         self.assertIn("the error state could not be written (disk full), so the in-progress state file was removed",
                       caso.exception.mensagem)
-        self.assertTrue(self.fila.reservar_troca_modelo())
-        self.fila.liberar_troca_modelo()
-        troca = self.controlador.estado_troca_vivo(self.fila.estado(), "4x131072")
+        self.assertTrue(self.fila.reservar_troca())
+        self.fila.liberar_troca()
+        troca = self.controlador.estado_troca(self.fila.estado())
         self.assertEqual((troca["em_andamento"], troca["fase"]), (False, "ocioso"))
         with self.assertRaises(catalogo_modelos.ErroTrocaModelo) as caso:
-            self.controlador.solicitar_troca({"modelo": QWEN4, "vagas": 2}, self.fila)
+            self.controlador.solicitar({"modelo": QWEN4, "vagas": 2})
         self.assertEqual(caso.exception.status, 500, "the executor keeps failing, but the new switch does not get 409")
 
 

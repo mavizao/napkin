@@ -44,8 +44,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from napkin.server.motor import CHAVES_METRICAS
-from napkin.server.motor.base import MAX_TOKENS_PADRAO, SAIDA_MAXIMA, PedidoInvalido, orcamento_saida
+from apoio_servidor import contexto_da_rota
+from llm_http_server.contract import CHAVES_METRICAS, SAIDA_MAXIMA
 from napkin.server.motor.cessao import SondaFilaGPU
 from napkin.server.motor.real import (
     PEDACO_M8B,
@@ -729,7 +729,7 @@ class TestesMotorReal(unittest.TestCase):
             self.assertIsNotNone(fim["metricas"]["mtp_aceitacao"])
             self.assertIsNone(fim["metricas"]["engram_faltas"])
             inicio = eventos[0]
-            self.assertEqual(inicio["tokens_prompt"], motor.contar_tokens(pedido("Conte algo %d" % numero)["mensagens"]))
+            self.assertEqual(inicio["tokens_prompt"], motor.contar_tokens(pedido("Conte algo %d" % numero)))
         self.assertEqual(len(self.residente.trocas), 1)
         linhas = self.residente.trocas[0]["linhas"]
         self.assertEqual(linhas.count("fim"), 2)
@@ -1113,7 +1113,7 @@ class TestesMotorReal(unittest.TestCase):
         cheio = self.pedido_com_total(motor, 32768, max_tokens=None)
         eventos = list(motor.gerar(cheio))
         self.conferir_recusa_de_contexto(motor, eventos)
-        self.assertIn("prompt of 32768 tokens fills the whole context of 32768 tokens", eventos[0]["mensagem"])
+        self.assertIn("prompt of 32768 tokens leaves no room for output in the context of 32768 tokens", eventos[0]["mensagem"])
 
     def test_contexto_excedido_vira_400_pelos_tradutores_e_fila(self):
         """Anthropic e OpenAI, com e sem fluxo e com e sem ferramentas: 400 invalid_request_error, fila com 400.
@@ -1123,9 +1123,9 @@ class TestesMotorReal(unittest.TestCase):
                 residente falso. A conferência prévia recusa antes de abrir a resposta, então em fluxo também sai
                 400 JSON, sem SSE; a fila registra 400 em todos os casos e o residente não recebe nenhum pedido.
         """
-        from napkin.server.metricas.registro import Registro
-        from napkin.server.nucleo.fila import FilaMultiplexada
-        from napkin.server.tradutores import anthropic, openai
+        from llm_http_server.metrics.registry import Registro
+        from llm_http_server.core.queue import FilaMultiplexada
+        from llm_http_server.translators import anthropic, openai
 
         registro = Registro(str(self.pasta / "metricas.sqlite"), gravacao_automatica=False)
         self.addCleanup(registro.fechar)
@@ -1136,18 +1136,9 @@ class TestesMotorReal(unittest.TestCase):
         corpo_openai = {"model": "Qwen3.8-Flash-Next", "max_tokens": SAIDA_MAXIMA, "messages": mensagens}
         ferramenta_anthropic = {"name": "ler", "input_schema": FERRAMENTAS_REAL[0]["function"]["parameters"]}
 
-        def contexto(corpo: dict) -> dict:
-            """Contexto mínimo do núcleo para chamar a rota direto.
-
-            @param corpo corpo JSON decodificado.
-            @return dict contexto com a fila no lugar do motor.
-            @llmdoc Registro None porque os tradutores não o usam.
-            """
-            return {"corpo": corpo, "cabecalhos": {}, "consulta": {}, "motor": fila, "registro": None}
-
         for fluxo in (False, True):
             for extra in ({}, {"tools": [ferramenta_anthropic]}):
-                resposta = anthropic.tratar_mensagens(contexto(dict(corpo_anthropic, stream=fluxo, **extra)))
+                resposta = anthropic.tratar_mensagens(contexto_da_rota(dict(corpo_anthropic, stream=fluxo, **extra), fila))
                 self.assertEqual(resposta["status"], 400, (fluxo, extra))
                 self.assertNotIn("sse", resposta)
                 self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
@@ -1159,7 +1150,7 @@ class TestesMotorReal(unittest.TestCase):
                                             dict(corpo_openai, tools=FERRAMENTAS_REAL)),
                                            ("completions", openai.completions,
                                             {"model": "Qwen3.8-Flash-Next", "max_tokens": SAIDA_MAXIMA, "prompt": "z" * 1000})):
-                resposta = funcao(contexto(dict(corpo, stream=fluxo)))
+                resposta = funcao(contexto_da_rota(dict(corpo, stream=fluxo), fila))
                 self.assertEqual(resposta["status"], 400, (caminho, fluxo))
                 self.assertNotIn("sse", resposta)
                 self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
@@ -1172,7 +1163,7 @@ class TestesMotorReal(unittest.TestCase):
         self.assertIsNone(estado["motor_real"]["ultimo_erro"])
         self.assertEqual(estado["motor_real"]["sessao"], "ausente")
         self.assertEqual(self.residente.pedidos, [])
-        valida = anthropic.tratar_mensagens(contexto(dict(corpo_anthropic, max_tokens=64)))
+        valida = anthropic.tratar_mensagens(contexto_da_rota(dict(corpo_anthropic, max_tokens=64), fila))
         self.assertEqual(valida["status"], 200, valida)
         self.assertEqual(registro.requisicoes(1)[0]["status"], 200)
 
@@ -1265,10 +1256,10 @@ class TestesMotorReal(unittest.TestCase):
         """
         tokenizador = TokenizadorFalso()
         motor = self.criar(tokenizador=tokenizador)
-        motor.contar_tokens([{"papel": "user", "conteudo": "oi"}], "", FERRAMENTAS_REAL)
+        motor.contar_tokens(pedido("oi", ferramentas=FERRAMENTAS_REAL))
         self.assertEqual(tokenizador.ultima_chamada["ferramentas"], FERRAMENTAS_REAL)
         with self.assertRaises(ValueError):
-            motor.contar_tokens([{"papel": "user", "conteudo": "oi"}], "", [{"type": "web"}])
+            motor.contar_tokens(pedido("oi", ferramentas=[{"type": "web"}]))
 
     def test_contar_tokens_com_escolha_forcada(self):
         """contar_tokens com escolha específica monta o mesmo prompt da geração: prefixo e raciocínio desligado (A2).
@@ -1281,16 +1272,16 @@ class TestesMotorReal(unittest.TestCase):
         tokenizador = TokenizadorFalso(raciocinio=True)
         motor = self.criar(tokenizador=tokenizador)
         escolha = {"tipo": "especifica", "nome": "ler"}
-        mensagens = pedido()["mensagens"]
-        contado = motor.contar_tokens(mensagens, "", FERRAMENTAS_REAL, escolha)
+        contado = motor.contar_tokens(pedido(ferramentas=FERRAMENTAS_REAL, escolha_ferramenta=escolha))
         self.assertEqual(tokenizador.ultima_chamada["prefixo_resposta"], "<tool_call>\n<function=ler>\n")
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], {"enable_thinking": False})
-        self.assertGreater(contado, motor.contar_tokens(mensagens, "", FERRAMENTAS_REAL))
+        self.assertGreater(contado, motor.contar_tokens(pedido(ferramentas=FERRAMENTAS_REAL)))
         self.assertIsNone(tokenizador.ultima_chamada["variaveis_template"])
         eventos = list(motor.gerar(pedido(ferramentas=FERRAMENTAS_REAL, escolha_ferramenta=escolha)))
         self.assertEqual(eventos[0]["tokens_prompt"], contado)
         with self.assertRaises(ValueError):
-            motor.contar_tokens(mensagens, "", FERRAMENTAS_REAL, {"tipo": "especifica", "nome": "outra"})
+            motor.contar_tokens(pedido(ferramentas=FERRAMENTAS_REAL,
+                                       escolha_ferramenta={"tipo": "especifica", "nome": "outra"}))
 
     def test_contar_tokens_com_variaveis_do_pedido(self):
         """contar_tokens leva ao template as mesmas variáveis do pedido que a geração leva (raciocínio desligado).
@@ -1301,14 +1292,13 @@ class TestesMotorReal(unittest.TestCase):
         """
         tokenizador = TokenizadorFalso(raciocinio=True)
         motor = self.criar(tokenizador=tokenizador)
-        mensagens = pedido()["mensagens"]
         desligado = {"enable_thinking": False}
-        contado = motor.contar_tokens(mensagens, "", None, None, desligado)
+        contado = motor.contar_tokens(dict(pedido(), variaveis_template=desligado))
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], desligado)
         eventos = list(motor.gerar(dict(pedido(), variaveis_template=desligado)))
         self.assertEqual(tokenizador.ultima_chamada["variaveis_template"], desligado)
         self.assertEqual(eventos[0]["tokens_prompt"], contado)
-        motor.contar_tokens(mensagens)
+        motor.contar_tokens(pedido())
         self.assertIsNone(tokenizador.ultima_chamada["variaveis_template"])
 
     def test_262k_ferramentas_em_pedacos(self):
@@ -1343,11 +1333,11 @@ class TestesMotorReal(unittest.TestCase):
         @return dict pedido.
         @llmdoc Um caractere por token: desconta o que o template acrescenta em volta do conteúdo.
         """
-        moldura = motor.contar_tokens(pedido("")["mensagens"])
+        moldura = motor.contar_tokens(pedido(""))
         resultado = pedido("z" * (total - moldura), max_tokens=max_tokens)
         if max_tokens is None:
             del resultado["max_tokens"]
-        self.assertEqual(motor.contar_tokens(resultado["mensagens"]), total)
+        self.assertEqual(motor.contar_tokens(resultado), total)
         return resultado
 
     def test_m8b_8000_vai_em_linha_unica(self):
@@ -1496,9 +1486,9 @@ class TestesMotorReal(unittest.TestCase):
                 `max_tokens: 32001` em prompt curto passam com clamp seguro ao contexto, enquanto prompts que ocupam
                 o contexto inteiro continuam saindo como 400 `context_length_exceeded` sem abrir troca.
         """
-        from napkin.server.metricas.registro import Registro
-        from napkin.server.nucleo.fila import FilaMultiplexada
-        from napkin.server.tradutores import anthropic, openai
+        from llm_http_server.metrics.registry import Registro
+        from llm_http_server.core.queue import FilaMultiplexada
+        from llm_http_server.translators import anthropic, openai
 
         registro = Registro(str(self.pasta / "metricas.sqlite"), gravacao_automatica=False)
         self.addCleanup(registro.fechar)
@@ -1506,9 +1496,8 @@ class TestesMotorReal(unittest.TestCase):
         fila = FilaMultiplexada(motor, registro)
         mensagens_curtas = [{"role": "user", "content": "Oi"}]
         # 1. max_tokens > 32000 sofre clamp seguro (não dá 400!)
-        resp_ok = openai.chat_completions({"corpo": {"model": "Qwen3.8-Flash-Next", "max_tokens": 64000,
-                                                     "messages": mensagens_curtas, "stream": False},
-                                           "cabecalhos": {}, "consulta": {}, "motor": fila, "registro": None})
+        resp_ok = openai.chat_completions(contexto_da_rota({"model": "Qwen3.8-Flash-Next", "max_tokens": 64000,
+                                                          "messages": mensagens_curtas, "stream": False}, fila))
         self.assertEqual(resp_ok["status"], 200, resp_ok)
         self.assertIn("timings", resp_ok["json"])
         motor.desligar()
@@ -1524,8 +1513,7 @@ class TestesMotorReal(unittest.TestCase):
                                                "tools": FERRAMENTAS_REAL}),
                     (openai.completions, {"model": "Qwen3.8-Flash-Next", "max_tokens": 16, "prompt": "z" * CONTEXTO_262K}))
         for funcao, corpo in chamadas:
-            resposta = funcao({"corpo": dict(corpo, stream=True), "cabecalhos": {}, "consulta": {}, "motor": fila,
-                               "registro": None})
+            resposta = funcao(contexto_da_rota(dict(corpo, stream=True), fila))
             self.assertEqual(resposta["status"], 400, (funcao.__name__, "tools" in corpo))
             self.assertNotIn("sse", resposta)
             self.assertEqual(resposta["json"]["error"]["type"], "invalid_request_error")
@@ -2391,6 +2379,133 @@ class TestesFuncoesPuras(unittest.TestCase):
     @llmdoc As linhas de métrica são reais, copiadas de uma captura da triagem.
     """
 
+    def test_motor_real_raciocinio_padrao_desligado_e_reativacao_efetiva(self) -> None:
+        """`MotorReal` desliga raciocínio por padrão (ausente, `None` ou `{}`) e `_variaveis_efetivas` reativa sob pedido.
+
+        @return None
+        @llmdoc Confere `A3`/`A4`/`A12` sem depender de checkpoint em disco: `variaveis_template` omitido, `None` ou `{}`
+                produz `{"enable_thinking": False}` no `MotorReal`, chaves desconhecidas continuam preservadas para a
+                validação fail-loud do tokenizador, e `enable_thinking=True` ou `reasoning_effort` no pedido reabilita
+                o raciocínio em `TokenizadorCheckpoint`.
+        """
+        import json
+        import tempfile
+        from pathlib import Path
+        from napkin.server import serve_395
+        from napkin.server.motor.real import MotorReal, TokenizadorCheckpoint, TravaGPU
+
+        argv_min = [
+            "C:\\host\\mk395_host.exe",
+            "pesos=C:\\mk395\\pesos",
+            "modo=serve",
+            "programa=m1.mkg1",
+            "manifesto=m1.tsv",
+            "contexto=32768",
+        ]
+        with tempfile.TemporaryDirectory() as pasta:
+            comp_path = Path(pasta) / "compartilhado.json"
+            comp_path.write_text(
+                json.dumps(
+                    {
+                        "controle": "ctrl_teste",
+                        "identidade_servidor_controle": {"PID": 1234, "criacao_FILETIME": 5678},
+                        "motor_dll": "C:\\mk395\\build\\X\\mk395_motor.dll",
+                        "contrato_carga": {
+                            "pesos": "C:\\mk395\\pesos",
+                            "contexto": "32768",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_cfg = {
+                "compartilhado": str(comp_path),
+                "argv": argv_min,
+                "diretorio_trocas": str(Path(pasta) / "trocas"),
+            }
+            for idx, extra in enumerate(({}, {"variaveis_template": None}, {"variaveis_template": {}})):
+                cfg_p = Path(pasta) / f"cfg_{idx}.json"
+                cfg_p.write_text(json.dumps({**base_cfg, **extra}), encoding="utf-8")
+                m_nt = MotorReal(
+                    configuracao=str(cfg_p),
+                    liberar_apos_ocioso_s=None,
+                    transporte=object(),
+                    trava_gpu=TravaGPU(str(Path(pasta) / f"gpu_{idx}.lock")),
+                )
+                try:
+                    self.assertEqual(m_nt.variaveis_template, {"enable_thinking": False})
+                finally:
+                    m_nt.desligar()
+
+            m_kw_vazio = MotorReal(
+                configuracao=dict(base_cfg),
+                variaveis_template={},
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_kw.lock")),
+            )
+            try:
+                self.assertEqual(m_kw_vazio.variaveis_template, {"enable_thinking": False})
+            finally:
+                m_kw_vazio.desligar()
+
+            m_typo = MotorReal(
+                configuracao={**base_cfg, "variaveis_template": {"enable_thinkng": True}},
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_typo.lock")),
+            )
+            try:
+                self.assertEqual(m_typo.variaveis_template, {"enable_thinking": False, "enable_thinkng": True})
+                with self.assertRaisesRegex(ValueError, "enable_thinkng"):
+                    TokenizadorCheckpoint("C:\\mk395\\pesos", m_typo.variaveis_template)
+            finally:
+                m_typo.desligar()
+
+            cfg_on = Path(pasta) / "cfg_on.json"
+            cfg_on.write_text(
+                json.dumps({**base_cfg, "variaveis_template": {"enable_thinking": True}}),
+                encoding="utf-8",
+            )
+            m_on = MotorReal(
+                configuracao=str(cfg_on),
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_on.lock")),
+            )
+            try:
+                self.assertEqual(m_on.variaveis_template, {"enable_thinking": True})
+            finally:
+                m_on.desligar()
+
+            cfg_eff = Path(pasta) / "cfg_eff.json"
+            cfg_eff.write_text(
+                json.dumps({**base_cfg, "variaveis_template": {"reasoning_effort": "low"}}),
+                encoding="utf-8",
+            )
+            m_eff = MotorReal(
+                configuracao=str(cfg_eff),
+                liberar_apos_ocioso_s=None,
+                transporte=object(),
+                trava_gpu=TravaGPU(str(Path(pasta) / "gpu_eff.lock")),
+            )
+            try:
+                self.assertEqual(m_eff.variaveis_template, {"reasoning_effort": "low"})
+            finally:
+                m_eff.desligar()
+
+        tok = TokenizadorCheckpoint.__new__(TokenizadorCheckpoint)
+        tok.variaveis = serve_395.variaveis_template(False, None)
+        self.assertEqual(tok._variaveis_efetivas(None), {"enable_thinking": False})
+        self.assertFalse(tok.raciocinio_ligado(None))
+        self.assertEqual(tok._variaveis_efetivas({"enable_thinking": True}), {"enable_thinking": True})
+        self.assertTrue(tok.raciocinio_ligado({"enable_thinking": True}))
+        self.assertEqual(
+            tok._variaveis_efetivas({"reasoning_effort": "low"}),
+            {"enable_thinking": True, "reasoning_effort": "low"},
+        )
+        self.assertTrue(tok.raciocinio_ligado({"reasoning_effort": "low"}))
+
     def test_metricas_de_linhas_reais(self):
         """Faltas e espera do Engram e drafts aceitos do MTP."""
         metricas = extrair_metricas_stderr(LINHAS_REAIS)
@@ -2441,24 +2556,6 @@ class TestesFuncoesPuras(unittest.TestCase):
         for total in (19601, 30000, 257000):
             self.assertEqual(plano_prefill(total, 2048, True), plano_prefill(total, 2048, True, PEDACO_M8B))
         self.assertEqual(plano_prefill(19640, 2048)[:9], [2048] * 9)
-
-    def test_orcamento_saida(self):
-        """Clamp monotônico em `SAIDA_MAXIMA` (32000) e conferência estrita pelo contexto carregado."""
-        self.assertEqual(SAIDA_MAXIMA, 32000)
-        self.assertEqual(orcamento_saida(1000, 32000, 262144), 32000)
-        self.assertEqual(orcamento_saida(230144, 32000, 262144), 32000)
-        self.assertEqual(orcamento_saida(1000, None, 262144), MAX_TOKENS_PADRAO)
-        self.assertEqual(orcamento_saida(262140, None, 262144), 4)
-        self.assertEqual(orcamento_saida(1000, 32001, 262144), SAIDA_MAXIMA)
-        self.assertEqual(orcamento_saida(1000, 100000, 65536), SAIDA_MAXIMA)
-        for prompt, saida, contexto, recusa in ((230145, 32000, 262144, "contexto_excedido"),
-                                                (230145, 32001, 262144, "contexto_excedido"),
-                                                (1000, 32000, 32768, "contexto_excedido"),
-                                                (1000, 32001, 32768, "contexto_excedido"),
-                                                (262144, None, 262144, "contexto_excedido")):
-            with self.assertRaises(PedidoInvalido) as caso:
-                orcamento_saida(prompt, saida, contexto)
-            self.assertEqual(caso.exception.recusa, recusa)
 
     def test_plano_em_pedacos(self):
         """Pedaços do M8B: linhas de até P num múltiplo de 2048, cauda curta em passos, até 2048 igual à rota 2048."""

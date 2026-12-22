@@ -11,7 +11,7 @@ Responsabilidades:
   dois clientes simultâneos, em fluxo e fora de fluxo, e o `diagnostico_ferramentas` na linha do Registro de cada vaga.
 - Conferir o reaproveitamento do prefixo por vaga no segundo turno de uma conversa com ferramentas (histórico com
   `chamadas` e mensagem `tool`).
-- Conferir o `MotorLoteSimulado` (`--motor simulado --vagas N`) com o contrato de ferramentas: validação, histórico,
+- Conferir o `MotorLoteSimulado` (`--simulated --slots N`) com o contrato de ferramentas: validação, histórico,
   contagem e geração sem chamada.
 
 @package testes
@@ -27,9 +27,10 @@ import threading
 import unittest
 
 import test_lote as tl
-from napkin.server.motor.base import PedidoInvalido
+from apoio_servidor import contexto_da_rota
+from llm_http_server.contract import PedidoInvalido
 from napkin.server.motor.lote_simulado import MotorLoteSimulado
-from napkin.server.nucleo.fila import FilaMultiplexada
+from llm_http_server.core.queue import FilaMultiplexada
 
 tmr = tl.tmr
 
@@ -173,7 +174,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         motor = self.criar_producao_B4(tokenizador=tokenizador)
         escolha = {"tipo": "especifica", "nome": "ler"}
         pedido = tmr.pedido("[[F]] leia", id="f", ferramentas=tmr.FERRAMENTAS_REAL, escolha_ferramenta=escolha)
-        contado = motor.contar_tokens(pedido["mensagens"], "", tmr.FERRAMENTAS_REAL, escolha)
+        contado = motor.contar_tokens(pedido)
         eventos = list(motor.gerar(pedido))
         self.assertEqual(eventos[-1]["tipo"], "fim", eventos[-1])
         self.assertEqual(eventos[0]["tokens_prompt"], contado)
@@ -228,20 +229,11 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
 
     def test_tradutores_e_fila_com_duas_vagas_e_ferramentas(self):
         """Anthropic fora de fluxo e OpenAI em fluxo ao mesmo tempo, cada um com as próprias ferramentas e linhas."""
-        from napkin.server.tradutores import anthropic, openai
+        from llm_http_server.translators import anthropic, openai
 
         motor = self.criar_producao_B4()
         registro = tl.RegistroMemoria()
         fila = FilaMultiplexada(motor, registro)
-
-        def contexto(corpo: dict) -> dict:
-            """Contexto mínimo do núcleo para chamar a rota direto.
-
-            @param corpo corpo JSON decodificado.
-            @return dict contexto com a fila no lugar do motor.
-            @llmdoc Registro None porque os tradutores não o usam.
-            """
-            return {"corpo": corpo, "cabecalhos": {}, "consulta": {}, "motor": fila, "registro": None}
 
         ferramenta_anthropic = {"name": "ler", "input_schema": tmr.FERRAMENTAS_REAL[0]["function"]["parameters"]}
         corpo_anthropic = {"model": "Qwen3.8-Flash-Next", "max_tokens": 2000, "tools": [ferramenta_anthropic],
@@ -260,7 +252,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
             @llmdoc Corpo da thread; a exceção fica em `erros` para aparecer no teste com a causa original.
             """
             try:
-                saidas["anthropic"] = anthropic.tratar_mensagens(contexto(corpo_anthropic))
+                saidas["anthropic"] = anthropic.tratar_mensagens(contexto_da_rota(corpo_anthropic, fila))
             except BaseException as erro:
                 erros["anthropic"] = erro
 
@@ -271,7 +263,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
             @llmdoc Corpo da thread; a exceção fica em `erros` para aparecer no teste com a causa original.
             """
             try:
-                resposta = openai.chat_completions(contexto(corpo_openai))
+                resposta = openai.chat_completions(contexto_da_rota(corpo_openai, fila))
                 saidas["openai"] = dict(resposta, sse=list(resposta["sse"]))
             except BaseException as erro:
                 erros["openai"] = erro
@@ -325,7 +317,7 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
 
 
 class TestesFerramentasLoteSimulado(unittest.TestCase):
-    """`MotorLoteSimulado` (`--motor simulado --vagas N`) com o contrato de ferramentas.
+    """`MotorLoteSimulado` (`--simulated --slots N`) com o contrato de ferramentas.
 
     @llmdoc O vocabulário da saída simulada não tem `<tool_call>`; a emissão de chamadas em lote é conferida no
             `MotorReal` acima. Aqui ficam validação, histórico, contagem e a geração sem chamada.
@@ -349,11 +341,11 @@ class TestesFerramentasLoteSimulado(unittest.TestCase):
 
     def test_contagem_e_geracao_com_ferramentas(self):
         """Ferramentas e prefixo forçado entram no prompt; a contagem é igual ao `tokens_prompt` da geração."""
-        mensagens = [{"papel": "user", "conteudo": "leia"}]
         escolha = {"tipo": "especifica", "nome": "ler"}
-        sem = self.motor.contar_tokens(mensagens)
-        com = self.motor.contar_tokens(mensagens, "", tmr.FERRAMENTAS_REAL)
-        forcada = self.motor.contar_tokens(mensagens, "", tmr.FERRAMENTAS_REAL, escolha)
+        sem = self.motor.contar_tokens(tl.pedido_lote("leia", "s"))
+        com = self.motor.contar_tokens(tl.pedido_lote("leia", "s", ferramentas=tmr.FERRAMENTAS_REAL))
+        forcada = self.motor.contar_tokens(tl.pedido_lote("leia", "s", ferramentas=tmr.FERRAMENTAS_REAL,
+                                                            escolha_ferramenta=escolha))
         self.assertLess(sem, com)
         self.assertLess(com, forcada)
         for extra, esperado in (({"ferramentas": tmr.FERRAMENTAS_REAL}, com),
@@ -381,7 +373,7 @@ class TestesFerramentasLoteSimulado(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.motor.conferir_pedido(pedido)
                 with self.assertRaises(ValueError):
-                    self.motor.contar_tokens(pedido["mensagens"], "", pedido.get("ferramentas"))
+                    self.motor.contar_tokens(pedido)
                 self.assertEqual([e["tipo"] for e in self.motor.gerar(pedido)], ["erro"])
         with self.assertRaises(PedidoInvalido):
             self.motor.conferir_pedido(tl.pedido_lote("x" * 40000, "grande", ferramentas=tmr.FERRAMENTAS_REAL))

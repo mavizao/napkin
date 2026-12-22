@@ -1407,7 +1407,7 @@ def conduzir_sequencia(condutor: CondutorLote, sequencia: SequenciaLote, tokeniz
             thread de quem conduz, e entrega a seção e as linhas ao condutor; a exceção da publicação sobe como está,
             e o `finally` encerra a sequência, que o condutor descarta sem mandar o `entrar`.
     """
-    from .raciocinio import DetectorLoopGreedy
+    from .detector_loop import DetectorLoopGreedy
 
     montador = MontadorTexto(tokenizador, paradas)
     detector_loop = DetectorLoopGreedy() if anti_loop else None

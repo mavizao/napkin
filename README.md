@@ -166,7 +166,7 @@ NAPKIN/
 │   ├── requisitos_linux.py # glibc, libstdc++, HIP and ROCm checks for the prebuilt Linux engine
 │   ├── residente.py       # GPU weight resident: load, registry, background run and stop
 │   ├── troca.py           # Live model/profile switch from the chat, run by `napkin serve` (catalog and steps)
-│   ├── server/            # OpenAI + Anthropic HTTP server, Tekken v15 tokenizer, live dashboard & chat UI, vision & metrics
+│   ├── server/            # Engine adapter, Tekken v15 tokenizer, vision, model switch and Windows metrics for the HTTP server
 │   └── converters/        # Zero-PyTorch streaming converters (Qwen4, Flash-Next Vision Tower & Mistral 5 Pixtral 30L)
 ├── models/catalog.json    # Supported Strix Halo model catalog (Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano)
 ├── models/engines/        # Versioned engine package templates (engine argv, slot profiles, artifacts with SHA-256)
@@ -177,7 +177,7 @@ NAPKIN/
 ├── napkin.sh              # Linux / WSL2 CLI wrapper (activates .venv)
 ├── claude-wrapper.ps1     # One-command PowerShell launcher connecting Claude Code to local NAPKIN
 ├── claude-wrapper.sh      # One-command Bash launcher connecting Claude Code to local NAPKIN on Linux/WSL
-└── tests/                 # CPU-only unit tests for HTTP server, API translators, batching & vision
+└── tests/                 # CPU-only unit tests for the engine adapter, batching, vision & model switch
 ```
 
 ---
@@ -303,6 +303,10 @@ Weights can live on another drive (e.g. `G:\NAPKIN\weights`) without modifying t
 .\napkin config --show                            # prints active weights directory and source
 .\napkin config --reset                           # restores default <repo>/weights
 ```
+
+The OpenAI and Anthropic APIs, the dashboard and the web chat come from the `llm-http-server` package, which the installer adds to `.venv`.
+
+The server listens on `127.0.0.1`. To reach it from another machine, pass `--host 0.0.0.0 --allow-external --allowed-hosts <names or addresses clients use>` and a token, in the file of `--token-file` or in `NAPKIN_API_TOKEN`. The dashboard and the chat then ask for the token.
 
 The model and profile selectors at the top of the web chat (`http://127.0.0.1:8080/chat`) switch live, without leaving the browser. They offer every downloaded model with its engine installed, in normal and fast mode, with the slots x context combinations measured in its template; for the loaded model, only the combinations that fit the free memory. After you confirm, the server stops, and `napkin serve`, still in the same console, unloads the weights and loads the new ones when the model or mode changes, builds the new engine configuration, and starts the server again with the session KV cache (automatically adapting to the destination template's `kv_cache_padrao` — e.g. `fp8` for `mistral-5-nano` — when the destination does not support the current format, while preserving your original session preference when switching back). The dialog shows each step. Loading another model takes about as long as `napkin resident`. The memory of a model that is not loaded is checked only after it loads; if the chosen combination does not fit, the switch fails with the numbers, and `napkin serve` loads the previous model and profile again. A generation in progress blocks the switch. The switch needs a server started by `napkin serve`.
 

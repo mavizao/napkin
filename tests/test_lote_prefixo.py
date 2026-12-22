@@ -548,7 +548,7 @@ class TestesMotorRealPrefixoLote(tl.TestesMotorRealLote):
         @llmdoc A fila prefere `motor_real.tokens_reaproveitados` do `fim` à base prevista do `inicio`; a vazão ao
                 vivo do painel lê `consumidos − base` da telemetria.
         """
-        from napkin.server.nucleo.fila import FilaMultiplexada
+        from llm_http_server.core.queue import FilaMultiplexada
 
         class RegistroLinhas:
             """Registro mínimo que guarda as linhas.

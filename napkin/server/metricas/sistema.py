@@ -1,4 +1,4 @@
-"""Coletor de métricas de sistema do servidor HTTP do mk395 (Ryzen AI Max 395, gfx1151, NPU XDNA, Windows 11).
+"""Leitor das métricas de sistema do Windows para o servidor HTTP (Ryzen AI Max 395, gfx1151, NPU XDNA).
 
 Responsabilidades:
 - No Windows, manter UM processo persistente de `typeperf` (contadores PDH, sem processo novo por amostra) e ler a
@@ -10,11 +10,11 @@ Responsabilidades:
   `C:\\mk395\\build\\REGISTRADOR-RELOGIO-r1\\registrador_relogio.py` (o mesmo que o `termica_prefill.py` do T762 usa;
   ADL legado `atiadlxx.dll`, `ADL2_New_QueryPMLogData_Get`): sensor PMLog 28 (temperatura GFX, °C) e sensor 23
   (potência do ASIC, W). O painel mostra as duas só como leitura;
-- fora do Windows, publicar só o que o Linux dá (CPU por `/proc/stat`, RAM por `/proc/meminfo`) e marcar o resto
-  como ausente, sem valor inventado;
-- publicar no `Registro` do contrato, uma vez por intervalo, só os valores medidos naquela amostra, e expor
+- entregar ao coletor do `llm_http_server`, uma vez por intervalo, só os valores medidos naquela amostra, e expor
   `fontes()` com a origem e a disponibilidade de cada métrica. Origem e motivo saem em inglês, porque o painel os
   mostra nas dicas dos cartões de hardware.
+
+No Linux o servidor usa os leitores do próprio pacote (`llm_http_server.metrics.linux_readers`).
 
 Os adaptadores aparecem no PDH só por LUID (que muda a cada boot). A classificação vem da topologia de motores
 vista no cabeçalho do `typeperf`: a GPU AMD é o adaptador com motores `3D`, `Copy` e `Compute N` (no 395, 12 tipos);
@@ -29,10 +29,9 @@ Unidades: memória em GiB (2^30 bytes), disco em MB/s decimais (10^6 bytes), uso
 100), temperatura em °C e potência em W inteiros como o ADL entrega.
 
 @package napkin.server.metricas
-@llmdoc Coletor de sistema do contrato (`ColetorSistema(registro, intervalo_s)`, `iniciar()`, `parar()`,
-        `fontes()`). Só leitura: typeperf (PDH) e ADL PMLog; não altera relógio, perfil nem driver. Parser de
-        typeperf separado em funções puras (`interpretar_cabecalho`, `classificar_adaptadores`, `interpretar_linha`)
-        testadas sobre uma amostra real gravada em `testes/dados/`.
+@llmdoc `LeitorWindows` cumpre `llm_http_server.contract.LeitorMetricas`. Só leitura: typeperf (PDH) e ADL PMLog; não
+        altera relógio, perfil nem driver. Parser de typeperf separado em funções puras (`interpretar_cabecalho`,
+        `classificar_adaptadores`, `interpretar_linha`) testadas sobre uma amostra real gravada em `tests/dados/`.
 """
 
 from __future__ import annotations
@@ -75,11 +74,6 @@ MB = 1e6
 
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 CREATE_NO_WINDOW = 0x08000000
-
-METRICAS_SISTEMA = [
-    "gpu_uso_pct", "gpu_mem_dedicada_gb", "gpu_mem_compartilhada_gb", "gpu_temp_c", "potencia_w",
-    "cpu_pct", "ram_usada_gb", "ram_total_gb", "disco_leitura_mb_s", "disco_escrita_mb_s", "npu_uso_pct",
-]
 
 _RE_COLUNA = re.compile(r"^\\\\[^\\]+\\([^\\(]+)(?:\((.*)\))?\\([^\\]+)$")
 _RE_MOTOR = re.compile(r"^pid_(\d+)_luid_(0x[0-9a-fA-F]+_0x[0-9a-fA-F]+)_phys_\d+_eng_(\d+)_engtype_(.+)$")
@@ -368,7 +362,7 @@ class LeitorTypeperf:
         @param agora instante Unix de referência.
         @return texto curto: o erro guardado; senão, quantas linhas de dados chegaram com colunas diferentes do
                 cabeçalho; senão, a idade da última amostra (ou que nenhuma chegou ainda).
-        @llmdoc Usado como `motivo` de `ColetorSistema.fontes()`; antes o motivo era sempre "typeperf sem amostra
+        @llmdoc Usado como `motivo` de `LeitorWindows.fontes()`; antes o motivo era sempre "typeperf sem amostra
                 recente", sem dizer se o processo morria, se as linhas eram rejeitadas ou se chegavam atrasadas.
         """
         if self.erro:
@@ -545,231 +539,79 @@ def ram_total_windows_gb() -> float:
     return estado.ullTotalPhys / GIB
 
 
-class LeitorProcLinux:
-    """CPU, RAM e telemetria GPU `amdgpu`/hwmon no Linux (`/proc` + `/sys/class/drm`).
+class LeitorWindows:
+    """Leitor do contrato (`llm_http_server.contract.LeitorMetricas`) para o Windows: typeperf, ADL e memória total.
 
-    @llmdoc No Linux bare-metal com `amdgpu`, também lê uso da GPU, VRAM/GTT, temperatura e potência via sysfs/hwmon;
-            no WSL sem `/sys/class/drm/card*/device` amdgpu, devolve apenas CPU e RAM.
+    @llmdoc O coletor do pacote o consulta uma vez por intervalo e publica o que ele mediu. Amostra do typeperf mais
+            velha que 3 intervalos não é devolvida (o valor some do painel em vez de congelar). Fonte que falha na
+            subida fica em `fontes()` como ausente, com o motivo, e as demais seguem.
     """
 
-    def __init__(self, raiz: str = "/proc", raiz_sys: str = "/sys"):
-        """Guarda as raízes do procfs e sysfs.
+    def __init__(self, intervalo_s: float = 1.0, reexpandir_s: float = 60.0, luid_gpu: Optional[str] = None,
+                 luid_npu: Optional[str] = None, registrador_adl: Path = REGISTRADOR_ADL,
+                 relogio: Callable[[], float] = time.time):
+        """Configura o leitor sem abrir nada.
 
-        @param raiz Diretório do procfs (parâmetro para teste).
-        @param raiz_sys Diretório do sysfs (parâmetro para teste).
-        @return None
-        @llmdoc A primeira leitura de CPU só fixa a referência.
-        """
-        self.raiz = raiz
-        self.raiz_sys = raiz_sys
-        self._anterior: Optional[tuple[int, int]] = None
-        self._dev_gpu = self._localizar_gpu_amd()
-
-    def _localizar_gpu_amd(self) -> Optional[Path]:
-        """Localiza o diretório `device/` DRM de uma GPU AMD (`vendor == 0x1002`).
-
-        @return Path | None Diretório do dispositivo ou None se ausente.
-        """
-        raiz_drm = Path(self.raiz_sys) / "class" / "drm"
-        if not raiz_drm.is_dir():
-            return None
-        for entrada in sorted(raiz_drm.iterdir()):
-            if not entrada.name.startswith("card") or "-" in entrada.name:
-                continue
-            dev = entrada / "device"
-            vendor = dev / "vendor"
-            try:
-                if vendor.is_file() and vendor.read_text(encoding="ascii").strip().lower() == "0x1002":
-                    return dev
-            except OSError:
-                continue
-        return None
-
-    def _ler_int(self, caminho: Path) -> Optional[int]:
-        """Lê um inteiro de um arquivo sysfs de linha única.
-
-        @param caminho Arquivo sysfs.
-        @return int | None Valor ou None se ausente/ilegível.
-        """
-        try:
-            return int(caminho.read_text(encoding="ascii").strip())
-        except (OSError, ValueError):
-            return None
-
-    def amostrar(self) -> dict:
-        """Lê CPU (`/proc/stat`), RAM (`/proc/meminfo`) e sensores GPU `amdgpu`/hwmon quando presentes.
-
-        @return dict Métricas disponíveis no instante.
-        @llmdoc Ocupada = total − MemAvailable. Sensores sysfs ausentes simplesmente não entram no dict.
-        """
-        resultado: dict[str, float] = {}
-        with open(os.path.join(self.raiz, "stat"), encoding="ascii") as arquivo:
-            partes = [int(x) for x in arquivo.readline().split()[1:]]
-        ocioso = partes[3] + (partes[4] if len(partes) > 4 else 0)
-        # No Linux, os campos 9 e 10 (guest/guest_nice) já estão incluídos em user e nice: somar apenas os 8 primeiros.
-        total = sum(partes[:8])
-        if self._anterior and total > self._anterior[1]:
-            resultado["cpu_pct"] = 100.0 * (1 - (ocioso - self._anterior[0]) / (total - self._anterior[1]))
-        self._anterior = (ocioso, total)
-        info = {}
-        with open(os.path.join(self.raiz, "meminfo"), encoding="ascii") as arquivo:
-            for linha in arquivo:
-                nome, _, resto = linha.partition(":")
-                partes_m = resto.split()
-                if partes_m and partes_m[0].isdigit():
-                    info[nome] = int(partes_m[0]) * 1024
-        if "MemTotal" in info and "MemAvailable" in info:
-            resultado["ram_total_gb"] = info["MemTotal"] / GIB
-            resultado["ram_usada_gb"] = (info["MemTotal"] - info["MemAvailable"]) / GIB
-        if self._dev_gpu is not None:
-            busy = self._ler_int(self._dev_gpu / "gpu_busy_percent")
-            if busy is not None:
-                resultado["gpu_uso_pct"] = float(busy)
-            vram = self._ler_int(self._dev_gpu / "mem_info_vram_used")
-            if vram is not None:
-                resultado["gpu_mem_dedicada_gb"] = vram / GIB
-            gtt = self._ler_int(self._dev_gpu / "mem_info_gtt_used")
-            if gtt is not None:
-                resultado["gpu_mem_compartilhada_gb"] = gtt / GIB
-            hwmon_dir = self._dev_gpu / "hwmon"
-            if hwmon_dir.is_dir():
-                for hw in sorted(hwmon_dir.iterdir()):
-                    temp = self._ler_int(hw / "temp1_input")
-                    if temp is not None:
-                        resultado["gpu_temp_c"] = temp / 1000.0
-                    pot = self._ler_int(hw / "power1_average")
-                    if pot is None:
-                        pot = self._ler_int(hw / "power1_input")
-                    if pot is not None:
-                        resultado["potencia_w"] = pot / 1_000_000.0
-                    if "gpu_temp_c" in resultado or "potencia_w" in resultado:
-                        break
-        return resultado
-
-
-class ColetorSistema:
-    """Coletor do contrato: publica as métricas de sistema no registro a cada intervalo.
-
-    @llmdoc Uma thread de publicação; no Windows usa um `LeitorTypeperf` (processo persistente) e um
-            `TermometroADL`; fora dele, `LeitorProcLinux`. Amostra do typeperf mais velha que 3 intervalos não é
-            republicada (o valor some do registro em vez de congelar).
-    """
-
-    def __init__(self, registro, intervalo_s: float = 1.0, reexpandir_s: float = 60.0,
-                 luid_gpu: Optional[str] = None, luid_npu: Optional[str] = None,
-                 registrador_adl: Path = REGISTRADOR_ADL, relogio: Callable[[], float] = time.time):
-        """Configura o coletor sem iniciar nada.
-
-        @param registro objeto com `publicar(nome, valor, instante)` (o `Registro` do contrato).
-        @param intervalo_s intervalo de publicação, em segundos.
+        @param intervalo_s intervalo das amostras do typeperf, em segundos.
         @param reexpandir_s período de renovação do typeperf.
         @param luid_gpu LUID forçado da GPU ou None para detectar.
         @param luid_npu LUID forçado da NPU ou None para detectar.
         @param registrador_adl caminho do registrador ADL (temperatura e potência da GPU).
         @param relogio função de tempo unix (parâmetro para teste).
-        @return None
-        @llmdoc Nenhum processo nem DLL é aberto aqui.
         """
-        self.registro = registro
         self.intervalo_s = intervalo_s
-        self.reexpandir_s = reexpandir_s
-        self.luid_gpu, self.luid_npu = luid_gpu, luid_npu
         self.registrador_adl = registrador_adl
         self.relogio = relogio
-        self._parar = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._typeperf: Optional[LeitorTypeperf] = None
+        self._typeperf = LeitorTypeperf(intervalo_s, reexpandir_s, luid_gpu, luid_npu)
         self._termometro: Optional[TermometroADL] = None
         self._erro_adl = ""
         self._descricao_adl = ""
-        self._proc: Optional[LeitorProcLinux] = None
         self._ram_total: Optional[float] = None
         self._erro_ram_total = ""
         self._ultimos: dict[str, float] = {}
 
     def iniciar(self) -> None:
-        """Abre as fontes disponíveis e inicia a thread de publicação.
-
-        @return None
-        @llmdoc Fonte que falha na subida fica registrada em `fontes()` como ausente com o motivo; o coletor
-                segue com as demais. Idempotente.
-        """
-        if self._thread and self._thread.is_alive():
-            return
-        self._parar.clear()
-        if NO_WINDOWS:
-            self._typeperf = LeitorTypeperf(self.intervalo_s, self.reexpandir_s, self.luid_gpu, self.luid_npu)
-            self._typeperf.iniciar()
-            try:
-                self._termometro = TermometroADL(self.registrador_adl)
-                self._descricao_adl = self._termometro.descricao
-            except (OSError, RuntimeError, AttributeError) as erro:
-                self._erro_adl = f"ADL unavailable: {erro}"
-            try:
-                self._ram_total = ram_total_windows_gb()
-            except OSError as erro:
-                self._erro_ram_total = str(erro)
-        else:
-            self._proc = LeitorProcLinux()
-        self._thread = threading.Thread(target=self._laco, name="coletor-sistema-mk395", daemon=True)
-        self._thread.start()
+        """Abre o typeperf, o ADL e lê a memória total."""
+        self._typeperf.iniciar()
+        try:
+            self._termometro = TermometroADL(self.registrador_adl)
+            self._descricao_adl = self._termometro.descricao
+        except (OSError, RuntimeError, AttributeError) as erro:
+            self._erro_adl = f"ADL unavailable: {erro}"
+        try:
+            self._ram_total = ram_total_windows_gb()
+        except OSError as erro:
+            self._erro_ram_total = str(erro)
 
     def parar(self) -> None:
-        """Para a thread e libera typeperf e ADL.
-
-        @return None
-        @llmdoc Idempotente.
-        """
-        self._parar.set()
-        if self._thread:
-            self._thread.join(timeout=5)
-        if self._typeperf:
-            self._typeperf.parar()
+        """Encerra o typeperf e fecha o ADL."""
+        self._typeperf.parar()
         if self._termometro:
             self._termometro.encerrar()
             self._termometro = None
 
-    def amostrar(self) -> dict:
-        """Junta uma amostra de todas as fontes abertas.
+    def amostrar(self) -> dict[str, float]:
+        """Junta a última amostra do typeperf, a memória e os sensores do ADL.
 
         @return dict nome → valor só com as métricas medidas agora.
-        @llmdoc Usado pelo laço e pelos testes; `ram_usada_gb` no Windows = total − disponível do PDH.
+        @llmdoc `ram_usada_gb` = total − disponível do PDH.
         """
         metricas: dict[str, float] = {}
-        if self._proc:
-            metricas.update(self._proc.amostrar())
-        if self._typeperf:
-            ultima = self._typeperf.ultima()
-            if ultima and self.relogio() - ultima[0] <= 3 * max(1.0, self.intervalo_s):
-                metricas.update(ultima[1])
-            disponivel = metricas.pop("ram_disponivel_gb", None)
-            if self._ram_total is not None:
-                metricas["ram_total_gb"] = self._ram_total
-                if disponivel is not None:
-                    metricas["ram_usada_gb"] = self._ram_total - disponivel
+        ultima = self._typeperf.ultima()
+        if ultima and self.relogio() - ultima[0] <= 3 * max(1.0, self.intervalo_s):
+            metricas.update(ultima[1])
+        disponivel = metricas.pop("ram_disponivel_gb", None)
+        if self._ram_total is not None:
+            metricas["ram_total_gb"] = self._ram_total
+            if disponivel is not None:
+                metricas["ram_usada_gb"] = self._ram_total - disponivel
         if self._termometro:
             try:
                 metricas.update(self._termometro.amostrar())
             except OSError as erro:
                 self._erro_adl = f"ADL read failed: {erro}"
-        return metricas
-
-    def _laco(self) -> None:
-        """Publica uma amostra por intervalo até `parar()`.
-
-        @return None
-        @llmdoc Espera ancorada no relógio monotônico para não acumular atraso.
-        """
-        proximo = time.monotonic()
-        while not self._parar.is_set():
-            instante = self.relogio()
-            metricas = self.amostrar()
-            for nome, valor in metricas.items():
-                if nome in METRICAS_SISTEMA:
-                    self.registro.publicar(nome, valor, instante)
-            self._ultimos = metricas
-            proximo += self.intervalo_s
-            self._parar.wait(max(0.0, proximo - time.monotonic()))
+        self._ultimos = metricas
+        return dict(metricas)
 
     def fontes(self) -> dict:
         """Diz de onde vem cada métrica e se ela está disponível agora.
@@ -780,24 +622,8 @@ class ColetorSistema:
                 amostra).
         """
         ultimos = self._ultimos
-        if not NO_WINDOWS:
-            origem = {"cpu_pct": "/proc/stat (Linux)",
-                      "ram_usada_gb": "/proc/meminfo MemTotal − MemAvailable (Linux)",
-                      "ram_total_gb": "/proc/meminfo MemTotal (Linux)"}
-            if self._proc and self._proc._dev_gpu is not None:
-                origem.update({
-                    "gpu_uso_pct": "sysfs amdgpu gpu_busy_percent (Linux)",
-                    "gpu_mem_dedicada_gb": "sysfs amdgpu mem_info_vram_used (Linux)",
-                    "gpu_mem_compartilhada_gb": "sysfs amdgpu mem_info_gtt_used (Linux)",
-                    "gpu_temp_c": "sysfs amdgpu hwmon temp1_input (Linux)",
-                    "potencia_w": "sysfs amdgpu hwmon power1_average (Linux)",
-                })
-            return {nome: {"fonte": origem.get(nome, ""), "disponivel": nome in ultimos,
-                           "motivo": "" if nome in ultimos else
-                           ("outside Windows: no PDH, ADL or amdgpu sysfs sensor" if nome not in origem else "no sample yet")}
-                    for nome in METRICAS_SISTEMA}
-        adaptadores = self._typeperf.adaptadores if self._typeperf else {}
-        erro_tp = self._typeperf.diagnostico(self.relogio()) if self._typeperf else "typeperf not started"
+        adaptadores = self._typeperf.adaptadores
+        erro_tp = self._typeperf.diagnostico(self.relogio())
         gpu, npu = adaptadores.get("gpu"), adaptadores.get("npu")
         tp = "persistent typeperf (PDH)"
         origem = {
@@ -824,8 +650,7 @@ class ColetorSistema:
             origem["gpu_temp_c"] = (f"ADL PMLog sensor {SENSOR_TEMPERATURA_ADL} (GFX temperature)", self._erro_adl)
             origem["potencia_w"] = (f"ADL PMLog sensor {SENSOR_POTENCIA_ADL} (ASIC power)", self._erro_adl)
         resultado = {}
-        for nome in METRICAS_SISTEMA:
-            fonte, motivo = origem[nome]
+        for nome, (fonte, motivo) in origem.items():
             disponivel = nome in ultimos
             resultado[nome] = {"fonte": fonte, "disponivel": disponivel,
                                "motivo": "" if disponivel else (motivo or erro_tp)}

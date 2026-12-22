@@ -38,17 +38,15 @@ from pathlib import Path
 
 import test_lote
 import test_motor_real as tmr
+from apoio_servidor import ControleFixo, montar_servidor
 
-from napkin.server.metricas.registro import Registro
-from napkin.server.motor.base import PedidoInvalido, orcamento_saida
+from llm_http_server.metrics.registry import Registro
+from llm_http_server.contract import Capacidades, Motor, PedidoInvalido, orcamento_saida
 from napkin.server.motor.real import ContextoForaDaRegra, LimiteDosPesosIlegivel, conferir_contexto_do_perfil
-from napkin.server.motor.simulado import MotorSimulado
-from napkin.server.nucleo import catalogo_modelos
-from napkin.server.nucleo.catalogo_modelos import ControladorTrocaModelo
-from napkin.server.nucleo.fila import FilaMultiplexada
-from napkin.server.nucleo.rotas import Rotas
-from napkin.server.nucleo.servidor import criar_servidor
-from napkin.server.tradutores import openai as tradutor_openai
+from llm_http_server.mock import MotorSimulado
+from napkin.server import catalogo_modelos
+from napkin.server.catalogo_modelos import ControladorTrocaModelo
+from llm_http_server.core.queue import FilaMultiplexada
 from napkin.troca import FORMATO_CATALOGO_PUBLICO
 
 QWEN4 = "Qwen4-35B-A3B"
@@ -57,13 +55,11 @@ PADROES_CATALOGO = {"Qwen3.8-Flash-Next": "B41439RMP17", "Qwen3.8-Flash-Next-fas
 """Produção padrão de cada modelo no catálogo de `montar_catalogo` (os `padroes` do catálogo público)."""
 
 
-class _MotorPerfilFalso:
+class _MotorPerfilFalso(Motor):
     """Motor falso de 4 vagas com perfil (vagas e contexto) e recusa por contexto configuráveis.
 
-    @llmdoc Não é subclasse de `Motor`: sem `iniciar_motor`, a partida sai `not_applicable` e não ocupa a fila.
+    @llmdoc `capacidades` acompanha `vagas` e `contexto_max`, que mudam no teste.
     """
-
-    capacidade = 4
 
     def __init__(self) -> None:
         """Começa no Qwen4 com 4 vagas de 131072.
@@ -74,6 +70,15 @@ class _MotorPerfilFalso:
         self.vagas = 4
         self.contexto_max = 131072
         self.tokens_prompt = 10
+
+    @property
+    def capacidades(self) -> Capacidades:
+        """Vagas e contexto do momento.
+
+        @return Capacidades
+        @llmdoc Propriedade, porque o teste muda o perfil com o motor vivo.
+        """
+        return Capacidades(vagas=self.vagas, contexto_max=self.contexto_max)
 
     def estado(self) -> dict:
         """Estado mínimo do contrato com o modelo e o perfil vivos.
@@ -94,7 +99,7 @@ class _MotorPerfilFalso:
         @throws PedidoInvalido estouro de contexto (`orcamento_saida`).
         @llmdoc Mesma função de recusa dos motores reais.
         """
-        orcamento_saida(self.tokens_prompt, pedido.get("max_tokens"), self.contexto_max)
+        orcamento_saida(self.tokens_prompt, pedido.get("max_tokens"), self.capacidades)
 
     def gerar(self, pedido: dict):
         """Gera um texto curto.
@@ -108,9 +113,10 @@ class _MotorPerfilFalso:
         yield {"tipo": "texto", "delta": "ok"}
         yield {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": 1, "metricas": {}}
 
-    def contar_tokens(self, *_argumentos, **_nomeados) -> int:
+    def contar_tokens(self, pedido: dict) -> int:
         """Contagem fixa.
 
+        @param pedido pedido do contrato (não usado).
         @return int `tokens_prompt`.
         @llmdoc Auxiliar.
         """
@@ -228,16 +234,13 @@ class TestesPerfisCatalogo(unittest.TestCase):
         self._pasta = tempfile.TemporaryDirectory()
         self.pasta = Path(self._pasta.name)
         self.registro = Registro(os.path.join(self._pasta.name, "m.sqlite"))
-        self.rotas = Rotas()
-        tradutor_openai.registrar_rotas(self.rotas)
         self.motor = _MotorPerfilFalso()
         self.trocas: list[str] = []
         self.controlador = ControladorTrocaModelo(
             caminho_catalogo=montar_catalogo(self.pasta), caminho_estado=self.pasta / "troca.json",
             executor=lambda entrada, rotulo, pasta, estado: self.trocas.append(entrada["producao"]),
             habilitar_troca=True)
-        self.servidor = criar_servidor("127.0.0.1", 0, self.motor, self.registro, self.rotas, silencioso=True,
-                                       controlador_modelos=self.controlador)
+        self.servidor = montar_servidor(self.motor, self.registro, self.controlador)
         self.fio = threading.Thread(target=self.servidor.serve_forever, daemon=True)
         self.fio.start()
 
@@ -303,6 +306,22 @@ class TestesPerfisCatalogo(unittest.TestCase):
         self.assertEqual(estado["active_profile"]["label"], "4 slots × 131,072 tokens")
         self.assertFalse(estado["model_switch"]["in_progress"])
         self.assertIsNone(estado["engine_start"])
+
+    def test_recusa_de_modelo_legado_e_de_modelo_nao_servido_nas_duas_apis(self) -> None:
+        """404 nas duas APIs para `mk395` e, sem catálogo da troca, para um modelo que não está carregado."""
+        (self.pasta / "catalogo-troca.json").unlink()
+        mensagens = [{"role": "user", "content": "oi"}]
+        for modelo in ("mk395", "Qwen3.8-Flash-Next"):
+            for caminho in ("/v1/chat/completions", "/v1/messages"):
+                with self.subTest(modelo=modelo, caminho=caminho):
+                    status, erro = self.requisitar("POST", caminho, {"model": modelo, "max_tokens": 10,
+                                                                       "messages": mensagens})
+                    self.assertEqual(status, 404, erro)
+                    self.assertIn(modelo, erro["error"]["message"])
+        for caminho in ("/v1/chat/completions", "/v1/messages"):
+            status, _ = self.requisitar("POST", caminho, {"model": QWEN4, "max_tokens": 10,
+                                                            "messages": mensagens})
+            self.assertEqual(status, 200)
 
     def test_perfil_vivo_fora_do_catalogo_aparece_como_esta(self) -> None:
         """Um perfil que subiu sem estar no catálogo é mostrado, nunca escondido."""
@@ -436,13 +455,14 @@ class TestesRegraContexto(unittest.TestCase):
                                                  caminho_estado=pasta / "troca.json",
                                                  executor=lambda *argumentos: None, habilitar_troca=True)
             fila = FilaMultiplexada(_MotorPerfilFalso(), test_lote.RegistroMemoria())
+            controlador.vincular(fila)
             for corpo in ({"modelo": QWEN4, "perfil": "2x1048576"}, {"modelo": QWEN4, "vagas": 4, "contexto": 524288}):
                 with self.assertRaises(catalogo_modelos.ErroTrocaModelo) as recusa:
-                    controlador.solicitar_troca(corpo, fila)
+                    controlador.solicitar(corpo)
                 self.assertEqual(recusa.exception.status, 400)
                 self.assertIn("contexts above 262,144 tokens per slot are served only with 1 slot",
                               recusa.exception.mensagem)
-            self.assertTrue(fila.reservar_troca_modelo())
+            self.assertTrue(fila.reservar_troca())
 
 
 class TestesProducaoPadraoDoCatalogo(unittest.TestCase):
@@ -495,10 +515,11 @@ class TestesProducaoPadraoDoCatalogo(unittest.TestCase):
         del padroes[QWEN4]
         controlador = self.controlador(padroes)
         estado = self.estado("Qwen3.8-Flash-Next", 0, 65536)
+        controlador.vincular(ControleFixo(estado))
         for corpo in ({"modelo": QWEN4, "perfil": "2x262144"}, {"modelo": QWEN4, "vagas": 2},
                       {"producao": "QWEN435BA3B2"}):
             with self.subTest(corpo=corpo), self.assertRaises(catalogo_modelos.ErroTrocaModelo) as caso:
-                controlador.solicitar_troca(corpo, estado)
+                controlador.solicitar(corpo)
             self.assertEqual(caso.exception.status, 400)
         self.assertEqual(self.trocas, [])
 
@@ -507,7 +528,8 @@ class TestesProducaoPadraoDoCatalogo(unittest.TestCase):
         controlador = self.controlador(dict(PADROES_CATALOGO))
         for estado in (self.estado(QWEN4, 0, 131072), self.estado("Qwen3.8-Flash-Next", 0, 65536)):
             with self.subTest(modelo=estado["modelo"]), self.assertRaises(catalogo_modelos.ErroTrocaModelo) as caso:
-                controlador.solicitar_troca({"producao": "QWEN435BA3BSEM"}, estado)
+                controlador.vincular(ControleFixo(estado))
+                controlador.solicitar({"producao": "QWEN435BA3BSEM"})
             self.assertEqual(caso.exception.status, 400)
         self.assertEqual(self.trocas, [])
 
@@ -515,12 +537,13 @@ class TestesProducaoPadraoDoCatalogo(unittest.TestCase):
         """`producao` com `modelo`, ou com perfil, é 400: uma escolha não descarta a outra em silêncio."""
         controlador = self.controlador(dict(PADROES_CATALOGO))
         estado = self.estado("Qwen3.8-Flash-Next", 0, 65536)
+        controlador.vincular(ControleFixo(estado))
         for corpo in ({"modelo": QWEN4, "producao": "QWEN435BA3B2"},
                       {"producao": "QWEN435BA3B2", "perfil": "4x131072"},
                       {"producao": "QWEN435BA3B2", "vagas": 2},
                       {"producao": "QWEN435BA3B2", "contexto": 262144}):
             with self.subTest(corpo=corpo), self.assertRaises(catalogo_modelos.ErroTrocaModelo) as caso:
-                controlador.solicitar_troca(corpo, estado)
+                controlador.solicitar(corpo)
             self.assertEqual(caso.exception.status, 400)
         self.assertEqual(self.trocas, [])
 
@@ -530,8 +553,14 @@ class TestesFilaDica(unittest.TestCase):
 
     def test_evento_erro_de_contexto_ganha_a_dica(self) -> None:
         """O `erro` com `tokens_necessarios` sai com o texto da dica; sem dica ligada, inalterado."""
-        class Motor:
-            capacidade = 1
+        class MotorQueRecusa(Motor):
+            capacidades = Capacidades(vagas=1, contexto_max=100)
+
+            def conferir_pedido(self, pedido):
+                pass
+
+            def contar_tokens(self, pedido):
+                return 1
 
             def estado(self):
                 return {"estado": "ocioso", "contexto_max": 100, "vagas": 1, "modelo": QWEN4}
@@ -539,7 +568,7 @@ class TestesFilaDica(unittest.TestCase):
             def gerar(self, pedido):
                 yield PedidoInvalido("contexto_excedido", "too big", tokens_necessarios=150).evento()
 
-        fila = FilaMultiplexada(Motor(), test_lote.RegistroMemoria())
+        fila = FilaMultiplexada(MotorQueRecusa(), test_lote.RegistroMemoria())
         self.assertEqual(list(fila.gerar({"id": "a"}))[-1]["mensagem"], "too big")
         fila.definir_dica_contexto(lambda estado, tokens: "needs %d of %d" % (tokens, estado["contexto_max"]))
         self.assertEqual(list(fila.gerar({"id": "b"}))[-1]["mensagem"], "too big. needs 150 of 100")
@@ -626,14 +655,15 @@ class TestesPartidaMotorReal(unittest.TestCase):
                                              executor=lambda *argumentos: None, habilitar_troca=True)
         ativo = controlador.perfil_ativo(estado_vivo)
         self.assertEqual((ativo["id"], ativo["catalogado"], ativo["producao"]), ("1x262144", True, "PERFILVIVO1"))
-        self.assertTrue(fila.reservar_troca_modelo())
-        controlador._motor_reservado = fila
+        self.assertTrue(fila.reservar_troca())
+        controlador.vincular(fila)
+        controlador._fila_reservada = True
         _gravar_json(estado_arquivo, {"em_andamento": True, "fase": "subindo_destino", "producao": "PERFILVIVO1",
                                       "rotulo": "chatperfilvivo1-volta",
                                       "atualizado_em": datetime.now(timezone.utc).isoformat()})
         troca = controlador.ler_estado_troca(modelo, ativo["id"], saudavel=True)
         self.assertEqual((troca["em_andamento"], troca["fase"], troca["perfil"]), (False, "concluido", "1x262144"))
-        self.assertTrue(fila.reservar_troca_modelo())
+        self.assertTrue(fila.reservar_troca())
 
     def test_partida_segue_a_politica_de_ociosidade_e_solta_a_trava(self) -> None:
         """A troca aberta na partida é liberada pela ociosidade: sessão ausente e trava da GPU solta."""
@@ -697,10 +727,9 @@ class TestesRotaPartida(unittest.TestCase):
         @llmdoc Catálogo inexistente e troca desligada: só a partida importa aqui.
         """
         registro = Registro(os.path.join(tmp, "m.sqlite"))
-        servidor = criar_servidor("127.0.0.1", 0, motor, registro, Rotas(), silencioso=True,
-                                  controlador_modelos=ControladorTrocaModelo(
-                                      caminho_catalogo=Path(tmp) / "nada.json",
-                                      caminho_estado=Path(tmp) / "troca.json", habilitar_troca=False))
+        servidor = montar_servidor(motor, registro, ControladorTrocaModelo(
+            caminho_catalogo=Path(tmp) / "nada.json", caminho_estado=Path(tmp) / "troca.json",
+            habilitar_troca=False))
         fio = threading.Thread(target=servidor.serve_forever, daemon=True)
         fio.start()
         self.addCleanup(self.encerrar, servidor, registro, fio)
@@ -736,7 +765,7 @@ class TestesRotaPartida(unittest.TestCase):
         """Com a fila reservada para uma troca, a partida responde 503 `switch_in_progress`."""
         with tempfile.TemporaryDirectory() as tmp:
             servidor = self.montar(tmp, MotorSimulado())
-            self.assertTrue(servidor.motor.reservar_troca_modelo())
+            self.assertTrue(servidor.motor.reservar_troca())
             status, corpo = _requisitar(servidor, "POST", "/api/motor/iniciar", {}, {"X-Solicitacao-Local": "1"})
             self.assertEqual((status, corpo["engine_start"]["phase"]), (503, "switch_in_progress"))
 
@@ -765,16 +794,17 @@ class TestesReconciliacaoEDica(unittest.TestCase):
             controlador = ControladorTrocaModelo(caminho_catalogo=montar_catalogo(pasta),
                                                  caminho_estado=pasta / "troca.json",
                                                  executor=lambda *argumentos: None, habilitar_troca=True)
-            status, _ = controlador.solicitar_troca({"modelo": QWEN4, "perfil": "2x262144"}, fila)
+            controlador.vincular(fila)
+            status, _ = controlador.solicitar({"modelo": QWEN4, "perfil": "2x262144"})
             self.assertEqual(status, 202)
             controlador._cache_perfis = (None, 0.0, {})
             troca = controlador.ler_estado_troca(QWEN4, "4x131072", saudavel=True)
             self.assertTrue(troca["em_andamento"])
             self.assertEqual(troca["perfil"], "2x262144")
-            self.assertFalse(fila.reservar_troca_modelo())
+            self.assertFalse(fila.reservar_troca())
             troca = controlador.ler_estado_troca(QWEN4, "2x262144", saudavel=True)
             self.assertEqual((troca["em_andamento"], troca["fase"]), (False, "concluido"))
-            self.assertTrue(fila.reservar_troca_modelo())
+            self.assertTrue(fila.reservar_troca())
 
     def test_leitura_vazia_nunca_entra_no_cache(self) -> None:
         """Leitura sem o catálogo: nunca vira cache bom; o `somente_cache` só tenta de novo após VALIDADE_PERFIS_S.
@@ -815,7 +845,7 @@ class TestesReconciliacaoEDica(unittest.TestCase):
             producoes["QWEN435BA3BFAST1M"] = ("Qwen4-35B-A3B-fast", 1, 1048576)
             controlador = ControladorTrocaModelo(caminho_catalogo=montar_catalogo(pasta, producoes),
                                                  caminho_estado=pasta / "troca.json", habilitar_troca=False)
-            controlador.listar_modelos(_MotorPerfilFalso().estado())
+            controlador.catalogo(_MotorPerfilFalso().estado())
             dica = controlador.dica_contexto(_MotorPerfilFalso().estado(), 200000)
             self.assertIn("Qwen4-35B-A3B has no other profile registered.", dica)
             self.assertIn("The profile 1 slot × 1,048,576 tokens of the model Qwen4-35B-A3B-fast fits", dica)
@@ -841,7 +871,7 @@ class TestesReconciliacaoEDica(unittest.TestCase):
                                                  caminho_estado=pasta / "troca.json",
                                                  executor=lambda *argumentos: None, habilitar_troca=True)
             estado = _MotorPerfilFalso().estado()
-            controlador.listar_modelos(estado)
+            controlador.catalogo(estado)
             dica = controlador.dica_contexto(estado, 200000)
             self.assertIn("The profile 2 slots × 262,144 tokens of the same model fits", dica)
             self.assertIn("\"perfil\": \"2x262144\"", dica)
@@ -851,7 +881,7 @@ class TestesReconciliacaoEDica(unittest.TestCase):
             controlador = ControladorTrocaModelo(caminho_catalogo=montar_catalogo(pasta, producoes),
                                                  caminho_estado=pasta / "troca.json",
                                                  executor=lambda *argumentos: None, habilitar_troca=True)
-            controlador.listar_modelos(estado)
+            controlador.catalogo(estado)
             dica = controlador.dica_contexto(estado, 200000)
             self.assertIn("The profile 2 slots × 262,144 tokens of the model Qwen4-35B-A3B-fast fits", dica)
             self.assertIn("{\"modelo\": \"Qwen4-35B-A3B-fast\", \"perfil\": \"2x262144\"}", dica)

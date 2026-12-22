@@ -38,7 +38,8 @@ from napkin.server.motor.lote_simulado import EOS_SIMULADO, ResidenteLoteSimulad
 from napkin.server.motor.prefixo_kv import plano_prefill_reaproveitado
 from napkin.server.motor.protocolo_lote import linha_bloco
 from napkin.server.motor.real import mensagens_chatml
-from napkin.server.nucleo.fila import FilaMultiplexada
+from llm_http_server.contract import Capacidades, Motor
+from llm_http_server.core.queue import FilaMultiplexada
 
 PEDACO = 8192
 CAMPOS_FIXOS_LINHA = ("status", "prompt", "reaproveitado", "saida", "vaga", "motivo")
@@ -251,11 +252,13 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         self.assertEqual(sorted(n for n, _v in registro_A.metricas), sorted(n for n, _v in registro_B.metricas))
 
 
-class MotorFimFalso:
+class MotorFimFalso(Motor):
     """Motor dublê da fila: devolve um `inicio` e um `fim` com métricas fixas e o `motor_real` dado.
 
-    @llmdoc Sem `capacidade`: a fila usa 1 vaga. `duracao_ms` fixa deixa a linha igual entre chamadas.
+    @llmdoc `duracao_ms` fixa deixa a linha igual entre chamadas.
     """
+
+    capacidades = Capacidades(vagas=1, contexto_max=4096)
 
     def __init__(self, motor_real: dict | None):
         """Guarda o bloco `motor_real` do `fim`.
@@ -265,6 +268,31 @@ class MotorFimFalso:
         @llmdoc Auxiliar.
         """
         self.motor_real = motor_real
+
+    def conferir_pedido(self, pedido: dict) -> None:
+        """Aceita o pedido.
+
+        @param pedido pedido do contrato.
+        @return None
+        @llmdoc Contrato do motor.
+        """
+
+    def contar_tokens(self, pedido: dict) -> int:
+        """Contagem fixa.
+
+        @param pedido pedido do contrato.
+        @return int 7.
+        @llmdoc Contrato do motor.
+        """
+        return 7
+
+    def estado(self) -> dict:
+        """Estado ocioso.
+
+        @return dict
+        @llmdoc Contrato do motor.
+        """
+        return {"estado": "ocioso"}
 
     def gerar(self, pedido: dict):
         """Gera o `inicio` e o `fim`.

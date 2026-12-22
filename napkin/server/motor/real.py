@@ -10,7 +10,7 @@ Responsabilidades:
   em fluxo sem partir UTF-8 e aplicar as sequências de parada do pedido.
 - Passar as ferramentas do pedido ao template (`tools`), re-renderizar o histórico com `tool_calls` e mensagens
   `tool`, acrescentar ao prompt o prefixo da chamada forçada e interpretar as chamadas do texto gerado pelo
-  envoltório comum (`ferramentas.interpretar_eventos`).
+  envoltório comum (`llm_http_server.tools.interpretar_eventos`).
 - Ler as métricas que o motor escreve no stderr da troca (aceitação do MTP, faltas e espera do Engram) e medir no
   relógio do servidor TTFT, prefill, decode e duração.
 - Com `preaquecer_engram` (E16), pedir ao sistema as páginas Engram dos próximos pedaços do prompt
@@ -25,11 +25,11 @@ Responsabilidades:
   pede banco maior que o do residente falha como estouro na DLL (adotar_bancos_residentes).
 - Recusar como pedido inválido (`PedidoInvalido`, 400 nos tradutores), antes do `inicio` e de abrir a troca, o
   pedido cujo prompt mais `min(max_tokens, SAIDA_MAXIMA)` passe do contexto carregado (com clamp monotônico de
-  `max_tokens` em `SAIDA_MAXIMA` por `orcamento_saida` de motor/base.py); a mesma preparação
+  `max_tokens` em `SAIDA_MAXIMA` por `orcamento_saida` do contrato); a mesma preparação
   (`_preparar_prompt`) serve à conferência prévia (`conferir_pedido`), que os tradutores chamam antes de abrir a
   resposta, inclusive em fluxo. O prompt preparado na conferência fica guardado pela forma exata do pedido e a geração
   do mesmo pedido o reaproveita (`_prompt_do_pedido`): um render do template e uma tokenização por pedido.
-- Separar o raciocínio do modelo da resposta quando o prompt abre `<think>` (`raciocinio.separar_raciocinio`, aplicado
+- Separar o raciocínio do modelo da resposta quando o prompt abre `<think>` (`llm_http_server.reasoning`, aplicado
   pelo mesmo envoltório antes das chamadas).
 - Recusar no start o perfil com contexto por vaga acima de 262.144 que não tenha uma vaga só ou que passe do
   `max_position_embeddings` dos pesos (`conferir_contexto_do_perfil`, a mesma regra que o catálogo de perfis aplica).
@@ -37,7 +37,7 @@ Responsabilidades:
   encerrar a troca pelo EOF e conferir o recibo final limpo, sem pôr o motor em `erro`.
 
 Dono da bancada (decisão do usuário de 19/11/2026): o servidor sobe sempre com o motor simulado; o `MotorReal` só é
-criado por ordem explícita (`--motor real`), nunca como padrão nem por fallback. Ao ligar, toma sem esperar a trava
+criado por ordem explícita (`--engine-config`), nunca como padrão nem por fallback. Ao ligar, toma sem esperar a trava
 exclusiva da GPU no Windows (a mesma da admissão da bancada nativa); ocupada, recusa com erro
 explícito. A trava fica com o motor enquanto houver troca aberta e é devolvida, com a troca e o canal, depois de
 `liberar_apos_ocioso_s` sem requisição ou em `desligar()`. Depois da ociosidade, a requisição seguinte a toma de novo,
@@ -75,7 +75,7 @@ Três modos, escolhidos pelo argv:
   `requisicao <total> reaproveitar=<base> fnv=<hex>`; o prompt segue a partir da base, com o plano cortado na guarda
   (`plano_prefill_reaproveitado`), e a base volta ao cliente em `tokens_reaproveitados`.
 
-Vagas no start (`vagas` da configuração, 1, 2 ou 4; `--vagas` do `__main__` sobrepõe): 1 (padrão) é um dos três modos
+Vagas no start (`vagas` da configuração, 1, 2 ou 4; `--slots` do `__main__` sobrepõe): 1 (padrão) é um dos três modos
 acima, exatamente como sem a chave, salvo quando a configuração traz `perfis_vagas["1"]` (`usa_perfil_lote`). Com 2 ou
 4, e com 1 e o perfil "1" (o perfil de uma vaga do modo `-fast`, `gdn_mxfp4`, que o HOST só serve pelo `serve_lote`),
 o modo é `lote` (LOTE-MUX v1 de `protocolo_lote.py`, condutor
@@ -127,14 +127,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .base import (MODELO_PADRAO, PAPEIS, RECUSA_CONTEXTO_EXCEDIDO, RECUSA_IMAGEM_EXCEDIDA, RECUSA_MOTOR,
-                   RECUSA_VISAO_AUSENTE, Motor, PedidoInvalido, id_no_modo_gdn, interpretar_modo_gdn_mxfp4,
-                   orcamento_saida)
+from llm_http_server.contract import (PAPEIS, RECUSA_CONTEXTO_EXCEDIDO, RECUSA_IMAGEM_EXCEDIDA, RECUSA_MOTOR,
+                                      RECUSA_VISAO_AUSENTE, Capacidades, Midia, Motor, OrcamentoMidia, PedidoInvalido,
+                                      orcamento_saida)
+from llm_http_server.reasoning import FIM_RACIOCINIO, FIM_RACIOCINIO_MISTRAL
+from llm_http_server.tools import PreparoFerramentas, interpretar_eventos, preparar_ferramentas, validar_historico
+
+from .base import MODELO_PADRAO, id_no_modo_gdn, interpretar_modo_gdn_mxfp4
 from .bancada_windows import NOME_GPU, PossePOSIX, PosseWindows, SondaPOSIX, SondaWindows
 from .cessao import ErroSonda, ErroSondaAposRetentativas, ErroSondaFechada, SondaFilaGPU
 from .condutor_lote import (POLITICA_LOTE_NPU_PADRAO, CondutorLote, ErroLote, ErroSequenciaLote, conduzir_sequencia,
                             estado_de_lote, validar_politica_lote_npu)
-from .ferramentas import PreparoFerramentas, interpretar_eventos, preparar_ferramentas, validar_historico
 from .montador import MontadorTexto
 from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao
 from .prefixo_kv import CachePrefixoSessao, plano_prefill_reaproveitado
@@ -143,7 +146,7 @@ from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, OPCAO_PREFIXO_LOTE, PREFIXO_P
                              RecusaSequencia, argv_troca_lote, conferir_prontidao_lote, ler_kv_pool_paginas,
                              ler_programas_justapostos, ler_suporte_subbloco_prefill, linhas_imagem_max, pedaco_M8B)
 from .visao import (IdsVisao, ImagemPreparada, PromptTokenizado, carregar_tokenizador_texto_comum, chave_identidade,
-                    ids_visao_do_tokenizador, limpar_cache_imagens, montar_ids_prompt)
+                    ids_visao_do_tokenizador, imagem_de_bytes, limpar_cache_imagens, montar_ids_prompt)
 
 MARCA_PRONTO = b"serve MTP pronto k=3 "
 BLOCO_FIM_STDERR = 65536
@@ -183,7 +186,7 @@ PRONTIDAO_PADRAO_S = 900.0
 #   primeira linha. Nunca há prefill nem decode em curso nesse prazo, então ele não depende do contexto nem da saída.
 PRAZO_FIM_TROCA_PADRAO_S = 120.0
 MODOS = ("sessao_continua", "troca_por_requisicao", "sessao_aberta", "lote")
-# @llmdoc Números de vagas que o start aceita (`vagas` da configuração ou `--vagas`): 1 é a E17-R2 ou, com o perfil
+# @llmdoc Números de vagas que o start aceita (`vagas` da configuração ou `--slots`): 1 é a E17-R2 ou, com o perfil
 #   `perfis_vagas["1"]`, o lote de uma vaga do modo `-fast`; 2 e 4 são os perfis de lote (`perfis_vagas`). Outro valor
 #   é erro no start, nunca fallback.
 VAGAS_ACEITAS = (1, 2, 4)
@@ -767,7 +770,7 @@ def _conteudo_template(papel: str, conteudo) -> str | list[dict]:
     """Conteúdo de uma mensagem do contrato na forma que o chat template consome.
 
     @param papel papel da mensagem (já conferido em `PAPEIS`).
-    @param conteudo texto, ou lista de partes `{"tipo": "texto", "texto"}` e `{"tipo": "imagem", "imagem"}`.
+    @param conteudo texto, ou lista de partes `{"tipo": "texto", "texto"}` e `{"tipo": "midia", "midia"}`.
     @return str | list[dict] o próprio texto, ou a lista de itens `{"type": "text", "text"}` e
             `{"type": "image", "imagem": ImagemPreparada}` na ordem das partes.
     @throws ValueError conteúdo que não é texto nem lista de partes válidas, ou imagem fora de mensagem `user` ou
@@ -784,10 +787,10 @@ def _conteudo_template(papel: str, conteudo) -> str | list[dict]:
         tipo = parte.get("tipo") if isinstance(parte, dict) else None
         if tipo == "texto" and isinstance(parte.get("texto"), str):
             itens.append({"type": "text", "text": parte["texto"]})
-        elif tipo == "imagem" and isinstance(parte.get("imagem"), ImagemPreparada):
+        elif tipo == "midia" and isinstance(parte.get("midia"), ImagemPreparada):
             if papel not in ("user", "tool"):
                 raise ValueError("images are only accepted in user and tool messages (got %s)" % papel)
-            itens.append({"type": "image", "imagem": parte["imagem"]})
+            itens.append({"type": "image", "imagem": parte["midia"]})
         else:
             raise ValueError("invalid content part in message %s: %r" % (papel, parte))
     return itens
@@ -802,7 +805,7 @@ def tem_imagens(pedido: dict) -> bool:
             `visao_ausente` fora do lote com torre.
     """
     return any(isinstance(m, dict) and isinstance(m.get("conteudo"), list)
-               and any(isinstance(p, dict) and p.get("tipo") == "imagem" for p in m["conteudo"])
+               and any(isinstance(p, dict) and p.get("tipo") == "midia" for p in m["conteudo"])
                for m in pedido.get("mensagens") or [])
 
 
@@ -823,9 +826,9 @@ def tokens_imagem_do_pedido(pedido: dict, formato: str = "qwen") -> int:
         if not isinstance(mensagem, dict) or not isinstance(mensagem.get("conteudo"), list):
             continue
         for parte in mensagem["conteudo"]:
-            if not isinstance(parte, dict) or parte.get("tipo") != "imagem":
+            if not isinstance(parte, dict) or parte.get("tipo") != "midia":
                 continue
-            img = parte["imagem"]
+            img = parte["midia"]
             if formato == "pixtral" and getattr(img, "formato", "qwen") != "pixtral":
                 total += _tokens_da_imagem(img.altura_original, img.largura_original, formato="pixtral")
             else:
@@ -843,7 +846,7 @@ def mensagens_chatml(pedido: dict) -> list[dict]:
             ([{"id", "type": "function", "function": {"name", "arguments": dict}}]) e a mensagem `tool` leva
             `tool_call_id`.
     @throws ValueError papel fora de `PAPEIS`, conteúdo que não é texto nem partes válidas, imagem fora de `user` e
-            `tool`, lista vazia ou histórico de ferramentas inválido (`ferramentas.validar_historico`).
+            `tool`, lista vazia ou histórico de ferramentas inválido (`validar_historico`).
     @llmdoc O template é o do `tokenizer_config.json`; o servidor não inventa marcadores de papel. O template lê
             `tool_call.function.name` e percorre `arguments|items`, por isso os argumentos vão como mapeamento.
     """
@@ -890,6 +893,21 @@ def variaveis_da_geracao(variaveis_template: dict | None, preparo: PreparoFerram
     return variaveis or None
 
 
+def sistema_tardio_como_usuario(mensagens: list[dict]) -> list[dict]:
+    """Troca as mensagens de sistema do meio da conversa por mensagens do usuário marcadas como aviso do sistema.
+
+    @param mensagens lista do template ({"role", "content"}).
+    @return list[dict] lista nova; a mensagem de sistema do começo e as demais ficam como estão.
+    @throws ValueError conversa sem nenhuma mensagem do usuário: um aviso do sistema não substitui a pergunta.
+    @llmdoc Para o template que só aceita sistema no começo. A mensagem fica na posição em que veio, então o prompt até
+            ela é o mesmo entre os turnos e o prefixo guardado continua valendo.
+    """
+    if not any(m["role"] == "user" for m in mensagens):
+        raise ValueError("no user message found: a system message in the middle of the conversation cannot replace it")
+    return [{**m, "role": "user", "content": "<system-reminder>\n%s\n</system-reminder>" % m["content"]}
+            if indice and m["role"] == "system" else m for indice, m in enumerate(mensagens)]
+
+
 class TokenizadorCheckpoint:
     """Tokenizador e chat template reais do checkpoint, pelas funções de `napkin.server.serve_395`.
 
@@ -914,6 +932,7 @@ class TokenizadorCheckpoint:
         self._serve = serve_395
         self.pasta_pesos = pasta_pesos
         variaveis = dict(variaveis_template or {})
+        self._sistema_tardio: bool | None = None
         self.variaveis = serve_395.variaveis_template(variaveis.pop("enable_thinking", None),
                                                       variaveis.pop("reasoning_effort", None))
         if variaveis:
@@ -983,6 +1002,8 @@ class TokenizadorCheckpoint:
                 `MotorReal` (`_prompt_do_pedido`), que guarda o prompt preparado inteiro.
         """
         variaveis = self._variaveis_efetivas(variaveis_template)
+        if any(m["role"] == "system" for m in mensagens[1:]) and not self._aceita_sistema_tardio():
+            mensagens = sistema_tardio_como_usuario(mensagens)
 
         def renderizar(mensagens_template: list[dict], ferramentas_template: list | None) -> str:
             """Texto do template para as mensagens e ferramentas dadas, com as variáveis desta requisição.
@@ -1000,6 +1021,25 @@ class TokenizadorCheckpoint:
         return montar_ids_prompt(mensagens, renderizar, lambda texto: self._serve.tokenizar(self._tokenizador, texto),
                                  lambda texto: self._serve.tokenizar(self._tokenizador_texto_comum, texto),
                                  self.ids_visao, ferramentas, prefixo_resposta)
+
+    def _aceita_sistema_tardio(self) -> bool:
+        """Diz se o template aceita mensagem de sistema no meio da conversa.
+
+        @return bool verdadeiro no Qwen4-35B-A3B; falso no Qwen3.8-Flash-Next, cujo template a recusa.
+        @throws ValueError template que não renderiza nem uma conversa simples.
+        @llmdoc Renderiza uma conversa mínima na primeira vez e guarda a resposta.
+        """
+        if self._sistema_tardio is None:
+            conversa = [{"role": "system", "content": "a"}, {"role": "user", "content": "b"},
+                        {"role": "assistant", "content": "c"}]
+            pergunta = {"role": "user", "content": "e"}
+            self._serve.montar_prompt(self.pasta_pesos, [*conversa, pergunta])
+            try:
+                self._serve.montar_prompt(self.pasta_pesos, [*conversa, {"role": "system", "content": "d"}, pergunta])
+                self._sistema_tardio = True
+            except Exception:
+                self._sistema_tardio = False
+        return self._sistema_tardio
 
     def ids_prompt(self, mensagens: list[dict], *, variaveis_template: dict | None = None,
                    ferramentas: list | None = None, prefixo_resposta: str = "") -> list[int]:
@@ -2586,7 +2626,7 @@ class MotorReal(Motor):
         @param intervalo_cessao_s intervalo do vigia que cede a sessão ociosa à fila da GPU (SondaFilaGPU); None =
                sem vigia e sem sonda (comportamento anterior).
         @param modelo nome do modelo informado no estado.
-        @param vagas número de vagas do start: 1 (padrão, ausente também), 2 ou 4; explícito (o `--vagas` do
+        @param vagas número de vagas do start: 1 (padrão, ausente também), 2 ou 4; explícito (o `--slots` do
                `__main__`) sobrepõe a chave `vagas` da configuração.
         @param perfis_vagas perfis de lote {"1"|"2"|"4": {motor_dll, manifesto_referencia, contexto, lote_programas
                (opcional no "1"), lote_rota, lote_pedaco_M8B e, opcional, lote_prefixo_reaproveitado="vaga"}}, com as
@@ -2616,7 +2656,7 @@ class MotorReal(Motor):
                 `bloco` única até PREFIXO_MAXIMO_BLOCO_UNICO tokens e, acima disso, em pedaços de PEDACO_M8B. O
                 contexto é o do argv (sem `contexto=` no argv, o `contrato_carga.contexto` do registro; sem os dois,
                 ValueError) e limita prompt mais `max_tokens`. Só é
-                construído por ordem explícita (`--motor real`); o padrão do servidor é o simulado, sem fallback.
+                construído por ordem explícita (`--engine-config`), sem fallback.
                 O construtor não fala com o residente; a trava é a última coisa tomada, depois de toda conferência.
                 O vigia da cessão não nasce aqui: começa no primeiro `_agendar_liberacao` com política de ociosidade
                 (a partida autenticada do HTTP constrói com `liberar_apos_ocioso_s=None` e só depois aplica a
@@ -2818,6 +2858,12 @@ class MotorReal(Motor):
                 or (self._modelo_ativo["gdn_mxfp4"]
                     and self.modelo.strip().lower() == self._modelo_ativo["familia_ui"])):
             self.modelo = self._modelo_ativo["id"]
+        self.capacidades = Capacidades(
+            vagas=self.capacidade, contexto_max=self.contexto_max,
+            midias=frozenset({"imagem"} if self.imagem_linhas_max is not None else ()),
+            parametros=frozenset({"top_p", "top_k", "seed", "thinking_budget", "anti_loop"}),
+            raciocinio_padrao=self.variaveis_template.get("enable_thinking") is not False,
+            tokens_midia_max=self.imagem_linhas_max)
         self._trava_gpu = trava_gpu if trava_gpu is not None else TravaGPU()
         self._garantir_trava()
         self._agendar_liberacao()
@@ -2845,6 +2891,7 @@ class MotorReal(Motor):
             return {"estado": self._estado["estado"], "fila": 0, "contexto_usado": self._estado["contexto_usado"],
                     "contexto_max": self.contexto_max, "modelo": self.modelo,
                     "modelo_nome": self._modelo_ativo["nome"], "modelo_ativo": dict(self._modelo_ativo),
+                    "gdn_mxfp4": self._modelo_ativo["gdn_mxfp4"], "gdn_mxfp4_modo": self._modelo_ativo["gdn_mxfp4_modo"],
                     "vagas": self.capacidade,
                     "requisicao_atual": dict(atual) if atual else None, "motor_real": dict(self._detalhe),
                     "cache_prefixo": dict(self._cache_prefixo.estado(
@@ -2857,47 +2904,36 @@ class MotorReal(Motor):
 
         @return dict com `modelo`, `modelo_nome`, `modelo_ativo` (cópia) e `contexto_max`, com os mesmos valores que
                 `estado()` devolve nessas chaves, com uma vaga ou no lote.
-        @llmdoc Lido por `catalogo_modelos.id_modelo_ativo` (pela `FilaMultiplexada`) a cada pedido OpenAI e a cada
+        @llmdoc Lido pelo servidor a cada pedido OpenAI e a cada
                 `/v1/messages` com `model: "mk395"`. Os quatro valores são fixados no construtor, então a leitura não
                 toma `_trava_estado` nem a condição do condutor do lote, que `_estado_lote` toma duas vezes.
         """
         return {"modelo": self.modelo, "modelo_nome": self._modelo_ativo["nome"],
-                "modelo_ativo": dict(self._modelo_ativo), "contexto_max": self.contexto_max}
+                "modelo_ativo": dict(self._modelo_ativo), "contexto_max": self.contexto_max,
+                "gdn_mxfp4": self._modelo_ativo["gdn_mxfp4"], "gdn_mxfp4_modo": self._modelo_ativo["gdn_mxfp4_modo"]}
 
-    def contar_tokens(self, mensagens: list[dict], sistema: str = "", ferramentas: list | None = None,
-                      escolha_ferramenta: dict | None = None, variaveis_template: dict | None = None) -> int:
+    def contar_tokens(self, pedido: dict) -> int:
         """Tokens exatos do prompt pelo tokenizador e template reais.
 
-        @param mensagens lista de mensagens do contrato.
-        @param sistema texto de sistema.
-        @param ferramentas lista `ferramentas` do contrato, ou None.
-        @param escolha_ferramenta `escolha_ferramenta` do contrato, ou None (automática).
-        @param variaveis_template `variaveis_template` do pedido, ou None para as variáveis padrão do servidor.
+        @param pedido dict do contrato; só os campos que formam o prompt são lidos.
         @return int tamanho do prompt com `add_generation_prompt` e, na chamada forçada, o prefixo dela.
         @throws ValueError mensagens, histórico, ferramentas, escolha ou variáveis inválidos, ou erro do template;
                 PedidoInvalido `visao_ausente` ou `imagem_excedida` com imagem (`_exigir_visao`, como na geração).
-        @llmdoc Exato: é o mesmo caminho que `gerar` usa antes de mandar os blocos (`preparar_ferramentas`,
-                `variaveis_da_geracao` com as variáveis do pedido e `ids_prompt` com o prefixo forçado). Com o
-                raciocínio desligado pelo pedido, o prompt termina no bloco vazio e sai sem as instruções de esforço.
-                Com imagem, a recusa é a mesma da geração do mesmo corpo: a contagem nunca anuncia um prompt que a
-                geração recusaria por falta de visão ou por excesso de tokens de imagem.
+        @llmdoc É a mesma `_tokenizar_pedido` da geração, então a contagem nunca anuncia um prompt que a geração
+                recusaria por falta de visão ou por excesso de tokens de imagem.
         """
-        pedido = {"sistema": sistema, "mensagens": mensagens}
-        preparo = preparar_ferramentas({"ferramentas": ferramentas, "escolha_ferramenta": escolha_ferramenta},
-                                       formato=self._formato_modelo())
-        variaveis = variaveis_da_geracao(variaveis_template, preparo)
-        if tem_imagens(pedido):
-            self._exigir_visao(tokens_imagem_do_pedido(pedido, formato=self.formato_visao()))
-            tokenizado = self._obter_tokenizador().preparar_prompt(
-                mensagens_chatml(pedido),
-                variaveis_template=variaveis, ferramentas=preparo.ferramentas, prefixo_resposta=preparo.prefixo)
-            if tokenizado.imagens:
-                self._exigir_visao(sum(item.imagem.tokens for item in tokenizado.imagens))
-            return len(tokenizado.ids)
-        return len(self._obter_tokenizador().ids_prompt(
-            mensagens_chatml(pedido),
-            variaveis_template=variaveis, ferramentas=preparo.ferramentas,
-            prefixo_resposta=preparo.prefixo))
+        return len(self._tokenizar_pedido(pedido)[0])
+
+    def preparar_midia(self, midia: Midia, orcamento: OrcamentoMidia) -> ImagemPreparada:
+        """Decodifica e prepara uma imagem do pedido no formato do modelo servido.
+
+        @param midia imagem já conferida pelo servidor.
+        @param orcamento orçamento de mídia do pedido.
+        @return ImagemPreparada só com o cabeçalho lido quando o pedido é uma contagem.
+        @throws ErroImagem imagem que não pode ser lida; PedidoInvalido acima dos limites.
+        """
+        return imagem_de_bytes(midia.dados, midia.mime, orcamento.reservar, so_cabecalho=orcamento.so_contagem,
+                               formato=self.formato_visao())
 
     def conferir_pedido(self, pedido: dict) -> None:
         """Confere orçamento de saída (clamp monotônico em `SAIDA_MAXIMA`) e contexto pela mesma preparação da geração, sem trava, troca nem residente.
@@ -2989,7 +3025,7 @@ class MotorReal(Motor):
                 nativa, sob a trava de geração (a fila do núcleo segura os pedidos atrás desta partida). Conta como
                 atividade: cancela a liberação por ociosidade antes e a reagenda no fim, então a trava da GPU e a troca
                 seguem a política de sempre (`liberar_apos_ocioso_s` e a cessão do vigia à fila da GPU, que fecha a
-                troca ociosa quando uma admissão `--GPU` espera). Chamada pela `FilaMultiplexada` na rota
+                troca ociosa quando uma admissão `--GPU` espera). Chamada pelo servidor antes de atender e na rota
                 `POST /api/motor/iniciar`; com a troca já aberta, volta `ready` sem abrir outra.
         """
         if self.modo == "lote":
@@ -3239,6 +3275,27 @@ class MotorReal(Motor):
             argv.append("%s=%d" % (OPCAO_PEDACO_M8B, PEDACO_M8B))
         return self._nova_sessao(argv, self.motor_dll)
 
+    def _tokenizar_pedido(self, pedido: dict) -> tuple[list[int], PromptTokenizado | None, PreparoFerramentas, bool]:
+        """Valida ferramentas, imagens e mensagens e tokeniza o prompt, com o prefixo da chamada forçada.
+
+        @param pedido dict do contrato.
+        @return tuple (IDs, prompt tokenizado com imagens ou None sem elas, ferramentas validadas, `<think>` aberto).
+        @throws ValueError pedido malformado ou erro do template; PedidoInvalido da `_exigir_visao`.
+        @llmdoc Ponto único da contagem e da geração.
+        """
+        tokenizador = self._obter_tokenizador()
+        preparo = preparar_ferramentas(pedido, formato=self._formato_modelo())
+        variaveis = variaveis_da_geracao(pedido.get("variaveis_template"), preparo)
+        opcoes = {"variaveis_template": variaveis, "ferramentas": preparo.ferramentas, "prefixo_resposta": preparo.prefixo}
+        raciocinio = tokenizador.raciocinio_ligado(variaveis)
+        if not tem_imagens(pedido):
+            return tokenizador.ids_prompt(mensagens_chatml(pedido), **opcoes), None, preparo, raciocinio
+        self._exigir_visao(tokens_imagem_do_pedido(pedido, formato=self.formato_visao()))
+        tokenizado = tokenizador.preparar_prompt(mensagens_chatml(pedido), **opcoes)
+        if tokenizado.imagens:
+            self._exigir_visao(sum(item.imagem.tokens for item in tokenizado.imagens))
+        return tokenizado.ids, tokenizado, preparo, raciocinio
+
     def _preparar_prompt(self, pedido: dict) -> _PromptPreparado:
         """Valida o pedido, tokeniza o prompt e confere orçamento de saída e contexto, sem tocar no residente.
 
@@ -3265,20 +3322,7 @@ class MotorReal(Motor):
             raise ValueError("max_tokens must be an integer >= 1")
         if not isinstance(paradas, list) or not all(isinstance(p, str) for p in paradas):
             raise ValueError("stop sequences must be a list of strings")
-        tokenizador = self._obter_tokenizador()
-        preparo = preparar_ferramentas(pedido, formato=self._formato_modelo())
-        variaveis = variaveis_da_geracao(pedido.get("variaveis_template"), preparo)
-        tokenizado = None
-        if tem_imagens(pedido):
-            self._exigir_visao(tokens_imagem_do_pedido(pedido, formato=self.formato_visao()))
-            tokenizado = tokenizador.preparar_prompt(mensagens_chatml(pedido), variaveis_template=variaveis,
-                                                     ferramentas=preparo.ferramentas, prefixo_resposta=preparo.prefixo)
-            if tokenizado.imagens:
-                self._exigir_visao(sum(item.imagem.tokens for item in tokenizado.imagens))
-            ids = tokenizado.ids
-        else:
-            ids = tokenizador.ids_prompt(mensagens_chatml(pedido), variaveis_template=variaveis,
-                                         ferramentas=preparo.ferramentas, prefixo_resposta=preparo.prefixo)
+        ids, tokenizado, preparo, raciocinio = self._tokenizar_pedido(pedido)
         if not ids:
             raise ValueError("empty prompt after the chat template")
         if self.modo == "lote" and self.reaproveitar_prefixo:
@@ -3289,7 +3333,7 @@ class MotorReal(Motor):
             plano = (self._plano_reaproveitado(len(ids), 0) if self.reaproveitar_prefixo else
                      plano_prefill(len(ids), self.prefill_m, self.bloco_unico, self.pedaco))
         try:
-            limite = orcamento_saida(len(ids), maximo, self.contexto_max)
+            limite = orcamento_saida(len(ids), maximo, self.capacidades)
         except PedidoInvalido as recusa:
             if self.capacidade == 1 or recusa.recusa != RECUSA_CONTEXTO_EXCEDIDO:
                 raise
@@ -3325,13 +3369,13 @@ class MotorReal(Motor):
             seed = None
         if tokenizado is not None:
             return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
-                                    raciocinio=tokenizador.raciocinio_ligado(variaveis), preparo=preparo,
+                                    raciocinio=raciocinio, preparo=preparo,
                                     imagens=tokenizado.imagens, deslocamento_rope=tokenizado.deslocamento_rope,
                                     chave=chave_identidade(ids, tokenizado.imagens),
                                     anti_loop=anti_loop, thinking_budget=thinking_budget,
                                     temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed)
         return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
-                                raciocinio=tokenizador.raciocinio_ligado(variaveis), preparo=preparo,
+                                raciocinio=raciocinio, preparo=preparo,
                                 anti_loop=anti_loop, thinking_budget=thinking_budget,
                                 temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed)
 
@@ -3357,22 +3401,11 @@ class MotorReal(Motor):
                                                          "engine limit of %d image tokens per request; send fewer or "
                                                          "smaller images" % (tokens_imagem, self.imagem_linhas_max))
 
-    def limites_imagem(self) -> tuple[int, int]:
-        """Limites do orçamento de imagens dos tradutores (`base.OrcamentoImagens`).
-
-        @return tuple (`imagem_linhas_max` da troca, contexto por vaga).
-        @throws PedidoInvalido `visao_ausente` fora do lote ou sem `imagem_linhas_max` (`_exigir_visao`).
-        @llmdoc Mesma fonte da recusa da geração e da contagem: o tradutor corta antes de decodificar a imagem que
-                passaria de N, e a conferência do pedido continua sendo a de `_preparar_prompt`.
-        """
-        self._exigir_visao(0)
-        return self.imagem_linhas_max, self.contexto_max
-
     def formato_visao(self) -> str:
         """Formato de pré-processamento de imagem do modelo servido (`"pixtral"` para Mistral 5; `"qwen"` nos demais).
 
         @return str `"pixtral"` ou `"qwen"`.
-        @llmdoc Consultado por `OrcamentoImagens` nos tradutores e por `_preparar_prompt`/`contar_tokens`.
+        @llmdoc Consultado por `preparar_midia` e por `_tokenizar_pedido`.
         """
         return "pixtral" if self._formato_modelo() == "mistral" else "qwen"
 
@@ -3523,7 +3556,7 @@ class MotorReal(Motor):
                 o pré-aquecimento começa antes do preparo (base 0); com a sessão viva, depois da base decidida; é
                 encerrado no primeiro token, e o recibo vai em `motor_real.preaquecimento_engram` do `fim`.
                 `requisicao_atual` leva `consumidos` (tokens do prompt já enviados, a partir da base) e `base`, que o
-                amostrador da vazão ao vivo do painel (`metricas/vazao_ao_vivo.py`) lê a cada segundo.
+                amostrador da vazão ao vivo do painel (`llm_http_server.metrics.live_throughput`) lê a cada segundo.
         """
         inicio = c.inicio
         tokenizador = self._obter_tokenizador()
@@ -4068,6 +4101,8 @@ class MotorReal(Motor):
         estado = estado_de_lote(retrato, None, self.contexto_max, self.modelo)
         estado["modelo_nome"] = self._modelo_ativo["nome"]
         estado["modelo_ativo"] = dict(self._modelo_ativo)
+        estado["gdn_mxfp4"] = self._modelo_ativo["gdn_mxfp4"]
+        estado["gdn_mxfp4_modo"] = self._modelo_ativo["gdn_mxfp4_modo"]
         estado["vagas"] = self.capacidade
         with self._trava_estado:
             if not retrato["sequencias"]:
@@ -4200,7 +4235,6 @@ class MotorReal(Motor):
                                          chave=prompt.chave, publicar=publicar,
                                          temperatura=prompt.temperatura, top_p=prompt.top_p,
                                          top_k=prompt.top_k, seed=prompt.seed)
-            from .raciocinio import FIM_RACIOCINIO, FIM_RACIOCINIO_MISTRAL
             fmt = self._formato_modelo()
             fim_rac = FIM_RACIOCINIO_MISTRAL if fmt == "mistral" else FIM_RACIOCINIO
             eventos = conduzir_sequencia(condutor, sequencia, self._obter_tokenizador(), prompt.paradas,

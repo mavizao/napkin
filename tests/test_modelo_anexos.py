@@ -4,7 +4,7 @@ Responsabilidades:
 - Verificar `identificar_modelo_ativo` contra os checkpoints reais (`Qwen3.8-Flash-Next` e `Qwen4-35B-A3B`)
   e casos de fallback/sobrescrita explícita; e `id_modelo_ativo` propagando o erro da leitura do motor.
 - Validar `POST /api/anexos/extrair` em servidor HTTP real em porta efêmera: texto UTF-8, código-fonte,
-  PDF válido (multi-página), truncamento transparente, rejeição de binários (415), PDF inválido/vazio (422)
+  PDF válido (multi-página), rejeição de binários (415), PDF inválido/vazio (422)
   e JSON/base64 malformado (400).
 - Validar exposição de `modelo_nome` e `modelo_ativo` em `GET /api/estado` e `GET /v1/models`.
 
@@ -23,14 +23,17 @@ import threading
 import unittest
 from pathlib import Path
 
-from napkin.server.metricas.registro import Registro
+from llm_http_server.contract import Capacidades, ErroTrocaModeloEmAndamento, Motor
+from llm_http_server.core.queue import FilaMultiplexada
+from llm_http_server.metrics.registry import Registro
 from napkin.server.motor.real import detectar_modo_gdn_mxfp4, identificar_modelo_ativo
-from napkin.server.nucleo import anexos
-from napkin.server.nucleo.catalogo_modelos import (
+from napkin.server.catalogo_modelos import (
     ControladorTrocaModelo,
     id_modelo_ativo,
     modo_gdn_mxfp4_do_estado,
 )
+from apoio_servidor import montar_servidor
+from test_perfil_vagas import catalogo_publico
 
 PADROES_TESTE = {"Qwen3.8-Flash-Next": "B41439RMP17", "Qwen3.8-Flash-Next-fast": "B41439RMP17FAST",
                  "Qwen4-35B-A3B": "QWEN435BA3B", "Qwen4-35B-A3B-fast": "QWEN435BA3BFAST"}
@@ -40,11 +43,6 @@ PRODUCOES_TESTE = {"B41439RMP17": ("Qwen3.8-Flash-Next", 4, 65536),
                    "QWEN435BA3B": ("Qwen4-35B-A3B", 4, 131072),
                    "QWEN435BA3BFAST": ("Qwen4-35B-A3B-fast", 4, 131072)}
 """Modelo, vagas e contexto por vaga de cada produção dos catálogos temporários."""
-from napkin.server.nucleo.fila import ErroTrocaModeloEmAndamento, FilaMultiplexada
-from napkin.server.nucleo.rotas import Rotas
-from napkin.server.nucleo.servidor import criar_servidor
-from napkin.server.tradutores import openai as tradutor_openai
-from test_perfil_vagas import catalogo_publico
 
 
 def _gerar_pdf_minimo(paginas_texto: list[str]) -> bytes:
@@ -95,13 +93,13 @@ def _gerar_pdf_minimo(paginas_texto: list[str]) -> bytes:
     return bytes(saida)
 
 
-class _MotorModeloFalso:
+class _MotorModeloFalso(Motor):
     """Motor dublê que devolve metadados configuráveis de modelo ativo em `estado()`.
 
     @llmdoc Evita tocar GPU ou residente nos testes do servidor HTTP.
     """
 
-    capacidade = 4
+    capacidades = Capacidades(vagas=4, contexto_max=65536)
 
     def __init__(self, modelo_ativo: dict) -> None:
         """Guarda os metadados de modelo simulados.
@@ -131,6 +129,32 @@ class _MotorModeloFalso:
             "modelo_ativo": dict(self._modelo_ativo),
             "requisicao_atual": self.req_atual,
         }
+
+    def conferir_pedido(self, pedido: dict) -> None:
+        """Aceita o pedido.
+
+        @param pedido Pedido do contrato.
+        @return None
+        @llmdoc Contrato do motor.
+        """
+
+    def contar_tokens(self, pedido: dict) -> int:
+        """Contagem fixa.
+
+        @param pedido Pedido do contrato.
+        @return int 1.
+        @llmdoc Contrato do motor.
+        """
+        return 1
+
+    def gerar(self, pedido: dict):
+        """Nenhum teste gera por este motor.
+
+        @param pedido Pedido do contrato.
+        @throws AssertionError Sempre.
+        @llmdoc Só para completar o contrato.
+        """
+        raise AssertionError("generation not expected")
 
 
 class TestIdentificacaoModelo(unittest.TestCase):
@@ -248,8 +272,6 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         """Sobe o servidor HTTP em porta efêmera para os testes de rota."""
         self.tmp = tempfile.TemporaryDirectory()
         self.registro = Registro(os.path.join(self.tmp.name, "m.sqlite"))
-        self.rotas = Rotas()
-        tradutor_openai.registrar_rotas(self.rotas)
         self.motor = _MotorModeloFalso({
             "id": "Qwen4-35B-A3B",
             "nome": "Qwen4-35B-A3B",
@@ -272,10 +294,7 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
             executor=lambda entrada, rotulo, pasta, estado_arq: self.trocas_disparadas.append((entrada["producao"], rotulo)),
             habilitar_troca=True,
         )
-        self.servidor = criar_servidor(
-            "127.0.0.1", 0, self.motor, self.registro, self.rotas, silencioso=True,
-            controlador_modelos=self.controlador,
-        )
+        self.servidor = montar_servidor(self.motor, self.registro, self.controlador)
         self.porta = self.servidor.server_address[1]
         self.thread = threading.Thread(target=self.servidor.serve_forever, daemon=True)
         self.thread.start()
@@ -499,17 +518,6 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         })
         self.assertEqual(st_b64, 400)
 
-    def test_truncamento_explicito(self) -> None:
-        """Sinaliza `truncado=True` e `caracteres_originais` quando o texto ultrapassa o limite."""
-        grande = "a" * (anexos.LIMITE_TEXTO_CARACTERES + 500)
-        res = anexos.extrair_anexo({
-            "nome": "grande.txt",
-            "conteudo_base64": base64.b64encode(grande.encode("utf-8")).decode("ascii"),
-        })
-        self.assertTrue(res["truncado"])
-        self.assertEqual(res["caracteres"], anexos.LIMITE_TEXTO_CARACTERES)
-        self.assertEqual(res["caracteres_originais"], anexos.LIMITE_TEXTO_CARACTERES + 500)
-
     def test_a2_nome_explicito_nao_quebra_catalogo_nem_reconciliacao(self) -> None:
         """A2: `modelo_nome` customizado preserva `modelo_ativo.id`, `ja_ativo` e reconciliação de troca."""
         cab_local = {"X-Solicitacao-Local": "1"}
@@ -570,7 +578,7 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         st_tr, tr = self._requisitar("GET", "/api/modelo/troca")
         self.assertEqual(st_tr, 200)
         self.assertFalse(tr["in_progress"])
-        self.assertFalse(fila._bloqueada_para_troca)
+        self.assertFalse(fila._reservada)
 
         # Falha no executor também libera a fila atomicamente.
         def _falhar(*_args) -> None:
@@ -579,7 +587,7 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         self.controlador._executor = _falhar
         st_err, _ = self._requisitar("POST", "/api/modelo/trocar", {"modelo": "Qwen4-35B-A3B"}, cab_local)
         self.assertEqual(st_err, 500)
-        self.assertFalse(fila._bloqueada_para_troca)
+        self.assertFalse(fila._reservada)
 
 
 if __name__ == "__main__":

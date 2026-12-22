@@ -1034,15 +1034,13 @@ def restaurar_http_8080(
                 python_exe or PYTHON_WIN,
                 "-m",
                 "napkin.server",
-                "--porta",
+                "--port",
                 "8080",
-                "--endereco",
+                "--host",
                 "127.0.0.1",
-                "--motor",
-                "real",
-                "--motor-configuracao",
+                "--engine-config",
                 config_b4,
-                "--banco",
+                "--metrics-db",
                 BANCO_HTTP_PADRAO,
             ],
             stdin=subprocess.DEVNULL,
@@ -1281,11 +1279,11 @@ def construir_prompt_calibrado(
         @return int Total exato de tokens.
         @llmdoc Encapsula `motor.contar_tokens` com `enable_thinking=False`.
         """
-        return motor.contar_tokens(
-            [{"papel": "user", "conteudo": texto_usuario}],
-            sistema=carga.sistema,
-            variaveis_template=variaveis,
-        )
+        return motor.contar_tokens({
+            "sistema": carga.sistema,
+            "mensagens": [{"papel": "user", "conteudo": texto_usuario}],
+            "variaveis_template": variaveis,
+        })
 
     tokens_base = contar(nucleo_sem_recheio)
     if contexto_alvo <= 0:

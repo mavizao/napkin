@@ -35,6 +35,7 @@ import time
 import unittest
 from pathlib import Path
 
+from apoio_servidor import montar_servidor
 from napkin.server.motor import criar_motor
 from napkin.server.motor.condutor_lote import CondutorLote
 from napkin.server.motor.lote_simulado import (EOS_SIMULADO, MotorLoteSimulado, ResidenteLoteSimulado,
@@ -44,8 +45,8 @@ from napkin.server.motor.protocolo_lote import (ROTA_LOTE_GPU, ROTA_LOTE_NPU, Er
                                                  ler_aceitos_lote, ler_argmax, ler_entrada, ler_fim,
                                                  ler_programas_justapostos, linha_mtp_lote, linhas_imagem_max)
 from napkin.server.motor.real import MotorReal, TravaGPU, extrair_metricas_stderr, plano_prefill
-from napkin.server.motor.simulado import serializar_prompt
-from napkin.server.nucleo.fila import FilaMultiplexada
+from llm_http_server.mock import serializar_prompt
+from llm_http_server.core.queue import FilaMultiplexada
 
 PRAZO_S = 20.0
 
@@ -524,18 +525,12 @@ class TestesHTTPLote(unittest.TestCase):
         @return None
         @llmdoc Motor com 2 vagas, pela mesma fábrica do `--vagas 2`.
         """
-        from napkin.server.metricas.registro import Registro
-        from napkin.server.nucleo.rotas import Rotas
-        from napkin.server.nucleo.servidor import criar_servidor
-        from napkin.server.tradutores import anthropic, openai
+        from llm_http_server.metrics.registry import Registro
 
         self._pasta = tempfile.TemporaryDirectory()
         self.registro = Registro(str(Path(self._pasta.name) / "metricas.sqlite"), gravacao_automatica=False)
-        rotas = Rotas()
-        anthropic.registrar_rotas(rotas)
-        openai.registrar_rotas(rotas)
         self.motor = criar_motor("simulado", 2, tokens_resposta=(200, 200), escala_tempo=0.01)
-        self.servidor = criar_servidor("127.0.0.1", 0, self.motor, self.registro, rotas, silencioso=True)
+        self.servidor = montar_servidor(self.motor, self.registro)
         self.porta = self.servidor.server_address[1]
         threading.Thread(target=self.servidor.serve_forever, daemon=True).start()
 
@@ -959,7 +954,7 @@ class TestesPerfilUmaVaga(tmr.TestesMotorReal):
                 self.assertEqual((motor.modo, motor.contexto_max, motor.capacidade), ("sessao_aberta", 262144, 1))
                 self.assertEqual((motor.pedaco, motor.reaproveitar_prefixo, motor.argv_lote), (8192, True, None))
                 estado = motor.estado()
-                self.assertEqual(set(estado), CHAVES_ESTADO_E17 | {"vagas"})
+                self.assertEqual(set(estado), CHAVES_ESTADO_E17 | {"vagas", "gdn_mxfp4", "gdn_mxfp4_modo"})
                 self.assertEqual(set(estado["motor_real"]), CHAVES_MOTOR_REAL_E17)
                 self.assertEqual((estado["vagas"], estado["cache_prefixo"]["disponivel"]), (1, True))
                 motor.desligar()
