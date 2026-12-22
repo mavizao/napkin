@@ -151,9 +151,16 @@ public:
      * @throws std::runtime_error: falha de leitura do SO
      * @llmdoc No POSIX, descarta imediatamente do page cache cada fatia lida via
      *   `posix_fadvise(POSIX_FADV_DONTNEED)` para evitar pico de cache em VMs com pouca RAM (ex.: WSL2 23 GiB).
+     *   ENOMEM é transitório no 9p do WSL2 (cada mensagem pede 64 KiB contíguos ao kernel, que falha com a memória
+     *   fragmentada): repete com metade do tamanho (mínimo de 32 KiB) até ESPERAS_SEM_MEMORIA vezes seguidas, com espera
+     *   de 50 a 500 ms, como em carregador_pesos_mistral5.h.
      */
     uint64_t ler(uint64_t desl,uint64_t bytes,uint8_t* destino,uint64_t& pedidos,
                  uint64_t pedido_max=PEDIDO_MAXIMO_LEITURA) {
+#if !defined(_WIN32)
+        constexpr uint32_t ESPERAS_SEM_MEMORIA=32;
+        uint32_t esperas=0;
+#endif
         uint64_t feitos=0;
         while(feitos<bytes) {
             const uint64_t n=std::min(pedido_max,bytes-feitos);
@@ -171,13 +178,24 @@ public:
 #else
             const ssize_t r=pread(fd_,destino+feitos,size_t(n),off_t(desl+feitos));
             if(r<0 && errno==EINTR) continue;  // sinal (ex.: pausa SIGSTOP/SIGCONT): repete o mesmo pedido
+            if(r<0 && errno==ENOMEM && esperas<ESPERAS_SEM_MEMORIA) {
+                ++esperas;
+                pedido_max=std::max<uint64_t>(32u<<10,std::min(pedido_max,n)/2u);
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min(500u,50u*esperas)));
+                continue;
+            }
             if(r<0) throw std::runtime_error("read of shard "+nome_+": errno "+std::to_string(errno));
+            esperas=0;
             lidos=uint64_t(r);
             if(lidos>0) (void)posix_fadvise(fd_,off_t(desl+feitos),off_t(lidos),POSIX_FADV_DONTNEED);
 #endif
             ++pedidos;
             feitos+=lidos;
+#if defined(_WIN32)
             if(lidos<n) break;  // fim do arquivo
+#else
+            if(lidos==0) break;  // fim do arquivo; leitura curta com bytes (falha no meio do pedido) continua dali
+#endif
         }
         return feitos;
     }
