@@ -739,31 +739,31 @@ class MotorLoteSimulado(Engine):
         return (ids, maximo, plano_prefill(len(ids), BLOCO_EXTERNO, True, self.pedaco),
                 list(pedido.get("stop") or []), preparo)
 
-    def check_request(self, pedido: dict) -> None:
+    def check_request(self, request: dict) -> None:
         """Confere o pedido sem ocupar vaga.
 
-        @param pedido dict do contrato.
+        @param request dict do contrato.
         @return None
         @throws ValueError pedido malformado, ferramentas, escolha ou histórico inválidos; InvalidRequest recusa por
                 tamanho.
         @llmdoc A mesma preparação de `generate`.
         """
-        self._preparar(pedido)
+        self._preparar(request)
 
-    def count_tokens(self, pedido: dict) -> int:
+    def count_tokens(self, request: dict) -> int:
         """Tokens do prompt simulado (um por caractere do prompt serializado).
 
-        @param pedido dict do contrato; só os campos que formam o prompt são lidos.
+        @param request dict do contrato; só os campos que formam o prompt são lidos.
         @return int tokens do prompt com ferramentas e o prefixo forçado.
         @throws ValueError ferramentas, escolha ou histórico inválidos; InvalidRequest `vision_missing` com imagem.
         """
-        self._regras.count_tokens(pedido)
-        return len(self._ids_prompt(pedido)[0])
+        self._regras.count_tokens(request)
+        return len(self._ids_prompt(request)[0])
 
-    def generate(self, pedido: dict) -> Iterator[dict]:
+    def generate(self, request: dict) -> Iterator[dict]:
         """Gera os eventos de um pedido numa vaga do lote.
 
-        @param pedido dict do contrato.
+        @param request dict do contrato.
         @return Iterator[dict] inicio, fase lendo, fase gerando, raciocinio, texto, chamada, fim; ou erro como último.
         @throws Nenhuma: falhas viram evento `error`.
         @llmdoc As recusas limpas do motor falso (`recusado_seq`, `recusado`) saem como `erro` com `pedido_invalido`
@@ -771,21 +771,21 @@ class MotorLoteSimulado(Engine):
                 `parse_events` com o `preparo` desta requisição (sem estado compartilhado entre vagas).
         """
         try:
-            ids, maximo, plano, paradas, preparo = self._preparar(pedido)
+            ids, maximo, plano, paradas, preparo = self._preparar(request)
         except InvalidRequest as recusa:
             yield recusa.event()
             return
         except ValueError as erro:
             yield {"type": "error", "message": str(erro)}
             return
-        id_requisicao = str(pedido.get("id") or "req_lote")
+        id_requisicao = str(request.get("id") or "req_lote")
         yield {"type": "start", "id": id_requisicao, "prompt_tokens": len(ids), "reused_tokens": 0}
         yield {"type": "phase", "phase": "reading", "progress": 0.0}
         sequencia = None
         try:
             sequencia = self.condutor.admitir(id_requisicao, ids, plano, maximo)
             yield from parse_events(conduzir_sequencia(self.condutor, sequencia, self.tokenizador, paradas),
-                                           preparo, thinking_active(pedido, self.capabilities))
+                                           preparo, thinking_active(request, self.capabilities))
         except (RecusaSequencia, RecusaLinha) as recusa:
             yield InvalidRequest(REFUSAL_ENGINE, str(recusa)).event()
         except ErroLote as erro:

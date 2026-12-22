@@ -2912,33 +2912,33 @@ class MotorReal(Engine):
                 "active_model": dict(self._modelo_ativo), "max_context": self.contexto_max,
                 "gdn_mxfp4": self._modelo_ativo["gdn_mxfp4"], "gdn_mxfp4_mode": self._modelo_ativo["gdn_mxfp4_mode"]}
 
-    def count_tokens(self, pedido: dict) -> int:
+    def count_tokens(self, request: dict) -> int:
         """Tokens exatos do prompt pelo tokenizador e template reais.
 
-        @param pedido dict do contrato; só os campos que formam o prompt são lidos.
+        @param request dict do contrato; só os campos que formam o prompt são lidos.
         @return int tamanho do prompt com `add_generation_prompt` e, na chamada forçada, o prefixo dela.
         @throws ValueError mensagens, histórico, ferramentas, escolha ou variáveis inválidos, ou erro do template;
                 InvalidRequest `vision_missing` ou `media_exceeded` com imagem (`_exigir_visao`, como na geração).
         @llmdoc É a mesma `_tokenizar_pedido` da geração, então a contagem nunca anuncia um prompt que a geração
                 recusaria por falta de visão ou por excesso de tokens de imagem.
         """
-        return len(self._tokenizar_pedido(pedido)[0])
+        return len(self._tokenizar_pedido(request)[0])
 
-    def prepare_media(self, midia: Media, orcamento: MediaBudget) -> ImagemPreparada:
+    def prepare_media(self, media_item: Media, budget: MediaBudget) -> ImagemPreparada:
         """Decodifica e prepara uma imagem do pedido no formato do modelo servido.
 
-        @param midia imagem já conferida pelo servidor.
-        @param orcamento orçamento de mídia do pedido.
+        @param media_item imagem já conferida pelo servidor.
+        @param budget orçamento de mídia do pedido.
         @return ImagemPreparada só com o cabeçalho lido quando o pedido é uma contagem.
         @throws ErroImagem imagem que não pode ser lida; InvalidRequest acima dos limites.
         """
-        return imagem_de_bytes(midia.data, midia.mime, orcamento.reserve, so_cabecalho=orcamento.count_only,
+        return imagem_de_bytes(media_item.data, media_item.mime, budget.reserve, so_cabecalho=budget.count_only,
                                formato=self.formato_visao())
 
-    def check_request(self, pedido: dict) -> None:
+    def check_request(self, request: dict) -> None:
         """Confere orçamento de saída (clamp monotônico em `MAX_OUTPUT`) e contexto pela mesma preparação da geração, sem trava, troca nem residente.
 
-        @param pedido dict do contrato.
+        @param request dict do contrato.
         @return None quando o pedido cabe no motor.
         @throws InvalidRequest prompt mais `min(max_tokens, MAX_OUTPUT)` acima do contexto (`context_exceeded`);
                 ValueError pedido malformado, ferramentas, escolha ou histórico inválidos, ou erro do template.
@@ -2946,18 +2946,18 @@ class MotorReal(Engine):
                 do mesmo pedido não renderizar nem tokenizar de novo (`_prompt_do_pedido`); a recusa não guarda nada.
                 Guarda no máximo PREPARADOS_MAXIMO prompts: o mais antigo sai primeiro. Não muda o estado do motor.
         """
-        chave = _chave_pedido(pedido)
-        prompt = self._preparar_prompt(pedido)
+        chave = _chave_pedido(request)
+        prompt = self._preparar_prompt(request)
         with self._trava_preparados:
             self._preparados.pop(chave, None)
             self._preparados[chave] = prompt
             while len(self._preparados) > PREPARADOS_MAXIMO:
                 del self._preparados[next(iter(self._preparados))]
 
-    def generate(self, pedido: dict) -> Iterator[dict]:
+    def generate(self, request: dict) -> Iterator[dict]:
         """Atende um pedido pelo residente e devolve os eventos em fluxo.
 
-        @param pedido dict do contrato.
+        @param request dict do contrato.
         @return Iterator[dict] inicio, fase lendo (progresso), fase gerando, raciocinio, texto, chamada, fim; ou erro
                 como último.
         @throws Nenhuma: falhas viram evento `error`.
@@ -2971,17 +2971,17 @@ class MotorReal(Engine):
                 envoltório de ferramentas por requisição.
         """
         if self.modo == "batch":
-            yield from self._gerar_lote(pedido)
+            yield from self._gerar_lote(request)
             return
         if not self._trava_geracao.acquire(blocking=False):
             yield {"type": "error", "message": "engine busy: the server core must queue requests"}
             return
-        conducao = _Conducao(str(pedido.get("id") or "req_real"))
+        conducao = _Conducao(str(request.get("id") or "req_real"))
         falha = None
         try:
             self._cancelar_temporizador()
             try:
-                prompt = self._prompt_do_pedido(pedido)
+                prompt = self._prompt_do_pedido(request)
                 yield from parse_events(self._conduzir(prompt, conducao), prompt.preparo, prompt.raciocinio,
                                                format_=self._formato_modelo())
             except GeneratorExit:
@@ -3848,11 +3848,15 @@ class MotorReal(Engine):
         @llmdoc Trava não bloqueante: requisição em curso reagenda ao terminar. Falha da liberação não sobe (não há
                 quem a receba numa thread de temporizador): `_liberar_sessao` já a registrou em `state()`, e a
                 trava da GPU continua tomada porque o estado da GPU é desconhecido. No lote, só libera sem requisição
-                nem vaga ocupada; senão a última requisição a sair reagenda.
+                nem vaga ocupada: a última requisição a sair reagenda; a vaga de uma sequência cancelada, que o
+                condutor ainda conclui sem requisição nenhuma, reagenda aqui mesmo.
         """
         if self.modo == "batch":
             with self._trava_lote:
-                if self._ativas_lote or (self._condutor is not None and self._condutor.ocupadas()):
+                if self._ativas_lote:
+                    return
+                if self._condutor is not None and self._condutor.ocupadas():
+                    self._agendar_liberacao()
                     return
                 try:
                     self._temporizador = None

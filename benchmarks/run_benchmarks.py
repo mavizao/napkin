@@ -973,7 +973,8 @@ def ceder_e_parar_http_8080(prazo_cessao_s: float = 120.0) -> None:
 
     @param prazo_cessao_s Tempo máximo em segundos aguardando requisição ativa e cessão da sessão antes de recusar.
     @return None
-    @throws RuntimeError Se a porta `:8080` pertencer a outro serviço ou se ainda houver geração ativa após o prazo.
+    @throws RuntimeError Se a porta `:8080` pertencer a outro serviço, se ainda houver geração ativa após o prazo ou se
+            o servidor não disser o que está fazendo (por exemplo, porque exige token).
     @llmdoc Executado sob `PosseWindows(NOME_PEDIDO)` para que o servidor HTTP devolva a sessão da DLL antes de parar,
             nunca interrompendo à força uma requisição do usuário ainda em geração.
     """
@@ -982,23 +983,32 @@ def ceder_e_parar_http_8080(prazo_cessao_s: float = 120.0) -> None:
     inspecionar_dono_porta_8080()
     limite = time.monotonic() + max(5.0, float(prazo_cessao_s))
     ultimo_estado: dict | None = None
+    falha_leitura = "no answer"
     while time.monotonic() < limite:
         if not porta_8080_ativa():
             return
         try:
             est = ler_estado_http_8080()
-            if isinstance(est, dict):
-                ultimo_estado = est
+            ultimo_estado = est if isinstance(est, dict) else None
+            if ultimo_estado is not None:
                 sessao = ((est.get("real_engine") or {}).get("session"))
                 fila = int(est.get("queue") or 0)
                 estado_txt = str(est.get("state") or "")
                 if sessao in SESSOES_AUSENTES_HTTP and fila == 0 and estado_txt not in ESTADOS_GERANDO_HTTP:
                     break
-        except Exception:
+        except Exception as erro:
             if not porta_8080_ativa():
                 return
+            ultimo_estado, falha_leitura = None, str(erro)
+            if isinstance(erro, urllib.error.HTTPError) and erro.code in (401, 403):
+                break
         time.sleep(0.5)
 
+    if porta_8080_ativa() and ultimo_estado is None:
+        raise RuntimeError(
+            f"Refusing to force-stop HTTP :8080: could not read its state ({falha_leitura}), so a generation may be "
+            "in flight. Stop that server yourself and run the benchmark again."
+        )
     if porta_8080_ativa() and isinstance(ultimo_estado, dict):
         fila_ativa = int(ultimo_estado.get("queue") or 0)
         estado_ativo = str(ultimo_estado.get("state") or "")

@@ -40,6 +40,9 @@ The HTTP server, the dashboard and the web chat now come from the `llm-http-serv
 - Fields of the wrong type are refused with status 400 instead of being ignored.
 - During a model switch, a streamed request gets status 503 (OpenAI) or 529 (Anthropic), not an error inside a 200.
 - A client that disconnects while waiting leaves the queue.
+- After a long cancelled request, the GPU is released when the idle time ends, even with the queue probe off.
+- `run_benchmarks.py --manage-http-8080` no longer stops a server whose state it cannot read, for example one that asks
+  for a token.
 
 ### Renamed routes
 

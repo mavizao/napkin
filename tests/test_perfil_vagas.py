@@ -389,7 +389,7 @@ class TestesPerfisCatalogo(unittest.TestCase):
         self.assertIn("Active profile of Qwen4-35B-A3B: 4 slots × 131,072 tokens per slot; this request needs "
                       "141,000 tokens.", mensagem)
         self.assertIn("The profile 2 slots × 262,144 tokens of the same model fits", mensagem)
-        self.assertIn("{\"modelo\": \"Qwen4-35B-A3B\", \"perfil\": \"2x262144\"}", mensagem)
+        self.assertIn("{\"model\": \"Qwen4-35B-A3B\", \"profile\": \"2x262144\"}", mensagem)
 
         self.motor.tokens_prompt = 600000
         _, erro = self.requisitar("POST", "/v1/chat/completions",
@@ -849,7 +849,7 @@ class TestesReconciliacaoEDica(unittest.TestCase):
             dica = controlador.context_hint(_MotorPerfilFalso().state(), 200000)
             self.assertIn("Qwen4-35B-A3B has no other profile registered.", dica)
             self.assertIn("The profile 1 slot × 1,048,576 tokens of the model Qwen4-35B-A3B-fast fits", dica)
-            self.assertIn("{\"modelo\": \"Qwen4-35B-A3B-fast\", \"perfil\": \"1x1048576\"}", dica)
+            self.assertIn("{\"model\": \"Qwen4-35B-A3B-fast\", \"profile\": \"1x1048576\"}", dica)
             dica = controlador.context_hint(_MotorPerfilFalso().state(), 2000000)
             self.assertIn("Qwen4-35B-A3B has no other profile registered.", dica)
             self.assertIn("No registered profile of any other model fits it either", dica)
@@ -874,7 +874,7 @@ class TestesReconciliacaoEDica(unittest.TestCase):
             controlador.catalog(estado)
             dica = controlador.context_hint(estado, 200000)
             self.assertIn("The profile 2 slots × 262,144 tokens of the same model fits", dica)
-            self.assertIn("\"perfil\": \"2x262144\"", dica)
+            self.assertIn("\"profile\": \"2x262144\"", dica)
 
             for codigo in ("QWEN435BA3B2", "QWEN435BA3B1", "QWEN435BA3B1M"):
                 producoes.pop(codigo)
@@ -884,7 +884,7 @@ class TestesReconciliacaoEDica(unittest.TestCase):
             controlador.catalog(estado)
             dica = controlador.context_hint(estado, 200000)
             self.assertIn("The profile 2 slots × 262,144 tokens of the model Qwen4-35B-A3B-fast fits", dica)
-            self.assertIn("{\"modelo\": \"Qwen4-35B-A3B-fast\", \"perfil\": \"2x262144\"}", dica)
+            self.assertIn("{\"model\": \"Qwen4-35B-A3B-fast\", \"profile\": \"2x262144\"}", dica)
 
 
 if __name__ == "__main__":

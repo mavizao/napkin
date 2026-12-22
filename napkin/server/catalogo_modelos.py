@@ -607,20 +607,20 @@ class ControladorTrocaModelo:
         self._modelos_por_producao: dict[str, tuple[Any, str | None, tuple[str, str] | None,
                                                     dict[str, Any] | None]] = {}
 
-    def bind(self, controle: ServerControl) -> None:
+    def bind(self, control: ServerControl) -> None:
         """Recebe o controle do servidor, uma vez, antes de ele atender.
 
-        @param controle Estado do motor, reserva da fila e encerramento.
+        @param control Estado do motor, reserva da fila e encerramento.
         """
-        self._controle = controle
+        self._controle = control
 
-    def refuse_model(self, modelo: str, estado: dict[str, Any]) -> str | None:
+    def refuse_model(self, model: str, state: dict[str, Any]) -> str | None:
         """Recusa em inglês do `model` que este servidor não atende, ou None para aceitá-lo.
 
-        @param modelo Nome pedido pelo cliente.
-        @param estado Campos de modelo do motor.
+        @param model Nome pedido pelo cliente.
+        @param state Campos de modelo do motor.
         """
-        return recusa_modelo_legado(modelo) or recusa_modelo_nao_servido(modelo, estado, self)
+        return recusa_modelo_legado(model) or recusa_modelo_nao_servido(model, state, self)
 
     def _disparar_troca_publica(self, entrada: dict[str, Any], rotulo: str, pasta_exec: str,
                                 caminho_estado: Path) -> None:
@@ -694,10 +694,10 @@ class ControladorTrocaModelo:
         entrada = self._perfis_catalogo(somente_cache).get(id_modelo)
         return [dict(p) for p in entrada["profiles"]] if entrada else []
 
-    def active_profile(self, estado_motor: dict | None, somente_cache: bool = True) -> dict[str, Any]:
+    def active_profile(self, state: dict | None, somente_cache: bool = True) -> dict[str, Any]:
         """Perfil de vagas que o motor vivo está servindo, casado com o catálogo quando existir.
 
-        @param estado_motor Dicionário de `state()` (usa `slots` e `max_context`).
+        @param state Dicionário de `state()` (usa `slots` e `max_context`).
         @param somente_cache repassado a `_perfis_catalogo` (o `/api/state` não relê o disco enquanto houver uma
                leitura boa).
         @return dict `{id, vagas, contexto, rotulo, producao, catalogado, casado_por_dll}`; `producao` é None e
@@ -712,14 +712,14 @@ class ControladorTrocaModelo:
                 modelo dispara em vez de responder "já ativo" para a produção errada. Motor sem DLL publicada
                 (simulado) casa só pelo perfil.
         """
-        vagas = estado_motor.get("slots") if isinstance(estado_motor, dict) else None
-        contexto = estado_motor.get("max_context") if isinstance(estado_motor, dict) else None
+        vagas = state.get("slots") if isinstance(state, dict) else None
+        contexto = state.get("max_context") if isinstance(state, dict) else None
         if not isinstance(vagas, int) or not isinstance(contexto, int):
             return {"id": None, "slots": None, "context": None, "label": None, "production": None,
                     "cataloged": False, "matched_by_dll": False}
         identificador = id_perfil(vagas, contexto)
-        dll_viva = chave_dll_viva(estado_motor)
-        modelo = id_modelo_ativo(estado_motor)
+        dll_viva = chave_dll_viva(state)
+        modelo = id_modelo_ativo(state)
         dados = self._perfis_catalogo(somente_cache).get(modelo, {})
         dlls = dados.get("dll_por_producao", {})
         casado = next((p for p in dados.get("profiles", [])
@@ -729,11 +729,11 @@ class ControladorTrocaModelo:
                 "production": casado["production"] if casado else None, "cataloged": casado is not None,
                 "matched_by_dll": dll_viva is not None}
 
-    def context_hint(self, estado_motor: dict | None, tokens_necessarios: int) -> str:
+    def context_hint(self, state: dict | None, tokens: int) -> str:
         """Explica, em inglês, o limite do perfil ativo e qual perfil caberia no pedido recusado.
 
-        @param estado_motor Dicionário de `state()` do motor vivo.
-        @param tokens_necessarios Contexto que o pedido precisa (prompt mais `max_tokens`).
+        @param state Dicionário de `state()` do motor vivo.
+        @param tokens Contexto que o pedido precisa (prompt mais `max_tokens`).
         @return str com o modelo, o perfil ativo e o tamanho pedido, seguidos do perfil do mesmo modelo que caberia
                 (com o comando da troca) ou, sem nenhum, do maior perfil do modelo e do perfil de outro modelo que
                 caberia; ou de que nenhum perfil registrado cabe.
@@ -742,24 +742,24 @@ class ControladorTrocaModelo:
                 (`_melhor_perfil`). Sem nenhum que caiba, diz o maior perfil do modelo e procura um perfil trocável nos
                 outros modelos do catálogo (`_perfil_de_outro_modelo`). Lê os perfis do cache, sem tocar no disco.
         """
-        modelo = id_modelo_ativo(estado_motor)
-        ativo = self.active_profile(estado_motor, somente_cache=True)
+        modelo = id_modelo_ativo(state)
+        ativo = self.active_profile(state, somente_cache=True)
         partes = [f"Active profile of {modelo}: {ativo['label'] or 'unknown'} per slot; this request needs "
-                  f"{tokens_necessarios:,} tokens."]
+                  f"{tokens:,} tokens."]
         perfis = [p for p in self.perfis_do_modelo(modelo, somente_cache=True) if p["id"] != ativo["id"]]
-        cabem = [p for p in perfis if p["context"] >= tokens_necessarios]
+        cabem = [p for p in perfis if p["context"] >= tokens]
         trocavel = _melhor_perfil([p for p in cabem if p["switchable"]])
         if trocavel is not None:
             partes.append(f"The profile {trocavel['label']} of the same model fits: choose it in the profile "
                           f"selector of /chat or send POST /api/model/switch "
-                          f"{{\"modelo\": \"{modelo}\", \"perfil\": \"{trocavel['id']}\"}}.")
+                          f"{{\"model\": \"{modelo}\", \"profile\": \"{trocavel['id']}\"}}.")
             return " ".join(partes)
         if perfis:
             maior = max(perfis, key=lambda p: p["context"])
             partes.append(f"No other profile of {modelo} fits it; the largest is {maior['label']}.")
         else:
             partes.append(f"{modelo} has no other profile registered.")
-        outro = self._perfil_de_outro_modelo(modelo, tokens_necessarios)
+        outro = self._perfil_de_outro_modelo(modelo, tokens)
         if outro is None:
             partes.append("No registered profile of any other model fits it either: shorten the conversation or "
                           "lower max_tokens.")
@@ -767,7 +767,7 @@ class ControladorTrocaModelo:
             id_outro, perfil = outro
             partes.append(f"The profile {perfil['label']} of the model {id_outro} fits: choose that model and "
                           f"profile in /chat or send POST /api/model/switch "
-                          f"{{\"modelo\": \"{id_outro}\", \"perfil\": \"{perfil['id']}\"}}.")
+                          f"{{\"model\": \"{id_outro}\", \"profile\": \"{perfil['id']}\"}}.")
         return " ".join(partes)
 
     def _perfil_de_outro_modelo(self, modelo: str, tokens_necessarios: int) -> tuple[str, dict[str, Any]] | None:
@@ -858,10 +858,10 @@ class ControladorTrocaModelo:
         self._modelos_por_producao[producao] = (marca, modelo, dll, perfil)
         return modelo, dll, perfil
 
-    def switch_state(self, estado_motor: dict) -> dict[str, Any]:
+    def switch_state(self, state: dict) -> dict[str, Any]:
         """Lê o estado da troca reconciliado com o motor vivo: modelo, perfil, DLL e saúde.
 
-        @param estado_motor Dicionário de `state()` da fila.
+        @param state Dicionário de `state()` da fila.
         @return dict o de `ler_estado_troca`.
         @throws TypeError estado do motor que não é dicionário (`motor_saudavel`); OSError leitura do arquivo de
                 estado que falhou (`ler_estado_troca`).
@@ -869,9 +869,9 @@ class ControladorTrocaModelo:
                 `/api/model/switch`, `/api/models`) e para a conferência de troca concorrente do `solicitar`:
                 a mesma troca nunca aparece concluída numa rota e em andamento noutra.
         """
-        perfil_ativo_atual = self.active_profile(estado_motor)["id"]
-        return self.ler_estado_troca(id_modelo_ativo(estado_motor), perfil_ativo_atual, chave_dll_viva(estado_motor),
-                                     saudavel=motor_saudavel(estado_motor))
+        perfil_ativo_atual = self.active_profile(state)["id"]
+        return self.ler_estado_troca(id_modelo_ativo(state), perfil_ativo_atual, chave_dll_viva(state),
+                                     saudavel=motor_saudavel(state))
 
     def _ler_unificada(self) -> dict[str, Any]:
         """Lê o catálogo público da troca inteiro quando disponível no disco.
@@ -1056,10 +1056,10 @@ class ControladorTrocaModelo:
         temporario.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporario, self._caminho_estado)
 
-    def catalog(self, estado_motor: dict | None = None) -> list[dict[str, Any]]:
+    def catalog(self, state: dict | None = None) -> list[dict[str, Any]]:
         """Monta a lista completa de modelos reais com indicação do modelo ativo e disponibilidade.
 
-        @param estado_motor Dicionário retornado por `motor.state()` (opcional).
+        @param state Dicionário retornado por `motor.state()` (opcional).
         @return Lista de dicionários de modelos reais, com o modelo ativo sempre na primeira posição.
         @llmdoc Nunca inclui `"mk395"` na lista. Metadados do modelo ativo vêm enriquecidos com o estado vivo. Cada
                 item leva `profiles` (os do catálogo, com `active` marcado no perfil vivo do modelo ativo),
@@ -1070,12 +1070,12 @@ class ControladorTrocaModelo:
                 (CHAVE_PRODUCAO_PADRAO) e `cradle`, o berço dela quando a entrada o traz; sem produção padrão, os dois
                 saem None e o modelo só fica `available` se for o ativo.
         """
-        ativo_id = id_modelo_ativo(estado_motor)
-        ativo_modo = modo_gdn_mxfp4_do_estado(estado_motor)
-        ativo_info = estado_motor.get("active_model") if isinstance(estado_motor, dict) else None
+        ativo_id = id_modelo_ativo(state)
+        ativo_modo = modo_gdn_mxfp4_do_estado(state)
+        ativo_info = state.get("active_model") if isinstance(state, dict) else None
         producoes = self._ler_producoes_unificada()
         perfis_catalogo = self._perfis_catalogo()
-        perfil_vivo = self.active_profile(estado_motor, somente_cache=False)
+        perfil_vivo = self.active_profile(state, somente_cache=False)
         itens: list[dict[str, Any]] = []
         encontrou_ativo = False
 
@@ -1091,13 +1091,13 @@ class ControladorTrocaModelo:
             perfis = [dict(p, active=eh_ativo and p["id"] == perfil_vivo["id"]) for p in dados_perfis["profiles"]]
             padrao = next((p for p in perfis if p["default"]), None)
             contexto = (
-                int(estado_motor["max_context"])
-                if eh_ativo and isinstance(estado_motor, dict) and estado_motor.get("max_context")
+                int(state["max_context"])
+                if eh_ativo and isinstance(state, dict) and state.get("max_context")
                 else (padrao["context"] if padrao else base["max_context"])
             )
             vagas = (
-                int(estado_motor["slots"])
-                if eh_ativo and isinstance(estado_motor, dict) and estado_motor.get("slots")
+                int(state["slots"])
+                if eh_ativo and isinstance(state, dict) and state.get("slots")
                 else (padrao["slots"] if padrao else base["slots"])
             )
             item: dict[str, Any] = {
@@ -1137,8 +1137,8 @@ class ControladorTrocaModelo:
                 "description": "Active model loaded in the engine",
                 "active": True,
                 "available": True,
-                "max_context": estado_motor.get("max_context") if isinstance(estado_motor, dict) else None,
-                "slots": estado_motor.get("slots") if isinstance(estado_motor, dict) else None,
+                "max_context": state.get("max_context") if isinstance(state, dict) else None,
+                "slots": state.get("slots") if isinstance(state, dict) else None,
                 "gdn_mxfp4": ativo_modo != 0,
                 "gdn_mxfp4_mode": ativo_modo,
                 "active_model": dict(ativo_info) if isinstance(ativo_info, dict) else None,
@@ -1150,10 +1150,10 @@ class ControladorTrocaModelo:
         itens.sort(key=lambda m: (0 if m["active"] else 1))
         return itens
 
-    def openai_models(self, estado_motor: dict | None = None) -> list[dict[str, Any]]:
+    def openai_models(self, state: dict | None = None) -> list[dict[str, Any]]:
         """Formata o catálogo de modelos reais no esquema da rota `GET /v1/models` da OpenAI.
 
-        @param estado_motor Dicionário retornado por `motor.state()` (opcional).
+        @param state Dicionário retornado por `motor.state()` (opcional).
         @return Lista `data` compatível com OpenAI (`id`, `object`, `created`, `owned_by` + metadados reais).
         @llmdoc Sem troca configurada (`troca_de_modelo_configurada`), só o modelo ativo é listado. O modelo ativo
                 sempre aparece primeiro; cada item leva `active`, `production`, `max_context` e `name`,
@@ -1163,7 +1163,7 @@ class ControladorTrocaModelo:
         """
         agora = int(time.time())
         saida: list[dict[str, Any]] = []
-        itens = self.catalog(estado_motor)
+        itens = self.catalog(state)
         if not troca_de_modelo_configurada(self):
             itens = [item for item in itens if item["active"]]
         for item in itens:
@@ -1193,10 +1193,10 @@ class ControladorTrocaModelo:
             saida.append(entrada)
         return saida
 
-    def request_switch(self, corpo: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def request_switch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Valida e dispara a troca do modelo ativo (pelo `napkin serve`, com o catálogo público).
 
-        @param corpo JSON `{model?: str, production?: str, profile?: str, slots?: int, context?: int}` enviado por
+        @param body JSON `{model?: str, production?: str, profile?: str, slots?: int, context?: int}` enviado por
                `POST /api/model/switch`; `profile` é o ID do perfil (`4x131072`), alternativa a `slots` e/ou
                `context`.
         @return Tupla `(status_http, corpo_json)`: 200 se modelo e perfil já ativos, 202 se troca disparada; o corpo
@@ -1211,9 +1211,9 @@ class ControladorTrocaModelo:
                 modelo vai ao perfil padrão dele, e o mesmo modelo responde "já ativo". Falha na gravação do estado
                 ou no disparo desfaz a reserva da fila e grava a troca como `erro` (`_registrar_falha_disparo`).
         """
-        if not isinstance(corpo, dict):
+        if not isinstance(body, dict):
             raise ModelSwitchError(400, "Invalid JSON body; send {\"model\": \"Qwen4-35B-A3B\"}.")
-        entrada, perfil_pedido = self._resolver_destino(corpo)
+        entrada, perfil_pedido = self._resolver_destino(body)
         producao_padrao = self._producao_padrao(entrada["id"])
         if producao_padrao is None:
             motivos = "; ".join(f"{item['production'] or CHAVE_PRODUCAO_PADRAO}: {item['reason']}"
