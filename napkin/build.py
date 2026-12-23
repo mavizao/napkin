@@ -12,8 +12,8 @@ Responsabilidades:
 @package napkin
 @llmdoc Todos os kernels gfx1151 do NAPKIN residem diretamente na biblioteca compartilhada do motor e no residente
         (nenhum `persistente.hsaco` é compilado ou exigido; `.hsaco` permanece exclusivo da frente MI300X/REDLINE).
-        O build no Windows é reproduzível (`/Brepro` + pasta de preparo fixa `kernels\\<id>.compilando`). Só com as
-        duas saídas prontas os arquivos vão para `kernels/<id>` com os nomes públicos, substituindo os anteriores, e a
+        O build é reproduzível em qualquer pasta, com o mesmo ROCm e as mesmas ferramentas: `/Brepro` no Windows e fontes
+        relativas com `-cuid` fixo nos dois sistemas (`argv_fonte`). Só com as duas saídas prontas os arquivos vão para `kernels/<id>` com os nomes públicos, substituindo os anteriores, e a
         pasta de preparo é apagada. Textos para a pessoa em inglês; identificadores em português.
 """
 
@@ -424,6 +424,17 @@ def argv_ligacao(f: Ferramentas, sdk_hip: Path | None = None) -> list[str]:
             "--hip-link"]
 
 
+def argv_fonte(fonte: Path) -> list[str]:
+    """Fonte `.hip` no argv, sem nada que dependa da pasta do clone.
+
+    @param fonte Arquivo `.hip` dentro de FONTES.
+    @return list[str] `-cuid` fixo da unidade e o caminho dela relativo à pasta de preparo, onde os passos rodam.
+    @llmdoc Mantém o build igual em qualquer pasta, para o SHA-256 poder ser comparado com o do release. Sem isso o clang
+            põe no binário dois resumos do caminho: o `__hip_cuid_*` e, no Windows, o nome dos namespaces anônimos.
+    """
+    return [f"-cuid=napkin_{fonte.stem}", str(Path("..") / fonte.relative_to(FONTES))]
+
+
 def argv_objeto_dll(f: Ferramentas, macros: list[str], fonte: Path, objeto: Path,
                     sdk_hip: Path | None = None) -> list[str]:
     """Argv do compilador para gerar um objeto relocável (`.obj`/`.o`) de uma TU `.hip` da DLL do motor.
@@ -439,9 +450,9 @@ def argv_objeto_dll(f: Ferramentas, macros: list[str], fonte: Path, objeto: Path
     if eh_windows():
         return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS),
                 f"-I{FONTES}", f"-I{f.sdk / 'include' / 'hipccl'}", "-idirafter", str(f.xrt / "include"),
-                *macros, "-c", str(fonte), "-o", str(objeto)]
+                *macros, "-c", *argv_fonte(fonte), "-o", str(objeto)]
     return [*argv_comum_host(f, sdk_hip), f"-I{FONTES}", f"-I{f.sdk / 'include'}",
-            "-fPIC", "-fvisibility=hidden", *macros, "-c", str(fonte), "-o", str(objeto)]
+            "-fPIC", "-fvisibility=hidden", *macros, "-c", *argv_fonte(fonte), "-o", str(objeto)]
 
 
 def argv_ligar_dll(f: Ferramentas, objetos: list[Path], saida: Path,
@@ -496,10 +507,10 @@ def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | Non
         return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS), *argv_ligacao(f), "-shared", *macros,
                 "-Wl,/DELAYLOAD:xrt_coreutil.dll",
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
-                str(FONTES / "host_win" / "mk395_motor_hip.hip"), str(f.xrt / "lib" / "xrt_coreutil.lib"),
+                *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"), str(f.xrt / "lib" / "xrt_coreutil.lib"),
                 str(f.msvc / "delayimp.lib"), str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
     return [*argv_comum_host(f, sdk_hip), *argv_ligacao(f, sdk_hip), "-shared", "-fPIC", "-fvisibility=hidden",
-            *macros, str(FONTES / "host_win" / "mk395_motor_hip.hip"),
+            *macros, *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"),
             "-lcrypto", "-lrt", "-ldl", "-pthread", "-o", str(saida)]
 
 
@@ -516,10 +527,10 @@ def argv_residente(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path
     if eh_windows():
         return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS), *macros, *argv_ligacao(f),
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
-                str(FONTES / "host_win" / "residente_pesos.hip"),
+                *argv_fonte(FONTES / "host_win" / "residente_pesos.hip"),
                 str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
     return [*argv_comum_host(f, sdk_hip), *macros, *argv_ligacao(f, sdk_hip),
-            str(FONTES / "host_win" / "residente_pesos.hip"),
+            *argv_fonte(FONTES / "host_win" / "residente_pesos.hip"),
             "-ldl", "-pthread", "-o", str(saida)]
 
 
