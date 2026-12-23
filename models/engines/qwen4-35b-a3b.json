@@ -235,18 +235,18 @@
   },
   "release": {
     "linux": {
-      "tag": "engine-qwen4-35b-a3b-v4",
+      "tag": "engine-qwen4-35b-a3b-v5",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine-linux.tar.001",
-          "bytes": 20336640,
-          "sha256": "8ace5cb90c8e1c4768d3678fed24cd311fc5857bef2b254bc39e6420b5290ca8"
+          "bytes": 20346880,
+          "sha256": "3814ed3651213e38e45ba257b882677e78f8152d586809b50bf29ddaa685d3e2"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "79df429c58c0147e51be6e7a85f85f3957bb86b464339e487e2ef3bb56ceff7b",
-        "napkin-resident": "42e3cf698912e1600e03029f0343690c96dcea8352ba44aea926d42cb85bf9ed",
-        "build-receipt.tsv": "19d7008e491697ba4fbe3464162f425f803fb9121ae95c8fc11a4c075283717c"
+        "libnapkin-engine.so": "3232552d47080ab4d71553c04e253e61febbb7da5523c734cf81f7d04a3df276",
+        "napkin-resident": "ea21bdab415af73bc2c65cbbe4a3e5fd87dc75c76ed743d890f7dbe970f2d162",
+        "build-receipt.tsv": "86d1cd17dbfa4f4288f55359bff9790f278f76fa308a6edda9707a6304d1d5cf"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -255,18 +255,18 @@
       }
     },
     "windows": {
-      "tag": "engine-qwen4-35b-a3b-v3",
+      "tag": "engine-qwen4-35b-a3b-v5",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
-          "bytes": 20387840,
-          "sha256": "1c944edd6973f279c0c4380d035d0e363b1a536b91d3dbbbfbb39e86e90134c7"
+          "bytes": 19609600,
+          "sha256": "942fe980e0fa07a973cfa5f56ae12b7fe138e3fe9b767ef0bee174dc55755f97"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "525975f773471a1df6bd1e99e01d043083f9a0099cfeb76bf42a0017d2febc5b",
-        "napkin-resident.exe": "2487efa0affd975c5a6a20f3e8eaccf16c87a52d3b408f5d9807adb9b5ce6454",
-        "build-receipt.tsv": "ff7aa386c97fec4376da1076a200a11d19c649b993b2c302ebcd5afd390b92bb"
+        "napkin-engine.dll": "87d9aa65b6eeb2be395f8cc4eb30b516902449e0d505704f24480a98e105e84b",
+        "napkin-resident.exe": "ed042cd46fac9a3ac8d46438cf46edf4ca760582f69967516ca647975f4a46ce",
+        "build-receipt.tsv": "7770cb60ee45048cd53a7d501a536c8c3bde7dcafba4eebfc847fd33eb938a56"
       }
     }
   }
