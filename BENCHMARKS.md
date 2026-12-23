@@ -594,6 +594,31 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(The output projection `w2` of each expert now sums only the activations that are not zero, about 12% of them after `sqReLU`, serves up to `128` tokens per read of the weights, and skips the columns that no token of the group uses. The GEMMs pick a `128`- or `256`-row tile per matrix, whichever keeps the `20` WGPs busy, which helps short prompts most. Activation rows carry `128` extra bytes, so rows no longer start on the same memory channel, and two neighboring lanes share each `32 B` row of MXFP4 weights. The GDP recurrence computes its decays and gates for `32` tokens at a time. Each wave of the DSA attention handles `128` of the `256` dimensions, keeps the queries in registers, and reads `K` straight from memory. A prompt cut at the last `2,048`-token boundary keeps its prefix state inside the block, without an extra block. Weights, precision, and top-k are unchanged. Conditions: one run per cell in each resident load, four loads per version in `--fast` and two in Normal, alternated, median; English prose; no concurrent build. The `512`-token `M=1` cell of `--fast` is the first prompt after each load and was uneven: `1,254`, `1,268`, `1,600`, and `1,602`. Parity: identical text between `M=1`, `M=4`, the default regime, and the full `lm_head` without triage on prompts of `512`, `2,044–2,047`, `4,096`, `8,192`, and `8,200` tokens, and with two slots running `8,192` and `8,200` tokens at once, in both modes. The text can differ from v2.4.0 because floating-point sums are taken in a different order.)*
 
+**Mistral 5 Nano — `85 W` vs `93 W` Package Limit (`B=1`, Windows 11, `tok/s`):**
+
+| Mode | Regime | Prompt Length | Prefill `85 W` | Prefill `93 W` | Change | Decode `85 W` | Decode `93 W` | Change |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`--fast`** | `M=1` | `512` tokens | `1,434` | `1,668` | `+16.3%` ¹ | `77.8` | `77.6` | `-0.2%` |
+|  |  | `4,096` tokens | `2,282` | `2,431` | `+6.5%` | `74.6` | `68.8` | `-7.8%` ² |
+|  |  | `8,192` tokens | `2,340` | `2,424` | `+3.6%` | `70.7` | `72.5` | `+2.6%` ² |
+|  | `M=4` | `512` tokens | `1,621` | `1,654` | `+2.0%` | `78.0` | `78.7` | `+1.0%` |
+|  |  | `4,096` tokens | `2,327` | `2,417` | `+3.8%` | `73.3` | `71.9` | `-1.9%` |
+|  |  | `8,192` tokens | `2,314` | `2,327` | `+0.6%` | `78.9` | `82.6` | `+4.7%` |
+|  | Default | `512` tokens | `1,607` | `1,636` | `+1.8%` | `91.2` | `90.7` | `-0.6%` |
+|  |  | `4,096` tokens | `2,232` | `2,311` | `+3.5%` | `84.5` | `84.3` | `-0.2%` |
+|  |  | `8,192` tokens | `2,254` | `2,305` | `+2.3%` | `84.8` | `86.0` | `+1.4%` |
+| **Normal** | `M=1` | `512` tokens | `1,487` | `1,531` | `+3.0%` | `50.0` | `50.4` | `+0.8%` |
+|  |  | `4,096` tokens | `2,227` | `2,316` | `+4.0%` | `50.0` | `49.9` | `-0.2%` |
+|  |  | `8,192` tokens | `2,235` | `2,296` | `+2.7%` | `49.6` | `49.6` | `0.0%` |
+|  | `M=4` | `512` tokens | `1,474` | `1,491` | `+1.1%` | `70.4` | `71.0` | `+0.9%` |
+|  |  | `4,096` tokens | `2,203` | `2,284` | `+3.7%` | `61.3` | `61.8` | `+0.9%` |
+|  |  | `8,192` tokens | `2,205` | `2,259` | `+2.5%` | `60.8` | `62.1` | `+2.0%` |
+|  | Default | `512` tokens | `1,448` | `1,466` | `+1.2%` | `72.7` | `74.2` | `+1.9%` |
+|  |  | `4,096` tokens | `2,183` | `2,259` | `+3.5%` | `63.2` | `64.3` | `+1.8%` |
+|  |  | `8,192` tokens | `2,174` | `2,227` | `+2.5%` | `63.4` | `64.1` | `+1.1%` |
+
+*(Same sources and prompts as this version in the table above, compiled again. The extra `8 W` help the prefill, which is bound by compute; decode is bound by memory bandwidth and stays within noise. Conditions: English prose, no concurrent build, median. At `85 W`: one run per cell in each resident load, four loads in `--fast` and two in Normal. At `93 W`: two runs per cell in each of two loads per mode, with the modes alternated. The `93 W` runs came after the `85 W` ones, not interleaved with them. Greedy text is identical at both limits. ¹ Not a real gain of that size: two of the four `85 W` samples were slow (`1,254` and `1,268`, against `1,600` and `1,602`), for a reason not found. ² Uneven cells: `M=1` decode in `--fast` swings between about `68` and `77 tok/s` from run to run at both limits, so these two changes are noise.)*
+
 **Pixtral 30L WMMA Vision Tower Validation (`128×128×64` WMMA GEMM + `BQ=64 × BKV=32` FlashAttention WMMA, `contaminado=False`):**
 
 | Test Case | Patches → Visual Tokens | Output | Before WMMA Prefill TTFT | After WMMA Prefill TTFT (`tok/s`) | Speedup |
