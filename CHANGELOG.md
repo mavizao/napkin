@@ -2,24 +2,48 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
-## Unreleased
+## 2.4.0 (2026-12-23)
+
+Log probabilities, raw prompts and fixed-length output for benchmarks, prompt reuse between turns on Mistral 5 Nano, and
+ROCm 10.3 installed once per user. All three engine packages are new: `engine-qwen3.8-flash-next-v5`,
+`engine-qwen4-35b-a3b-v5` and `engine-mistral-5-nano-v6`.
+
+### Before you update
+
+- **Run the installer again after `git pull`, then `napkin pull all`.** This version needs `llm-http-server` 1.2.0 and,
+  on Windows, ROCm 10.3, which the installer adds. See [Updating](README.md#updating).
+
+### ROCm and builds
 
 - **ROCm is installed once per user, outside the clone.** A new clone or a recreated `.venv` no longer downloads it
   again. `ROCM_PATH` is now accepted on Windows as on Linux, and a ROCm already inside `.venv` keeps working. See
   [Which ROCm NAPKIN Uses](README.md#which-rocm-napkin-uses).
-- **ROCm 10.3 is the default on Windows too.** `napkin pull` also installs ROCm 10.2 while the published Windows engines
-  are the ones compiled with it.
+- **ROCm 10.3 is the default on Windows too**, and the Windows engines are now compiled with it.
 - **The installers no longer install the ROCm development files.** `napkin build` asks before installing what it needs;
   `napkin build <model id> --yes` installs without asking.
+- `napkin build` gives the same binaries in any folder, so you can compare your build with the SHA-256 of the release.
+
+### Mistral 5 Nano
+
+- **A follow-up in the same conversation reuses the prompt already computed**, in steps of 2,048 tokens. With a prompt of
+  3,486 tokens, the first token came in 0.9 s instead of 2.0 s (Windows, `--fast`), with the same text as a full prefill.
+- This uses about 30 MiB more GPU memory per slot. In exchange, a new prompt of about 3,400 tokens is read 5% slower than
+  in 2.3.0 (2,021 → 1,914 tok/s on Linux); at 7,700 tokens the speed is the same.
+- The generated text did not change from 2.3.0 in the prompts compared.
+
+### Qwen models
+
+- The Engram table is read from the SSD with up to 64 threads instead of 16.
+
+### HTTP server
+
 - `POST /v1/completions` sends the prompt to the model as written, without the chat template, and accepts it as text or
   as a list of token ids. Special tokens are left out of the returned text.
 - `ignore_eos: true` generates up to `max_tokens` on both `/v1/completions` and `/v1/chat/completions`.
 - `cache_prompt: false` computes the whole prompt instead of reusing a cached prefix.
 - `/v1/completions` returns log probabilities with `logprobs: N`, or `logprobs: true` and `top_logprobs: N`, up to 20 per
   token, on Qwen4-35B-A3B and Qwen3.8-Flash-Next. They come from the model logits before temperature, `top_p` and
-  `top_k`. These requests decode one token at a time, without speculative decoding. This needs the new Qwen engine
-  packages.
-- Needs `llm-http-server` 1.2.0: run the installer again after `git pull`.
+  `top_k`. These requests decode one token at a time, without speculative decoding.
 
 ## 2.3.0 (2026-12-22)
 
