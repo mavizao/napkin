@@ -41,6 +41,8 @@ namespace megakernel::amostragem {
 
 /** Piso seguro de temperatura positiva (`< 1e-5` equivale a greedy `T = 0`, evitando `1/T = +Inf` e `0 * Inf = NaN`). */
 inline constexpr float TEMP_MINIMA_ESTOCASTICA = 1.0e-5f;
+/** Maior quantidade de log-probabilidades por token (`logprobs=` do `entrar`). */
+inline constexpr uint32_t LOGPROBS_MAXIMO = 20u;
 
 /** Configuração lógica de amostragem de uma requisição no host. */
 struct ConfigAmostragemReq {
@@ -48,6 +50,7 @@ struct ConfigAmostragemReq {
     float top_p = 1.0f;       ///< núcleo acumulado em (0.0, 1.0]
     uint32_t top_k = 0u;      ///< 0 = sem corte top-K; >= 1 = limita aos `top_k` maiores logits
     uint64_t seed = 0ull;     ///< semente Philox-4x32-10 da requisição
+    uint32_t logprobs = 0u;   ///< log-probabilidades por token pedidas (0 = nenhuma); não muda a escolha do token
 
     /** @return bool verdadeiro quando a requisição usa amostragem estocástica (`temperatura >= 1e-5`). */
     bool ativa() const noexcept { return std::isfinite(temperatura) && temperatura >= TEMP_MINIMA_ESTOCASTICA; }
@@ -85,11 +88,12 @@ inline ParamAmostragemDev montar_param_amostragem(const ConfigAmostragemReq& cfg
 }
 
 /**
- * Analisa um token opcional `chave=valor` de amostragem no comando `entrar` (`temp=`, `top_p=`, `top_k=`, `seed=`).
+ * Analisa um token opcional `chave=valor` de amostragem no comando `entrar` (`temp=`, `top_p=`, `top_k=`, `seed=`,
+ * `logprobs=`).
  *
  * @param tok token `chave=valor`
  * @param cfg configuração a preencher
- * @param mascara_vistas bitmask de chaves já vistas (bit 0=temp, 1=top_p, 2=top_k, 3=seed)
+ * @param mascara_vistas bitmask de chaves já vistas (bit 0=temp, 1=top_p, 2=top_k, 3=seed, 4=logprobs)
  * @param erro recebe mensagem de erro em caso de chave/valor inválido
  * @return bool verdadeiro se o token foi reconhecido como campo válido de amostragem; falso caso contrário (com
  *   `erro` vazio se a chave não pertence à amostragem, ou preenchido se pertence e é inválida/repetida)
@@ -145,6 +149,14 @@ inline bool analisar_campo_amostragem(std::string_view tok, ConfigAmostragemReq&
         if (!ler_u64(v)) { erro = "invalid seed in entrar"; return false; }
         cfg.seed = v;
         mascara_vistas |= 8u;
+        return true;
+    }
+    if (chave == "logprobs") {
+        if (mascara_vistas & 16u) { erro = "duplicate logprobs in entrar"; return false; }
+        uint64_t v = 0ull;
+        if (!ler_u64(v) || v < 1ull || v > uint64_t(LOGPROBS_MAXIMO)) { erro = "invalid logprobs in entrar"; return false; }
+        cfg.logprobs = uint32_t(v);
+        mascara_vistas |= 16u;
         return true;
     }
     return false;

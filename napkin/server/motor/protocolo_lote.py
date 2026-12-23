@@ -8,7 +8,7 @@ Responsabilidades:
   é mesmo o motor em lote com a capacidade pedida (`conferir_prontidao_lote`), antes de qualquer linha: uma linha
   multiplexada enviada a um motor fora do lote (sem `serve_lote`) derruba a troca e contamina o residente. O lote de
   uma vaga (`serve_lote=1`, o perfil de uma vaga do modo `-fast`) fala o mesmo protocolo, com a vaga 0 só.
-- Ler e conferir cada resposta (`ler_argmax`, `ler_entrada`, `ler_aceitos_lote`, `ler_fim`), recusando com
+- Ler e conferir cada resposta (`ler_argmax`, `ler_argmax_logprobs`, `ler_entrada`, `ler_aceitos_lote`, `ler_fim`), recusando com
   `ErroProtocoloLote` tudo que sair do contrato.
 
 Contrato proposto à frente D15 (lote 2 justaposto, dona do protocolo do residente). `<s>` é a vaga da sequência no
@@ -35,7 +35,11 @@ lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas just
   vaga livre, de erro de plano na PRIMEIRA linha do prompt ou, na rota NPU (`lote_rota=NPU_entrada`), da PRIMEIRA
   linha de um prompt com prefixo NPU enquanto outra vaga tem o prefixo NPU aberto (nos dois últimos casos a vaga volta
   a livre e exige `entrar` novo); da segunda linha em diante o erro é fatal.
-- `passo <s> <id> <posicao>` -> `argmax <s> <id>`: passo M1 do prefill da sequência `<s>`.
+- `passo <s> <id> <posicao>` -> `argmax <s> <id>`: passo M1 do prefill da sequência `<s>`, ou, com o prompt já
+  consumido, um token de decode sem MTP (só usado nas sequências com log-probabilidades).
+- `entrar ... logprobs=<k>` (1 a LOGPROBS_MAXIMO): toda resposta `argmax <s> <id>` da sequência termina em
+  ` logprobs=<id>:<lp>,<id1>:<lp1>,...`, com o token devolvido e os `<k>` mais prováveis em ordem decrescente, sem
+  temperatura nem cortes (`ler_argmax_logprobs`). O `mtp_lote` não devolve logits: a sequência gera por `passo`.
 - `mtp_lote <s> <ancora> <posicao> <limite> [<s> <ancora> <posicao> <limite> ...]` ->
   `aceitos_lote <s> <n> <id0> ... <idn-1> [<s> <n> ...]`: um passo de decode MTP para as sequências listadas (vagas
   distintas, todas com o prompt já consumido), num lançamento só. A resposta traz as sequências na mesma ordem do
@@ -90,6 +94,7 @@ manda isso: ele lê um prompt por vez, da sequência mais antiga em leitura, int
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -555,12 +560,15 @@ def ler_imagem(resposta: str, vaga: int, linhas: int) -> None:
 
 TEMPERATURA_MINIMA_ESTOCASTICA = 1e-5
 """Piso positivo para amostragem estocástica (temperaturas menores caem em greedy `T = 0`, evitando `1/T = +Inf`)."""
+LOGPROBS_MAXIMO = 20
+"""Maior `logprobs=<k>` do `entrar` (o `LOGPROBS_MAXIMO` de `amostragem_estocastica_m16.h`)."""
 
 
 def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | None = None,
                  temperatura: float = 0.0, top_p: float = 1.0, top_k: int = 0,
-                 seed: int | None = None) -> str:
-    """Linha `entrar <s> <total> <maximo>`, com `reaproveitar=<G> fnv=<hex>` e amostragem estocástica opcionais.
+                 seed: int | None = None, logprobs: int = 0) -> str:
+    """Linha `entrar <s> <total> <maximo>`, com `reaproveitar=<G> fnv=<hex>`, amostragem estocástica e `logprobs=<k>`
+    opcionais.
 
     @param vaga vaga livre do lote.
     @param total tokens do prompt (>= 1).
@@ -572,10 +580,13 @@ def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | N
     @param top_p núcleo de massa acumulada em (0, 1] (enviado somente com `temperatura >= 1e-5` e `top_p < 1`).
     @param top_k corte top-K inteiro em `[0, 2^32-1]` (enviado somente com `temperatura >= 1e-5` e `top_k > 0`).
     @param seed semente Philox-4x32-10 de 64 bits (enviada somente com `temperatura >= 1e-5` e `seed is not None`).
+    @param logprobs log-probabilidades por token, de 1 a LOGPROBS_MAXIMO (0 = nenhuma, sem o campo na linha).
     @return str linha sem a quebra.
     @throws ValueError valores fora do contrato.
-    @llmdoc Com `temperatura < 1e-5` e `base == 0`, a linha é byte a byte idêntica ao contrato original.
+    @llmdoc Com `temperatura < 1e-5`, `base == 0` e `logprobs == 0`, a linha é byte a byte idêntica ao contrato original.
     """
+    if isinstance(logprobs, bool) or not isinstance(logprobs, int) or not (0 <= logprobs <= LOGPROBS_MAXIMO):
+        raise ValueError("entrar logprobs outside [0, %d]: %r" % (LOGPROBS_MAXIMO, logprobs))
     if vaga < 0 or total < 1 or maximo < 1:
         raise ValueError("entrar outside the contract: vaga=%r total=%r maximo=%r" % (vaga, total, maximo))
     if isinstance(temperatura, bool) or not isinstance(temperatura, (int, float)) or not (0.0 <= float(temperatura) <= 100.0):
@@ -603,6 +614,8 @@ def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | N
             partes.append("top_k=%d" % top_k)
         if seed is not None:
             partes.append("seed=%d" % seed)
+    if logprobs:
+        partes.append("logprobs=%d" % logprobs)
     return " ".join(partes)
 
 
@@ -622,10 +635,10 @@ def linha_passo(vaga: int, token: int, posicao: int) -> str:
     """Linha `passo <s> <id> <posicao>`.
 
     @param vaga vaga da sequência.
-    @param token ID do prompt.
+    @param token ID do prompt, ou o último token gerado no decode com log-probabilidades.
     @param posicao posição do token.
     @return str linha sem a quebra.
-    @llmdoc Só no prefill (cauda M1); o decode vai sempre por `mtp_lote`.
+    @llmdoc Cauda M1 do prefill e decode das sequências com `logprobs`; o decode das outras vai sempre por `mtp_lote`.
     """
     return "passo %d %d %d" % (vaga, token, posicao)
 
@@ -741,6 +754,38 @@ def ler_argmax(
     if vocabulario is not None and token >= vocabulario:
         raise ErroProtocoloLote("argmax %d outside the vocabulary" % token)
     return token
+
+
+def ler_argmax_logprobs(resposta: str, vaga: int, vocabulario: int | None, quantidade: int
+                        ) -> tuple[int, list[tuple[int, float]]]:
+    """Confere `argmax <s> <id> logprobs=<id>:<lp>,<id1>:<lp1>,...` e devolve o ID e as log-probabilidades.
+
+    @param resposta resposta do motor a uma linha com cabeça de uma sequência aberta com `logprobs=<quantidade>`.
+    @param vaga vaga do comando.
+    @param vocabulario tamanho do vocabulário, ou None para não conferir.
+    @param quantidade `k` pedido no `entrar`.
+    @return tuple (ID, lista de `(ID, log-probabilidade)`: a do token devolvido e depois as `quantidade` maiores).
+    @throws as de `ler_argmax`; ErroProtocoloLote campo ausente, malformado, com outra contagem, com ID fora do
+            vocabulário, com valor positivo ou não finito, ou que não começa no token devolvido.
+    @llmdoc O valor pode passar de zero só pelo arredondamento do log-softmax: acima de 1e-6 é erro, abaixo vira 0.
+    """
+    conferir_recusas(resposta, vaga)
+    cabeca, separador, campo = resposta.partition(" logprobs=")
+    token = ler_argmax(cabeca, vaga, vocabulario)
+    itens = []
+    for item in campo.split(",") if separador else ():
+        texto_id, _, texto_valor = item.partition(":")
+        (ident,) = _inteiros([texto_id], resposta)
+        try:
+            valor = float(texto_valor)
+        except ValueError:
+            raise ErroProtocoloLote("logprobs with a non-numeric value: %r" % resposta) from None
+        if not math.isfinite(valor) or valor > 1e-6 or (vocabulario is not None and ident >= vocabulario):
+            raise ErroProtocoloLote("logprobs outside the contract: %r" % resposta)
+        itens.append((ident, min(0.0, valor)))
+    if len(itens) != quantidade + 1 or itens[0][0] != token:
+        raise ErroProtocoloLote("response without the %d requested logprobs: %r" % (quantidade, resposta))
+    return token, itens
 
 
 def ler_aceitos_lote(resposta: str, entradas: list[tuple[int, int, int, int]]) -> list[list[int]]:

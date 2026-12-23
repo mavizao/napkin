@@ -1624,6 +1624,9 @@ inline std::string conferir_retomada_multimodal(bool primeiraLinha,const Requisi
  *   - `bloco <s> <posição> <ids...>` → `argmax <s> <id|omitido>`: linha do prompt da vaga, no plano do condutor de texto
  *     (PlanoTextoLote); vai ao laço da vaga como `bloco` parseado (com `omitido` nos blocos intermediários sem cabeça).
  *   - `passo <s> <id> <posição>` → `argmax <s> <id>`: cauda M1 do prompt (ou passo sem MTP depois dele).
+ *   - log-probabilidades: com `logprobs=<k>` (1 a 20) no `entrar`, todo `argmax <s> <id>` da vaga termina em
+ *     ` logprobs=<id>:<lp>,<id1>:<lp1>,...` (o token devolvido e os k mais prováveis, sem temperatura nem cortes); o
+ *     condutor gera por `passo`, porque o `mtp_lote` não devolve logits. Sem o campo, nada muda na vaga nem na resposta.
  *   - `mtp_lote <s> <âncora> <posição> <limite> [...]` → `aceitos_lote <s> <n> <ids...> [...]`: um passo MTP de cada
  *     vaga listada, cada uma com a semântica do `mtp` B1, na ordem do pedido; os lançamentos compatíveis vão juntos.
  *   - `fim <s>` → `fim <s>`: só com o prompt inteiro consumido; fecha a requisição do laço e libera a vaga.
@@ -1890,6 +1893,10 @@ private:
             if(megakernel::amostragem::analisar_campo_amostragem(tok,cfg_am,masc_am,erro_am)) continue;
             if(!erro_am.empty()) return recusar_vaga(vaga,erro_am);
             extras_reap.push_back(tok);
+        }
+        if constexpr(std::is_same_v<Laco,LacoServeMTP>) {
+            if(cfg_am.logprobs && !lacos_[vaga]->aceita_logprobs())
+                return recusar_vaga(vaga,"logprobs unavailable in this exchange (no large prefill)");
         }
         if(!extras_reap.empty()) {
             if(!plano_.prefixo_por_vaga)

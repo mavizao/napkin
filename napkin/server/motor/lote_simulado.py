@@ -23,6 +23,8 @@ Responsabilidades:
   d da requisição), o `fnv` do `reaproveitar` é o `fnv1a64_prefixo` dela e a primeira linha de uma requisição de base
   G recusa limpo a assinatura de imagens diferente da guardada. Os pixels não são lidos (a seção de memória é do
   Windows); as linhas `imagem` aceitas ficam em `imagens_recebidas` para os testes.
+- Com `logprobs=<k>` no `entrar`: campo ` logprobs=` nas respostas com cabeça, de uma distribuição inventada com o token
+  devolvido no topo, e decode por `passo`. Depois do EOS a resposta se repete, para as sequências que o ignoram.
 - `TokenizadorSimuladoLote`: um ID por caractere no prompt e um ID por palavra na saída.
 - `MotorLoteSimulado`: `Motor` com `capacidade` N sobre o `CondutorLote`, com conferência de contexto e o plano em
   pedaços do M8B igual ao do motor real em lote e telemetria por sequência no `state()`. Aceita o contrato de
@@ -38,6 +40,7 @@ Responsabilidades:
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 import threading
 import time
@@ -52,7 +55,7 @@ from .base import MODELO_PADRAO
 from .condutor_lote import CondutorLote, ErroLote, conduzir_sequencia, estado_de_lote
 from .prefixo_kv import (SUBBLOCO_PREFIXO, deve_guardar_fronteira_prefixo, fnv1a64_prefixo, guarda_prefixo,
                          plano_prefill_reaproveitado)
-from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, MARCA_PRONTO_LOTE, MARCA_PRONTO_PREFIXO,
+from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, LOGPROBS_MAXIMO, MARCA_PRONTO_LOTE, MARCA_PRONTO_PREFIXO,
                              TOKENS_TEXTO_DEPOIS_DA_IMAGEM, ErroProtocoloLote, ImagemLinha, RecusaLinha, RecusaSequencia)
 from .visao import PIXELS_MAXIMOS, TAMANHO_PATCH, chave_de_marcas, ids_da_chave
 from .real import BLOCO_EXTERNO, plano_prefill
@@ -113,6 +116,15 @@ class TokenizadorSimuladoLote:
         @llmdoc Um pedaço por ID.
         """
         return "".join(PEDACOS[i - 1] for i in ids)
+
+    @classmethod
+    def texto_token(cls, token: int) -> str:
+        """Texto de um token nas log-probabilidades.
+
+        @param token ID da saída, ou o EOS.
+        @return str pedaço, vazio no EOS.
+        """
+        return "" if token in cls.eos else cls.decodificar([token])
 
 
 def semente_da_sequencia(ids_prompt: list[int]) -> str:
@@ -383,9 +395,10 @@ class ResidenteLoteSimulado:
         total, maximo = int(partes[2]), int(partes[3])
         extras_reap: list[str] = []
         vistas_am: set[str] = set()
+        logprobs = 0
         for campo in partes[4:]:
             chave, sep, valor = campo.partition("=")
-            if sep == "=" and chave in ("temp", "top_p", "top_k", "seed"):
+            if sep == "=" and chave in ("temp", "top_p", "top_k", "seed", "logprobs"):
                 if chave in vistas_am or not valor:
                     raise _RecusaVaga(vaga, "malformed entrar")
                 vistas_am.add(chave)
@@ -401,6 +414,10 @@ class ResidenteLoteSimulado:
                     elif chave == "top_k":
                         if not valor.isdecimal() or int(valor) > 0xFFFFFFFF:
                             raise ValueError
+                    elif chave == "logprobs":
+                        if not valor.isdecimal() or not 1 <= int(valor) <= LOGPROBS_MAXIMO:
+                            raise ValueError
+                        logprobs = int(valor)
                     else:
                         if not valor.isdecimal() or int(valor) >= (1 << 64):
                             raise ValueError
@@ -436,7 +453,8 @@ class ResidenteLoteSimulado:
             plano = plano_prefill(total, BLOCO_EXTERNO, True, self.pedaco)
         self._vagas[vaga] = {"total": total, "maximo": maximo, "prompt": ids_da_chave(guardados[:base]),
                              "resposta": None, "linha": 0, "consumidos_linha": 0, "plano": plano, "base": base,
-                             "guarda": guarda_prefixo(total) if self.prefixo_vaga else 0, "imagens": []}
+                             "guarda": guarda_prefixo(total) if self.prefixo_vaga else 0, "imagens": [],
+                             "logprobs": logprobs}
         return "entrou %d" % vaga
 
     def _imagem(self, partes: list[str]) -> str:
@@ -530,6 +548,51 @@ class ResidenteLoteSimulado:
         return chave_de_marcas(estado["prompt"][:limite], [(i.inicio, i.t, i.h, i.w, i.hash) for i in imagens],
                                deslocamento)
 
+    @staticmethod
+    def _tokens_da_resposta(estado: dict, inicio: int, quantidade: int) -> list[int]:
+        """Tokens da resposta de uma vaga a partir de um índice, que recomeça depois do EOS.
+
+        @param estado estado da vaga com o prompt completo.
+        @param inicio índice do primeiro token na resposta.
+        @param quantidade quantos tokens.
+        @return list[int] tokens; o índice dá a volta no tamanho da resposta (a sequência que ignora o EOS segue).
+        """
+        resposta = estado["resposta"]
+        return [resposta[i % len(resposta)] for i in range(inicio, inicio + quantidade)]
+
+    @staticmethod
+    def _campo_logprobs(estado: dict, token: int) -> str:
+        """Campo ` logprobs=<id>:<lp>,...` de uma resposta, vazio sem o pedido no `entrar`.
+
+        @param estado estado da vaga.
+        @param token token devolvido.
+        @return str campo com o token devolvido e os k mais prováveis de uma distribuição inventada: o devolvido com
+                1/2, o seguinte do vocabulário com 1/4, e assim por diante.
+        """
+        if not estado["logprobs"]:
+            return ""
+        maiores = [((token + i) % (len(PEDACOS) + 1) if i else token, (i + 1) * math.log(0.5))
+                   for i in range(estado["logprobs"])]
+        return " logprobs=" + ",".join("%d:%.9g" % item for item in [maiores[0], *maiores])
+
+    def _passo_decode(self, partes: list[str], vaga: int, estado: dict) -> str:
+        """Linha `passo <s> <id> <posicao>` com o prompt já consumido: um token de decode sem MTP.
+
+        @param partes campos da linha.
+        @param vaga vaga da sequência.
+        @param estado estado da vaga.
+        @return str `argmax <s> <id>`, com o campo das log-probabilidades quando pedido.
+        @throws ValueError linha malformada, posição antes do fim do prompt ou token diferente do último devolvido.
+        """
+        if len(partes) != 4 or not all(p.isdecimal() for p in partes[2:]):
+            raise ValueError("malformed passo")
+        ancora, indice = int(partes[2]), int(partes[3]) - estado["total"]
+        if indice < 0 or self._tokens_da_resposta(estado, indice, 1) != [ancora]:
+            raise ValueError("decode passo outside the contract in slot %d" % vaga)
+        self._dormir(1.0 / self.passos_por_segundo)
+        (token,) = self._tokens_da_resposta(estado, indice + 1, 1)
+        return "argmax %d %d%s" % (vaga, token, self._campo_logprobs(estado, token))
+
     def _prefill(self, partes: list[str]) -> str:
         """Linhas `bloco <s> <posicao> <ids...>` e `passo <s> <id> <posicao>`.
 
@@ -547,6 +610,8 @@ class ResidenteLoteSimulado:
                 antes de G e do d tem de ser a do prefixo guardado (recusa limpa se divergir), como no contrato da V3.
         """
         vaga, estado = self._vaga_aberta(partes)
+        if partes[0] == "passo" and estado["resposta"] is not None:
+            return self._passo_decode(partes, vaga, estado)
         try:
             if partes[0] == "bloco":
                 if len(partes) < 5 or not all(p.isdecimal() for p in partes[2:]):
@@ -597,7 +662,10 @@ class ResidenteLoteSimulado:
         if len(tokens) > 1:
             self._publicar("engram_leitura_linhas requisicao=0 posicao=%d faltas=%d fatias=16 seq=%d"
                            % (posicao, faltas_simuladas(semente_da_sequencia(tokens), posicao), vaga))
-        return "argmax %d %d" % (vaga, estado["resposta"][0] if completo else 1)
+        if not completo and partes[0] == "bloco":
+            return "argmax %d 1" % vaga
+        token = estado["resposta"][0] if completo else 1
+        return "argmax %d %d%s" % (vaga, token, self._campo_logprobs(estado, token))
 
     def _mtp_lote(self, partes: list[str]) -> str:
         """Linha `mtp_lote <s> <ancora> <posicao> <limite> [...]`.
@@ -622,14 +690,15 @@ class ResidenteLoteSimulado:
                 raise _RecusaLinhaInteira("slot %d free, repeated or with an incomplete prompt in mtp_lote" % vaga)
             vistas.add(vaga)
             indice = posicao - estado["total"]
-            if not 1 <= limite <= LIMITE_MTP_LOTE or indice < 0 or estado["resposta"][indice] != ancora:
+            if (not 1 <= limite <= LIMITE_MTP_LOTE or indice < 0
+                    or self._tokens_da_resposta(estado, indice, 1) != [ancora]):
                 raise ValueError("mtp_lote entry outside the contract in slot %d" % vaga)
         respostas = []
         for vaga, ancora, posicao, limite in grupos:
             estado = self._vagas[vaga]
             indice = posicao - estado["total"]
             n = aceitos_no_passo(estado["semente"], posicao, limite)
-            tokens = estado["resposta"][indice + 1:indice + 1 + n]
+            tokens = self._tokens_da_resposta(estado, indice + 1, n)
             respostas.append("%d %d %s" % (vaga, n, " ".join(map(str, tokens))))
             self._publicar("mtp verificado posicao=%d drafts_aceitos=%d comprometidos=%d limite=%d seq=%d"
                            % (posicao, n - 1, n, limite, vaga))
@@ -704,7 +773,9 @@ class MotorLoteSimulado(Engine):
         self.modelo = modelo
         self.pedaco = pedaco
         self.capabilities = Capabilities(slots=capacidade, max_context=self.contexto_max,
-                                       default_thinking=raciocinio_padrao)
+                                       default_thinking=raciocinio_padrao,
+                                       parameters=frozenset({"ignore_eos", "cache_prompt"}), raw_prompt=True,
+                                       max_logprobs=LOGPROBS_MAXIMO)
         self._regras = SimulatedEngine(self.capabilities)
         self.residente = residente or ResidenteLoteSimulado(capacidade, tokens_resposta, escala_tempo,
                                                             recusar_acima=recusar_acima, contexto=self.contexto_max,
@@ -717,9 +788,12 @@ class MotorLoteSimulado(Engine):
         """Tokeniza o prompt de um pedido já validado pelas regras do simulado.
 
         @param pedido dict do contrato.
-        @return tuple (ids, ferramentas validadas).
+        @return tuple (ids, ferramentas validadas); na conclusão crua, os IDs do texto como veio ou os próprios IDs.
         """
         preparo = prepare_tools(pedido)
+        cru = pedido.get("prompt")
+        if cru is not None:
+            return self.tokenizador.ids_prompt(cru) if isinstance(cru, str) else list(cru), preparo
         return self.tokenizador.ids_prompt(serialize_prompt(pedido["messages"], pedido.get("system") or "",
                                                              preparo.tools, preparo.prefix)), preparo
 
@@ -783,9 +857,14 @@ class MotorLoteSimulado(Engine):
         yield {"type": "phase", "phase": "reading", "progress": 0.0}
         sequencia = None
         try:
-            sequencia = self.condutor.admitir(id_requisicao, ids, plano, maximo)
-            yield from parse_events(conduzir_sequencia(self.condutor, sequencia, self.tokenizador, paradas),
-                                           preparo, thinking_active(request, self.capabilities))
+            logprobs = request.get("logprobs")
+            sequencia = self.condutor.admitir(id_requisicao, ids, plano, maximo,
+                                              ignorar_eos=request.get("ignore_eos") is True,
+                                              logprobs=0 if logprobs is None else max(1, logprobs),
+                                              usar_prefixo=request.get("cache_prompt") is not False)
+            eventos = conduzir_sequencia(self.condutor, sequencia, self.tokenizador, paradas, logprobs=logprobs)
+            yield from (eventos if request.get("prompt") is not None else
+                        parse_events(eventos, preparo, thinking_active(request, self.capabilities)))
         except (RecusaSequencia, RecusaLinha) as recusa:
             yield InvalidRequest(REFUSAL_ENGINE, str(recusa)).event()
         except ErroLote as erro:

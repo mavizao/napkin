@@ -2,6 +2,18 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## Unreleased
+
+- `POST /v1/completions` sends the prompt to the model as written, without the chat template, and accepts it as text or
+  as a list of token ids. Special tokens are left out of the returned text.
+- `ignore_eos: true` generates up to `max_tokens` on both `/v1/completions` and `/v1/chat/completions`.
+- `cache_prompt: false` computes the whole prompt instead of reusing a cached prefix.
+- `/v1/completions` returns log probabilities with `logprobs: N`, or `logprobs: true` and `top_logprobs: N`, up to 20 per
+  token, on Qwen4-35B-A3B and Qwen3.8-Flash-Next. They come from the model logits before temperature, `top_p` and
+  `top_k`. These requests decode one token at a time, without speculative decoding. This needs the new Qwen engine
+  packages.
+- Needs `llm-http-server` 1.2.0: run the installer again after `git pull`.
+
 ## 2.3.0 (2026-12-22)
 
 Mistral 5 Nano reads prompts about twice as fast and decodes 10 to 27% faster per step. Its engine package is new

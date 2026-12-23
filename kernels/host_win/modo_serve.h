@@ -943,6 +943,12 @@ struct ExecutorPrefillGrandeServe {
      */
     virtual void definir_amostragem(const megakernel::amostragem::ConfigAmostragemReq& cfg) noexcept { (void)cfg; }
     /**
+     * Campo de log-probabilidades da última chamada de executar com cabeça.
+     * @return const std::string& ` logprobs=<id>:<lp>,...` (montar_campo_logprobs), ou vazio sem `logprobs` na requisição
+     * @llmdoc O padrão é sempre vazio: só o executor HIP lê os logits do alvo.
+     */
+    virtual const std::string& campo_logprobs() const noexcept { static const std::string vazio; return vazio; }
+    /**
      * Executa um bloco sobre os estados já compartilhados com decode.
      * @param requisicao identidade da requisição ativa, base zero
      * @param tokens ids reais e completos
@@ -3748,6 +3754,22 @@ public:
         amostragem_=cfg;
         if(prefillGrande_) prefillGrande_->definir_amostragem(cfg);
     }
+    /** @return bool requisições com `logprobs=<k>` aceitas nesta troca @llmdoc Os logits só saem do prefill grande. */
+    bool aceita_logprobs() const noexcept { return prefillGrande_ != nullptr; }
+    /**
+     * Monta a resposta `argmax` de uma linha atendida pelo prefill grande com a cabeça ligada.
+     * @param id token devolvido
+     * @return std::string `argmax <id>`, com ` logprobs=<id>:<lp>,...` no fim quando a requisição pediu
+     * @throws std::runtime_error log-probabilidades pedidas e não calculadas pelo executor
+     * @llmdoc Sem `logprobs` no `entrar`, a resposta é a de sempre, byte a byte.
+     */
+    std::string resposta_argmax_prefill(int32_t id) const {
+        std::string resposta="argmax "+std::to_string(id);
+        if(!amostragem_.logprobs) return resposta;
+        const std::string& campo=prefillGrande_->campo_logprobs();
+        if(campo.empty()) throw std::runtime_error("logprobs requested but not computed by the prefill executor");
+        return resposta+campo;
+    }
     /**
      * Liga os programas target M1, verify M4 e draft M1 ao laço.
      * @param l1 ligações do target M1
@@ -3919,15 +3941,15 @@ public:
 
     /**
      * VISAO-PREFILL + DFLASH2: diz se o `passo` sem MTP vai pelo executor grande em vez do programa M1 do persistente.
-     * @return bool verdadeiro com gdn_mxfp4, imagens na requisição aberta ou DFlash2 registrado
+     * @return bool verdadeiro com gdn_mxfp4, imagens ou `logprobs` na requisição aberta, ou DFlash2 registrado
      * @llmdoc O programa M1 do persistente lê o embedding pelo ID, gira em posição escalar e não grava os 5 taps HC:
      *   numa requisição com imagens a cauda M1 iria sem vetor e com o M-RoPE errado perto da última imagem, e com
      *   DFlash2 uma transição M1 abriria lacuna no anel SWA-2048. Com imagens, gdn_mxfp4 ou DFlash2, todo `passo`
      *   (tanto no prompt quanto nas transições M1 de anel GDN/cauda do decode) vai pelo prefill grande (bloco de 1
-     *   linha), preservando M-RoPE e os 5 taps HC sem lacuna.
+     *   linha), preservando M-RoPE e os 5 taps HC sem lacuna. Com `logprobs`, idem: só o prefill grande grava os logits.
      */
     bool passo_pelo_prefill_grande() const noexcept {
-        return prefillGrande_ && (gdnMxfp4_ || !multimodal_.vazia() || dflash2B1_ != nullptr);
+        return prefillGrande_ && (gdnMxfp4_ || !multimodal_.vazia() || dflash2B1_ != nullptr || amostragem_.logprobs);
     }
 
     /**
@@ -4428,7 +4450,7 @@ public:
      * @param posicao posição inicial do bloco
      * @param tokens_i32 tokens já validados em int32_t
      * @param pularCabeca true quando ainda restam tokens do prompt após este bloco (pula finalHC + lm_head)
-     * @return std::string resposta `argmax <id>` (ou `argmax omitido` quando `pularCabeca` pulou a cabeça)
+     * @return std::string resposta `argmax <id>[ logprobs=...]` (ou `argmax omitido` quando `pularCabeca` pulou a cabeça)
      * @throws RecusaProtocolo / std::runtime_error exatamente as mesmas validações de atender("bloco ...")
      * @llmdoc A1.7b: elimina o duplo parsing de até 8.192 inteiros por linha `bloco` no lote B4 (δ = 0). Nos blocos
      *   intermediários sem cabeça (`id == -1`), responde explicitamente `argmax omitido` sem fabricar token 0.
@@ -4467,7 +4489,7 @@ public:
             const int32_t id=bloco_prefill_grande(tokens,int32_t(posicao),pularCabeca);
             if(!pularCabeca) {
                 validar_token(id);
-                return "argmax "+std::to_string(id);
+                return resposta_argmax_prefill(id);
             }
             if(id==-1) return "argmax omitido";
             validar_token(id);
@@ -4535,7 +4557,7 @@ public:
             if (prefillGrande_) {
                 if (!aberta_) abrir(true);
                 anotar_prompt(tokens);
-                return "argmax " + std::to_string(bloco_prefill_grande(tokens,int32_t(posicao)));
+                return resposta_argmax_prefill(bloco_prefill_grande(tokens,int32_t(posicao)));
             }
             const auto it=formas_prefill_.find(uint32_t(tokens.size()));  // forma, contexto e ordem já conferidos
             if(!aberta_) abrir();
@@ -4600,7 +4622,7 @@ public:
             if(passo_pelo_prefill_grande()) {
                 if(!aberta_) abrir(true);
                 anotar_prompt({int64_t(token)});
-                return "argmax "+std::to_string(bloco_prefill_grande({int64_t(token)},posicao));
+                return resposta_argmax_prefill(bloco_prefill_grande({int64_t(token)},posicao));
             }
             anotar_prompt({int64_t(token)});return "argmax "+std::to_string(passo(token,posicao));
         }

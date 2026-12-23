@@ -141,7 +141,7 @@ from .condutor_lote import (POLITICA_LOTE_NPU_PADRAO, CondutorLote, ErroLote, Er
 from .montador import MontadorTexto
 from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao
 from .prefixo_kv import CachePrefixoSessao, plano_prefill_reaproveitado
-from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, ROTAS_LOTE,
+from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LOGPROBS_MAXIMO, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, ROTAS_LOTE,
                              TEMPERATURA_MINIMA_ESTOCASTICA, ErroProtocoloLote, ImagemLinha, RecusaLinha,
                              RecusaSequencia, argv_troca_lote, conferir_prontidao_lote, ler_kv_pool_paginas,
                              ler_programas_justapostos, ler_suporte_subbloco_prefill, linhas_imagem_max, pedaco_M8B)
@@ -975,6 +975,7 @@ class TokenizadorCheckpoint(VariaveisTemplate):
         self._tokenizador = serve_395.carregar_tokenizador(pasta_pesos)
         self._tokenizador_texto_comum = carregar_tokenizador_texto_comum(pasta_pesos)
         self._ids_visao: IdsVisao | None = None
+        self._tamanho_vocabulario: int | None = None
         self.eos = serve_395.ids_eos(pasta_pesos)
 
     def ids_visao(self) -> IdsVisao:
@@ -1075,6 +1076,33 @@ class TokenizadorCheckpoint(VariaveisTemplate):
         """
         return self._tokenizador.decode(ids, skip_special_tokens=False)
 
+    def decodificar_sem_especiais(self, ids: list[int]) -> str:
+        """Texto dos IDs sem os tokens especiais.
+
+        @param ids IDs do vocabulário.
+        @return str texto; o especial não escreve nada.
+        @llmdoc Só na conclusão crua (`TokenizadorCru`).
+        """
+        return self._tokenizador.decode(ids, skip_special_tokens=True)
+
+    def ids_texto(self, texto: str) -> list[int]:
+        """IDs de um texto cru, sem template e sem token acrescentado.
+
+        @param texto prompt da conclusão crua.
+        @return list[int] IDs; um especial escrito no texto vira o token dele.
+        """
+        return self._serve.tokenizar(self._tokenizador, texto)
+
+    def tamanho_vocabulario(self) -> int:
+        """Menor inteiro acima de todos os IDs do tokenizador.
+
+        @return int limite dos IDs aceitos num prompt em IDs.
+        @llmdoc Lido na primeira conclusão crua e guardado: `get_vocab` monta o dicionário inteiro.
+        """
+        if self._tamanho_vocabulario is None:
+            self._tamanho_vocabulario = max(self._tokenizador.get_vocab(with_added_tokens=True).values()) + 1
+        return self._tamanho_vocabulario
+
 
 class TokenizadorTekkenCheckpoint(VariaveisTemplate):
     """Adaptador do `TokenizadorTekken` (Tekken v15 puro Python) para o contrato de tokenizador do `MotorReal`.
@@ -1171,6 +1199,69 @@ class TokenizadorTekkenCheckpoint(VariaveisTemplate):
         @return str texto UTF-8 acumulado.
         """
         return self._tekken.decode(ids, pular_especiais=False)
+
+    def decodificar_sem_especiais(self, ids: list[int]) -> str:
+        """Texto dos IDs sem os tokens especiais.
+
+        @param ids IDs do vocabulário.
+        @return str texto; o especial não escreve nada.
+        @llmdoc Só na conclusão crua (`TokenizadorCru`).
+        """
+        return self._tekken.decode(ids, pular_especiais=True)
+
+    def ids_texto(self, texto: str) -> list[int]:
+        """IDs de um texto cru, sem template, com o `<s>` que o modelo espera no começo.
+
+        @param texto prompt da conclusão crua.
+        @return list[int] IDs; um especial escrito no texto vira o token dele, e o `<s>` já escrito não se repete.
+        """
+        ids = self._tekken.encode(texto, reconhecer_especiais=True)
+        return ids if ids[:1] == [self._tekken.bos_id] else [self._tekken.bos_id] + ids
+
+    def tamanho_vocabulario(self) -> int:
+        """Menor inteiro acima de todos os IDs do tokenizador.
+
+        @return int limite dos IDs aceitos num prompt em IDs.
+        """
+        return self._tekken.tamanho_vocabulario
+
+
+class TokenizadorCru:
+    """Vista do tokenizador do checkpoint para uma conclusão crua (`prompt` sem o template).
+
+    @llmdoc O texto sai sem os tokens especiais, como nas outras APIs de conclusão: não há raciocínio nem chamada de
+            ferramenta para interpretar. Tem o contrato que `conduzir_sequencia` usa (`decodificar`, `eos` e, com
+            log-probabilidades, `texto_token`).
+    """
+
+    def __init__(self, tokenizador):
+        """Guarda o tokenizador do checkpoint.
+
+        @param tokenizador `TokenizadorCheckpoint` ou `TokenizadorTekkenCheckpoint`.
+        @return None
+        """
+        self._base = tokenizador
+        self.eos = tokenizador.eos
+
+    def decodificar(self, ids: list[int]) -> str:
+        """Texto dos IDs gerados, sem os especiais.
+
+        @param ids IDs gerados.
+        @return str texto; pode terminar em U+FFFD com um caractere multibyte incompleto.
+        """
+        return self._base.decodificar_sem_especiais(ids)
+
+    def texto_token(self, token: int) -> str:
+        """Texto de um token na resposta das log-probabilidades.
+
+        @param token ID do vocabulário do modelo.
+        @return str texto do token, vazio num especial, ou `<id:N>` num ID que o tokenizador não tem.
+        @llmdoc O vocabulário dos logits é maior que o do tokenizador: o ID sem texto precisa de um nome próprio para
+                não se confundir com os especiais.
+        """
+        if token >= self._base.tamanho_vocabulario():
+            return "<id:%d>" % token
+        return self._base.decodificar_sem_especiais([token])
 
 
 ALINHAMENTO_SECAO = 64
@@ -2246,7 +2337,9 @@ class _PromptPreparado:
             `plano_prefill`), `paradas` do pedido, `raciocinio` (o prompt termina com `<think>` aberto) e `preparo`
             (ferramentas validadas, com o prefixo forçado que já está no fim de `ids`). Com imagens: `imagens`
             (`visao.ImagemNoPrompt`, com início e posição M-RoPE), `deslocamento_rope` e `chave` (chave de identidade
-            do prefixo, `visao.chave_identidade`); sem imagens, vazios.
+            do prefixo, `visao.chave_identidade`); sem imagens, vazios. `cru`: conclusão crua (`prompt` no pedido), sem
+            template, raciocínio nem ferramentas. `ignorar_eos`, `usar_prefixo` e `logprobs` (None sem o pedido) vêm
+            de `ignore_eos`, `cache_prompt` e `logprobs`; só o lote os atende.
     """
 
     ids: list
@@ -2264,6 +2357,10 @@ class _PromptPreparado:
     top_p: float = 1.0
     top_k: int = 0
     seed: int | None = None
+    cru: bool = False
+    ignorar_eos: bool = False
+    usar_prefixo: bool = True
+    logprobs: int | None = None
 
 
 def _chave_pedido(pedido: dict) -> str:
@@ -2844,12 +2941,16 @@ class MotorReal(Engine):
                 or (self._modelo_ativo["gdn_mxfp4"]
                     and self.modelo.strip().lower() == self._modelo_ativo["ui_family"])):
             self.modelo = self._modelo_ativo["id"]
+        em_lote = self.modo == "batch"
         self.capabilities = Capabilities(
             slots=self.capacidade, max_context=self.contexto_max,
             media=frozenset({"image"} if self.imagem_linhas_max is not None else ()),
-            parameters=frozenset({"top_p", "top_k", "seed", "thinking_budget", "anti_loop"}),
+            parameters=frozenset({"top_p", "top_k", "seed", "thinking_budget", "anti_loop"}
+                                 | ({"ignore_eos", "cache_prompt"} if em_lote else set())),
             default_thinking=self.variaveis_template.get("enable_thinking") is not False,
-            max_media_tokens=self.imagem_linhas_max)
+            max_media_tokens=self.imagem_linhas_max, raw_prompt=em_lote,
+            # O motor nativo do Mistral 5 não devolve os logits pelo protocolo do lote.
+            max_logprobs=LOGPROBS_MAXIMO if em_lote and self._motor_nativo != "mistral5" else 0)
         self._trava_gpu = trava_gpu if trava_gpu is not None else TravaGPU()
         self._garantir_trava()
         self._agendar_liberacao()
@@ -3266,11 +3367,22 @@ class MotorReal(Engine):
 
         @param pedido dict do contrato.
         @return tuple (IDs, prompt tokenizado com imagens ou None sem elas, ferramentas validadas, `<think>` aberto).
-        @throws ValueError pedido malformado ou erro do template; InvalidRequest da `_exigir_visao`.
-        @llmdoc Ponto único da contagem e da geração.
+        @throws ValueError pedido malformado, ID fora do vocabulário ou erro do template; InvalidRequest da
+                `_exigir_visao`.
+        @llmdoc Ponto único da contagem e da geração. A conclusão crua (`prompt` no pedido) não passa pelo template:
+                texto tokenizado como veio, ou os próprios IDs.
         """
         tokenizador = self._obter_tokenizador()
         preparo = prepare_tools(pedido, format_=self._formato_modelo())
+        cru = pedido.get("prompt")
+        if cru is not None:
+            if isinstance(cru, str):
+                return tokenizador.ids_texto(cru), None, preparo, False
+            limite = tokenizador.tamanho_vocabulario()
+            fora = next((i for i in cru if type(i) is not int or not 0 <= i < limite), None)
+            if fora is not None:
+                raise ValueError("prompt token id outside the vocabulary (0 to %d): %r" % (limite - 1, fora))
+            return list(cru), None, preparo, False
         variaveis = variaveis_da_geracao(pedido.get("template_variables"), preparo)
         opcoes = {"variaveis_template": variaveis, "ferramentas": preparo.tools, "prefixo_resposta": preparo.prefix}
         raciocinio = tokenizador.raciocinio_ligado(variaveis)
@@ -3310,7 +3422,8 @@ class MotorReal(Engine):
             raise ValueError("stop sequences must be a list of strings")
         ids, tokenizado, preparo, raciocinio = self._tokenizar_pedido(pedido)
         if not ids:
-            raise ValueError("empty prompt after the chat template")
+            raise ValueError("empty prompt" if pedido.get("prompt") is not None
+                             else "empty prompt after the chat template")
         if self.modo == "batch" and self.reaproveitar_prefixo:
             plano = [n for _posicao, n in plano_prefill_reaproveitado(len(ids), 0, self.pedaco_lote)]
         elif self.modo == "batch":
@@ -3353,17 +3466,19 @@ class MotorReal(Engine):
                 seed = secrets.randbits(64)
         else:
             seed = None
+        opcoes_lote = {"cru": pedido.get("prompt") is not None, "ignorar_eos": pedido.get("ignore_eos") is True,
+                       "usar_prefixo": pedido.get("cache_prompt") is not False, "logprobs": pedido.get("logprobs")}
         if tokenizado is not None:
             return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
                                     raciocinio=raciocinio, preparo=preparo,
                                     imagens=tokenizado.imagens, deslocamento_rope=tokenizado.deslocamento_rope,
                                     chave=chave_identidade(ids, tokenizado.imagens),
                                     anti_loop=anti_loop, thinking_budget=thinking_budget,
-                                    temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed)
+                                    temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed, **opcoes_lote)
         return _PromptPreparado(ids=ids, maximo=limite, plano=plano, paradas=paradas,
                                 raciocinio=raciocinio, preparo=preparo,
                                 anti_loop=anti_loop, thinking_budget=thinking_budget,
-                                temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed)
+                                temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed, **opcoes_lote)
 
     def _exigir_visao(self, tokens_imagem: int) -> None:
         """Recusa o pedido com imagem quando esta configuração do motor não lê imagem ou não cabe tantas.
@@ -4171,7 +4286,8 @@ class MotorReal(Engine):
                 só com linha `bloco` no plano): falha ao abrir o mapa ou as vistas é `error` antes do `start`, com o
                 motor em `error`; sem condutor vivo o pré-aquecimento começa antes de `_garantir_lote` (base 0), senão na
                 admissão (`_PreaquecimentoVaga`); é encerrado no primeiro token e no `finally`, e o recibo vai em
-                `real_engine.engram_prewarm` do `end` (None sem pré-aquecimento).
+                `real_engine.engram_prewarm` do `end` (None sem pré-aquecimento). A conclusão crua não passa por
+                `parse_events` e sai com o `TokenizadorCru`; com `cache_prompt` falso, a base prevista e a efetiva são 0.
         """
         try:
             prompt = self._prompt_do_pedido(pedido)
@@ -4202,7 +4318,7 @@ class MotorReal(Engine):
         base_prevista = 0
         with self._trava_lote:
             vivo = self._condutor
-        if self.reaproveitar_prefixo and vivo is not None and vivo.falha is None:
+        if self.reaproveitar_prefixo and prompt.usar_prefixo and vivo is not None and vivo.falha is None:
             base_prevista = vivo.prever_base(prompt.chave if prompt.chave is not None else prompt.ids)
         try:
             if preaquecimento is not None and (vivo is None or vivo.falha is not None):
@@ -4224,14 +4340,20 @@ class MotorReal(Engine):
                                          preaquecimento.admitir if preaquecimento is not None else None,
                                          chave=prompt.chave, publicar=publicar,
                                          temperatura=prompt.temperatura, top_p=prompt.top_p,
-                                         top_k=prompt.top_k, seed=prompt.seed)
+                                         top_k=prompt.top_k, seed=prompt.seed, ignorar_eos=prompt.ignorar_eos,
+                                         # `logprobs: 0` pede só o token gerado, que o motor devolve junto do mais provável.
+                                         logprobs=0 if prompt.logprobs is None else max(1, prompt.logprobs),
+                                         usar_prefixo=prompt.usar_prefixo)
             fmt = self._formato_modelo()
             fim_rac = MISTRAL_THINKING_END if fmt == "mistral" else THINKING_END
-            eventos = conduzir_sequencia(condutor, sequencia, self._obter_tokenizador(), prompt.paradas,
-                                         anti_loop=prompt.anti_loop, thinking_budget=prompt.thinking_budget,
-                                         raciocinio_aberto=prompt.raciocinio, fim_raciocinio=fim_rac)
-            for evento in parse_events(eventos, prompt.preparo, prompt.raciocinio,
-                                              format_=fmt):
+            tokenizador = self._obter_tokenizador()
+            eventos = conduzir_sequencia(condutor, sequencia, TokenizadorCru(tokenizador) if prompt.cru else tokenizador,
+                                         prompt.paradas, anti_loop=prompt.anti_loop,
+                                         thinking_budget=prompt.thinking_budget, raciocinio_aberto=prompt.raciocinio,
+                                         fim_raciocinio=fim_rac, logprobs=prompt.logprobs)
+            if not prompt.cru:
+                eventos = parse_events(eventos, prompt.preparo, prompt.raciocinio, format_=fmt)
+            for evento in eventos:
                 if preaquecimento is not None and evento.get("type") == "phase" and evento.get("phase") == "generating":
                     preaquecimento.encerrar()
                 if evento.get("type") == "end":
@@ -4249,7 +4371,10 @@ class MotorReal(Engine):
         except InvalidRequest as recusa:
             falha = recusa
         except (RecusaSequencia, RecusaLinha) as recusa:
-            falha = RecusaMotor(recusa.motivo, vaga=sequencia.vaga)
+            motivo = recusa.motivo
+            if sequencia.logprobs and motivo.startswith("entrar requires"):
+                motivo = "the installed engine has no logprobs; run napkin pull or napkin build (%s)" % motivo
+            falha = RecusaMotor(motivo, vaga=sequencia.vaga)
         except (ErroSequenciaLote, ErroPublicacaoImagens) as erro:
             falha = erro
         except (ErroLote, ErroResidente, ErroProtocoloLote, OSError) as erro:

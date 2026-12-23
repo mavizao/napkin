@@ -23,6 +23,7 @@
  * - manter o misturador final restrito ao último ladrilho e as fusões de bloco/sub-bloco (M >= 16) sempre ativos, e
  *   omitir norma_final/HC_final/lm_head nos blocos intermediários (pularCabeca = true) devolvendo argmax = -1;
  * - por opção diagnóstica (despejo_residuo_prefill), gravar o resíduo final de cada chamada para a prova de bits;
+ * - com `logprobs` na requisição, ler os logits da última linha e montar o campo das log-probabilidades da resposta;
  * - com prefill_M8B=sim, aceitar uma linha com o prefixo inteiro do prefill grande (ou, com
  *   prefill_pedaco_M8B, um pedaço dele na posição seguinte do mesmo KV), dizer ao laço onde ela se divide (parte
  *   M8B e resto legado), conferir a sequência NPU dos sub-blocos, antecipar o Engram do sub-bloco 0 do pedaço
@@ -31,7 +32,7 @@
  * @package megakernel.host_win
  * @llmdoc O objeto não aloca buffers device nem possui a sessão. O dono mantém
  *   Plano, manifestos, endereços, Engram e reservas vivos. Despejos são opt-in e
- *   recusam sobrescrita; sem eles não há transporte de logits/estados ao HOST.
+ *   recusam sobrescrita; sem eles, e sem `logprobs` na requisição, não há transporte de logits/estados ao HOST.
  *   Com plug E3, cada bloco é vinculado à requisição e ao plano finito de posições
  *   antes de submeter a antecipação Engram; resíduo pendente impede novo bloco.
  *   O fim do lote confere ausência de resíduo sem fechar a sessão NPU intermediária.
@@ -52,6 +53,7 @@
 #include <optional>
 #include <utility>
 #include "carimbo_parede_HOST.h"
+#include "logprobs_host.h"
 #include "marca_sequencia.h"
 #include "modo_serve.h"
 #include "ligacao_prefill_grande.h"
@@ -239,7 +241,8 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
     uint16_t* tapsDFlash2Prefill_ = nullptr;  ///< buffer BF16 [<=2048, 5*H] para semear SWA-2048 do DFlash2 (nullptr = desligado)
     const OverlayDeltaE8M0Prefill* deltaE8M0_ = nullptr;  ///< overlay opcional de bancos comprimidos Delta-E8M0 da sessão
     megakernel::amostragem::ConfigAmostragemReq amostragem_{};  ///< amostragem ativa da vaga (`temperatura == 0` = greedy)
-    float* logitsAmostragem_ = nullptr;  ///< scratch F32[VOCABULARIO] alocado sob demanda no primeiro pedido `T > 0`
+    float* logitsAmostragem_ = nullptr;  ///< scratch F32[VOCABULARIO] alocado sob demanda no primeiro pedido `T > 0` ou com logprobs
+    std::string campoLogprobs_;          ///< campo ` logprobs=...` da última chamada com cabeça (vazio sem o pedido)
 
     /**
      * Grava o resíduo final do bloco recém-concluído (despejo_residuo_prefill).
@@ -520,8 +523,12 @@ public:
 
     /** @copydoc ExecutorPrefillGrandeServe::definir_amostragem */
     void definir_amostragem(const megakernel::amostragem::ConfigAmostragemReq& cfg) noexcept override {
+        campoLogprobs_.clear();
         amostragem_ = cfg;
     }
+
+    /** @copydoc ExecutorPrefillGrandeServe::campo_logprobs */
+    const std::string& campo_logprobs() const noexcept override { return campoLogprobs_; }
 
     /**
      * Registra o plug E3 antes do primeiro bloco externo.
@@ -1004,7 +1011,9 @@ public:
         const bool materializarLogits=despejarLogits_ && (!logitsLoteSeletivos_ || posicaoFinal==de_);
         configuracao.logitsDiagnostico = materializarLogits ? logits_ : nullptr;
         configuracao.pularCabeca = pularCabeca && !materializarLogits;
-        if (!configuracao.pularCabeca && amostragem_.ativa()) {
+        campoLogprobs_.clear();
+        const bool pedirLogprobs = !configuracao.pularCabeca && amostragem_.logprobs > 0u;
+        if (!configuracao.pularCabeca && (amostragem_.ativa() || pedirLogprobs)) {
             if (!logits_ && !logitsAmostragem_) {
                 const size_t bytesLogits = size_t(dimensoes_modelo::VOCABULARIO) * sizeof(float);
                 if (hipMalloc(reinterpret_cast<void**>(&logitsAmostragem_), bytesLogits) != hipSuccess || !logitsAmostragem_) {
@@ -1014,6 +1023,8 @@ public:
             }
             configuracao.amostragem = megakernel::amostragem::montar_param_amostragem(amostragem_, uint64_t(posicaoFinal));
             configuracao.logitsAmostragem = logits_ ? logits_ : logitsAmostragem_;
+            // Logprobs: o banco opcional dos logits da última linha é gravado mesmo no greedy e lido depois da cerca.
+            if (pedirLogprobs) configuracao.logitsDiagnostico = configuracao.logitsAmostragem;
         }
         configuracao.inicioMedicao = inicio_; configuracao.fimMedicao = fim_;
         configuracao.npu = (comNPU || M8B) ? plugE3_ : nullptr;
@@ -1208,6 +1219,13 @@ public:
         prefill_grande::medir_HOST_prefill("publicacao_controles", [&] {
             publicar_controles_prefill(ligacao, programas, pedido, resultado_, ciclo_, contexto, posterior);
         });
+        if (pedirLogprobs) {
+            std::vector<float> logitsHOST(static_cast<size_t>(dimensoes_modelo::VOCABULARIO));
+            moe_grande::exigir_HIP(hipMemcpy(logitsHOST.data(), configuracao.logitsDiagnostico,
+                                             logitsHOST.size() * sizeof(float), hipMemcpyDeviceToHost));
+            campoLogprobs_ = montar_campo_logprobs(logitsHOST.data(), logitsHOST.size(),
+                                                   int32_t(resultado_.cabeca.id), amostragem_.logprobs);
+        }
         proxima = int32_t(posterior); linhas_ = pedido.quantidade;
         seguinte_ = BlocoSeguintePrefill{requisicao, proxima, contexto};
         float intervaloGPU = 0.0f;
