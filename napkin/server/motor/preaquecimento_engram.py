@@ -8,14 +8,15 @@ Responsabilidades:
   contexto {EOS, EOS} antes do token 0, que é o `contexto_` inicial da requisição no modo serve).
 - Converter os ids em faixas de páginas de 4 KiB dos shards e pedir essas páginas ao sistema, sem copiar nada:
   `PrefetchVirtualMemory` sobre uma vista só leitura no Windows (o mesmo pedido de `TabelaPLE::pre_carregar`) e
-  `posix_fadvise(WILLNEED)` fora dele, em até 16 fatias paralelas com prioridade abaixo do normal.
+  `posix_fadvise(WILLNEED)` fora dele, em até 64 fatias paralelas com prioridade abaixo do normal.
 - Conduzir, numa thread por requisição, o pré-aquecimento pedaço a pedaço: o pedaço i só começa quando o servidor
   libera, ao enviar a linha do pedaço i − ADIANTE_PEDACOS (ou na abertura, para os pedaços 0..ADIANTE_PEDACOS), e
   devolver um recibo por pedaço.
 
 @package napkin.server.motor
 @llmdoc Frente E16-ENGRAM-PREAQUECIMENTO (26/11/2026), fase 2 da E12-ENGRAM-FRIO. Com o cache de arquivos frio, cada
-        linha Engram de 160 B custa cerca de 4,6 a 5 µs contra cerca de 1 µs quente [M, E12], e o HOST só conhece os
+        linha Engram (ex.: 128 B no Qwen4-35B-A3B, 160 B no Qwen3.8-Flash-Next) custa cerca de 4,6 a 5 µs contra cerca de
+        1 µs quente [M, E12], e o HOST só conhece os
         tokens de um pedaço de 8192 quando a linha `bloco` dele chega; o sub-bloco 0 de cada pedaço fica frio e no
         caminho crítico. O servidor conhece o prompt inteiro desde a tokenização, então esta thread pede ao sistema as
         páginas do pedaço seguinte enquanto o atual roda na GPU (e as dos primeiros pedaços durante o preparo da
@@ -39,14 +40,14 @@ from pathlib import Path
 
 CABECAS = 16
 CABECAS_POR_ORDEM = 8
-LARGURA = 160
+ALINHAMENTO_LARGURA = 16
 NGRAM = 3
 PAGINA = 4096
 PREFIXO = "model.language_model.layers.1.ple.ple_embedding."
 CABECALHO_MAXIMO = 64 << 20
 MASCARA_64 = (1 << 64) - 1
-FATIAS_MAXIMAS = 16
-FAIXAS_MINIMAS_POR_FATIA = 512
+FATIAS_MAXIMAS = 64
+FAIXAS_MINIMAS_POR_FATIA = 256
 # @llmdoc Pedaços pré-aquecidos à frente do pedaço que a GPU está rodando. Com 1, na abertura da troca os pedaços 0 e 1
 #   são liberados (o preparo da troca, de 16 a 30 s [M, SERVIDOR-HTTP-1170], cobre os dois) e, ao enviar a linha do
 #   pedaço i, o pedaço i + 1 é liberado. Um pedaço de 8192 tokens pede no máximo 131.072 ids, cerca de 512 MiB de
@@ -184,8 +185,9 @@ class MapaTabelaPLE:
     """Mapa da tabela n-gram FP8 da PLE nos arquivos do checkpoint (sem mapear nem ler as linhas).
 
     @llmdoc Espelho de `TabelaPLE::abrir` do HOST: shards `ngram_embedding.shard_<s>.weight` numerados de 0 sem buraco,
-            FP8 E4M3 [L, 160], intermediários com o L do shard 0, o último com no máximo esse L, e Σ L ≥ linhas
-            lógicas; o id global r está no shard r // L, linha r % L.
+            FP8 E4M3 [L, W] (com W > 0 múltiplo de 16 lido do shard 0 e idêntico em todos os shards, ex.: 128 no
+            Qwen4-35B-A3B e 160 no Qwen3.8-Flash-Next), intermediários com o L do shard 0, o último com no máximo esse
+            L, e Σ L ≥ linhas lógicas; o id global r está no shard r // L, linha r % L.
     """
 
     def __init__(self, pasta: str | os.PathLike):
@@ -243,20 +245,36 @@ class MapaTabelaPLE:
                                         vetor("ngram_heads_offsets", CABECAS))
         self.arquivos: list[Path] = []
         self.shards: list[tuple[int, int, int]] = []
+        self.largura: int = 0
         indice_arquivo = {}
         cobertas = 0
         base = PREFIXO + "ngram_embedding.shard_"
         while base + "%d.weight" % len(self.shards) in mapa:
-            arquivo, meta = tensor(base + "%d.weight" % len(self.shards))
+            indice_shard = len(self.shards)
+            arquivo, meta = tensor(base + "%d.weight" % indice_shard)
             forma = meta["forma"]
-            if meta["dtype"] != "F8_E4M3" or len(forma) != 2 or forma[1] != LARGURA or meta["bytes"] != forma[0] * LARGURA:
-                raise ValueError("PLE shard %d outside FP8 E4M3 [L, 160]" % len(self.shards))
+            if meta["dtype"] != "F8_E4M3" or len(forma) != 2 or forma[0] <= 0 or forma[1] <= 0:
+                raise ValueError("PLE shard %d outside FP8 E4M3 [L, W]" % indice_shard)
+            largura_shard = forma[1]
+            if not self.largura:
+                if largura_shard % ALINHAMENTO_LARGURA != 0:
+                    raise ValueError(
+                        "PLE shard 0 width %d is not a multiple of %d" % (largura_shard, ALINHAMENTO_LARGURA)
+                    )
+                self.largura = largura_shard
+            elif largura_shard != self.largura:
+                raise ValueError(
+                    "PLE shard %d width %d differs from shard 0 width %d"
+                    % (indice_shard, largura_shard, self.largura)
+                )
+            if meta["bytes"] != forma[0] * self.largura:
+                raise ValueError("PLE shard %d outside FP8 E4M3 [L, %d]" % (indice_shard, self.largura))
             if arquivo not in indice_arquivo:
                 indice_arquivo[arquivo] = len(self.arquivos)
                 self.arquivos.append(self.pasta / arquivo)
             self.shards.append((indice_arquivo[arquivo], meta["inicio"], forma[0]))
             cobertas += forma[0]
-        if not self.shards:
+        if not self.shards or not self.largura:
             raise ValueError("PLE table without shards")
         self.linhas_shard = self.shards[0][2]
         if any(linhas != self.linhas_shard for _, _, linhas in self.shards[:-1]):
@@ -283,7 +301,7 @@ class MapaTabelaPLE:
         if shard >= len(self.shards) or linha >= self.shards[shard][2]:
             raise ValueError("PLE id past the shards: %d" % identificador)
         arquivo, inicio, _ = self.shards[shard]
-        return arquivo, inicio + linha * LARGURA
+        return arquivo, inicio + linha * self.largura
 
     def faixas(self, ids: list[int]) -> tuple[list[tuple[int, int, int]], int]:
         """Faixas de páginas de 4 KiB que contêm as linhas dos ids.
@@ -291,14 +309,17 @@ class MapaTabelaPLE:
         @param ids ids globais.
         @return tuple (lista de (arquivo, deslocamento da primeira página, bytes) em ordem, total de páginas distintas).
         @throws ValueError os de localizar.
-        @llmdoc A linha de 160 B que cruza a borda de página leva as duas páginas, como em `TabelaPLE::pre_carregar`;
-                páginas repetidas saem uma vez e páginas vizinhas do mesmo arquivo viram uma faixa só.
+        @llmdoc Uma linha de `self.largura` bytes que cruza bordas de página leva todas as páginas abrangidas, como em
+                `TabelaPLE::pre_carregar`; páginas repetidas saem uma vez e páginas vizinhas do mesmo arquivo viram uma
+                faixa só.
         """
         paginas = set()
         for identificador in ids:
             arquivo, deslocamento = self.localizar(identificador)
-            paginas.add((arquivo, deslocamento // PAGINA))
-            paginas.add((arquivo, (deslocamento + LARGURA - 1) // PAGINA))
+            primeira = deslocamento // PAGINA
+            ultima = (deslocamento + self.largura - 1) // PAGINA
+            for pagina in range(primeira, ultima + 1):
+                paginas.add((arquivo, pagina))
         faixas = []
         for arquivo, pagina in sorted(paginas):
             if faixas and faixas[-1][0] == arquivo and faixas[-1][1] + faixas[-1][2] == pagina:
@@ -478,12 +499,12 @@ def fatias_pedido(n: int) -> int:
     """Quantidade de fatias paralelas para n faixas.
 
     @param n faixas a pedir.
-    @return int min(16, processadores lógicos, ⌈n/512⌉); 0 com n = 0.
+    @return int min(64, ⌈n/256⌉); 0 com n = 0.
     @llmdoc A regra de `TabelaPLE::fatias_leitura`, aplicada às faixas.
     """
     if n <= 0:
         return 0
-    return max(1, min(FATIAS_MAXIMAS, os.cpu_count() or 1, -(-n // FAIXAS_MINIMAS_POR_FATIA)))
+    return min(FATIAS_MAXIMAS, -(-n // FAIXAS_MINIMAS_POR_FATIA))
 
 
 def pedir_em_fatias(pedido, faixas: list[tuple[int, int, int]]) -> tuple[int, int, int]:
@@ -516,12 +537,16 @@ def pedir_em_fatias(pedido, faixas: list[tuple[int, int, int]]) -> tuple[int, in
             erros[f] = erro
 
     threads = [threading.Thread(target=fatia, args=(f,), daemon=True) for f in range(1, total)]
-    for thread in threads:
-        thread.start()
-    if total:
-        fatia(0)
-    for thread in threads:
-        thread.join()
+    iniciadas: list[threading.Thread] = []
+    try:
+        for thread in threads:
+            thread.start()
+            iniciadas.append(thread)
+        if total:
+            fatia(0)
+    finally:
+        for thread in iniciadas:
+            thread.join()
     for erro in erros:
         if erro is not None:
             raise erro

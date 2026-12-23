@@ -114,7 +114,7 @@ inline bool contem_nan_fp8_u64(uint64_t w) noexcept {
 /**
  * Pool persistente de threads trabalhadoras para leitura fatiada de linhas PLE (A1.6b).
  *
- * @llmdoc Elimina criação/destruição de até 15 std::thread + SetThreadPriority a cada bloco de prefill.
+ * @llmdoc Elimina criação/destruição de até 63 std::thread + SetThreadPriority a cada bloco de prefill.
  *   Mantém as mesmas fatias [n·f/F, n·(f+1)/F) e propaga a exceção da menor fatia f em erro.
  */
 class PoolLeituraPLE {
@@ -122,7 +122,7 @@ public:
     /**
      * Cria `num_trabalhadoras` threads persistentes prontas para despacho sem alocação.
      *
-     * @param num_trabalhadoras número de threads auxiliares (1..15; fatia 0 roda na thread chamadora)
+     * @param num_trabalhadoras número de threads auxiliares (1..63; fatia 0 roda na thread chamadora)
      * @throws std::runtime_error falha ao criar thread ou ajustar prioridade no Windows
      * @llmdoc No Windows, configura THREAD_PRIORITY_BELOW_NORMAL uma única vez na entrada de cada trabalhadora.
      */
@@ -135,7 +135,8 @@ public:
         trabalhadoras_.reserve(num_trabalhadoras);
         try {
             for (size_t idx = 1; idx <= num_trabalhadoras; ++idx) {
-                trabalhadoras_.emplace_back([this, idx, &errosInit, &prontasInit, &mtxInit, &cvInit]() {
+                trabalhadoras_.emplace_back([this, idx, num_trabalhadoras, &errosInit, &prontasInit, &mtxInit, &cvInit]() {
+                    bool falhou_init = false;
                     try {
 #if defined(_WIN32)
                         if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) {
@@ -145,13 +146,14 @@ public:
 #endif
                     } catch (...) {
                         errosInit[idx - 1] = std::current_exception();
+                        falhou_init = true;
                     }
                     {
                         std::lock_guard<std::mutex> trava(mtxInit);
                         ++prontasInit;
+                        if (prontasInit == num_trabalhadoras) cvInit.notify_one();
                     }
-                    cvInit.notify_one();
-                    if (errosInit[idx - 1]) return;
+                    if (falhou_init) return;
                     laco_trabalhadora(idx);
                 });
             }
@@ -712,23 +714,22 @@ public:
 #endif
     }
 
-    /** Linhas mínimas por fatia de ler_linhas: abaixo disso a leitura fica numa fatia só, na thread chamadora. */
-    static constexpr size_t LINHAS_MINIMAS_POR_FATIA=512;
-    /** Fatias máximas de ler_linhas (requisições de página em voo no NVMe, uma chamada de prefetch por fatia). */
-    static constexpr size_t FATIAS_MAXIMAS=16;
+    /** Linhas mínimas por fatia de ler_linhas: abaixo disso a leitura fica numa fatia só, na thread chamadora (decode). */
+    static constexpr size_t LINHAS_MINIMAS_POR_FATIA=256;
+    /** Fatias máximas de ler_linhas para saturar a fila de I/O aleatório 4 KiB de um NVMe Gen4/Gen5 (QD 32..64). */
+    static constexpr size_t FATIAS_MAXIMAS=64;
 
     /**
      * Quantidade de fatias (threads, contando a chamadora) que ler_linhas usa para n linhas.
      *
      * @param n linhas a ler
-     * @return size_t F = min(16, processadores lógicos, ⌈n/512⌉); 0 com n = 0
+     * @return size_t F = min(64, ⌈n/256⌉); 0 com n = 0
      * @throws Nenhuma
      * @llmdoc Única fonte da conta: ler_linhas a usa e a instrumentação do prefill (linha engram_leitura_linhas) a
      *   publica, sem duplicar a regra.
      */
     static size_t fatias_leitura(size_t n) noexcept {
-        const size_t nucleos=std::max<size_t>(1,std::thread::hardware_concurrency());
-        return std::min({FATIAS_MAXIMAS,nucleos,(n+LINHAS_MINIMAS_POR_FATIA-1)/LINHAS_MINIMAS_POR_FATIA});
+        return std::min(FATIAS_MAXIMAS,(n+LINHAS_MINIMAS_POR_FATIA-1)/LINHAS_MINIMAS_POR_FATIA);
     }
 
     /**
@@ -747,11 +748,13 @@ public:
      *   destino; a fatia 0 roda na thread chamadora. Mesmos bytes e mesmas posições da leitura serial; só lê a vista
      *   somente leitura e escreve faixas disjuntas do destino. F = fatias_leitura(n): passos pequenos (decode) seguem
      *   numa fatia só, sem thread nova. Todas as threads terminam antes do retorno, também em erro.
-     *   No Windows as threads criadas aqui (fatias 1..F−1) rodam em THREAD_PRIORITY_BELOW_NORMAL: no prefill a leitura
-     *   corre junto da abertura do bloco (estacionamento do draft-prefill, esperas HIP do HOST e do trabalhador E3), e
-     *   com SMT desligado as 16 leitoras ocupavam todos os 16 lógicos; abaixo do normal elas cedem o núcleo na hora a
-     *   quem acorda de uma espera e continuam usando todo núcleo ocioso. A thread chamadora (fatia 0) não muda de
-     *   prioridade. Prioridade não muda bytes, fatias nem a ordem de recusa.
+     *   As trabalhadoras (fatias 1..F−1) vêm do pool persistente `PoolLeituraPLE` (até 63 trabalhadoras + a thread
+     *   chamadora = até 64 fatias, sem teto por `hardware_concurrency()` porque o gargalo no prefill frio é a fila de
+     *   leitura aleatória 4 KiB do NVMe Gen4/Gen5, que satura em QD 32..64 com as threads bloqueadas em I/O). No Windows
+     *   as trabalhadoras do pool rodam em THREAD_PRIORITY_BELOW_NORMAL: no prefill a leitura corre junto da abertura do
+     *   bloco (estacionamento do draft-prefill, esperas HIP do HOST e do trabalhador E3), então abaixo do normal elas
+     *   cedem o núcleo na hora a quem acorda de uma espera e continuam mantendo a fila de I/O cheia no tempo ocioso. A
+     *   thread chamadora (fatia 0) não muda de prioridade. Prioridade não muda bytes, fatias nem a ordem de recusa.
      */
     void ler_linhas(const int64_t* ids,size_t n,uint8_t* destino) const {
         if(!n) return;
@@ -792,14 +795,12 @@ private:
      *
      * @return PoolLeituraPLE& referência ao pool persistente
      * @throws std::runtime_error falha na criação das threads trabalhadoras
-     * @llmdoc Inicializado sob demanda com min(FATIAS_MAXIMAS, hardware_concurrency()) - 1 trabalhadoras.
+     * @llmdoc Inicializado sob demanda com `FATIAS_MAXIMAS - 1` trabalhadoras (`THREAD_PRIORITY_BELOW_NORMAL` no Windows).
      */
     PoolLeituraPLE& obter_pool() const {
         std::lock_guard<std::mutex> trava(mutex_pool_);
         if(!pool_) {
-            const size_t nucleos=std::max<size_t>(1,std::thread::hardware_concurrency());
-            const size_t max_fatias=std::min(FATIAS_MAXIMAS,nucleos);
-            pool_=std::make_unique<PoolLeituraPLE>(max_fatias>1 ? max_fatias-1 : 0);
+            pool_=std::make_unique<PoolLeituraPLE>(FATIAS_MAXIMAS-1);
         }
         return *pool_;
     }

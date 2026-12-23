@@ -28,6 +28,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from napkin.server.motor import preaquecimento_engram as pe
 from napkin.server.motor.real import PEDACO_M8B, plano_prefill
@@ -66,12 +67,13 @@ def _safetensors(caminho: Path, tensores: list[tuple[str, str, list[int], bytes 
                 arquivo.write(dado)
 
 
-def montar_checkpoint_sintetico(pasta: Path, eos: int = EOS_SINTETICO) -> dict:
+def montar_checkpoint_sintetico(pasta: Path, eos: int = EOS_SINTETICO, largura: int = 160) -> dict:
     """Monta o checkpoint sintético da tabela PLE.
 
     @param pasta pasta vazia de destino.
     @param eos `text_config.eos_token_id` do config.json.
-    @return dict multiplicadores, tamanhos, deslocamentos, linhas, linhas_shard e eos usados.
+    @param largura largura em bytes de cada linha FP8 da tabela PLE (ex.: 128 ou 160).
+    @return dict multiplicadores, tamanhos, deslocamentos, linhas, linhas_shard, largura e eos usados.
     @throws OSError falha de escrita.
     @llmdoc Arquivo 1: constantes e escala; arquivo 2: shards 0 e 1; arquivo 3: shard 2 (o resto, menor que L). Um
             multiplicador negativo exercita a conversão I64 → U64 do hash.
@@ -90,10 +92,12 @@ def montar_checkpoint_sintetico(pasta: Path, eos: int = EOS_SINTETICO) -> dict:
         (p + "ngram_embedding.weight_scale", "BF16", [], struct.pack("<H", 0x3F80))])
     _safetensors(pasta / "model-00002-of-00003.safetensors", [
         ("outro.tensor", "BF16", [7], 14),
-        (p + "ngram_embedding.shard_0.weight", "F8_E4M3", [LINHAS_SHARD_SINTETICO, 160], LINHAS_SHARD_SINTETICO * 160),
-        (p + "ngram_embedding.shard_1.weight", "F8_E4M3", [LINHAS_SHARD_SINTETICO, 160], LINHAS_SHARD_SINTETICO * 160)])
+        (p + "ngram_embedding.shard_0.weight", "F8_E4M3", [LINHAS_SHARD_SINTETICO, largura],
+         LINHAS_SHARD_SINTETICO * largura),
+        (p + "ngram_embedding.shard_1.weight", "F8_E4M3", [LINHAS_SHARD_SINTETICO, largura],
+         LINHAS_SHARD_SINTETICO * largura)])
     _safetensors(pasta / "model-00003-of-00003.safetensors", [
-        (p + "ngram_embedding.shard_2.weight", "F8_E4M3", [resto, 160], resto * 160)])
+        (p + "ngram_embedding.shard_2.weight", "F8_E4M3", [resto, largura], resto * largura)])
     mapa = {p + n: "model-00001-of-00003.safetensors" for n in (
         "layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets", "ngram_embedding.weight_scale")}
     mapa["outro.tensor"] = "model-00002-of-00003.safetensors"
@@ -103,7 +107,8 @@ def montar_checkpoint_sintetico(pasta: Path, eos: int = EOS_SINTETICO) -> dict:
     (pasta / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapa}), encoding="utf-8")
     (pasta / "config.json").write_text(json.dumps({"text_config": {"eos_token_id": eos}}), encoding="utf-8")
     return {"multiplicadores": MULTIPLICADORES_SINTETICOS, "tamanhos": TAMANHOS_SINTETICOS,
-            "deslocamentos": deslocamentos, "linhas": linhas, "linhas_shard": LINHAS_SHARD_SINTETICO, "eos": eos}
+            "deslocamentos": deslocamentos, "linhas": linhas, "linhas_shard": LINHAS_SHARD_SINTETICO,
+            "largura": largura, "eos": eos}
 
 
 def ids_como_no_cpp(k: pe.ConstantesPLE, anterior2: int, anterior1: int, token: int, eos: int) -> list[int]:
@@ -317,13 +322,82 @@ class TestesHashEMapa(unittest.TestCase):
         with self.assertRaises(ValueError):
             pe.ConstantesPLE([1, 2], [5] * 16, [5 * i for i in range(16)])
 
+    def test_largura_ple_dinamica_e_recusas(self):
+        """Suporta largura PLE dinâmica ([L, 128] e [L, 160]), linhas multipágina e recusa inconsistências.
+
+        @return None
+        @llmdoc Exercita a generalização para modelos como Qwen4-35B-A3B (128 B) e Qwen3.8-Flash-Next (160 B),
+                incluindo cruzamento de fronteira de 4 KiB, largura > 4 KiB, desalinhamento e divergência entre shards.
+        """
+        self.assertEqual(self.mapa.largura, 160)
+
+        with tempfile.TemporaryDirectory() as temporaria:
+            pasta_128 = Path(temporaria) / "w128"
+            montar_checkpoint_sintetico(pasta_128, largura=128)
+            mapa_128 = pe.MapaTabelaPLE(pasta_128)
+            self.assertEqual(mapa_128.largura, 128)
+            inicio_0 = mapa_128.shards[0][1]
+            self.assertEqual(mapa_128.localizar(0), (0, inicio_0))
+            self.assertEqual(mapa_128.localizar(7), (0, inicio_0 + 7 * 128))
+            self.assertEqual(mapa_128.localizar(LINHAS_SHARD_SINTETICO), (0, mapa_128.shards[1][1]))
+            cruza = next(i for i in range(LINHAS_SHARD_SINTETICO)
+                         if (inicio_0 + i * 128) // 4096 != (inicio_0 + i * 128 + 127) // 4096)
+            faixas_c, paginas_c = mapa_128.faixas([cruza])
+            self.assertEqual(paginas_c, 2)
+            self.assertEqual(faixas_c, [(0, (inicio_0 + cruza * 128) // 4096 * 4096, 8192)])
+            pre = pe.PreaquecimentoEngram(pasta_128)
+            try:
+                self.assertEqual(pre.mapa.largura, 128)
+            finally:
+                pre.fechar()
+
+            # Largura não múltipla de 16 recusada.
+            pasta_desalinhada = Path(temporaria) / "w150"
+            montar_checkpoint_sintetico(pasta_desalinhada, largura=150)
+            with self.assertRaisesRegex(ValueError, "multiple of 16"):
+                pe.MapaTabelaPLE(pasta_desalinhada)
+
+            # Divergência de largura entre shard 0 (128) e shard 1 (160) recusada.
+            pasta_divergente = Path(temporaria) / "divergente"
+            montar_checkpoint_sintetico(pasta_divergente, largura=128)
+            p = pe.PREFIXO
+            _safetensors(pasta_divergente / "model-00002-of-00003.safetensors", [
+                ("outro.tensor", "BF16", [7], 14),
+                (p + "ngram_embedding.shard_0.weight", "F8_E4M3", [LINHAS_SHARD_SINTETICO, 128],
+                 LINHAS_SHARD_SINTETICO * 128),
+                (p + "ngram_embedding.shard_1.weight", "F8_E4M3", [LINHAS_SHARD_SINTETICO, 160],
+                 LINHAS_SHARD_SINTETICO * 160)])
+            with self.assertRaisesRegex(ValueError, "differs from shard 0 width 128"):
+                pe.MapaTabelaPLE(pasta_divergente)
+
+            # Shard com zero linhas recusado.
+            pasta_zero = Path(temporaria) / "zero_linhas"
+            montar_checkpoint_sintetico(pasta_zero, largura=128)
+            _safetensors(pasta_zero / "model-00002-of-00003.safetensors", [
+                ("outro.tensor", "BF16", [7], 14),
+                (p + "ngram_embedding.shard_0.weight", "F8_E4M3", [0, 128], 0),
+                (p + "ngram_embedding.shard_1.weight", "F8_E4M3", [LINHAS_SHARD_SINTETICO, 128],
+                 LINHAS_SHARD_SINTETICO * 128)])
+            with self.assertRaisesRegex(ValueError, r"outside FP8 E4M3 \[L, W\]"):
+                pe.MapaTabelaPLE(pasta_zero)
+
+            # Linha maior que 1 página (> 4 KiB) inclui todas as páginas intermediárias.
+            pasta_larga = Path(temporaria) / "w8192"
+            montar_checkpoint_sintetico(pasta_larga, largura=8192)
+            mapa_larga = pe.MapaTabelaPLE(pasta_larga)
+            _, desl_larga = mapa_larga.localizar(0)
+            esperado_pags = (desl_larga + 8192 - 1) // 4096 - (desl_larga // 4096) + 1
+            faixas_l, paginas_l = mapa_larga.faixas([0])
+            self.assertEqual(paginas_l, esperado_pags)
+            self.assertEqual(faixas_l, [(0, (desl_larga // 4096) * 4096, esperado_pags * 4096)])
+
     def test_fatias_e_pedacos_do_plano(self):
         """Regra das fatias e pedaços derivados dos planos reais do plano_prefill."""
         self.assertEqual(pe.fatias_pedido(0), 0)
         self.assertEqual(pe.fatias_pedido(1), 1)
-        self.assertEqual(pe.fatias_pedido(512), 1)
-        self.assertEqual(pe.fatias_pedido(513), min(2, pe.os.cpu_count() or 1))
-        self.assertEqual(pe.fatias_pedido(10 ** 6), min(16, pe.os.cpu_count() or 1))
+        self.assertEqual(pe.fatias_pedido(256), 1)
+        self.assertEqual(pe.fatias_pedido(257), 2)
+        self.assertEqual(pe.fatias_pedido(10 ** 6), 64)
         self.assertEqual(pe.pedacos_do_plano(plano_prefill(30000, 2048, True)),
                          [(0, 8192), (8192, 16384), (16384, 24576), (24576, 30000)])
         self.assertEqual(pe.pedacos_do_plano(plano_prefill(24586, 2048, True)),
@@ -335,6 +409,113 @@ class TestesHashEMapa(unittest.TestCase):
         planos_257000 = pe.pedacos_do_plano(plano_prefill(257000, 2048, True))
         self.assertEqual(len(planos_257000), 32)
         self.assertEqual(planos_257000[-1], (31 * PEDACO_M8B, 257000))
+
+    def test_pedir_em_fatias_paralelo_e_erros(self):
+        """pedir_em_fatias particiona em 2 e 64 fatias, conta recusas, propaga erro de f>=1 e junta em falha de start.
+
+        @return None
+        @llmdoc Exercita o caminho paralelo real (257 e 20.000 faixas não contíguas), propagação do erro da menor fatia
+                e o try/finally de join quando Thread.start() falha no meio do laço.
+        """
+        self.assertEqual(pe.pedir_em_fatias(PedidoGravador(), []), (0, 0, 0))
+
+        for total_faixas, fatias_esperadas in ((257, 2), (20000, 64)):
+            faixas = [(0, i * 8192, 4096) for i in range(total_faixas)]
+            trava = threading.Lock()
+            recebidas: list[tuple[int, int, int]] = []
+            chamadas = 0
+            prioridades = 0
+
+            class PedidoParalelo:
+                """Pedido sintético thread-safe que grava chamadas e simula recusas determinísticas."""
+
+                def baixar_prioridade(self_p) -> None:
+                    nonlocal prioridades
+                    with trava:
+                        prioridades += 1
+
+                def pedir(self_p, fatia: list[tuple[int, int, int]]) -> int:
+                    nonlocal chamadas
+                    with trava:
+                        chamadas += 1
+                        recebidas.extend(fatia)
+                    primeiro_idx = fatia[0][1] // 8192
+                    if total_faixas == 20000:
+                        if primeiro_idx == 20000 * 3 // 64:
+                            return 1455
+                        if primeiro_idx == 20000 * 60 // 64:
+                            return 87
+                    return 0
+
+            fatias, recusadas, ultimo = pe.pedir_em_fatias(PedidoParalelo(), faixas)
+            self.assertEqual(fatias, fatias_esperadas)
+            self.assertEqual(chamadas, fatias_esperadas)
+            self.assertEqual(prioridades, fatias_esperadas - 1)
+            self.assertEqual(sorted(recebidas), faixas)
+            if total_faixas == 20000:
+                self.assertEqual(recusadas, 2)
+                self.assertEqual(ultimo, 87)
+            else:
+                self.assertEqual((recusadas, ultimo), (0, 0))
+
+        # Erro em fatia trabalhadora (f >= 1) só sobe depois que as demais fatias terminam.
+        faixas_3 = [(0, i * 8192, 4096) for i in range(600)]  # ceil(600/256) == 3 fatias
+        concluidas = threading.Event()
+        trava_err = threading.Lock()
+        finalizadas = 0
+
+        class PedidoErroFatia:
+            """Lança na fatia 1 enquanto fatia 2 demora ligeiramente para provar o join antes da exceção."""
+
+            def baixar_prioridade(self_p) -> None:
+                pass
+
+            def pedir(self_p, fatia: list[tuple[int, int, int]]) -> int:
+                nonlocal finalizadas
+                inicio = fatia[0][1] // 8192
+                if inicio == 200:
+                    raise OSError("falha na fatia 1")
+                if inicio == 400:
+                    time.sleep(0.05)
+                with trava_err:
+                    finalizadas += 1
+                    if finalizadas == 2:
+                        concluidas.set()
+                return 0
+
+        with self.assertRaisesRegex(OSError, "falha na fatia 1"):
+            pe.pedir_em_fatias(PedidoErroFatia(), faixas_3)
+        self.assertTrue(concluidas.is_set())
+
+        # Falha em Thread.start() no meio do laço junta todas as threads já iniciadas.
+        faixas_4 = [(0, i * 8192, 4096) for i in range(900)]  # ceil(900/256) == 4 fatias (3 threads auxiliares)
+        iniciadas_obs: list[threading.Thread] = []
+        concluiu_f1 = threading.Event()
+        start_original = threading.Thread.start
+
+        class PedidoLentoStart:
+            """Demora brevemente para garantir que f=1 ainda esteja viva quando f=3 falhar no start()."""
+
+            def baixar_prioridade(self_p) -> None:
+                pass
+
+            def pedir(self_p, fatia: list[tuple[int, int, int]]) -> int:
+                time.sleep(0.05)
+                concluiu_f1.set()
+                return 0
+
+        def start_falhando(self_t: threading.Thread) -> None:
+            if len(iniciadas_obs) == 2:
+                raise RuntimeError("can't start new thread")
+            start_original(self_t)
+            iniciadas_obs.append(self_t)
+
+        with mock.patch.object(threading.Thread, "start", start_falhando):
+            with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                pe.pedir_em_fatias(PedidoLentoStart(), faixas_4)
+        self.assertEqual(len(iniciadas_obs), 2)
+        self.assertTrue(concluiu_f1.is_set())
+        self.assertTrue(all(not t.is_alive() for t in iniciadas_obs))
 
 
 class TestesThreadDaRequisicao(unittest.TestCase):
