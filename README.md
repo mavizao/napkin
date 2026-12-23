@@ -256,8 +256,8 @@ cd C:\NAPKIN
 .\installer\install.ps1
 
 # 2. Download the weights and the engine (zero-PyTorch streaming converter for Qwen4)
-#    The engine package (engine build, engine programs, NPU kernels, draft selection; 1.2-2.6 GB per model) comes
-#    from GitHub Releases into kernels\<model-id>, with every part checked by SHA-256. Weights already in
+#    The engine package (engine build, NPU kernels, draft selection; 1.2 GB on Flash-Next, about 20 MB on Qwen4 and
+#    4 MB on Mistral 5 Nano) comes from GitHub Releases into kernels\<model-id>, with every part checked by SHA-256. Weights already in
 #    weights\<model-id> are not downloaded again.
 .\napkin pull                         # menu: Enter = recommended (Qwen3.8-Flash-Next), a number = one model, a = all
 .\napkin pull all                     # every model that fits, without the menu
@@ -293,7 +293,7 @@ Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, ~58.9 GiB weights, native `FP8
 # 1. Download official checkpoint (~58.9 GiB) + extract Pixtral 30L vision shard (vision\torre_visao.safetensors)
 .\napkin pull mistral-5-nano
 
-# 2. Optional: build native binaries instead of using the prebuilt ones (98 + 4 kernels, 0 B/lane spill, zero .hsaco / .mkg1)
+# 2. Optional: build native binaries instead of using the prebuilt ones (143 + 4 kernels, 0 B/lane spill, zero .hsaco / .mkg1)
 .\napkin build mistral-5-nano
 
 # 3. Load weights resident (--fast = 48.62 GiB DXCore, INT8 lm_head + Delta-E8M0) and start server (native fp8 KV)
