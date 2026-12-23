@@ -1478,14 +1478,18 @@ static __global__ LIMITES_ATENCAO_FUNDIDA_QSA void atender_combinar_QSA_prefill(
             for (int q = 0; q < ativas; ++q) num = fmaf(pesos[hl][q], area.numeradores[c][q][d], num);
             gravar(i, num, denominadores_finais[hl], gate);
         };
+        // Os gates da rodada saem do vetor com índice constante, antes do laço: lidos dentro dele, o compilador junta as
+        // leituras numa só de endereço variável e o vetor inteiro vai para a pilha (52 B por lane no ROCm 10.3 do Windows).
+        float gates_rodada[GATES_ANTECIPADOS_FUNDIDA];
+#pragma unroll
+        for (int k = 0; k < GATES_ANTECIPADOS_FUNDIDA; ++k) gates_rodada[k] = gates[h0 / CABECAS_RODADA_FUNDIDA][k];
         // Laço não desenrolado: uma cópia de publicar_em_lote por rodada (o kernel fica menor que o da final-9).
 #pragma nounroll
         for (int j = 0; j < GATES_ANTECIPADOS_FUNDIDA; ++j) {
             const int i = int(threadIdx.x) + j * int(blockDim.x);
-            float gate = gates[h0 / CABECAS_RODADA_FUNDIDA][0];
+            float gate = gates_rodada[0];
 #pragma unroll
-            for (int k = 1; k < GATES_ANTECIPADOS_FUNDIDA; ++k)
-                if (j == k) gate = gates[h0 / CABECAS_RODADA_FUNDIDA][k];
+            for (int k = 1; k < GATES_ANTECIPADOS_FUNDIDA; ++k) gate = j == k ? gates_rodada[k] : gate;
             if (i < SAIDAS_RODADA) publicar_em_lote(i, gate);
         }
         for (int i = int(threadIdx.x) + GATES_ANTECIPADOS_FUNDIDA * int(blockDim.x); i < SAIDAS_RODADA;
