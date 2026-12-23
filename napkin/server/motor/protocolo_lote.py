@@ -522,6 +522,17 @@ class ImagemLinha:
     w: int
     hash: int
     fonte: str
+    comprimento: int | None = None
+
+    @property
+    def fim_prompt(self) -> int:
+        """Posição exclusiva de término da imagem no prompt expandido.
+
+        @return int `inicio + comprimento` (Pixtral `h * (w + 1)`), ou `inicio + t * h * w` (Qwen).
+        @llmdoc Garante que imagens Pixtral com separadores `[IMG_BREAK]`/`[IMG_END]` cruzando uma fronteira `G` de
+                prefixo nunca sejam tratadas como inteiramente anteriores à base.
+        """
+        return self.inicio + (self.comprimento if self.comprimento is not None else self.t * self.h * self.w)
 
 
 def linha_imagem(vaga: int, imagem: ImagemLinha) -> str:

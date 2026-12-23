@@ -3544,7 +3544,8 @@ class MotorReal(Engine):
         fontes = {id(item): "pixels %s %d %d" % (secao.nome, deslocamento, len(parte))
                   for item, deslocamento, parte in zip(fora, secao.deslocamentos if secao else (), partes)}
         imagens = tuple(ImagemLinha(item.inicio, *item.imagem.grade_llm, item.imagem.hash_inteiro,
-                                    fontes.get(id(item), FONTE_IMAGEM_PREFIXO))
+                                    fontes.get(id(item), FONTE_IMAGEM_PREFIXO),
+                                    comprimento=item.comprimento)
                         for item in prompt.imagens)
         return secao, imagens
 
@@ -4150,10 +4151,10 @@ class MotorReal(Engine):
         motor_nativo = perfil.get("motor_nativo")
         self._motor_nativo = motor_nativo
         if motor_nativo == "mistral5":
+            prefixo = perfil.get(OPCAO_PREFIXO_LOTE)
             self.argv_lote = argv_troca_lote(base, self.capacidade, None, perfil["lote_rota"],
-                                             None, None, kv_cache=perfil.get("kv_cache"))
-            self.pedaco_lote = int(perfil.get("lote_pedaco_M8B", PEDACO_M8B))
-            prefixo = None
+                                             None, prefixo, kv_cache=perfil.get("kv_cache"))
+            self.pedaco_lote = int(perfil.get("lote_pedaco_M8B", 4096))
         else:
             if opcoes.get("prefill_grande") != str(BLOCO_EXTERNO):
                 raise ValueError("batch profile manifest requires prefill_grande=2048")
@@ -4503,7 +4504,8 @@ class MotorReal(Engine):
                                     nome="mk395-condutor-lote-%s" % sessao.troca,
                                     prefixo_por_vaga=self.reaproveitar_prefixo, capacidade_linha=self.pedaco_lote,
                                     politica_lote_npu=self.politica_lote_npu,
-                                    fatiar_prefill_com_decode=suporta_subbloco)
+                                    fatiar_prefill_com_decode=suporta_subbloco,
+                                    radix_ativo=(getattr(self, "_motor_nativo", None) != "mistral5"))
             with self._trava_lote:
                 self._sessao_lote, self._condutor = sessao, condutor
             self._atualizar(state="idle", detalhe={"session": "ready", "last_error": None,

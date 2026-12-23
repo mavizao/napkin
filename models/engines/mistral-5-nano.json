@@ -6,7 +6,9 @@
   "formato_visao": "pixtral",
   "vagas_padrao": 1,
   "lote": {
-    "lote_rota": "GPU_declarada"
+    "lote_rota": "GPU_declarada",
+    "lote_pedaco_M8B": 4096,
+    "lote_prefixo_reaproveitado": "vaga"
   },
   "argv": [
     "modo=serve",

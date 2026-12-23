@@ -320,6 +320,7 @@ struct OpcoesMistral5 {
     bool usar_grafo=true;
     bool usar_triagem=true;
     bool usar_prefill_wmma=true;
+    bool prefixo_por_vaga=false;
     bool perfil=false;
 };
 
@@ -380,7 +381,7 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
     OpcoesMistral5 o;
     bool viu_pesos=false,viu_modo=false,viu_ctx=false,viu_vagas=false,viu_kv=false;
     bool viu_mtp=false,viu_mtp_prof=false,viu_mtp_adapt=false,viu_mtp_hib=false,viu_lookup=false,viu_dedup=false;
-    bool viu_grafo=false,viu_triagem=false,viu_prefill_wmma=false,viu_perfil=false;
+    bool viu_grafo=false,viu_triagem=false,viu_prefill_wmma=false,viu_prefixo=false,viu_perfil=false;
     for(int i=1;i<argc;++i) {
         const std::string arg=argv[i];
         const size_t eq=arg.find('=');
@@ -489,6 +490,11 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
             else if(v=="0" || v=="nao" || v=="false") o.usar_prefill_wmma=false;
             else throw std::runtime_error("mistral5: invalid prefill_wmma: "+v);
             viu_prefill_wmma=true;
+        } else if(k=="lote_prefixo_reaproveitado") {
+            if(viu_prefixo) throw std::runtime_error("mistral5: lote_prefixo_reaproveitado= repeated");
+            if(v!="vaga") throw std::runtime_error("mistral5: lote_prefixo_reaproveitado accepts only 'vaga': "+v);
+            o.prefixo_por_vaga=true;
+            viu_prefixo=true;
         } else if(k=="perfil") {
             if(viu_perfil) throw std::runtime_error("mistral5: perfil= repeated");
             if(v=="1" || v=="sim" || v=="true") o.perfil=true;
@@ -567,25 +573,249 @@ void resetar_vaga_mistral5_inplace(EstadoVagaMistral5HIP& vaga,const BlocoZerosG
     vaga.amostragem={};
 }
 
-/** Imagem Pixtral registrada numa vaga (grade pós-merge 2×2 e deslocamento no banco `buf_visao_emb`). */
+/** Imagem Pixtral registrada numa vaga (grade pós-merge 2×2, hash de conteúdo e deslocamento no banco `buf_visao_emb`). */
 struct ImagemVagaM5 {
     uint32_t inicio=0u;   ///< primeiro slot `[IMG]` no prompt
     uint32_t h_m=0u;      ///< linhas pós-merge
     uint32_t w_m=0u;      ///< colunas pós-merge
-    uint32_t off_emb=0u;  ///< índice inicial em `vaga.buf_visao_emb`
+    uint32_t off_emb=0u;  ///< índice inicial em `vaga.buf_visao_emb` (ignorado quando `eh_prefixo == true`)
+    uint64_t hash=0ull;   ///< hash de 64 bits da imagem (CRC-32 nos 32 bits baixos)
+    bool eh_prefixo=false;///< verdadeiro para imagem inteira antes de `base_reaproveitada` (fonte `prefixo`)
     uint32_t span_prompt() const noexcept { return h_m * (w_m + 1u); }  ///< `h_m` linhas × (`w_m` `[IMG]` + 1 `[IMG_BREAK]`/`[IMG_END]`)
 };
+
+/** Assinatura de imagem salva no snapshot de prefixo de uma vaga Mistral 5 (`inicio < posicao_guarda`). */
+struct ImagemGuardadaM5 {
+    uint32_t inicio=0u;
+    uint32_t h_m=0u;
+    uint32_t w_m=0u;
+    uint64_t hash=0ull;
+    bool operator==(const ImagemGuardadaM5& o) const noexcept {
+        return inicio==o.inicio && h_m==o.h_m && w_m==o.w_m && hash==o.hash;
+    }
+};
+
+/**
+ * Snapshot GPU + host do prefixo salvo por vaga (`lote_prefixo_reaproveitado=vaga`) do Mistral 5 Nano.
+ *
+ * @llmdoc Guarda os `30,19 MiB` de estado recorrente mutável (`gdp_s` 24 MiB, `gdp_conv` 6,19 MiB e `oculto_ultimo`
+ *   6 KiB para o MTP), mais `historico_tokens[0..G)` e as assinaturas de imagens no host. As 9 camadas de KV DSA
+ *   (`8` tronco + `1` MTP) permanecem in-place nos buffers da própria vaga (`[0..G-1]` no tronco e `[0..G-2]` no MTP)
+ *   sem cópia adicional, pois `dsa_preparar_fp8_m16` grava estritamente por posição individual.
+ */
+struct PrefixoSalvoMistral5HIP {
+    float* gdp_s=nullptr;             ///< [32, 24, 64, 128] FP32 (24 MiB)
+    float* gdp_conv=nullptr;          ///< [32, 16896, 3] FP32 (6,19 MiB)
+    uint16_t* oculto_ultimo=nullptr;  ///< [3072] BF16 estado oculto do token `G - 1` (6 KiB)
+    bool alocado=false;
+    uint32_t posicao_guarda=0u;
+    uint64_t fnv_guarda=0ull;
+    std::vector<int32_t> historico_tokens;
+    std::vector<ImagemGuardadaM5> imagens_guarda;
+
+    PrefixoSalvoMistral5HIP() = default;
+    PrefixoSalvoMistral5HIP(const PrefixoSalvoMistral5HIP&) = delete;
+    PrefixoSalvoMistral5HIP& operator=(const PrefixoSalvoMistral5HIP&) = delete;
+    ~PrefixoSalvoMistral5HIP() { liberar(); }
+
+    /** Aloca os `30,19 MiB` do snapshot recorrente na GPU. @throws std::runtime_error erro HIP */
+    void inicializar() {
+        liberar();
+        const size_t bs=size_t(EstadoVagaMistral5HIP::FLOATS_S_TOTAL)*sizeof(float);
+        const size_t bc=size_t(EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL)*sizeof(float);
+        const size_t bo=size_t(dimensoes_mistral5::OCULTO)*sizeof(uint16_t);
+        if(hipMalloc(reinterpret_cast<void**>(&gdp_s),bs)!=hipSuccess ||
+           hipMalloc(reinterpret_cast<void**>(&gdp_conv),bc)!=hipSuccess ||
+           hipMalloc(reinterpret_cast<void**>(&oculto_ultimo),bo)!=hipSuccess) {
+            liberar();
+            throw std::runtime_error("mistral5: failed to allocate per-slot prefix snapshot buffers");
+        }
+        alocado=true;
+    }
+
+    /** Invalida logicamente o prefixo guardado (sem liberar os buffers GPU pré-alocados). */
+    void invalidar() noexcept {
+        posicao_guarda=0u;
+        fnv_guarda=0ull;
+        historico_tokens.clear();
+        imagens_guarda.clear();
+    }
+
+    /** Libera os buffers GPU do snapshot sem lançar. */
+    void liberar() noexcept {
+        if(oculto_ultimo) { (void)hipFree(oculto_ultimo); oculto_ultimo=nullptr; }
+        if(gdp_conv) { (void)hipFree(gdp_conv); gdp_conv=nullptr; }
+        if(gdp_s) { (void)hipFree(gdp_s); gdp_s=nullptr; }
+        alocado=false;
+        invalidar();
+    }
+};
+
+/**
+ * FNV-1a de 64 bits sobre bytes, continuando de `anterior` (idêntico a `prefixo_kv._fnv1a64_bytes`).
+ *
+ * @param dados ponteiro para os bytes
+ * @param n quantidade de bytes
+ * @param anterior estado inicial do FNV-1a (padrão offset basis `0xCBF29CE484222325`)
+ * @return uint64_t hash atualizado
+ */
+uint64_t fnv1a64_bytes_m5(const uint8_t* dados,size_t n,uint64_t anterior=0xCBF29CE484222325ull) noexcept {
+    uint64_t h=anterior;
+    for(size_t i=0u;i<n;++i) {
+        h^=uint64_t(dados[i]);
+        h*=0x100000001B3ull;
+    }
+    return h;
+}
+
+/**
+ * Calcula `fnv1a64_prefixo` de `[0, G)` conforme `napkin/server/motor/prefixo_kv.py:165-202` e `visao.chave_identidade`.
+ *
+ * @param ids IDs de `[0, G)` em ordem (int32 little-endian)
+ * @param g quantidade de tokens `G`
+ * @param todas_imagens todas as imagens declaradas na requisição (para `deslocamento_requisicao = sum(h*w - max(h,w))`)
+ * @param imagens_antes_g imagens com `inicio < G`, em ordem crescente de `inicio`
+ * @return uint64_t hash de 64 bits idêntico ao lado Python
+ */
+uint64_t fnv1a64_prefixo_m5(const int32_t* ids,uint32_t g,const std::vector<ImagemVagaM5>& todas_imagens,
+                            const std::vector<ImagemGuardadaM5>& imagens_antes_g) noexcept {
+    uint64_t h=fnv1a64_bytes_m5(reinterpret_cast<const uint8_t*>(ids),size_t(g)*sizeof(int32_t));
+    if(todas_imagens.empty()) return h;
+    const uint8_t sep[4]={0xFFu,0xFFu,0xFFu,0xFFu};
+    h=fnv1a64_bytes_m5(sep,sizeof(sep),h);
+    int64_t deslocamento_req=0ll;
+    for(const auto& im:todas_imagens) {
+        deslocamento_req+=int64_t(im.h_m)*int64_t(im.w_m)-int64_t(std::max(im.h_m,im.w_m));
+    }
+    h=fnv1a64_bytes_m5(reinterpret_cast<const uint8_t*>(&deslocamento_req),sizeof(deslocamento_req),h);
+    for(const auto& im:imagens_antes_g) {
+        struct __attribute__((packed)) RegistroImg {
+            uint32_t inicio;
+            uint32_t t;
+            uint32_t h;
+            uint32_t w;
+            uint64_t hash;
+        };
+        static_assert(sizeof(RegistroImg)==24u,"RegistroImg must match <IIIIQ");
+        const RegistroImg reg{im.inicio,1u,im.h_m,im.w_m,im.hash};
+        h=fnv1a64_bytes_m5(reinterpret_cast<const uint8_t*>(&reg),sizeof(reg),h);
+    }
+    return h;
+}
+
+/**
+ * Regra de fronteiras de salvamento idêntica a `prefixo_kv.deve_guardar_fronteira_prefixo` (`MAX_GUARDAS = 4`).
+ *
+ * @param pos posição acumulada na vaga após o bloco atual
+ * @param base base reaproveitada na admissão (múltiplo de 2048)
+ * @param guarda guarda final `G = (total / 2048) * 2048`
+ * @return bool verdadeiro se o snapshot de prefixo deve ser gravado nesta posição
+ */
+bool deve_guardar_fronteira_prefixo_m5(uint32_t pos,uint32_t base,uint32_t guarda) noexcept {
+    constexpr uint32_t SUB=2048u;
+    constexpr uint32_t MAX_GUARDAS=4u;
+    if(pos<=base || pos>guarda || (pos%SUB)!=0u) return false;
+    if(pos==guarda) return true;
+    const uint32_t blocos_2k=(guarda-base)/SUB;
+    const uint32_t passo_blocos=std::max<uint32_t>(1u,(blocos_2k+MAX_GUARDAS-1u)/MAX_GUARDAS);
+    const uint32_t passo_tokens=passo_blocos*SUB;
+    return ((pos-base)%passo_tokens)==0u;
+}
+
+/**
+ * Salva o snapshot recorrente da vaga (`30,19 MiB`) em `prefixo` na fronteira `pos` via D2D assíncrono + sync.
+ *
+ * @param vaga vaga cujo prefill acabou de atingir `pos`
+ * @param prefixo destino pré-alocado da vaga
+ * @param pos posição da fronteira (`> 0`, múltiplo de 2048)
+ * @param tem_imagens_req se a requisição inteira declara ao menos uma imagem
+ * @param imagens lista de imagens registradas na sessão
+ * @return void
+ * @throws std::runtime_error falha HIP (marca `vaga.contaminada = true` e invalida `prefixo`)
+ */
+void salvar_prefixo_vaga_mistral5(EstadoVagaMistral5HIP& vaga,PrefixoSalvoMistral5HIP& prefixo,
+                                  uint32_t pos,const std::vector<ImagemVagaM5>& imagens) {
+    if(!prefixo.alocado || pos==0u || vaga.historico_tokens.size()<pos || !vaga.ultimo_oculto_pronto) {
+        throw std::runtime_error("mistral5: invalid state while saving per-slot prefix snapshot");
+    }
+    const size_t bs=size_t(EstadoVagaMistral5HIP::FLOATS_S_TOTAL)*sizeof(float);
+    const size_t bc=size_t(EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL)*sizeof(float);
+    const size_t bo=size_t(dimensoes_mistral5::OCULTO)*sizeof(uint16_t);
+    if(hipMemcpyAsync(prefixo.gdp_s,vaga.gdp_estado_s_bloco,bs,hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipMemcpyAsync(prefixo.gdp_conv,vaga.gdp_conv_bloco,bc,hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipMemcpyAsync(prefixo.oculto_ultimo,vaga.buf_oculto_ultimo,bo,hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipStreamSynchronize(vaga.stream_exec)!=hipSuccess) {
+        vaga.contaminada=true;
+        prefixo.invalidar();
+        throw std::runtime_error("mistral5: D2D save of per-slot prefix snapshot failed");
+    }
+    prefixo.imagens_guarda.clear();
+    for(const auto& im:imagens) {
+        if(im.inicio<pos) prefixo.imagens_guarda.push_back({im.inicio,im.h_m,im.w_m,im.hash});
+    }
+    prefixo.historico_tokens.assign(vaga.historico_tokens.begin(),vaga.historico_tokens.begin()+ptrdiff_t(pos));
+    prefixo.posicao_guarda=pos;
+    prefixo.fnv_guarda=fnv1a64_prefixo_m5(prefixo.historico_tokens.data(),pos,imagens,prefixo.imagens_guarda);
+}
+
+/**
+ * Restaura a vaga para a fronteira `G = prefixo.posicao_guarda` via D2D (`30,19 MiB`) preservando KV DSA `[0..G-1]`
+ * e KV MTP `[0..G-2]`, repondo `buf_oculto_ultimo`, `historico_tokens` e contadores adaptativos.
+ *
+ * @param vaga vaga a restaurar
+ * @param prefixo snapshot válido guardado anteriormente na mesma vaga
+ * @return void
+ * @throws std::runtime_error vaga contaminada ou falha HIP
+ */
+void restaurar_vaga_do_prefixo_mistral5(EstadoVagaMistral5HIP& vaga,const PrefixoSalvoMistral5HIP& prefixo) {
+    if(vaga.contaminada) {
+        throw std::runtime_error("mistral5: slot contaminated by an earlier HIP failure");
+    }
+    if(!prefixo.alocado || prefixo.posicao_guarda==0u || prefixo.historico_tokens.size()!=prefixo.posicao_guarda) {
+        throw std::runtime_error("mistral5: cannot restore from empty per-slot prefix snapshot");
+    }
+    const size_t bs=size_t(EstadoVagaMistral5HIP::FLOATS_S_TOTAL)*sizeof(float);
+    const size_t bc=size_t(EstadoVagaMistral5HIP::FLOATS_CONV_TOTAL)*sizeof(float);
+    const size_t bo=size_t(dimensoes_mistral5::OCULTO)*sizeof(uint16_t);
+    if(hipMemcpyAsync(vaga.gdp_estado_s_bloco,prefixo.gdp_s,bs,hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipMemcpyAsync(vaga.gdp_conv_bloco,prefixo.gdp_conv,bc,hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipMemcpyAsync(vaga.buf_oculto_ultimo,prefixo.oculto_ultimo,bo,hipMemcpyDeviceToDevice,vaga.stream_exec)!=hipSuccess ||
+       hipStreamSynchronize(vaga.stream_exec)!=hipSuccess) {
+        vaga.contaminada=true;
+        throw std::runtime_error("mistral5: D2D restore of per-slot prefix snapshot failed");
+    }
+    const uint32_t g=prefixo.posicao_guarda;
+    vaga.posicao_atual=g;
+    vaga.mtp_kv_posicao=g-1u;
+    vaga.ultimo_oculto_pronto=true;
+    vaga.mtp_ema_aceitos=2.5f;
+    vaga.mtp_pular_restantes=0u;
+    vaga.mtp_pausa_atual=4u;
+    vaga.mtp_rodadas_baixas=0u;
+    vaga.mtp_streak_cheio=0u;
+    vaga.mtp_em_m4=false;
+    vaga.historico_tokens=prefixo.historico_tokens;
+    vaga.lookup_falhas_seguidas=0u;
+    vaga.lookup_pular_restantes=0u;
+    vaga.amostragem={};
+}
 
 /** Estado de sessão de protocolo LOTE-MUX v1 associado a cada vaga `EstadoVagaMistral5HIP`. */
 struct SessaoVagaMistral5 {
     EstadoVagaMistral5HIP vaga;
+    PrefixoSalvoMistral5HIP prefixo;
     uint32_t total_prompt=0u;
     uint32_t recebidos=0u;
+    uint32_t base_reaproveitada=0u;
+    uint32_t guarda_alvo=0u;
     uint32_t max_saida=0u;
     int32_t ultimo_token=-1;
     bool ativa=false;
+    bool assinatura_imagens_conferida=false;
+    bool viu_imagem_pixels=false;
     std::vector<ImagemVagaM5> imagens;
     uint32_t linhas_visao_usadas=0u;
+    uint32_t linhas_visao_declaradas=0u;
 };
 
 /**
@@ -738,7 +968,10 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
         BlocoZerosGDPMistral5 zeros_gdp;
         zeros_gdp.inicializar();
         std::vector<SessaoVagaMistral5> sessoes(o.vagas);
-        for(auto& s:sessoes) s.vaga.inicializar(o.contexto,16u,o.imagem_linhas_max);
+        for(auto& s:sessoes) {
+            s.vaga.inicializar(o.contexto,16u,o.imagem_linhas_max);
+            if(o.prefixo_por_vaga) s.prefixo.inicializar();
+        }
         executor.reservar_arena(o.contexto);
 
 #if !defined(__HIP_DEVICE_COMPILE__)
@@ -750,9 +983,14 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
         }
 #endif
 
-        // Linha de prontidão compatível com protocolo_lote.MARCA_PRONTO_LOTE ("serve MTP pronto k=3 ... lote=<N>")
-        std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d lote=%u\n",
-                     o.contexto,o.kv_cache.c_str(),int(pesos_ativos->delta_e8m0),o.vagas);
+        // Linha de prontidão compatível com protocolo_lote.MARCA_PRONTO_LOTE ("serve MTP pronto k=3 ... lote=<N> [prefixo=vaga]")
+        if(o.prefixo_por_vaga) {
+            std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d lote=%u prefixo=vaga\n",
+                         o.contexto,o.kv_cache.c_str(),int(pesos_ativos->delta_e8m0),o.vagas);
+        } else {
+            std::fprintf(stderr,"serve MTP pronto k=3 modelo=mistral-5-nano contexto=%u kv_cache=%s delta_e8m0=%d lote=%u\n",
+                         o.contexto,o.kv_cache.c_str(),int(pesos_ativos->delta_e8m0),o.vagas);
+        }
         std::fflush(stderr);
 
         auto responder_recusado=[&](const std::string& motivo) {
@@ -787,10 +1025,37 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 uint32_t masc_am=0u;
                 bool extra_invalido=false;
                 std::string erro_am;
+                std::vector<std::string> extras_reap;
                 while(iss>>extra) {
-                    if(!megakernel::amostragem::analisar_campo_amostragem(extra,cfg_am,masc_am,erro_am)) {
+                    std::string err_campo;
+                    if(megakernel::amostragem::analisar_campo_amostragem(extra,cfg_am,masc_am,err_campo)) continue;
+                    if(!err_campo.empty()) {
+                        erro_am=err_campo;
                         extra_invalido=true;
                         break;
+                    }
+                    extras_reap.push_back(extra);
+                }
+                uint64_t base_reap=0ull,fnv_reap=0ull;
+                if(!extra_invalido && !extras_reap.empty()) {
+                    if(!o.prefixo_por_vaga) {
+                        erro_am="prefix reuse unavailable in this exchange (no lote_prefixo_reaproveitado=vaga)";
+                        extra_invalido=true;
+                    } else if(extras_reap.size()!=2u ||
+                              extras_reap[0].rfind("reaproveitar=",0)!=0 ||
+                              extras_reap[1].rfind("fnv=",0)!=0) {
+                        erro_am="entrar requires <total> <maximo> [reaproveitar=<G> fnv=<hex>]";
+                        extra_invalido=true;
+                    } else {
+                        const std::string s_base=extras_reap[0].substr(13);
+                        const std::string s_fnv=extras_reap[1].substr(4);
+                        if(!analisar_u64_estrito(s_base,base_reap) || base_reap==0ull || (base_reap%2048ull)!=0ull) {
+                            erro_am="reaproveitar requires a multiple of 2048 greater than zero";
+                            extra_invalido=true;
+                        } else if(s_fnv.size()!=16u || !analisar_hex64_estrito(s_fnv,fnv_reap)) {
+                            erro_am="fnv requires 16 lowercase hexadecimal digits";
+                            extra_invalido=true;
+                        }
                     }
                 }
                 if(extra_invalido || !analisar_u64_estrito(s_total,total) || !analisar_u64_estrito(s_max,maximo) ||
@@ -801,12 +1066,36 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 }
                 auto& s=sessoes[size_t(slot)];
                 if(s.ativa) { responder_recusado_seq(uint32_t(slot),"slot occupied"); continue; }
-                resetar_vaga_mistral5_inplace(s.vaga,zeros_gdp);
+                if(base_reap>0ull) {
+                    if(base_reap>=total) {
+                        responder_recusado_seq(uint32_t(slot),"reaproveitar outside 1 to total-1");
+                        continue;
+                    }
+                    if(base_reap!=uint64_t(s.prefixo.posicao_guarda)) {
+                        responder_recusado_seq(uint32_t(slot),
+                                               "reaproveitar="+std::to_string(base_reap)+" outside the saved prefix ("+
+                                               std::to_string(s.prefixo.posicao_guarda)+")");
+                        continue;
+                    }
+                    if(fnv_reap!=s.prefixo.fnv_guarda) {
+                        responder_recusado_seq(uint32_t(slot),"prefix ids fnv differs from the saved prefix");
+                        continue;
+                    }
+                    restaurar_vaga_do_prefixo_mistral5(s.vaga,s.prefixo);
+                } else {
+                    if(o.prefixo_por_vaga) s.prefixo.invalidar();
+                    resetar_vaga_mistral5_inplace(s.vaga,zeros_gdp);
+                }
                 s.vaga.amostragem=cfg_am;
                 s.imagens.clear();
                 s.linhas_visao_usadas=0u;
+                s.linhas_visao_declaradas=0u;
+                s.viu_imagem_pixels=false;
+                s.assinatura_imagens_conferida=false;
                 s.total_prompt=uint32_t(total);
-                s.recebidos=0u;
+                s.base_reaproveitada=uint32_t(base_reap);
+                s.recebidos=uint32_t(base_reap);
+                s.guarda_alvo=o.prefixo_por_vaga ? ((uint32_t(total)/2048u)*2048u) : 0u;
                 s.max_saida=uint32_t(maximo);
                 s.ultimo_token=-1;
                 s.ativa=true;
@@ -827,9 +1116,12 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                     s.ativa=false;
                     s.imagens.clear();
                     s.linhas_visao_usadas=0u;
+                    s.linhas_visao_declaradas=0u;
+                    s.viu_imagem_pixels=false;
+                    s.assinatura_imagens_conferida=false;
                     responder_recusado_seq(uint32_t(slot),motivo);
                 };
-                if(s.recebidos>0u) {
+                if(s.recebidos>s.base_reaproveitada) {
                     recusar_img("imagem after prompt tokens"); continue;
                 }
                 if(!torre_pixtral) {
@@ -846,15 +1138,33 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 const uint64_t linhas64=gh*gw;
                 const uint64_t span64=gh*(gw+1ull);
                 if(linhas64==0ull || linhas64>uint64_t(o.imagem_linhas_max) ||
-                   uint64_t(s.linhas_visao_usadas)+linhas64>uint64_t(o.imagem_linhas_max) ||
+                   uint64_t(s.linhas_visao_declaradas)+linhas64>uint64_t(o.imagem_linhas_max) ||
                    span64>uint64_t(s.total_prompt)-ini) {
                     recusar_img("above imagem_linhas_max or prompt length"); continue;
                 }
                 if(!s.imagens.empty() && ini<uint64_t(s.imagens.back().inicio)+uint64_t(s.imagens.back().span_prompt())) {
                     recusar_img("overlapping or out-of-order images"); continue;
                 }
+                if(s_fonte=="prefixo") {
+                    std::string sobra;
+                    if(iss>>sobra) {
+                        recusar_img("imagem prefixo without fields after the source"); continue;
+                    }
+                    if(s.viu_imagem_pixels) {
+                        recusar_img("imagem prefixo after an image with vectors in the same request"); continue;
+                    }
+                    if(s.base_reaproveitada==0u || ini+span64>uint64_t(s.base_reaproveitada)) {
+                        recusar_img("imagem prefixo outside the reused base ("+std::to_string(s.base_reaproveitada)+")");
+                        continue;
+                    }
+                    s.imagens.push_back({uint32_t(ini),uint32_t(gh),uint32_t(gw),0u,hash_u64,true});
+                    s.linhas_visao_declaradas+=uint32_t(linhas64);
+                    std::fprintf(protocolo,"imagem %u %u\n",uint32_t(slot),s.linhas_visao_declaradas);
+                    std::fflush(protocolo);
+                    continue;
+                }
                 if(s_fonte!="pixels") {
-                    recusar_img("mistral5 supports only pixels source in imagem"); continue;
+                    recusar_img("mistral5 supports only pixels or prefixo source in imagem"); continue;
                 }
                 std::string s_sec,s_off,s_bytes,extra;
                 uint64_t off_b=0ull,tam_b=0ull;
@@ -880,9 +1190,11 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 const uint32_t off_emb=s.linhas_visao_usadas;
                 uint16_t* dst_emb=s.vaga.buf_visao_emb+uint64_t(off_emb)*uint64_t(dimensoes_mistral5::OCULTO);
                 torre_pixtral->executar_imagem(pixels,uint32_t(gh),uint32_t(gw),dst_emb,s.vaga.stream_exec);
-                s.imagens.push_back({uint32_t(ini),uint32_t(gh),uint32_t(gw),off_emb});
+                s.imagens.push_back({uint32_t(ini),uint32_t(gh),uint32_t(gw),off_emb,hash_u64,false});
                 s.linhas_visao_usadas+=uint32_t(linhas64);
-                std::fprintf(protocolo,"imagem %u %u\n",uint32_t(slot),s.linhas_visao_usadas);
+                s.linhas_visao_declaradas+=uint32_t(linhas64);
+                s.viu_imagem_pixels=true;
+                std::fprintf(protocolo,"imagem %u %u\n",uint32_t(slot),s.linhas_visao_declaradas);
                 std::fflush(protocolo);
             } else if(cmd=="bloco") {
                 std::string s_slot,s_pos;
@@ -894,13 +1206,30 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 auto& s=sessoes[size_t(slot)];
                 if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
                 auto recusar_bloco=[&](const std::string& motivo) {
+                    const bool antes_gpu=(s.recebidos==s.base_reaproveitada);
+                    if(o.prefixo_por_vaga && !antes_gpu) s.prefixo.invalidar();
                     s.ativa=false;
                     s.imagens.clear();
                     s.linhas_visao_usadas=0u;
+                    s.linhas_visao_declaradas=0u;
+                    s.viu_imagem_pixels=false;
+                    s.assinatura_imagens_conferida=false;
                     responder_recusado_seq(uint32_t(slot),motivo);
                 };
                 if(!analisar_u64_estrito(s_pos,pos) || pos!=uint64_t(s.recebidos)) {
                     recusar_bloco("invalid position in bloco"); continue;
+                }
+                if(!s.assinatura_imagens_conferida) {
+                    if(s.base_reaproveitada>0u) {
+                        std::vector<ImagemGuardadaM5> antes_base;
+                        for(const auto& im:s.imagens) {
+                            if(im.inicio<s.base_reaproveitada) antes_base.push_back({im.inicio,im.h_m,im.w_m,im.hash});
+                        }
+                        if(antes_base!=s.prefixo.imagens_guarda) {
+                            recusar_bloco("reused prefix images differ from saved prefix"); continue;
+                        }
+                    }
+                    s.assinatura_imagens_conferida=true;
                 }
                 const uint32_t restante=s.total_prompt-s.recebidos;
                 std::vector<int32_t> ids;
@@ -925,10 +1254,14 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 }
                 for(size_t off=0u;off<ids.size();) {
                     const size_t rem=ids.size()-off;
-                    const bool usar_wmma=(o.usar_prefill_wmma && rem>=16u);
+                    size_t lim_chunk=rem;
+                    if(o.prefixo_por_vaga && s.recebidos<s.guarda_alvo) {
+                        lim_chunk=std::min<size_t>(lim_chunk,size_t(s.guarda_alvo-s.recebidos));
+                    }
+                    const bool usar_wmma=(o.usar_prefill_wmma && lim_chunk>=16u);
                     const uint32_t chunk=usar_wmma
-                        ? uint32_t(std::min<size_t>(ArenaPrefillMistral5HIP::M_MAX,rem))
-                        : uint32_t(std::min<size_t>(16u,rem));
+                        ? uint32_t(std::min<size_t>(ArenaPrefillMistral5HIP::M_MAX,lim_chunk))
+                        : uint32_t(std::min<size_t>(16u,lim_chunk));
                     const bool eh_ultimo=(s.recebidos+chunk==s.total_prompt);
                     bool tem_v=false;
                     if(map_rc>0) {
@@ -945,6 +1278,9 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                     }
                     s.recebidos+=chunk;
                     off+=chunk;
+                    if(o.prefixo_por_vaga && deve_guardar_fronteira_prefixo_m5(s.recebidos,s.base_reaproveitada,s.guarda_alvo)) {
+                        salvar_prefixo_vaga_mistral5(s.vaga,s.prefixo,s.recebidos,s.imagens);
+                    }
                 }
                 if(s.recebidos==s.total_prompt) {
                     std::fprintf(protocolo,"argmax %u %d\n",uint32_t(slot),s.ultimo_token);
@@ -963,14 +1299,31 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 auto& s=sessoes[size_t(slot)];
                 if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
                 auto recusar_passo=[&](const std::string& motivo) {
+                    const bool antes_gpu=(s.recebidos==s.base_reaproveitada);
+                    if(o.prefixo_por_vaga && !antes_gpu) s.prefixo.invalidar();
                     s.ativa=false;
                     s.imagens.clear();
                     s.linhas_visao_usadas=0u;
+                    s.linhas_visao_declaradas=0u;
+                    s.viu_imagem_pixels=false;
+                    s.assinatura_imagens_conferida=false;
                     responder_recusado_seq(uint32_t(slot),motivo);
                 };
                 if(!analisar_i64_estrito(s_id,tid) || tid<0 || tid>=dimensoes_mistral5::VOCABULARIO ||
                    !analisar_u64_estrito(s_pos,pos) || pos!=uint64_t(s.recebidos) || s.recebidos>=s.total_prompt) {
                     recusar_passo("invalid parameters in passo"); continue;
+                }
+                if(!s.assinatura_imagens_conferida) {
+                    if(s.base_reaproveitada>0u) {
+                        std::vector<ImagemGuardadaM5> antes_base;
+                        for(const auto& im:s.imagens) {
+                            if(im.inicio<s.base_reaproveitada) antes_base.push_back({im.inicio,im.h_m,im.w_m,im.hash});
+                        }
+                        if(antes_base!=s.prefixo.imagens_guarda) {
+                            recusar_passo("reused prefix images differ from saved prefix"); continue;
+                        }
+                    }
+                    s.assinatura_imagens_conferida=true;
                 }
                 const int32_t id32=int32_t(tid);
                 std::vector<int32_t> vis_idx;
@@ -1039,7 +1392,10 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 s.ativa=false;
                 s.imagens.clear();
                 s.linhas_visao_usadas=0u;
-                s.total_prompt=s.recebidos=s.max_saida=0u;
+                s.linhas_visao_declaradas=0u;
+                s.viu_imagem_pixels=false;
+                s.assinatura_imagens_conferida=false;
+                s.total_prompt=s.recebidos=s.base_reaproveitada=s.guarda_alvo=s.max_saida=0u;
                 s.ultimo_token=-1;
                 std::fprintf(protocolo,"fim %u\n",uint32_t(slot));
                 std::fflush(protocolo);

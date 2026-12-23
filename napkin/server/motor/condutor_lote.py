@@ -200,7 +200,8 @@ class CondutorLote:
                  politica_lote_npu: str = POLITICA_LOTE_NPU_PADRAO,
                  janela_d0_s: float = JANELA_NPU_D0_PADRAO_S,
                  limite_blocos_d0_com_decode: int = 4,
-                 fatiar_prefill_com_decode: bool = False):
+                 fatiar_prefill_com_decode: bool = False,
+                 radix_ativo: bool = True):
         """Guarda o canal e sobe a thread do condutor.
 
         @param comando função que envia uma linha (sem quebra) e devolve a resposta (sem espaços nas pontas).
@@ -216,6 +217,10 @@ class CondutorLote:
         @param politica_lote_npu política de escalonamento temporal NPU (A4.4: `sempre` ou `agrupar_prefill_d0`;
                padrão `sempre`). Altera somente a ordem temporal, nunca a rota NPU vs GPU.
         @param janela_d0_s duração máxima (em segundos) após um bloco NPU durante a qual a NPU permanece em D0.
+        @param limite_blocos_d0_com_decode máximo de blocos NPU agrupados enquanto há decode em curso.
+        @param fatiar_prefill_com_decode fatiar blocos de prefill grandes quando há decode ativo em paralelo.
+        @param radix_ativo quando falso (ex.: Mistral 5 Fase 1 sem pool Radix cross-vaga no HOST), mantém apenas o
+               prefixo local por vaga sem popular o espelho `ArvorePrefixoRadix`.
         @return None
         @throws ValueError capacidade < 1, prefixo por vaga sem capacidade de linha >= 2048, política inválida ou
                 janela_d0_s <= 0.
@@ -259,6 +264,7 @@ class CondutorLote:
         self._prefixos_mv: list[memoryview | None] = [None] * capacidade
         self._fnv_prefixos: list[int | None] = [None] * capacidade
         self._uso_prefixos = [0] * capacidade
+        self._radix_ativo = bool(radix_ativo)
         self._radix = ArvorePrefixoRadix()
         self._hashes_ids: list[tuple[list[int], memoryview | None, int]] = []
         self._geracao_admissao = 0
@@ -355,8 +361,8 @@ class CondutorLote:
                         (s.guarda or 0, s.consumidos, s.chave, s.chave_mv)
                         for s in self._vagas
                         if s is not None and s.estado in ("admitting", "reading")
-                    ]
-                    nos_radix = self._radix.retrato_nos()
+                    ] if self._radix_ativo else []
+                    nos_radix = self._radix.retrato_nos() if self._radix_ativo else ()
                     prefixos_livres = [
                         (v, self._prefixos[v], self._prefixos_mv[v], self._fnv_prefixos[v], self._uso_prefixos[v])
                         for v in livres
@@ -676,6 +682,8 @@ class CondutorLote:
         @return bool True se compensa aguardar essa vaga finalizar a guarda G para reaproveitar via Radix.
         @llmdoc Evita que requisições concorrentes com o mesmo system prompt/documento façam prefill frio duplicado.
         """
+        if not self._radix_ativo:
+            return False
         ids_mv = empacotar_ids_i32(ids)
         total = len(ids)
         base_radix, _ = self._radix.consultar_melhor(ids, ids_mv)
@@ -1100,7 +1108,7 @@ class CondutorLote:
             for imagem in s.imagens:
                 tokens = imagem.t * imagem.h * imagem.w
                 linhas_vetor += tokens
-                if s.base and imagem.inicio + tokens <= s.base:
+                if s.base and imagem.fim_prompt <= s.base:
                     # Imagem inteira no prefixo reaproveitado: o KV dela já está no motor, a torre não roda de novo.
                     imagem = replace(imagem, fonte=FONTE_IMAGEM_PREFIXO)
                 elif imagem.fonte == FONTE_IMAGEM_PREFIXO:
@@ -1218,7 +1226,7 @@ class CondutorLote:
                 self._prefixos_mv[s.vaga] = s.chave_mv[:pos_novo] if s.chave_mv is not None else None
                 self._fnv_prefixos[s.vaga] = fnv_pos
                 self._uso_prefixos[s.vaga] = s.ordem
-                if fnv_pos is not None:
+                if self._radix_ativo and fnv_pos is not None:
                     self._radix.registrar(s.chave[:pos_novo], pos_novo, fnv_pos)
                 self._geracao_admissao += 1
                 self._condicao.notify_all()

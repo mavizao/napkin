@@ -1097,8 +1097,17 @@ struct EstadoVagaMistral5HIP {
  */
 struct ArenaPrefillMistral5HIP {
     static constexpr uint32_t M_MAX = 4096u;
-    static constexpr uint32_t DSA_LOTE_MAX_M = 64u;
-    static constexpr uint32_t DSA_LOTE_SCORES_FLOATS = 4u * 1024u * 1024u;  ///< 16 MiB fixos (64×64k ou 16×262k)
+    static constexpr uint32_t MOE_MT_PREFILL = 64u;
+    static constexpr uint32_t MOE_PASSAS_MAX =
+        uint32_t(dimensoes_mistral5::EXPERTS) + (M_MAX * uint32_t(dimensoes_mistral5::TOPK) - 1u) / MOE_MT_PREFILL;
+    static constexpr uint32_t DSA_LOTE_MAX_M = M_MAX;
+    static constexpr uint32_t DSA_LOTE_SCORES_MALL_FLOATS = 4u * 1024u * 1024u;  ///< 16 MiB alvo residente na MALL (32 MiB)
+    static constexpr uint32_t DSA_LOTE_MIN_SATURACAO = 128u;                     ///< piso de CTAs para saturar 40 CUs em 64k..262k
+    static constexpr size_t DSA_LOTE_SCORES_CAP_FLOATS =
+        (size_t(M_MAX) * dimensoes_mistral5::TOPK * dimensoes_mistral5::MOE_INTERMEDIARIO * sizeof(uint16_t)) / sizeof(float);
+    static_assert(size_t(DSA_LOTE_MAX_M) * dimensoes_mistral5::DSA_TOPK * sizeof(int32_t) <=
+                      size_t(M_MAX) * dimensoes_mistral5::TOPK * dimensoes_mistral5::MOE_LATENTE * sizeof(float),
+                  "buf_moe_parcial_f32 must accommodate DSA top-k indices for DSA_LOTE_MAX_M tokens");
     bool pronta = false;
 
     uint16_t* wide_buf = nullptr;          ///< [M_MAX, 3, 3072] BF16
@@ -1128,14 +1137,14 @@ struct ArenaPrefillMistral5HIP {
     float* buf_moe_parcial_f32 = nullptr;  ///< [M_MAX, 10, 768] FP32
     uint32_t* buf_cnt_exp = nullptr;       ///< [512] uint32
     uint32_t* buf_off_exp = nullptr;       ///< [512] uint32
-    uint32_t* buf_ordem_exp = nullptr;     ///< [512] uint32 experts do mais ao menos carregado
+    uint16_t* buf_passa_exp = nullptr;     ///< [MOE_PASSAS_MAX] uint16 expert_id de cada passada paralela
+    uint16_t* buf_passa_p0 = nullptr;      ///< [MOE_PASSAS_MAX] uint16 deslocamento p0 de cada passada paralela
+    uint32_t* buf_num_passas = nullptr;    ///< [1] uint32 total efetivo de passadas ativas
     uint16_t* buf_pares_tok = nullptr;     ///< [M_MAX * 10] uint16
     uint8_t* buf_pares_slot = nullptr;     ///< [M_MAX * 10] uint8
     uint16_t* buf_mtp_cat = nullptr;       ///< [M_MAX, 6144] BF16
     int32_t* buf_tokens_in = nullptr;      ///< [M_MAX] int32
     int32_t* buf_visao_idx = nullptr;      ///< [M_MAX] int32
-    float* buf_scores_dsa_lote = nullptr;  ///< [4M] FP32 (16 MiB fixos para sub-lotes esparsos DSA)
-    int32_t* buf_topk_dsa_lote = nullptr;  ///< [64, 2048] int32 (512 KiB fixos)
     std::vector<void*> alocacoes_;
 
     ArenaPrefillMistral5HIP() = default;
@@ -1186,14 +1195,14 @@ struct ArenaPrefillMistral5HIP {
         buf_moe_parcial_f32 = static_cast<float*>(alocar(M * TOPK * MOE_LATENTE * sizeof(float)));
         buf_cnt_exp = static_cast<uint32_t*>(alocar(size_t(EXPERTS) * sizeof(uint32_t)));
         buf_off_exp = static_cast<uint32_t*>(alocar(size_t(EXPERTS) * sizeof(uint32_t)));
-        buf_ordem_exp = static_cast<uint32_t*>(alocar(size_t(EXPERTS) * sizeof(uint32_t)));
+        buf_passa_exp = static_cast<uint16_t*>(alocar(size_t(MOE_PASSAS_MAX) * sizeof(uint16_t)));
+        buf_passa_p0 = static_cast<uint16_t*>(alocar(size_t(MOE_PASSAS_MAX) * sizeof(uint16_t)));
+        buf_num_passas = static_cast<uint32_t*>(alocar(sizeof(uint32_t)));
         buf_pares_tok = static_cast<uint16_t*>(alocar(M * TOPK * sizeof(uint16_t)));
         buf_pares_slot = static_cast<uint8_t*>(alocar(M * TOPK * sizeof(uint8_t)));
         buf_mtp_cat = static_cast<uint16_t*>(alocar(M * 2u * OCULTO * sizeof(uint16_t)));
         buf_tokens_in = static_cast<int32_t*>(alocar(M * sizeof(int32_t)));
         buf_visao_idx = static_cast<int32_t*>(alocar(M * sizeof(int32_t)));
-        buf_scores_dsa_lote = static_cast<float*>(alocar(size_t(DSA_LOTE_SCORES_FLOATS) * sizeof(float)));
-        buf_topk_dsa_lote = static_cast<int32_t*>(alocar(size_t(DSA_LOTE_MAX_M) * DSA_TOPK * sizeof(int32_t)));
         pronta = true;
     }
 
@@ -1567,7 +1576,8 @@ public:
 
     /**
      * Despacha a DSA esparsa de `tokens` posições consecutivas (Lightning Indexer -> top-2048 -> atenção) em sub-lotes
-     * paralelos, usando os `16 MiB` fixos de escores da arena compartilhada.
+     * paralelos amplos, reusando `buf_moe_h` (`320 MiB`) para escores e `buf_moe_parcial_f32` (`120 MiB`) para índices
+     * top-2048 (ambos inativos durante a atenção DSA, com `0 B` de VRAM adicional).
      *
      * @tparam ATENCAO_WMMA verdadeiro no prefill (1 grupo de trabalho por token, para blocos grandes); falso no
      *   decode/draft (32 grupos por token, que ocupam a GPU mesmo com `M=1`)
@@ -1582,8 +1592,9 @@ public:
      * @param st fluxo HIP
      * @return void
      * @llmdoc Único ponto de despacho do indexador e da seleção em lote, usado pelo prefill e pelo decode/draft acima de
-     *   `2048`. O resultado de cada token depende só da posição dele, não da divisão em sub-lotes, o que sustenta `δ = 0`
-     *   entre `M=1` e verify `M=2..4`. A arena já vem reservada da abertura do motor (`reservar_arena`).
+     *   `2048`. A política híbrida mantém o buffer de escores em `~24 MiB` (residente na MALL de `32 MiB`) em contextos
+     *   `4k..32k` e preserva piso de `128` CTAs em `64k..262k` (até o teto de `320 MiB` de `buf_moe_h`), equilibrando os
+     *   sub-lotes para eliminar cauda e reduzindo dispatches em `10..20×` com `δ = 0` literal.
      */
     template <bool ATENCAO_WMMA>
     void lancar_dsa_esparsa_lote(const EstadoVagaMistral5HIP& vaga, int di, const uint16_t* q, const uint16_t* idx_q,
@@ -1591,14 +1602,24 @@ public:
                                  hipStream_t st) const {
         using namespace megakernel::mistral5;
         using namespace dimensoes_mistral5;
+        if (tokens == 0u) return;
         arena_prefill_.garantir();
         auto& ar = arena_prefill_;
+        float* scores_dsa = reinterpret_cast<float*>(ar.buf_moe_h);
+        int32_t* topk_dsa = reinterpret_cast<int32_t*>(ar.buf_moe_parcial_f32);
+        const uint32_t comp_fim = pos_base + tokens;
+        const uint32_t cap_buf = std::max<uint32_t>(
+            1u, static_cast<uint32_t>(ArenaPrefillMistral5HIP::DSA_LOTE_SCORES_CAP_FLOATS / comp_fim));
+        const uint32_t alvo_mall = std::max<uint32_t>(
+            ArenaPrefillMistral5HIP::DSA_LOTE_MIN_SATURACAO,
+            ArenaPrefillMistral5HIP::DSA_LOTE_SCORES_MALL_FLOATS / comp_fim);
         const uint32_t sub_cap = std::min<uint32_t>(
-            ArenaPrefillMistral5HIP::DSA_LOTE_MAX_M,
-            std::max<uint32_t>(1u, ArenaPrefillMistral5HIP::DSA_LOTE_SCORES_FLOATS / (pos_base + tokens)));
+            ArenaPrefillMistral5HIP::DSA_LOTE_MAX_M, std::min<uint32_t>(cap_buf, alvo_mall));
+        const uint32_t n_sub = (tokens + sub_cap - 1u) / sub_cap;
+        const uint32_t sub_passo = (tokens + n_sub - 1u) / n_sub;
         for (uint32_t t0 = 0u; t0 < tokens; ) {
             const uint32_t pos_sub = pos_base + t0;
-            const uint32_t sub_m = std::min<uint32_t>(tokens - t0, sub_cap);
+            const uint32_t sub_m = std::min<uint32_t>(tokens - t0, sub_passo);
             const uint32_t comp_max = pos_sub + sub_m;
             if (comp_max > DSA_TOPK) {
                 hipLaunchKernelGGL(dsa_indexador_pontuar_lote_m5,
@@ -1607,20 +1628,20 @@ public:
                                    dim3(256u), 0, st,
                                    idx_q + uint64_t(t0) * DSA_IDX_DIM_Q, idx_pesos + uint64_t(t0) * DSA_IDX_CABECAS,
                                    vaga.tabela_paginas, vaga.dsa_idx_k_fp8[di], vaga.dsa_idx_k_esc[di],
-                                   ar.buf_scores_dsa_lote, pos_sub, sub_m, comp_max);
+                                   scores_dsa, pos_sub, sub_m, comp_max);
                 checar_lancamento_hip("dsa_indexador_pontuar_lote_m5");
                 hipLaunchKernelGGL(mistral5_dsa_topk_selecionar_lote_m5, dim3(sub_m), dim3(256u), 0, st,
-                                   ar.buf_scores_dsa_lote, ar.buf_topk_dsa_lote, pos_sub, sub_m, comp_max);
+                                   scores_dsa, topk_dsa, pos_sub, sub_m, comp_max);
                 checar_lancamento_hip("mistral5_dsa_topk_selecionar_lote_m5");
             }
             if constexpr (ATENCAO_WMMA) {
                 hipLaunchKernelGGL(dsa_atender_mqa16_fp8_wmma_esparso_lote_m5, dim3(sub_m), dim3(64u), 0, st,
-                                   q + uint64_t(t0) * DSA_DIM_Q, vaga.tabela_paginas, ar.buf_topk_dsa_lote,
+                                   q + uint64_t(t0) * DSA_DIM_Q, vaga.tabela_paginas, topk_dsa,
                                    vaga.dsa_k_fp8[di], vaga.dsa_k_esc[di], vaga.dsa_v_fp8[di], vaga.dsa_v_esc[di],
                                    saida + uint64_t(t0) * DSA_DIM_Q, pos_sub, sub_m);
                 checar_lancamento_hip("dsa_atender_mqa16_fp8_wmma_esparso_lote_m5");
             } else {
-                lancar_atencao_dividida(vaga, di, q + uint64_t(t0) * DSA_DIM_Q, ar.buf_topk_dsa_lote,
+                lancar_atencao_dividida(vaga, di, q + uint64_t(t0) * DSA_DIM_Q, topk_dsa,
                                         saida + uint64_t(t0) * DSA_DIM_Q, nullptr, pos_sub, sub_m, st);
             }
             t0 += sub_m;
@@ -2420,7 +2441,12 @@ public:
             checar_lancamento_hip("wide_residual_ler(prefill)");
         };
 
-        // Ramo roteado do MoE até o agrupamento dos tokens por expert.
+        // Ramo roteado do MoE até o agrupamento dos tokens em passadas paralelas por expert.
+        const uint32_t total_pares_moe = n_tokens * uint32_t(TOPK);
+        const uint32_t passas_max_bloco =
+            std::min<uint32_t>(uint32_t(EXPERTS), total_pares_moe) +
+            (total_pares_moe - 1u) / ArenaPrefillMistral5HIP::MOE_MT_PREFILL;
+        const bool cachear_pesos_moe = (n_tokens > 512u);
         auto preparar_moe = [&](const PesosBlocoMoEGPU& bm) {
             lancar_densa_wmma(bm.gate, ar.x_moe_norm, nullptr, ar.buf_router_logits, n_tokens, 0u, 0u, st);
             hipLaunchKernelGGL(moe_roteador_sigmoid_bias_m16, dim3(n_tokens), dim3(32u), 0, st,
@@ -2430,8 +2456,8 @@ public:
 
             lancar_densa_wmma(bm.down_proj, ar.x_moe_norm, ar.buf_latente_in, nullptr, n_tokens, 0u, 0u, st);
             hipLaunchKernelGGL(moe_latente_agrupar_m5, dim3(1u), dim3(256u), 0, st,
-                               ar.buf_expert_ids, ar.buf_cnt_exp, ar.buf_off_exp, ar.buf_ordem_exp,
-                               ar.buf_pares_tok, ar.buf_pares_slot, n_tokens);
+                               ar.buf_expert_ids, ar.buf_cnt_exp, ar.buf_off_exp, ar.buf_passa_exp,
+                               ar.buf_passa_p0, ar.buf_num_passas, ar.buf_pares_tok, ar.buf_pares_slot, n_tokens);
             checar_lancamento_hip("moe_latente_agrupar_m5");
         };
 
@@ -2457,11 +2483,19 @@ public:
                     const ArgsGdpM5 args_gdp = {ar.buf_gdp_in, g.qkv_conv1d, vaga.gdp_conv_q[desc.indice_gdp], ar.buf_gdp_bd,
                                                 g.a_log, g.dt_bias, g.o_norm, vaga.gdp_estado_s[desc.indice_gdp],
                                                 ar.buf_o_gdp, n_tokens, NORM_EPS};
-                    hipLaunchKernelGGL(gdp_com_moe_w1_m5,
-                                       dim3(uint32_t(GDP_CABECAS_V) + (MOE_INTERMEDIARIO / 128u) * EXPERTS), dim3(256u), 0, st,
-                                       args_gdp, ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp,
-                                       ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h, SQRELU_TANH_CLAMP,
-                                       ar.buf_ordem_exp);
+                    if (cachear_pesos_moe) {
+                        hipLaunchKernelGGL((gdp_com_moe_w1_m5<true>),
+                                           dim3(uint32_t(GDP_CABECAS_V) + (MOE_INTERMEDIARIO / 128u) * passas_max_bloco), dim3(256u), 0, st,
+                                           args_gdp, ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp,
+                                           ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h, SQRELU_TANH_CLAMP,
+                                           ar.buf_passa_exp, ar.buf_passa_p0, ar.buf_num_passas);
+                    } else {
+                        hipLaunchKernelGGL((gdp_com_moe_w1_m5<false>),
+                                           dim3(uint32_t(GDP_CABECAS_V) + (MOE_INTERMEDIARIO / 128u) * passas_max_bloco), dim3(256u), 0, st,
+                                           args_gdp, ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp,
+                                           ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h, SQRELU_TANH_CLAMP,
+                                           ar.buf_passa_exp, ar.buf_passa_p0, ar.buf_num_passas);
+                    }
                     checar_lancamento_hip("gdp_com_moe_w1_m5");
                 } else {
                     hipLaunchKernelGGL(gdp_recorrencia_h3_m16, dim3(GDP_CABECAS_V), dim3(256u), 0, st,
@@ -2531,16 +2565,34 @@ public:
                 const auto& bm = pesos_.moe[desc.indice_moe];
                 if (desc.indice_gdp < 0) {
                     preparar_moe(bm);
-                    hipLaunchKernelGGL((moe_latente_expert_wmma_m5<false>), dim3(MOE_INTERMEDIARIO / 128u, EXPERTS),
-                                       dim3(256u), 0, st, ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp,
-                                       ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h,
-                                       static_cast<float*>(nullptr), SQRELU_TANH_CLAMP, ar.buf_ordem_exp);
+                    if (cachear_pesos_moe) {
+                        hipLaunchKernelGGL((moe_latente_expert_wmma_m5<false, true>), dim3(MOE_INTERMEDIARIO / 128u, passas_max_bloco),
+                                           dim3(256u), 0, st, ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp,
+                                           ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h,
+                                           static_cast<float*>(nullptr), SQRELU_TANH_CLAMP, ar.buf_passa_exp, ar.buf_passa_p0,
+                                           ar.buf_num_passas);
+                    } else {
+                        hipLaunchKernelGGL((moe_latente_expert_wmma_m5<false, false>), dim3(MOE_INTERMEDIARIO / 128u, passas_max_bloco),
+                                           dim3(256u), 0, st, ar.buf_latente_in, bm.w1_dados, bm.w1_escalas, ar.buf_cnt_exp,
+                                           ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot, ar.buf_moe_h,
+                                           static_cast<float*>(nullptr), SQRELU_TANH_CLAMP, ar.buf_passa_exp, ar.buf_passa_p0,
+                                           ar.buf_num_passas);
+                    }
                     checar_lancamento_hip("moe_latente_expert_wmma_m5<w1>");
                 }
-                hipLaunchKernelGGL((moe_latente_expert_wmma_m5<true>), dim3(MOE_LATENTE / 128u, EXPERTS),
-                                   dim3(256u), 0, st, ar.buf_moe_h, bm.w2_dados, bm.w2_escalas, ar.buf_cnt_exp,
-                                   ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot,
-                                   static_cast<uint16_t*>(nullptr), ar.buf_moe_parcial_f32, 0.0f, ar.buf_ordem_exp);
+                if (cachear_pesos_moe) {
+                    hipLaunchKernelGGL((moe_latente_expert_wmma_m5<true, true>), dim3(MOE_LATENTE / 128u, passas_max_bloco),
+                                       dim3(256u), 0, st, ar.buf_moe_h, bm.w2_dados, bm.w2_escalas, ar.buf_cnt_exp,
+                                       ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot,
+                                       static_cast<uint16_t*>(nullptr), ar.buf_moe_parcial_f32, 0.0f, ar.buf_passa_exp,
+                                       ar.buf_passa_p0, ar.buf_num_passas);
+                } else {
+                    hipLaunchKernelGGL((moe_latente_expert_wmma_m5<true, false>), dim3(MOE_LATENTE / 128u, passas_max_bloco),
+                                       dim3(256u), 0, st, ar.buf_moe_h, bm.w2_dados, bm.w2_escalas, ar.buf_cnt_exp,
+                                       ar.buf_off_exp, ar.buf_pares_tok, ar.buf_pares_slot,
+                                       static_cast<uint16_t*>(nullptr), ar.buf_moe_parcial_f32, 0.0f, ar.buf_passa_exp,
+                                       ar.buf_passa_p0, ar.buf_num_passas);
+                }
                 checar_lancamento_hip("moe_latente_expert_wmma_m5<w2>");
 
                 hipLaunchKernelGGL(moe_latente_reduzir_norma_m5, dim3(n_tokens), dim3(192u), 0, st,
