@@ -2,6 +2,49 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 2.5.0 (2026-12-23)
+
+Mistral 5 Nano decodes 42 to 95% faster, reads prompts faster, and serves up to four requests at the same time. The
+Qwen models now fail with a clear error on logits that are not finite. All three engine packages are new:
+`engine-mistral-5-nano-v7`, `engine-qwen4-35b-a3b-v6` and `engine-qwen3.8-flash-next-v6`.
+
+### Before you update
+
+- **Run `napkin pull all` after `git pull`**, with the resident stopped. The server and the Mistral 5 Nano engine changed
+  together: do not keep the 2.4.0 engine with this version. If you compile the engine yourself, run `napkin build`
+  again. See [Updating](README.md#updating).
+- Coming from 2.4.0, there are no new Python packages and no new ROCm.
+
+### Mistral 5 Nano
+
+Windows 11, one slot, default mode, 85 W, against 2.4.0 in alternated runs:
+
+| | 512 tokens | 4,096 tokens | 8,192 tokens |
+|---|---|---|---|
+| Cold prefill, `--fast` | 1,286 → 1,607 tok/s | 1,966 → 2,232 tok/s | 1,935 → 2,254 tok/s |
+| Cold prefill, Normal | 1,126 → 1,448 tok/s | 1,734 → 2,183 tok/s | 1,704 → 2,174 tok/s |
+| Decode, `--fast` | 63.3 → 90.2 tok/s | 54.7 → 84.4 tok/s | 59.7 → 85.2 tok/s |
+| Decode, Normal | 36.6 → 71.3 tok/s | 35.8 → 62.4 tok/s | 35.9 → 62.2 tok/s |
+
+- **Requests in different slots now run together** instead of taking turns. Four requests reach 141 tok/s in total in
+  `--fast` (76 before) and 110 tok/s in Normal (47 before).
+- Decode with `temperature` is 37 to 70% faster in the default mode.
+- Saving the prompt for the next turn no longer adds a block to the prefill.
+- **The weights take more GPU memory**: 49.23 GiB in `--fast` (48.56 before) and 51.01 GiB in Normal (50.58 before).
+- Greedy output can differ from 2.4.0 in some words, because the order of the floating-point sums changed. Within 2.5.0
+  it is the same with and without speculative decoding, and with other requests running.
+- **With `temperature` above 0 and speculative decoding, the same `seed` can give another text when other requests run
+  at the same time.** The number of drafts now depends on how many requests are active.
+
+### Qwen models
+
+- A request whose logits are not finite (NaN or infinity) fails with an error that says so, in prefill and in decode.
+  Nothing of that request stays in the prefix cache.
+
+### HTTP server
+
+- When the engine stops with an error, the message now includes the cause.
+
 ## 2.4.0 (2026-12-23)
 
 Log probabilities, raw prompts and fixed-length output for benchmarks, prompt reuse between turns on Mistral 5 Nano, and

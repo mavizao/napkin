@@ -95,7 +95,7 @@ Native `gfx1151` port (`165` engine kernels + `4` resident kernels, `0 B/lane` s
 | Mode | Resident GPU (DXCore) | Total DXCore (`1×65k`–`4×65k`) | Pixtral 30L Vision |
 | :--- | :---: | :---: | :--- |
 | **`--fast`** (`gdn_mxfp4=6`, `lm_head` INT8) | **49.23 GiB** | **54.5–55.7 GiB** *(3.13–3.17 GiB host delta)* | `1024×1024` image prompt (`1,431` tokens): prefill at **2,041 `tok/s`** |
-| **Normal** (`INT8` dense, `lm_head` BF16) | **51.01 GiB** | **56.3–57.4 GiB** *(3.13–3.17 GiB host delta)* | same tower |
+| **Normal** (`INT8` dense, `lm_head` BF16) | **51.01 GiB** | **56.3–57.5 GiB** *(3.13–3.17 GiB host delta)* | same tower |
 
 "Was" is NAPKIN v2.4.0 on the same machine and prompts, in alternated runs. The table is for `--fast`; Normal decodes a `4,096`-token prompt at **62.4 `tok/s`** *(was 35.8)*. Concurrent requests share each trunk pass: `2` and `4` requests reach **114** and **141 `tok/s`** in total in `--fast` *(was 62 and 76)*, and `4` reach **110 `tok/s`** in Normal *(was 47)*. Greedy output is identical between `M=1`, `M=4`, the default regime, and concurrent requests. Conditions and the full history are in Section 12.3 of [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -257,7 +257,7 @@ cd C:\NAPKIN
 
 # 2. Download the weights and the engine (zero-PyTorch streaming converter for Qwen4)
 #    The engine package (engine build, NPU kernels, draft selection; 1.2 GB on Flash-Next, about 20 MB on Qwen4 and
-#    4 MB on Mistral 5 Nano) comes from GitHub Releases into kernels\<model-id>, with every part checked by SHA-256. Weights already in
+#    5 MB on Mistral 5 Nano) comes from GitHub Releases into kernels\<model-id>, with every part checked by SHA-256. Weights already in
 #    weights\<model-id> are not downloaded again.
 .\napkin pull                         # menu: Enter = recommended (Qwen3.8-Flash-Next), a number = one model, a = all
 .\napkin pull all                     # every model that fits, without the menu

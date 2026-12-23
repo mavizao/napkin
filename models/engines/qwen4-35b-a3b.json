@@ -235,18 +235,18 @@
   },
   "release": {
     "linux": {
-      "tag": "engine-qwen4-35b-a3b-v5",
+      "tag": "engine-qwen4-35b-a3b-v6",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine-linux.tar.001",
-          "bytes": 20346880,
-          "sha256": "3814ed3651213e38e45ba257b882677e78f8152d586809b50bf29ddaa685d3e2"
+          "bytes": 20142080,
+          "sha256": "1a223fc20b572f4968fb18126176e7a654b885deec07597dae80f386c31b5a51"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "3232552d47080ab4d71553c04e253e61febbb7da5523c734cf81f7d04a3df276",
+        "libnapkin-engine.so": "58da2dd7b67877f6be0fc0f112628a5010bc8ca6e12ed6c97fd1f1ed0a1defa1",
         "napkin-resident": "ea21bdab415af73bc2c65cbbe4a3e5fd87dc75c76ed743d890f7dbe970f2d162",
-        "build-receipt.tsv": "86d1cd17dbfa4f4288f55359bff9790f278f76fa308a6edda9707a6304d1d5cf"
+        "build-receipt.tsv": "3d4a4effeac1298ae34b49ef66bce79fe0499e7808fbd93c3e1080cae985e1be"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -255,18 +255,18 @@
       }
     },
     "windows": {
-      "tag": "engine-qwen4-35b-a3b-v5",
+      "tag": "engine-qwen4-35b-a3b-v6",
       "partes": [
         {
           "nome": "napkin-qwen4-35b-a3b-engine.tar.001",
-          "bytes": 19609600,
-          "sha256": "942fe980e0fa07a973cfa5f56ae12b7fe138e3fe9b767ef0bee174dc55755f97"
+          "bytes": 19404800,
+          "sha256": "5b3952bf64d018f25f016704acb95e42f6b9f5cfac62118dcf8d870729a3c055"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "87d9aa65b6eeb2be395f8cc4eb30b516902449e0d505704f24480a98e105e84b",
+        "napkin-engine.dll": "a97e5ef5217858d7c44ae06717f7948bae12c0668e83ac1d9a77320130fdb361",
         "napkin-resident.exe": "ed042cd46fac9a3ac8d46438cf46edf4ca760582f69967516ca647975f4a46ce",
-        "build-receipt.tsv": "7770cb60ee45048cd53a7d501a536c8c3bde7dcafba4eebfc847fd33eb938a56"
+        "build-receipt.tsv": "6bb547437cf612d6cd9b065bd75058bdffca8e1f9fcdf66f1ac87c3e49bae0f3"
       }
     }
   }

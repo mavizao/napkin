@@ -173,18 +173,18 @@
   },
   "release": {
     "linux": {
-      "tag": "engine-qwen3.8-flash-next-v5",
+      "tag": "engine-qwen3.8-flash-next-v6",
       "partes": [
         {
           "nome": "napkin-qwen3.8-flash-next-engine-linux.tar.001",
-          "bytes": 1224570880,
-          "sha256": "a35008cff96625c9162997f56911a865e26dfd331c6d7fc1336ad779800f01eb"
+          "bytes": 1224366080,
+          "sha256": "c223202410f658c52084fe5abfdb8d3a03d520dac19e0c3bc54ffad6769f2ab5"
         }
       ],
       "binarios": {
-        "libnapkin-engine.so": "ee2bc7656a8cd7b5695d714292a66cc99a0da7ce1dd02fdadb4da714eeec6e1d",
+        "libnapkin-engine.so": "a018114be1879afa0845159ab589c454d2300e77d57cc4a3317f235ae759e5da",
         "napkin-resident": "839a00563e819e0028cac15077792d3f618a758e86f6068ac1ee31a44f458851",
-        "build-receipt.tsv": "04818c0d9ba15b0d0921bc202eef63e81b8dd5ceb6d05e79c9c341291162ad80"
+        "build-receipt.tsv": "2f155bb6ae757eed506a19f8eda686e326ab7dbb74a74904cfd66865c09253f0"
       },
       "requisitos": {
         "glibc": "2.38",
@@ -193,18 +193,18 @@
       }
     },
     "windows": {
-      "tag": "engine-qwen3.8-flash-next-v5",
+      "tag": "engine-qwen3.8-flash-next-v6",
       "partes": [
         {
           "nome": "napkin-qwen3.8-flash-next-engine.tar.001",
-          "bytes": 1223843840,
-          "sha256": "e4aa621854b49c2f1eadde7f4355521f71916d5b1dda9e4841cc60277be1f051"
+          "bytes": 1223639040,
+          "sha256": "cd8cd558ba6db0a772512fd9fe40825ebdaa52674e4b97afc9c921ade3effd47"
         }
       ],
       "binarios": {
-        "napkin-engine.dll": "617886824e59459f2e51b44a50dc525b9dde579231bf1d7740c63fee709a1e94",
+        "napkin-engine.dll": "051e7acd2655f9a8b4e7294a69142b2a044ecdfaca6d354b4bb1493e0b1f1017",
         "napkin-resident.exe": "9d6ce3a97855c0c1159684768417f7acc2404f2e9ca1ec5c4e6315d2531cd50d",
-        "build-receipt.tsv": "663086dd5248aaa2451449fb5ad4f7e10f1d2f81c58580ede91cd11d3a2d379d"
+        "build-receipt.tsv": "f0bc5ef9bd91cdd40678229f77c68feb86cecd71d76e6e8fb01bfaf075147cc3"
       }
     }
   }

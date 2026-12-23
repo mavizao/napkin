@@ -500,7 +500,7 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Quantization & Scale Compression** | **Normal `INT8` Dense** & **Opt-in `MK395_GDN_MXFP4=6` (`--fast`)** + **Lossless `Delta-E8M0` v2.2** SMEM MoE scale compression | Cuts dense & MoE DRAM reads while shrinking 144 MoE scale banks by **−2.88 GiB** (`δ = 0` bit-exact) via `address_space(4)` scalar K$ prefetch in SGPRs. |
 | **Heterogeneous NPU + iGPU Prefill** | **XDNA 2 NPU E3 Bridge (`NPU_entrada`)** + **`128×256×64` WMMA (`Occ=8`)** + **`f4_moe_grande` VOPD (`Occ=8..10`)** + **`hipExtAnyOrderLaunch` GDN overlap** | Runs NPU prefill projections concurrently with RDNA 3.5 CUs; `pularCabeca` skips `finalHC + lm_head` on intermediate chunks; adaptive `2,048`-token slicing protects concurrent decode latency. |
 | **3-Tier Speculative Decoding (`B=1`)** | **Counter-Aware `Prompt Lookup`** (`n`-gram suffix disambiguation) + **`DFlash2 T=8` (`γ=7`)** 5-layer MXFP4 Split-K4 block-diffusion drafter + **`MTP k=3`** | Fills `8`-token WMMA verification tiles (`verify_t8`) in a single target forward pass; fused 5-tap target capture inside `densa_hc_cima` feeds `DFlash2` with zero extra launches. |
-| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `733` Windows COFF / `713` Linux ELF Flash-Next, `729` / `709` Qwen4, and `165` Mistral 5 Nano compiled `gfx1151` engine kernels (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes (`T = 0`) and amortizing MoE expert reads across concurrent slots. |
+| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `735` Windows COFF / `715` Linux ELF Flash-Next, `731` / `711` Qwen4, and `165` Mistral 5 Nano compiled `gfx1151` engine kernels (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes (`T = 0`) and amortizing MoE expert reads across concurrent slots. |
 | **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (`2,048`-token checkpoints) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
 
 ---
@@ -542,7 +542,7 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(Because Mistral 5 Nano's native FP8 DSA MQA-1 KV + indexer costs only `5.73 KiB/token` across all 9 layers, `4 × 262,144` = `1M` total dedicated KV fits in **`58.85 GiB`** total DXCore in `--fast` with `contaminado=False`, leaving `~50+ GiB` free on 128 GB without requiring a shared overcommit pool. The `4×131k → 4×262k` measured delta is `2.87 GiB`, matching `512k × 5.73 KiB = 2.866 GiB`.)*
 
-*(The matrix above was measured with the `512`-token prefill arena. The `2,048`-token arena adds `449 MiB` of GPU memory, whatever the slot count: peak DXCore went from `53.29` to `53.73 GiB` at `1 × 65,536`, `--fast`. The `4,096`-token arena of v2.3.0 is about `386 MiB` larger than the `2,048`-token one, computed from the buffer sizes. The column-major `w2` weights of this version raise the resident from `48.56` to `49.23 GiB` in `--fast` and from `50.58` to `51.01 GiB` in Normal, measured with DXCore right after the load; the table above predates them. In Normal the engine also builds the `112 MiB` triage plane of the `lm_head`, once for all slots.)*
+*(The matrix above was measured with the `512`-token prefill arena. The `2,048`-token arena adds `449 MiB` of GPU memory, whatever the slot count: peak DXCore went from `53.29` to `53.73 GiB` at `1 × 65,536`, `--fast`. The `4,096`-token arena of v2.3.0 is about `386 MiB` larger than the `2,048`-token one, computed from the buffer sizes. The column-major `w2` weights of v2.5.0 raise the resident from `48.56` to `49.23 GiB` in `--fast` and from `50.58` to `51.01 GiB` in Normal, measured with DXCore right after the load; the table above predates them. In Normal the engine also builds the `112 MiB` triage plane of the `lm_head`, once for all slots.)*
 
 **4-Shard Parallel Streaming Loader (`58.9 GiB` Checkpoint, `--fast`, `Delta-E8M0` `-2.140 GiB`, `contaminado=False`):**
 
@@ -581,9 +581,9 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(Memory requests now stay in flight across work-group barriers: the barrier waits only for LDS, and weights, activations, and GDP token inputs are requested two to four steps ahead. The GDP recurrence stores its LDS data so that all lanes hit distinct banks, the MXFP4 GEMM accumulates `4×4` WMMA fragments per wave in `128×256×64` tiles, and the expert MoE reads `128 B` of contiguous weights per row and starts each tile at a different column, so work-groups spread over the memory channels. The macro-block grew from `2,048` to `4,096` tokens, the busiest experts are dispatched first, and the GDP recurrence shares one dispatch with the expert MoE of the same block. The causal convolution runs inside the recurrence, each residual write is fused with the next residual read, and the DSA indexer now uses WMMA. Weights, precision, and top-k are unchanged. Conditions: `M=1` rows, median of three runs per cell on English prose, both builds alternating in the same resident session, no concurrent build. Absolute values drift by about `5%` between sessions. Parity: identical text between `M=1`, `M=4`, and the default regime on prompts of `512`, `2,044–2,047`, `4,096`, and `8,192` tokens, and with two slots running `8,192` and `8,200` tokens at once. The text differs from v2.2.0 because floating-point sums are taken in a different order.)*
 
-**Cold Text Prefill — v2.4.0 vs This Version (`B=1`, `85 W`, Windows 11):**
+**Cold Text Prefill — v2.4.0 vs v2.5.0 (`B=1`, `85 W`, Windows 11):**
 
-| Mode | Prompt Length | v2.4.0 (`tok/s`): `M=1` / `M=4` / default | This version (`tok/s`): `M=1` / `M=4` / default | Speedup (`M=1`) |
+| Mode | Prompt Length | v2.4.0 (`tok/s`): `M=1` / `M=4` / default | v2.5.0 (`tok/s`): `M=1` / `M=4` / default | Speedup (`M=1`) |
 | :--- | :--- | :---: | :---: | :---: |
 | **`--fast`** | **`512` tokens** | `1,292` / `1,285` / `1,286` | **`1,434`** / **`1,621`** / **`1,607`** | **`1.11×`** |
 |  | **`4,096` tokens** | `1,984` / `1,975` / `1,966` | **`2,282`** / **`2,327`** / **`2,232`** | **`1.15×`** |
@@ -617,7 +617,7 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 |  |  | `4,096` tokens | `2,183` | `2,259` | `+3.5%` | `63.2` | `64.3` | `+1.8%` |
 |  |  | `8,192` tokens | `2,174` | `2,227` | `+2.5%` | `63.4` | `64.1` | `+1.1%` |
 
-*(Same sources and prompts as this version in the table above, compiled again. The extra `8 W` help the prefill, which is bound by compute; decode is bound by memory bandwidth and stays within noise. Conditions: English prose, no concurrent build, median. At `85 W`: one run per cell in each resident load, four loads in `--fast` and two in Normal. At `93 W`: two runs per cell in each of two loads per mode, with the modes alternated. The `93 W` runs came after the `85 W` ones, not interleaved with them. Greedy text is identical at both limits. ¹ Not a real gain of that size: two of the four `85 W` samples were slow (`1,254` and `1,268`, against `1,600` and `1,602`), for a reason not found. ² Uneven cells: `M=1` decode in `--fast` swings between about `68` and `77 tok/s` from run to run at both limits, so these two changes are noise.)*
+*(Same sources and prompts as v2.5.0 in the table above, compiled again. The extra `8 W` help the prefill, which is bound by compute; decode is bound by memory bandwidth and stays within noise. Conditions: English prose, no concurrent build, median. At `85 W`: one run per cell in each resident load, four loads in `--fast` and two in Normal. At `93 W`: two runs per cell in each of two loads per mode, with the modes alternated. The `93 W` runs came after the `85 W` ones, not interleaved with them. Greedy text is identical at both limits. ¹ Not a real gain of that size: two of the four `85 W` samples were slow (`1,254` and `1,268`, against `1,600` and `1,602`), for a reason not found. ² Uneven cells: `M=1` decode in `--fast` swings between about `68` and `77 tok/s` from run to run at both limits, so these two changes are noise.)*
 
 **Pixtral 30L WMMA Vision Tower Validation (`128×128×64` WMMA GEMM + `BQ=64 × BKV=32` FlashAttention WMMA, `contaminado=False`):**
 
@@ -688,9 +688,9 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(Each wave requests the next weight rows before computing the current one, activations sit in LDS on distinct banks, all outputs of a wave are written in one memory round trip, and rows of `2 KiB` are read from different starting columns. Independent small projections share one dispatch, and the routed expert sum is fused with its `RMSNorm`. Compare the `ms/step` columns: the generated text changed with the order of the floating-point sums, and so did the draft acceptance. Same runs, conditions, and parity checks as the prefill table above.)*
 
-**Decode with Sparse `w2`, 1-Bit `lm_head` Triage and Queued Steps (`B=1`, `85 W`, Windows 11) — v2.4.0 vs This Version:**
+**Decode with Sparse `w2`, 1-Bit `lm_head` Triage and Queued Steps (`B=1`, `85 W`, Windows 11) — v2.4.0 vs v2.5.0:**
 
-| Mode | Decode Regime | Prompt | v2.4.0 → this version (`ms/step`) | v2.4.0 → this version (`tok/s`) | Change (`tok/s`) | Tokens / Step |
+| Mode | Decode Regime | Prompt | v2.4.0 → v2.5.0 (`ms/step`) | v2.4.0 → v2.5.0 (`tok/s`) | Change (`tok/s`) | Tokens / Step |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`--fast`** | **Default (`MTP` depth `1–3` + `Prompt Lookup`)** | `512` | `27.85 → 19.28` | `63.3` → **`90.2`** | **`+42%`** | `1.76` / `1.74` |
 |  |  | `4,096` | `27.65 → 18.35` | `54.7` → **`84.4`** | **`+54%`** | `1.51` / `1.55` |
@@ -713,7 +713,7 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(A second copy of the expert `w2` weights, stored by column, lets decode read only the columns whose activation is not zero; in `--fast` the shared and dense `w2` do the same. The `lm_head` triage reads one sign bit per weight plus `64` exact `INT8` columns, and the rows within `12` standard deviations of the best one are recomputed exactly, in `INT8` in `--fast` and in the original `BF16` in Normal, where every choice used to read the whole `1.5 GiB` matrix. Over `250` recorded states kept out of the calibration the largest error was `5.4` deviations, and the text matched the full `lm_head` in every parity check. Small projections share dispatches, the MTP drafts are chained on the GPU, and the draft depth follows a moving average of the accepted tokens, weighed by the step cost measured for each mode. The GDP state is a ring of `4` versions, so rejecting drafts changes an index instead of copying `30 MB`, and the next step is queued before the host asks for it. HIP Graphs brought no gain on Windows and were removed from this model. Draft acceptance changes with the text and with the adaptive depth. Same runs, conditions, and parity checks as the prefill table above.)*
 
-**Concurrent Requests (`4` slots, `160` output tokens each, `85 W`, Windows 11) — v2.4.0 vs This Version:**
+**Concurrent Requests (`4` slots, `160` output tokens each, `85 W`, Windows 11) — v2.4.0 vs v2.5.0:**
 
 | Mode | `2` requests (`tok/s`) | `3` requests (`tok/s`) | `4` requests (`tok/s`) |
 | :--- | :---: | :---: | :---: |
@@ -722,9 +722,9 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(Output tokens of all requests divided by the wall time from the first request to the last token, so prefill is included; short prompts of prose, code, and repetitive text started together; median of four rounds. Until v2.4.0 the slots took turns. Now one trunk pass serves up to `4` slots: the dense matrices, the experts, and the `lm_head` are read once for all of them, and each slot keeps its own GDP state and KV. With two slots, each one still carries one draft. Greedy text is identical to the same request running alone, also when requests start and finish at different times. With `temperature > 0` and MTP, a fixed `seed` reproduces the text only under the same drafts, and drafts now also depend on how many requests are active.)*
 
-**Decode with Temperature (`B=1`, `85 W`, Windows 11) — v2.4.0 vs This Version:**
+**Decode with Temperature (`B=1`, `85 W`, Windows 11) — v2.4.0 vs v2.5.0:**
 
-| Mode | Sampling | `M=1`: v2.4.0 → this version (`tok/s`) | Default: v2.4.0 → this version (`tok/s`) |
+| Mode | Sampling | `M=1`: v2.4.0 → v2.5.0 (`tok/s`) | Default: v2.4.0 → v2.5.0 (`tok/s`) |
 | :--- | :--- | :---: | :---: |
 | **`--fast`** | `temperature=0.7, top_p=0.95` | `48.1` → **`60.5`** (+26%) | `62.4` → **`90.1`** (+44%) |
 |  | `temperature=1.0` | `49.8` → **`60.8`** (+22%) | `60.7` → **`83.3`** (+37%) |
@@ -735,9 +735,9 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 *(Mean of a prose and a code prompt, `160` output tokens, fixed `seed`, two resident loads per version. Sampling needs every logit, so the triage does not apply and the whole `lm_head` is read. The sampler now spreads the scan of the `262,144` logits over `128` work-groups and applies `top_p` and `top_k` to the short list of tokens that can pass them; it draws the same tokens as before for the same `seed` and drafts.)*
 
-**Short-Prompt Decode and Vision (`--fast`, `B=1`, `85 W`, Windows 11) — v2.4.0 vs This Version:**
+**Short-Prompt Decode and Vision (`--fast`, `B=1`, `85 W`, Windows 11) — v2.4.0 vs v2.5.0:**
 
-| Workload | Default: v2.4.0 → this version (`tok/s`) | Tokens / Step | `M=1`: v2.4.0 → this version (`tok/s`) |
+| Workload | Default: v2.4.0 → v2.5.0 (`tok/s`) | Tokens / Step | `M=1`: v2.4.0 → v2.5.0 (`tok/s`) |
 | :--- | :---: | :---: | :---: |
 | **Prose** | `60.8 → 84.5` | `1.55` | `56.4 → 77.6` |
 | **Code** | `71.3 → 110.3` | `2.40` | `56.2 → 77.9` |
