@@ -1,8 +1,9 @@
 """Build nativo do motor no Windows e no Linux (`napkin build <id>`), 100% sem HSACO externo.
 
 Responsabilidades:
-- localizar as ferramentas: no Windows, ROCm SDK (`rocm-sdk path --root`), MSVC, Windows SDK e SDK do XRT;
-  no Linux, o toolchain ROCm (`/opt/rocm` ou `$ROCM_PATH`), falhando com o comando de instalação do que faltar;
+- localizar as ferramentas: no Windows, ROCm SDK, MSVC, Windows SDK e SDK do XRT; no Linux, o toolchain ROCm
+  (`/opt/rocm` ou `$ROCM_PATH`), falhando com o comando de instalação do que faltar;
+- pedir e instalar o que falta do ROCm para compilar (no Windows, o pacote devel), que os instaladores não trazem;
 - compilar em paralelo a biblioteca compartilhada do motor (`napkin-engine.dll` / `libnapkin-engine.so`) e o
   residente dos pesos (`napkin-resident.exe` / `napkin-resident`) via `clang`/`clang++` com todas as macros do
   modelo em `models/catalog.json` (incluindo Qwen3.8, Qwen4 e Mistral 5 Nano);
@@ -33,6 +34,7 @@ from pathlib import Path
 
 from .cli import (NOME_DLL_MOTOR, NOME_EXECUTAVEL_RESIDENTE, PASTA_DADOS_RESIDENTE, PASTA_KERNELS_PADRAO, RAIZ,
                   modelo_por_id)
+from . import rocm
 from .plataforma import eh_windows
 from .residente import NOME_REGISTRO, gravar_texto_atomico, residente_registrado_vivo
 
@@ -234,32 +236,30 @@ def tem_wheel_rocm_sdk() -> bool:
 
 
 def localizar_rocm_linux(permitir_extrair: bool = False) -> Path | None:
-    """Localiza a raiz do ROCm instalado no Linux (`$ROCM_PATH`, `hipcc`, `/opt/rocm*`, `_rocm_sdk_*` ou `rocm_sdk`).
+    """Localiza a raiz do ROCm instalado no Linux (`rocm.instalacoes`, `hipcc`, `/opt/rocm-*` ou `rocm_sdk`).
 
     @param permitir_extrair Verdadeiro somente no `napkin build` para permitir a descompactação única (~2 GB)
            via `python -m rocm_sdk path --root` sem timeout curto; falso em `doctor`/`faltas_ferramentas`.
     @return Path | None Pasta contendo `lib/llvm/bin/clang++`.
     @llmdoc Usado pelo build nativo Linux (Fase 1 GPU pura, sem `hipcc` nem `clang-offload-bundler`). Aceita tanto
-            instalação de sistema (`/opt/rocm`, `/opt/rocm-*`) quanto os wheels oficiais `rocm[devel]` instalados no
-            `.venv` (`_rocm_sdk_devel`, `_rocm_sdk_core`). Somente com `permitir_extrair=True` invoca
+            instalação de sistema quanto as wheels da AMD, na mesma ordem de quem roda o motor (`rocm.instalacoes`);
+            `hipcc` e `/opt/rocm-*` só valem na falta delas. Somente com `permitir_extrair=True` invoca
             `python -m rocm_sdk path --root` (sem timeout de 15 s que interromperia a extração inicial de ~2 GB).
     """
-    candidatas: list[Path] = []
-    if rocm_env := os.environ.get("ROCM_PATH", "").strip():
-        candidatas.append(Path(rocm_env))
+    candidatas = [i.raiz for i in rocm.instalacoes()]
+    if os.environ.get(rocm.VARIAVEL_ROCM) and candidatas and not rocm.tem_ferramentas(candidatas[0]):
+        rocm.avisar_sem_ferramentas(candidatas[0])
     hipcc = shutil.which("hipcc")
     if hipcc:
         candidatas.append(Path(hipcc).resolve().parent.parent)
-    candidatas.append(Path("/opt/rocm"))
     opt = Path("/opt")
     if opt.is_dir():
         candidatas.extend(sorted(opt.glob("rocm-*"), reverse=True))
     try:
         import importlib.util
-        for modulo in ("_rocm_sdk_devel", "_rocm_sdk_core"):
-            espec = importlib.util.find_spec(modulo)
-            if espec and espec.submodule_search_locations:
-                candidatas.append(Path(list(espec.submodule_search_locations)[0]))
+        espec = importlib.util.find_spec("_rocm_sdk_devel")
+        if espec and espec.submodule_search_locations:
+            candidatas.append(Path(list(espec.submodule_search_locations)[0]))
     except Exception:
         pass
     for raiz in candidatas:
@@ -277,11 +277,11 @@ def localizar_rocm_linux(permitir_extrair: bool = False) -> Path | None:
 
 
 def faltas_ferramentas() -> list[str]:
-    """Lista o que falta para compilar, sem tocar no ROCm SDK Windows nem descompactar a wheel no Linux.
+    """Lista o que falta para compilar e o próprio `napkin build` não instala.
 
     @return list[str] Uma linha por ferramenta ausente, com o comando ou o caminho para resolver.
-    @llmdoc No Windows, confere MSVC, Windows SDK e XRT (sem expandir o ROCm SDK devel). No Linux, confere ROCm
-            (`/opt/rocm`, `$ROCM_PATH` ou wheel `rocm_sdk` já instalada no `.venv`).
+    @llmdoc No Windows, confere MSVC, Windows SDK e XRT. O ROCm não entra: o build pede e instala o que falta dele
+            (`sdk_para_compilar`).
     """
     faltas = []
     if eh_windows():
@@ -289,51 +289,50 @@ def faltas_ferramentas() -> list[str]:
             faltas.append(f"MSVC Build Tools and Windows SDK: {INSTALAR_MSVC_SDK}")
         if localizar_xrt() is None:
             faltas.append(f"XRT SDK: {INSTALAR_XRT}")
-    else:
-        if localizar_rocm_linux(permitir_extrair=False) is None and not tem_wheel_rocm_sdk():
-            faltas.append("ROCm Linux toolchain (lib/llvm/bin/clang++): install ROCm in /opt/rocm, "
-                          "run ./installer/install.sh --install-rocm-wheel, or set ROCM_PATH")
     return faltas
 
 
-def raiz_rocm() -> Path:
-    """Raiz do ROCm SDK devel deste ambiente.
+def sdk_para_compilar(modelo_id: str, ensaio: bool, sem_perguntar: bool) -> Path:
+    """Raiz do ROCm do build, pedindo para instalar o que falta.
 
-    @return Path Pasta com `lib\\llvm\\bin\\clang.exe` e `lld-link.exe`.
-    @throws SystemExit Sem o pacote devel ou sem alguma ferramenta usada no build.
-    @llmdoc `rocm-sdk path --root` expande o `_devel.tar` do pacote na primeira chamada (vários minutos, ~2 GB).
+    @param modelo_id Modelo do build, para as mensagens.
+    @param ensaio Verdadeiro com `--dry-run`, que nunca instala nada.
+    @param sem_perguntar Verdadeiro com `--yes`: instala sem perguntar.
+    @return Path Raiz com o compilador (no Windows, também com os cabeçalhos do devel).
+    @throws SystemExit Falta o ROCm no `--dry-run`, a pessoa recusou ou a instalação falhou.
+    @llmdoc O ROCm achado de outra série é usado, com aviso: vale a escolha de quem definiu `$ROCM_PATH`.
     """
-    print("Locating the ROCm SDK (the first run unpacks the development tools, ~2 GB)", flush=True)
-    saida = subprocess.run([sys.executable, "-m", "rocm_sdk", "path", "--root"], capture_output=True, text=True,
-                           check=False)
-    if saida.returncode != 0 or not saida.stdout.strip():
-        raise SystemExit(f"ROCm SDK not found in this environment ({saida.stderr.strip()}): "
-                         r"run installer\install.ps1")
-    raiz = Path(saida.stdout.strip())
-    for exigido in (raiz / "lib" / "llvm" / "bin" / "clang.exe",
-                    raiz / "lib" / "llvm" / "bin" / "lld-link.exe"):
-        if not exigido.is_file():
-            raise SystemExit(f"{exigido} not found in the ROCm SDK: run installer\\install.ps1 again")
-    return raiz
+    sdk = rocm.para_compilar() if eh_windows() else localizar_rocm_linux(permitir_extrair=True)
+    if sdk is None:
+        if ensaio:
+            raise SystemExit(f"ROCm {rocm.VERSAO} for compiling is not installed: 'napkin build {modelo_id}' (without "
+                             "--dry-run) offers to install it")
+        sdk = rocm.instalar_para_compilar(modelo_id, sem_perguntar)
+    usado = rocm.Instalacao(sdk, rocm.versao_de(sdk), None)
+    # No --dry-run a saída padrão é só a lista de comandos.
+    print(f"Compiling with {usado.descricao()}"
+          + ("" if usado.da_serie_padrao() else f" (NAPKIN is tested with ROCm {rocm.SERIE})"),
+          file=sys.stderr if ensaio else sys.stdout, flush=True)
+    return sdk
 
 
-def localizar_ferramentas() -> Ferramentas:
+def localizar_ferramentas(modelo_id: str, ensaio: bool, sem_perguntar: bool) -> Ferramentas:
     """Localiza todas as ferramentas do build para Windows ou Linux.
 
+    @param modelo_id Modelo do build, para as mensagens.
+    @param ensaio Verdadeiro com `--dry-run`.
+    @param sem_perguntar Verdadeiro com `--yes`.
     @return Ferramentas Caminhos encontrados.
-    @throws SystemExit Com alguma ferramenta ausente (lista todas com como instalar).
-    @llmdoc No Windows, confere MSVC, Windows SDK e XRT antes do ROCm; no Linux, usa o ROCm do sistema (`/opt/rocm`,
-            `$ROCM_PATH` ou wheel `rocm_sdk` descompactada sob demanda) sem exigir MSVC nem XRT (Fase 1 GPU pura).
+    @throws SystemExit Com alguma ferramenta ausente (lista todas com como instalar) ou sem o ROCm do build.
+    @llmdoc No Windows, confere MSVC, Windows SDK e XRT antes do ROCm, para não baixar o ROCm de um build que não vai
+            rodar; no Linux, só o ROCm é usado, sem MSVC nem XRT (Fase 1 GPU pura).
     """
     faltas = faltas_ferramentas()
     if faltas:
         raise SystemExit("missing build tools:\n  " + "\n  ".join(faltas))
+    sdk = sdk_para_compilar(modelo_id, ensaio, sem_perguntar)
     if eh_windows():
-        return Ferramentas(sdk=raiz_rocm(), msvc=localizar_msvc(), kit_um=localizar_windows_sdk(), xrt=localizar_xrt())
-    sdk = localizar_rocm_linux(permitir_extrair=True)
-    if sdk is None:
-        raise SystemExit("ROCm Linux toolchain (lib/llvm/bin/clang++) not found after inspecting rocm_sdk: "
-                         "install ROCm in /opt/rocm, run ./installer/install.sh --install-rocm-wheel, or set ROCM_PATH")
+        return Ferramentas(sdk=sdk, msvc=localizar_msvc(), kit_um=localizar_windows_sdk(), xrt=localizar_xrt())
     return Ferramentas(sdk=sdk, msvc=None, kit_um=None, xrt=None)
 
 
@@ -830,11 +829,12 @@ def _instalar_saidas_com_rollback(modelo_id: str, preparo: Path, destino: Path, 
     shutil.rmtree(preparo, ignore_errors=True)
 
 
-def build(modelo_id: str, ensaio: bool) -> int:
+def build(modelo_id: str, ensaio: bool, sem_perguntar: bool = False) -> int:
     """Compila o motor de um modelo e instala a saída em `kernels\\<id>`.
 
     @param modelo_id Id do catálogo.
     @param ensaio Verdadeiro com `--dry-run`: localiza as ferramentas e imprime os argv, sem compilar.
+    @param sem_perguntar Verdadeiro com `--yes`: instala o que falta do ROCm sem perguntar.
     @return int 0 com o build instalado (ou os argv impressos).
     @throws SystemExit Modelo desconhecido, ferramenta ausente ou falha de compilação.
     @llmdoc As duas saídas (`dll` e `resident`) são independentes e compilam em paralelo (`CADEIAS`): nenhum
@@ -843,12 +843,11 @@ def build(modelo_id: str, ensaio: bool) -> int:
             pastas das ferramentas, os argv anonimizados (`anonimizar`) e o SHA-256 de cada saída pública.
     """
     from concurrent.futures import ThreadPoolExecutor
-    from importlib import metadata
     modelo = modelo_por_id(modelo_id)
     macros = modelo.get("build_macros")
     if not isinstance(macros, list) or not all(isinstance(m, str) for m in macros):
         raise SystemExit(f"{modelo['id']}: 'build_macros' missing or invalid in models/catalog.json")
-    f = localizar_ferramentas()
+    f = localizar_ferramentas(modelo["id"], ensaio, sem_perguntar)
     destino = PASTA_KERNELS_PADRAO / modelo["id"]
     preparo = PASTA_KERNELS_PADRAO / f"{modelo['id']}.compilando"
     ext_obj = ".obj" if eh_windows() else ".o"
@@ -915,7 +914,7 @@ def build(modelo_id: str, ensaio: bool) -> int:
         if not (preparo / interno).is_file() or (preparo / interno).stat().st_size == 0:
             raise SystemExit(f"{preparo / interno} was not written; see the logs in {preparo}")
     if eh_windows():
-        rocm_sdk_ver = metadata.version("rocm-sdk-core")
+        rocm_sdk_ver = rocm.versao_de(f.sdk) or anonimizar(str(f.sdk))
         formatar_argv = subprocess.list2cmdline
     else:
         arq_ver = f.sdk / ".info" / "version"

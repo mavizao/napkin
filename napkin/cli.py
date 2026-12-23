@@ -124,9 +124,6 @@ PLANO_ALTO_DESEMPENHO = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
 PAGINACAO_MINIMA_GB = 64
 """Arquivo de paginação mínimo recomendado para carregar os pesos sem falha."""
 
-VERSAO_ROCM = "10.2.0"
-"""Versão das wheels do ROCm SDK com que o motor é compilado e testado."""
-
 CHAVE_CLASSE_VIDEO = r"HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000"
 """Chave do registro com `HardwareInformation.qwMemorySize` do primeiro adaptador de vídeo."""
 
@@ -1269,13 +1266,13 @@ def serve(argumentos: argparse.Namespace) -> int:
 def build(argumentos: argparse.Namespace) -> int:
     """Compila o motor de um modelo e instala a saída em `kernels/<id>`.
 
-    @param argumentos Opções (`model`, `--dry-run`).
+    @param argumentos Opções (`model`, `--dry-run`, `--yes`).
     @return int 0 com o build instalado, ou com os argv impressos no `--dry-run`.
     @throws SystemExit Modelo desconhecido, ferramenta ausente ou falha de compilação.
     @llmdoc O módulo `build` é importado aqui, só quando o subcomando roda.
     """
     from . import build as modulo_build
-    return modulo_build.build(argumentos.model, argumentos.dry_run)
+    return modulo_build.build(argumentos.model, argumentos.dry_run, argumentos.yes)
 
 
 @dataclass
@@ -1699,10 +1696,10 @@ def conferir_disco(pasta: Path) -> Resultado:
 
 
 def conferir_python_rocm() -> Resultado:
-    """Confere Python e o ROCm (wheels Windows ou `/opt/rocm*`, `$ROCM_PATH` ou `.venv` no Linux).
+    """Confere Python e o ROCm (`$ROCM_PATH`, `.venv` ou pasta compartilhada; no Linux, também `/opt/rocm`).
 
-    @return Resultado Falha sem ROCm (ou com o 10.2 no WSL2, que trava); aviso quando fora do `.venv` no Windows ou
-            versão diferente da testada.
+    @return Resultado Falha sem ROCm (ou com o 10.2 no WSL2, que trava); aviso quando fora do `.venv` no Windows, com
+            versão diferente da testada ou com um motor baixado cujo ROCm falta.
     @llmdoc No Linux aceita Python >= 3.12 e avalia o ROCm de execução por `requisitos_linux.situacao_rocm`; o compilador
             é conferido em `conferir_ferramentas_build`, porque os binários publicados não precisam dele.
     """
@@ -1712,28 +1709,34 @@ def conferir_python_rocm() -> Resultado:
         from .requisitos_linux import situacao_rocm
         estado, mensagem, correcao = situacao_rocm()
         return Resultado("Python/ROCm", estado, f"Python {sys.version.split()[0]}, {mensagem}", correcao)
-    from importlib import metadata
+    from . import rocm
     if sys.version_info[:2] != (3, 12):
         return Resultado("Python/ROCm", "fail", f"Python {sys.version.split()[0]}", "Run NAPKIN with Python 3.12.")
     ambiente = RAIZ / ".venv"
     if not ambiente.is_dir() or Path(sys.prefix).resolve() != ambiente.resolve():
         return Resultado("Python/ROCm", "warn", f"Python {sys.version.split()[0]}, NAPKIN not installed yet",
                          rf"Install it from PowerShell with: {RAIZ}\installer\install.ps1")
-    try:
-        rocm = metadata.version("rocm-sdk-core")
-    except metadata.PackageNotFoundError:
-        return Resultado("Python/ROCm", "fail", "ROCm SDK not installed", "Run installer/install.ps1.")
-    if rocm != VERSAO_ROCM:
-        return Resultado("Python/ROCm", "warn", f"ROCm SDK {rocm}", f"Tested with ROCm SDK {VERSAO_ROCM}.")
-    return Resultado("Python/ROCm", "ok", f"Python {sys.version.split()[0]}, ROCm SDK {rocm}")
+    instalacao = rocm.para_rodar_windows()
+    if instalacao is None:
+        return Resultado("Python/ROCm", "fail", "ROCm not installed", r"Run installer\install.ps1.")
+    descricao = f"Python {sys.version.split()[0]}, {instalacao.descricao()}"
+    sem_rocm = [exe.parent.name for exe in sorted(PASTA_KERNELS_PADRAO.glob(f"*/{NOME_EXECUTAVEL_RESIDENTE}"))
+                if rocm.para_rodar_windows(exe) is None]
+    if sem_rocm:
+        return Resultado("Python/ROCm", "warn", descricao, "The engine of these models was compiled with another ROCm; "
+                         "install it with: " + ", ".join(f"napkin pull {m}" for m in sem_rocm))
+    if not instalacao.da_serie_padrao():
+        return Resultado("Python/ROCm", "warn", descricao, rf"Tested with ROCm {rocm.SERIE}: run installer\install.ps1 and, if "
+                         f"{rocm.VARIAVEL_ROCM} points to another version, unset it.")
+    return Resultado("Python/ROCm", "ok", descricao)
 
 
 def conferir_ferramentas_build() -> Resultado:
-    """Confere as ferramentas do `napkin build` (MSVC, Windows SDK e SDK do XRT).
+    """Confere as ferramentas do `napkin build` (MSVC, Windows SDK e SDK do XRT; no Linux, o ROCm).
 
     @return Resultado Aviso com o que falta e como instalar; ok com as pastas achadas.
-    @llmdoc Só quem compila o motor precisa delas, por isso nunca é falha. Não toca no ROCm SDK (o `rocm-sdk` expandiria
-            ~2 GB na primeira chamada).
+    @llmdoc Só quem compila o motor precisa delas, por isso nunca é falha. O que falta do ROCm para compilar não é aviso:
+            o próprio build pede e instala.
     """
     from . import build as modulo_build
     faltas = modulo_build.faltas_ferramentas()
@@ -1743,6 +1746,8 @@ def conferir_ferramentas_build() -> Resultado:
         rocm = modulo_build.localizar_rocm_linux(permitir_extrair=False)
         if rocm is None and modulo_build.tem_wheel_rocm_sdk():
             return Resultado("Build tools", "ok", "ROCm SDK wheel (unpacked on first 'napkin build')")
+        if rocm is None:
+            return Resultado("Build tools", "ok", "ROCm not installed ('napkin build' offers to install it)")
         return Resultado("Build tools", "ok", f"ROCm Linux {rocm}")
     return Resultado("Build tools", "ok", f"MSVC {modulo_build.localizar_msvc()}, Windows SDK "
                      f"{modulo_build.localizar_windows_sdk()}, XRT {modulo_build.localizar_xrt()}")
@@ -1938,6 +1943,10 @@ def pull(argumentos: argparse.Namespace) -> int:
         estado, mensagem, correcao = situacao_rocm()
         if estado != "ok":
             print(f"\nBefore loading the model: {mensagem}. {correcao}", flush=True)
+        return 0
+    from .rocm import garantir_para_motor
+    for m in todos_escolhidos:
+        garantir_para_motor(PASTA_KERNELS_PADRAO / m["id"] / NOME_EXECUTAVEL_RESIDENTE)
     return 0
 
 
@@ -2142,6 +2151,8 @@ def montar_argumentos() -> argparse.ArgumentParser:
                               help=f"compile the engine of a model into {PASTA_KERNELS_PADRAO}\\<model id> (developers)")
     compilar.add_argument("model", help="model id from models/catalog.json")
     compilar.add_argument("--dry-run", action="store_true", help="find the tools and print the compiler commands")
+    compilar.add_argument("--yes", action="store_true",
+                          help="install the ROCm files needed for compiling, if missing, without asking")
     compilar.set_defaults(funcao=build)
     residente = sub.add_parser("resident", allow_abbrev=False,
                                help="load the weights on the GPU and keep them there (napkin-resident.exe)")

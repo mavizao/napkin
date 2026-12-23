@@ -4,6 +4,13 @@ Versions up to 2.2.0 are described in the [releases page](https://github.com/mav
 
 ## Unreleased
 
+- **ROCm is installed once per user, outside the clone.** A new clone or a recreated `.venv` no longer downloads it
+  again. `ROCM_PATH` is now accepted on Windows as on Linux, and a ROCm already inside `.venv` keeps working. See
+  [Which ROCm NAPKIN Uses](README.md#which-rocm-napkin-uses).
+- **ROCm 10.3 is the default on Windows too.** `napkin pull` also installs ROCm 10.2 while the published Windows engines
+  are the ones compiled with it.
+- **The installers no longer install the ROCm development files.** `napkin build` asks before installing what it needs;
+  `napkin build <model id> --yes` installs without asking.
 - `POST /v1/completions` sends the prompt to the model as written, without the chat template, and accepts it as text or
   as a list of token ids. Special tokens are left out of the returned text.
 - `ignore_eos: true` generates up to `max_tokens` on both `/v1/completions` and `/v1/chat/completions`.

@@ -6,8 +6,8 @@
 # - criar `.venv` na raiz do repositório, instalar `requirements.txt` (com o servidor HTTP, `llm-http-server`, do
 #   PyPI) e o próprio NAPKIN em modo editável
 #   (`--no-deps --editable`), disponibilizando `.venv/bin/napkin` e `./napkin.sh`;
-# - opcionalmente instalar os wheels Linux do ROCm SDK 10.3 (`--install-rocm-wheel`) quando ROCm de sistema
-#   (`/opt/rocm`) ou `$ROCM_PATH` não estiverem presentes;
+# - opcionalmente instalar as wheels do ROCm (`--install-rocm-wheel`) quando o ROCm de sistema (`/opt/rocm`) ou
+#   `$ROCM_PATH` não estiverem presentes, uma vez por versão, numa pasta fora do clone (`napkin/rocm.py`);
 # - executar `napkin doctor` ao final e exibir os próximos passos: `./napkin.sh pull` baixa os pesos e o motor já
 #   compilado, e `./napkin.sh build` é a alternativa para quem quer compilar.
 #
@@ -20,9 +20,6 @@ set -euo pipefail
 
 raiz="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 instalar_wheel_rocm=0
-# ROCm 10.3 (índice de candidatas da AMD): o 10.2.0 trava no WSL2 (ROCm/TheRock#10097).
-indice_rocm="https://rc.repo.amd.com/rocm/whl-next/"
-versao_rocm="10.3.0rc1"
 
 parar() {
   # Encerra a instalação com mensagem descritiva em stderr.
@@ -80,9 +77,7 @@ printf 'Installing NAPKIN into the environment (editable)\n'
 "$py" -m pip install --no-deps --editable "$raiz" || parar "pip install of NAPKIN failed."
 
 if (( instalar_wheel_rocm == 1 )); then
-  printf 'Installing ROCm SDK %s for gfx1151 from %s\n' "$versao_rocm" "$indice_rocm"
-  "$py" -m pip install --index-url "$indice_rocm" "rocm[libraries,devel,device-gfx1151]==$versao_rocm" \
-    || parar "ROCm SDK $versao_rocm wheel install failed."
+  "$py" -m napkin.rocm install || parar "ROCm wheel install failed."
 fi
 
 chmod +x "$raiz/napkin.sh" "$raiz/claude-wrapper.sh" "$raiz/installer/install.sh" 2>/dev/null || true

@@ -197,14 +197,14 @@ NAPKIN/
 | **Power** (for the published numbers) | High performance plan · 85 W SPL/sPPT/fPPT · CPU boost off | ✓ (warning only) |
 | **Python** | Python 3.12 (`winget install -e --id Python.Python.3.12`) | ✓ |
 
-`installer\install.ps1` installs everything else (Python packages, the HTTP server included, and the ROCm SDK for Windows) inside `.venv`, and `napkin pull` downloads the prebuilt engine. Building the engine from source is optional and has extra requirements, listed in [Building Native Binaries](#building-native-binaries).
+`installer\install.ps1` installs everything else: the Python packages, the HTTP server included, inside `.venv`, and ROCm 10.3 (`10.3.0rc1`, from the AMD release-candidate index) once per user in `%LOCALAPPDATA%\NAPKIN\rocm-<version>`, shared by every clone. `napkin pull` downloads the prebuilt engine and, when that engine was compiled with another ROCm version, installs that version next to the first. See [Which ROCm NAPKIN Uses](#which-rocm-napkin-uses). Building the engine from source is optional and has extra requirements, listed in [Building Native Binaries](#building-native-binaries).
 
 ### Native Linux / WSL2 (ROCm · Phase 1A GPU-Only)
 
 | Component | Requirement | Notes |
 | :--- | :--- | :--- |
 | **OS / Kernel** | Linux (WSL2 with ROCm GPU passthrough validated end-to-end; bare-metal `amdgpu` uses the same POSIX/ROCm code paths, not yet benchmarked independently) | Uses POSIX `AF_UNIX` (`<pw_dir>/.napkin-run`, `chmod 0700/0600`, `SO_PEERCRED`), `/dev/shm` pixel sections, `sysfs` `amdgpu` + `/proc/meminfo`, and `dlopen`/`dlclose` |
-| **ROCm** | **ROCm 10.3** on both bare-metal Linux and WSL2: `amdrocm-core-sdk10.3-gfx1151` in `/opt/rocm` (AMD release-candidate repository, `https://rc.repo.amd.com/rocm/core/packages/`), or the wheels of `install.sh --install-rocm-wheel`. Do not use ROCm 10.2 on WSL2: it hangs with several kernels queued ([TheRock#10097](https://github.com/ROCm/TheRock/issues/10097)) | Runs the prebuilt `libnapkin-engine.so` and `napkin-resident`, and compiles them with `napkin build` (**`0 B/lane` spill audited across all `1,580` Linux ELF kernels**: `716+4` `qwen3.8-flash-next`, `712+4` `qwen4-35b-a3b`, and `140+4` `mistral-5-nano`; **`1,620` Windows COFF kernels**: `736+4`, `732+4`, `140+4`) |
+| **ROCm** | **ROCm 10.3** on both bare-metal Linux and WSL2: `amdrocm-core-sdk10.3-gfx1151` in `/opt/rocm` (AMD release-candidate repository, `https://rc.repo.amd.com/rocm/core/packages/`), or the wheels of `install.sh --install-rocm-wheel`, installed once in `~/.local/share/napkin/rocm-<version>`. Do not use ROCm 10.2 on WSL2: it hangs with several kernels queued ([TheRock#10097](https://github.com/ROCm/TheRock/issues/10097)) | Runs the prebuilt `libnapkin-engine.so` and `napkin-resident`, and compiles them with `napkin build` (**`0 B/lane` spill audited across all `1,580` Linux ELF kernels**: `716+4` `qwen3.8-flash-next`, `712+4` `qwen4-35b-a3b`, and `140+4` `mistral-5-nano`; **`1,620` Windows COFF kernels**: `736+4`, `732+4`, `140+4`) |
 | **System libraries** (prebuilt engine) | glibc 2.38+ and the libstdc++ of GCC 13.2+ (for example Ubuntu 24.04), OpenSSL 3 | Checked by `napkin pull`; on an older system, compile the engine with `napkin build` |
 | **NPU / XRT** | Not required in Phase 1A | Automatically uses GPU prefill (`GPU_declarada`); XRT is never linked on Linux |
 | **Python** | Python 3.12+ (`numpy`, `pillow`, `huggingface-hub`) | Zero PyTorch required |
@@ -229,6 +229,16 @@ NAPKIN/
 
 > **WSL2 Note:** If `dados/config.json` points to a Windows drive (e.g. `G:\NAPKIN\weights`), NAPKIN automatically translates it to `/mnt/g/NAPKIN/weights` under WSL2. If you load large models or host Engram tables inside WSL2, raise `[wsl2] memory=96GB` in `%USERPROFILE%\.wslconfig` and run `wsl --shutdown`.
 
+### Which ROCm NAPKIN Uses
+
+The default is the same on Windows and Linux: ROCm 10.3, the newest AMD release or release candidate (`VERSAO` in `napkin/rocm.py`). If `ROCM_PATH` is set, NAPKIN uses that folder. Otherwise it looks in these places, and a ROCm 10.3 in any of them comes before another version:
+
+1. `/opt/rocm`, on Linux.
+2. The ROCm wheels inside `.venv`, where earlier versions of the installer put them. They keep working.
+3. The shared folder: `%LOCALAPPDATA%\NAPKIN\rocm-<version>` on Windows; `~/.local/share/napkin/rocm-<version>` on Linux, or `$XDG_DATA_HOME/napkin/rocm-<version>` if that variable is set.
+
+On Windows an engine only runs with the ROCm series it was compiled with, so `napkin resident` skips the folders of another series, `ROCM_PATH` included. A folder of a version you no longer use can be deleted.
+
 ---
 
 ## Quickstart
@@ -239,7 +249,7 @@ git clone https://github.com/mavizao/napkin.git C:\NAPKIN
 cd C:\NAPKIN
 .\napkin doctor
 
-# 1. Install Python environment and ROCm SDK (checks the machine again first)
+# 1. Install the Python environment and, once per user, ROCm (checks the machine again first)
 #    If PowerShell answers "running scripts is disabled on this system" (Windows PowerShell 5.1 ships with the
 #    Restricted policy), allow local scripts once for your user with:
 #    Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
@@ -317,7 +327,7 @@ The model and profile selectors at the top of the web chat (`http://127.0.0.1:80
 ```powershell
 .\napkin resident --stop   # the engine binaries cannot be replaced while the resident uses them
 git pull
-.\installer\install.ps1    # installs the Python packages the new version needs; safe to run again
+.\installer\install.ps1    # installs the Python packages and the ROCm the new version needs; safe to run again
 .\napkin pull all          # installs the engine packages of the new release; weights are not downloaded again
 ```
 
@@ -421,8 +431,8 @@ What you can rebuild from this repository, and what comes only from the release:
 ### Building Native Binaries
 
 NAPKIN compiles **2 native binaries per model** with **zero `.hsaco` and zero `.mkg1` files**:
-- **Windows:** `napkin build` compiles `napkin-engine.dll` and `napkin-resident.exe` natively (no WSL) using `clang.exe` and `lld-link.exe` from the ROCm SDK in `.venv` (the first build unpacks its development tools, ~2 GB). `xrt_coreutil.dll` is linked via `/DELAYLOAD:xrt_coreutil.dll` so the same binaries run with or without an NPU driver.
-- **Linux:** `napkin build` compiles `libnapkin-engine.so` and `napkin-resident` using system ROCm (`hipcc` / `clang++`) targeting `gfx1151`, with no MSVC or XRT dependency.
+- **Windows:** `napkin build` compiles `napkin-engine.dll` and `napkin-resident.exe` natively (no WSL) using `clang.exe` and `lld-link.exe` from ROCm. The installer leaves out the ROCm development files, which only the build needs: the first `napkin build` asks before installing them in the shared ROCm folder (`--yes` installs without asking) and unpacks them (~2 GB). `xrt_coreutil.dll` is linked via `/DELAYLOAD:xrt_coreutil.dll` so the same binaries run with or without an NPU driver.
+- **Linux:** `napkin build` compiles `libnapkin-engine.so` and `napkin-resident` using system ROCm (`hipcc` / `clang++`) targeting `gfx1151`, with no MSVC or XRT dependency. Without any ROCm on the machine, it asks before installing the wheels in the shared folder.
 
 Additional Windows build-from-source requirements:
 

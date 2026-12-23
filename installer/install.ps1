@@ -10,17 +10,15 @@
     requirements.txt (com o servidor HTTP, llm-http-server, do PyPI) e o próprio NAPKIN em modo editável, para que `python -m napkin` funcione de qualquer pasta;
   - copiar o napkin.exe que o pip gera no .venv para a raiz do repositório, onde `.\napkin` passa a achá-lo
     antes do napkin.cmd (sem a pergunta "Terminate batch job" do cmd ao apertar Ctrl+C);
-  - instalar no mesmo ambiente o ROCm SDK do índice oficial da AMD para Windows (whl-next), na versão com que o
-    motor é compilado e medido, com as bibliotecas, o devel (compilador e cabeçalhos) e os kernels do gfx1151;
-  - conferir o ROCm SDK instalado, rodar `napkin doctor` e mostrar o maior modelo do catálogo que cabe nesta
+  - instalar o ROCm uma vez por versão numa pasta do usuário fora do repositório (napkin\rocm.py), que os outros
+    clones reaproveitam, sem o pacote devel: só o `napkin build` precisa dele, e é ele que o pede e instala;
+  - rodar `napkin doctor` e mostrar o maior modelo do catálogo que cabe nesta
     máquina (`napkin pull --recommend-only`), sem baixar nada.
 
   @package napkin.installer
   @llmdoc Não altera BIOS, drivers, energia nem variáveis de ambiente do sistema: isso o doctor só aponta. O ROCm
-          vem do índice https://stable.repo.amd.com/rocm/whl-next/ (o dos ROCm 10.x; o gfx1151 é escolhido pelo
-          extra device-gfx1151, não por um índice próprio), fixado em $VersaoROCm, a versão do SDK com que o motor
-          é compilado e testado (as wheels são py3-none, servem ao Python 3.12 deste ambiente). Aceita qualquer
-          Windows 11 (build 22000 ou maior). O índice da AMD entra só no pip do ROCm (--index-url); as demais dependências vêm do PyPI.
+          vem do índice da AMD, na versão fixada em napkin\rocm.py, a mesma do Linux; as demais dependências vêm do
+          PyPI. Aceita qualquer Windows 11 (build 22000 ou maior).
           O NAPKIN entra com --editable e --no-deps: o código continua lido da pasta do repositório (as pastas
           weights\ e kernels\ seguem relativas a ela) e as dependências vêm só do requirements.txt.
           Pode rodar de novo a cada atualização: o .venv existente é mantido.
@@ -36,10 +34,6 @@ $ErrorActionPreference = 'Stop'
 # O padrão é calculado aqui, e não no param(): no Windows PowerShell 5.1 o $PSScriptRoot chega vazio no valor
 # padrão de parâmetro de um script chamado com -File.
 if (-not $Raiz) { $Raiz = Split-Path -Parent $PSScriptRoot }
-
-# Índice oficial da AMD para as wheels do ROCm 10.x no Windows e a versão do SDK com que o motor é compilado.
-$IndiceROCm = 'https://stable.repo.amd.com/rocm/whl-next/'
-$VersaoROCm = '10.2.0'
 
 <#
   Interrompe a instalação com uma mensagem.
@@ -95,14 +89,8 @@ $lancadorPip = Join-Path $ambiente 'Scripts\napkin.exe'
 if (-not (Test-Path $lancadorPip)) { Parar "pip did not create $lancadorPip." }
 Copy-Item -Force $lancadorPip (Join-Path $Raiz 'napkin.exe')
 
-Write-Host "Installing ROCm SDK $VersaoROCm for gfx1151 from $IndiceROCm"
-& $python -m pip install --index-url $IndiceROCm "rocm[libraries,devel,device-gfx1151]==$VersaoROCm"
-if ($LASTEXITCODE -ne 0) { Parar "ROCm SDK $VersaoROCm install from $IndiceROCm failed." }
-
-$instalada = & $python -c "import importlib.metadata as m; print(m.version('rocm-sdk-core'))" 2>$null
-if ($LASTEXITCODE -ne 0 -or $instalada -ne $VersaoROCm) {
-  Parar "ROCm SDK $VersaoROCm not found after install (rocm-sdk-core reports '$instalada')."
-}
+& $python -m napkin.rocm install
+if ($LASTEXITCODE -ne 0) { Parar 'ROCm install failed.' }
 
 Write-Host 'Checking this machine'
 & $python -m napkin doctor

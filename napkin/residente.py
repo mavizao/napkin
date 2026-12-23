@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import datetime
 import hashlib
-import importlib.util
 import json
 import os
 import secrets
@@ -29,6 +28,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import rocm
 from .plataforma import (eh_windows, identidade_processo_posix, pid_vivo_posix, terminar_processo_posix)
 
 TASKLIST_WIN = r"C:\Windows\System32\tasklist.exe"
@@ -354,35 +354,28 @@ def opcoes_argv(argv: list[str]) -> dict[str, str]:
     return dict(parte.split("=", 1) for parte in argv[1:] if "=" in parte)
 
 
-def pastas_rocm_runtime() -> list[str]:
-    """Pastas com as bibliotecas de runtime do ROCm deste ambiente (`amdhip64`, `hiprtc`).
+def pastas_rocm_runtime(residente: Path | None = None) -> list[str]:
+    """Pastas com as bibliotecas de runtime do ROCm desta máquina (`amdhip64`, `hiprtc`).
 
-    @return list[str] No Windows, `_rocm_sdk_core\\bin` e `_rocm_sdk_libraries\\bin`; no Linux, `$ROCM_PATH/lib`,
-            `/opt/rocm/lib` e a `lib` da wheel `_rocm_sdk_core`, quando existentes.
-    @throws SystemExit No Windows, sem o ROCm SDK no ambiente.
+    @param residente `napkin-resident.exe` que vai rodar; no Windows, decide qual ROCm serve. Ignorado no Linux.
+    @return list[str] No Windows, a pasta `bin` do ROCm com a `hiprtc` do motor (`rocm.para_rodar_windows`); no Linux,
+            a `lib` de cada ROCm de `rocm.instalacoes()`, na ordem de preferência.
+    @throws SystemExit No Windows, sem ROCm ou só com ROCm de outra série que não a do motor.
     @llmdoc O residente carrega o HIP do SDK com que foi compilado. No Linux o `rpath` do binário aponta para o ROCm de
             quem compilou; `LD_LIBRARY_PATH` com estas pastas é o que acha o HIP nos binários publicados e o
             `libhiprtc.so` no `dlopen`.
     """
     if not eh_windows():
-        candidatas = [Path(c) for c in (os.environ.get("ROCM_PATH", "").strip(), "/opt/rocm") if c]
-        espec = importlib.util.find_spec("_rocm_sdk_core")
-        if espec is not None and espec.submodule_search_locations:
-            candidatas.append(Path(list(espec.submodule_search_locations)[0]))
-        return list(dict.fromkeys(str(c / "lib") for c in candidatas if (c / "lib").is_dir()))
-    pastas = []
-    for pacote in ("_rocm_sdk_core", "_rocm_sdk_libraries"):
-        espec = importlib.util.find_spec(pacote)
-        if espec is None or not espec.submodule_search_locations:
-            if pacote == "_rocm_sdk_core":
-                raise SystemExit("ROCm SDK not found in this environment: run installer\\install.ps1")
-            continue
-        bin_dir = Path(list(espec.submodule_search_locations)[0]) / "bin"
-        if bin_dir.is_dir():
-            pastas.append(str(bin_dir))
-    if not pastas:
-        raise SystemExit("ROCm SDK runtime DLLs not found in this environment: run installer\\install.ps1")
-    return pastas
+        return list(dict.fromkeys(str(i.raiz / "lib") for i in rocm.instalacoes()))
+    instalacao = rocm.para_rodar_windows(residente)
+    if instalacao is not None:
+        return [str(instalacao.raiz / "bin")]
+    if residente is None or not rocm.instalacoes():
+        raise SystemExit("ROCm not found: run installer\\install.ps1")
+    versao = rocm.versao_do_motor(residente.parent)
+    raise SystemExit(f"the engine in {residente.parent} was compiled with ROCm {versao or 'of another version'} and needs "
+                     f"{rocm.hiprtc_do_motor(residente)}, which is not in any ROCm of this machine; "
+                     f"{rocm.como_obter(residente.parent)}")
 
 
 def residente_registrado_vivo(registro: Path) -> dict | None:
@@ -429,7 +422,7 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
     opcoes = opcoes_argv(argv)
     controle = opcoes["controle"]
     ambiente = os.environ.copy()
-    rocm_dirs = pastas_rocm_runtime()
+    rocm_dirs = pastas_rocm_runtime(Path(argv[0]))
     if eh_windows():
         ambiente["PATH"] = os.pathsep.join(rocm_dirs + [ambiente.get("PATH", "")])
     elif rocm_dirs:

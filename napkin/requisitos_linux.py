@@ -7,7 +7,7 @@ Responsabilidades:
 - avaliar a versão do ROCm instalada, inclusive a que trava no WSL2 (`napkin doctor` e `napkin pull`).
 
 @package napkin.requisitos_linux
-@llmdoc Só faz sentido no Linux; no Windows as DLLs vêm do ROCm SDK do `.venv`. As versões são lidas por busca nos bytes
+@llmdoc Só faz sentido no Linux; no Windows o ROCm é escolhido em `napkin.rocm`. As versões são lidas por busca nos bytes
         do ELF (`GLIBC_2.38`, `GLIBCXX_3.4.32`, `libamdhip64.so.7`), sem depender de `readelf`/`objdump`.
 """
 from __future__ import annotations
@@ -19,10 +19,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROCM_RECOMENDADO = "10.3"
+from . import rocm
+
+ROCM_RECOMENDADO = rocm.SERIE
 """Série do ROCm com que os binários Linux são compilados e testados."""
 
-INSTALAR_ROCM = ("install the amdrocm-core-sdk10.3-gfx1151 package in /opt/rocm, or run "
+INSTALAR_ROCM = (f"install the amdrocm-core-sdk{ROCM_RECOMENDADO}-gfx1151 package in /opt/rocm, or run "
                  "./installer/install.sh --install-rocm-wheel")
 """Como instalar o ROCm recomendado, em inglês, para as mensagens."""
 
@@ -142,14 +144,13 @@ def situacao_rocm() -> tuple[str, str, str]:
 
     @return tuple[str, str, str] `(estado, mensagem, correcao)`, com estado `ok`, `warn` ou `fail`.
     @llmdoc O ROCm 10.2 trava no WSL2 quando vários kernels entram na fila (ROCm/TheRock#10097): falha. Outra série
-            diferente de ROCM_RECOMENDADO é só aviso. A versão vem de `<raiz>/.info/version`.
+            diferente de ROCM_RECOMENDADO é só aviso.
     """
     pasta = pasta_hip()
     if pasta is None:
         return "fail", "ROCm not found", f"Install ROCm {ROCM_RECOMENDADO}: {INSTALAR_ROCM}. For another folder, set ROCM_PATH."
     raiz = pasta.resolve().parent
-    arquivo = raiz / ".info" / "version"
-    versao = arquivo.read_text(encoding="utf-8").strip().split("-")[0] if arquivo.is_file() else ""
+    versao = rocm.versao_de(raiz)
     descricao = f"ROCm {versao or '(unknown version)'} in {raiz}"
     if versao.startswith("10.2.") and Path("/dev/dxg").exists():
         return "fail", descricao, (f"ROCm 10.2 hangs on WSL2 (ROCm/TheRock#10097). Use ROCm {ROCM_RECOMENDADO}: "
