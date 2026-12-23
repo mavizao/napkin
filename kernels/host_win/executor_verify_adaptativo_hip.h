@@ -417,14 +417,11 @@ public:
         res.comprometidos = sai_v_host_->comprometidos;
         res.gpu_ms = double(ms);
 
-        // Fail-loud antes do re-draft/cópia da âncora caso o núcleo estocástico sinalize logit não-finito (-1).
-        if (estocastico) {
-            for (int j = 0; j < ADAPT_T8; ++j) {
-                if (res.greedy[size_t(j)] < 0) {
-                    throw std::runtime_error(
-                        "adaptive verify B1: non-finite logits during stochastic sampling at position " +
-                        std::to_string(j));
-                }
+        // Falha antes do re-draft e da cópia da âncora se a GPU marcou um logit não finito (-1).
+        for (int j = 0; j < ADAPT_T8; ++j) {
+            if (res.greedy[size_t(j)] < 0) {
+                throw std::runtime_error("adaptive verify B1: non-finite logits at position " +
+                                         std::to_string(posicao + j));
             }
         }
 

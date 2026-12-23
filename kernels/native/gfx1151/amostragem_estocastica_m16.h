@@ -9,7 +9,7 @@
  * - implementar `philox_u01` (Philox-4x32-10, 10 rodadas, determinístico por `(seed, posicao, canal, id)`) invariante
  *   à ordem de threads na GPU (garantindo a mesma distribuição-alvo exata `p` sob qualquer concorrência e
  *   reprodutibilidade bit a bit sob a mesma trajetória de rascunhos/lote);
- * - implementar o núcleo `amostrar_linha_nucleo_m16` (1 CTA × 256 threads por posição, `2 KiB` LDS, `0 B/lane` spill):
+ * - implementar o núcleo `amostrar_nucleo_m16`, sobre o vocabulário inteiro ou uma lista de candidatos (1 CTA × 256 threads por posição, `2 KiB` LDS, `0 B/lane` spill):
  *   - `inv_temp <= 0` ou `!isfinite(inv_temp)`: `argmax` exato (desempate pelo menor ID; qualquer `!isfinite` devolve `-1`);
  *   - `top_k > 0`: corte exato via 4 passadas radix de 8 bits em LDS sobre chave IEEE-754 ordenável;
  *   - `top_p < 1`: corte determinístico de massa acumulada via 4 passadas radix de 8 bits em LDS com soma inteira
@@ -17,7 +17,7 @@
  *   - amostragem livre via Gumbel-Max restrito ao núcleo (`log p - log(-log U)`, matematicamente equivalente à
  *     distribuição categórica truncada) e rejection sampling exato para verificação especulativa (`u < p(draft)` aceita;
  *     rejeição amostra de `S \ {draft}`, equivalente a `norm(max(0, p - delta_draft))`);
- * - expor kernels prontos para prefill/M1 (`amostrar_vocab_unico_m16`), Mistral 5 MTP (`amostrar_verificar_mtp_m5_m16`)
+ * - expor kernels prontos para prefill/M1 (`amostrar_vocab_unico_m16`); os do Mistral 5 ficam em `mistral5/amostragem_m5.h`
  *   e Qwen verify em lote (`amostrar_verificar_mtp_qwen_m16<V>` + `consolidar_verificar_estocastico_lote_m16<V>`).
  *
  * @package megakernel.native.gfx1151
@@ -329,11 +329,40 @@ __device__ __forceinline__ uint64_t reduzir_soma_u64_cta_256(uint64_t soma, unsi
     return res;
 }
 
+/** Escala (`2^44`) das somas de massa em ponto fixo que não podem depender da ordem dos tokens. */
+inline constexpr float ESCALA_SOMA_EXATA = 17592186044416.0f;
+
+/** Vocabulário inteiro como fonte de `amostrar_nucleo_m16`. */
+struct FonteVocabulario {
+    static constexpr bool LISTA = false;
+    const float* __restrict__ logits;  ///< `[vocab]` FP32
+    uint32_t vocab;
+
+    /** @return uint32_t candidatos a percorrer */
+    __device__ __forceinline__ uint32_t quantidade() const { return vocab; }
+    /** @param i candidato @return uint32_t token dele */
+    __device__ __forceinline__ uint32_t token(uint32_t i) const { return i; }
+};
+
+/** Só os tokens de uma lista, sem ordem definida, como fonte de `amostrar_nucleo_m16`. */
+struct FonteLista {
+    static constexpr bool LISTA = true;
+    const float* __restrict__ logits;  ///< `[vocab]` FP32
+    uint32_t vocab;
+    const uint32_t* __restrict__ ids;  ///< `[n]` tokens da lista
+    uint32_t n;
+
+    /** @return uint32_t candidatos a percorrer */
+    __device__ __forceinline__ uint32_t quantidade() const { return n; }
+    /** @param i candidato @return uint32_t token dele */
+    __device__ __forceinline__ uint32_t token(uint32_t i) const { return ids[i]; }
+};
+
 /**
- * Amostra (ou verifica por rejection sampling exato) um token a partir de `logits[0..vocab-1]` em 1 CTA × 256 threads.
+ * Amostra (ou verifica por rejection sampling exato) um token entre os candidatos de `fonte` em 1 CTA × 256 threads.
  *
- * @param logits ponteiro FP32 `[vocab]` dos logits da posição
- * @param vocab tamanho do vocabulário
+ * @tparam Fonte `FonteVocabulario` ou `FonteLista`; a lista tem de conter todo token que possa passar dos cortes
+ * @param fonte candidatos e logits da posição
  * @param param parâmetros de amostragem (`inv_temp`, `top_p`, `top_k`, `seed`)
  * @param pos_abs posição absoluta deste token na sequência
  * @param draft_id `< 0` para amostragem livre (prefill/M1/bônus); `>= 0` para rejection sampling contra `draft_id`
@@ -341,9 +370,12 @@ __device__ __forceinline__ uint64_t reduzir_soma_u64_cta_256(uint64_t soma, unsi
  * @llmdoc Usa `~2 KiB` de LDS (`lds_massa_u64[256]` reutilizado em union com `lds_hist[256]`) e `0 B/lane` de spill.
  *   Quando `inv_temp <= 0` ou `!isfinite(inv_temp)`, devolve exatamente o `argmax` determinístico.
  */
-__device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ logits, uint32_t vocab,
-                                                    const ParamAmostragemDev& param, uint64_t pos_abs,
-                                                    int32_t draft_id) {
+template <class Fonte>
+__device__ inline int32_t amostrar_nucleo_m16(const Fonte& fonte, const ParamAmostragemDev& param, uint64_t pos_abs,
+                                              int32_t draft_id) {
+    const float* __restrict__ logits = fonte.logits;
+    const uint32_t vocab = fonte.vocab;
+    const uint32_t total = fonte.quantidade();
     __shared__ union {
         uint32_t hist[256];
         unsigned long long massa_u64[256];
@@ -364,13 +396,14 @@ __device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ lo
     float max_loc = -INFINITY;
     int32_t arg_loc = -1;
     uint32_t nfin_loc = 0u;
-    for (uint32_t i = tid; i < vocab; i += 256u) {
-        const float z = logits[i];
+    for (uint32_t i = tid; i < total; i += 256u) {
+        const uint32_t tk = fonte.token(i);
+        const float z = logits[tk];
         if (!isfinite(z)) {
             nfin_loc = 1u;
-        } else if (z > max_loc || (z == max_loc && (arg_loc < 0 || int32_t(i) < arg_loc))) {
+        } else if (z > max_loc || (z == max_loc && (arg_loc < 0 || int32_t(tk) < arg_loc))) {
             max_loc = z;
-            arg_loc = int32_t(i);
+            arg_loc = int32_t(tk);
         }
     }
     if (nfin_loc) atomicOr(&lds_nfin, 1u);
@@ -398,8 +431,9 @@ __device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ lo
             __syncthreads();
             const uint32_t pref = lds_limiar;
             const uint32_t masc = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
-            for (uint32_t i = tid; i < vocab; i += 256u) {
-                const uint32_t ch = chave_ord_u32_amostragem(logits[i]);
+            for (uint32_t i = tid; i < total; i += 256u) {
+                const uint32_t tk = fonte.token(i);
+                const uint32_t ch = chave_ord_u32_amostragem(logits[tk]);
                 if ((ch & masc) == pref) {
                     atomicAdd(&lds_balde.hist[(ch >> shift) & 0xFFu], 1u);
                 }
@@ -433,8 +467,9 @@ __device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ lo
     if (precisa_top_p) {
         constexpr float ESCALA_MASSA = 16777216.0f;  // 2^24; max soma <= 262144 * 2^24 = 2^42 << 2^64
         uint64_t soma_u64_loc = 0ull;
-        for (uint32_t i = tid; i < vocab; i += 256u) {
-            const float z = logits[i];
+        for (uint32_t i = tid; i < total; i += 256u) {
+            const uint32_t tk = fonte.token(i);
+            const float z = logits[tk];
             if (chave_ord_u32_amostragem(z) >= limiar_k) {
                 soma_u64_loc += uint64_t(expf((z - max_z) * inv_t) * ESCALA_MASSA + 0.5f);
             }
@@ -453,8 +488,9 @@ __device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ lo
                 __syncthreads();
                 const uint32_t pref = lds_limiar;
                 const uint32_t masc = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
-                for (uint32_t i = tid; i < vocab; i += 256u) {
-                    const float z = logits[i];
+                for (uint32_t i = tid; i < total; i += 256u) {
+                    const uint32_t tk = fonte.token(i);
+                    const float z = logits[tk];
                     const uint32_t ch = chave_ord_u32_amostragem(z);
                     if (ch >= limiar_k && (ch & masc) == pref) {
                         const unsigned long long q =
@@ -494,14 +530,26 @@ __device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ lo
 
     // Caso 1: verificação especulativa por rejection sampling exato contra `draft_id` (`q_k = delta`).
     if (draft_id >= 0 && uint32_t(draft_id) < vocab) {
-        float soma_loc = 0.0f;
-        for (uint32_t i = tid; i < vocab; i += 256u) {
-            const float z = logits[i];
-            if (chave_ord_u32_amostragem(z) >= limiar_final) {
-                soma_loc += expf((z - max_z) * inv_t);
+        float z_nuc;
+        if constexpr (Fonte::LISTA) {
+            // A lista não tem ordem: a soma vai em ponto fixo, que não depende dela.
+            uint64_t soma_fixa = 0ull;
+            for (uint32_t i = tid; i < total; i += 256u) {
+                const float z = logits[fonte.token(i)];
+                if (chave_ord_u32_amostragem(z) >= limiar_final) soma_fixa += uint64_t(expf((z - max_z) * inv_t) * ESCALA_SOMA_EXATA);
             }
+            z_nuc = float(reduzir_soma_u64_cta_256(soma_fixa, lds_u64)) / ESCALA_SOMA_EXATA;
+        } else {
+            float soma_loc = 0.0f;
+            for (uint32_t i = tid; i < total; i += 256u) {
+                const uint32_t tk = fonte.token(i);
+                const float z = logits[tk];
+                if (chave_ord_u32_amostragem(z) >= limiar_final) {
+                    soma_loc += expf((z - max_z) * inv_t);
+                }
+            }
+            z_nuc = reduzir_soma_cta_256(soma_loc, lds_v);
         }
-        const float z_nuc = reduzir_soma_cta_256(soma_loc, lds_v);
         const float z_dr = logits[draft_id];
         const float p_draft = (z_nuc > 0.0f && chave_ord_u32_amostragem(z_dr) >= limiar_final)
             ? (expf((z_dr - max_z) * inv_t) / z_nuc)
@@ -513,16 +561,17 @@ __device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ lo
         // Rejeitado: amostra exatamente de `norm(max(0, p_k - delta_draft))` via Gumbel-Max em `S \ {draft_id}`.
         float best_s = -INFINITY;
         int32_t best_i = -1;
-        for (uint32_t i = tid; i < vocab; i += 256u) {
-            if (int32_t(i) == draft_id) continue;
-            const float z = logits[i];
+        for (uint32_t i = tid; i < total; i += 256u) {
+            const uint32_t tk = fonte.token(i);
+            if (int32_t(tk) == draft_id) continue;
+            const float z = logits[tk];
             if (chave_ord_u32_amostragem(z) < limiar_final) continue;
-            const float u = philox_u01(param.seed, pos_abs, 4u, i);
+            const float u = philox_u01(param.seed, pos_abs, 4u, tk);
             const float g = -logf(-logf(u));
             const float sc = (z - max_z) * inv_t + g;
-            if (sc > best_s || (sc == best_s && (best_i < 0 || int32_t(i) < best_i))) {
+            if (sc > best_s || (sc == best_s && (best_i < 0 || int32_t(tk) < best_i))) {
                 best_s = sc;
-                best_i = int32_t(i);
+                best_i = int32_t(tk);
             }
         }
         const int32_t corr = reduzir_max_cta_256(best_s, best_i, lds_v, lds_id);
@@ -532,19 +581,36 @@ __device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ lo
     // Caso 2: amostragem livre no núcleo `S` via Gumbel-Max exato (`canal = 0`).
     float best_s = -INFINITY;
     int32_t best_i = -1;
-    for (uint32_t i = tid; i < vocab; i += 256u) {
-        const float z = logits[i];
+    for (uint32_t i = tid; i < total; i += 256u) {
+        const uint32_t tk = fonte.token(i);
+        const float z = logits[tk];
         if (chave_ord_u32_amostragem(z) < limiar_final) continue;
-        const float u = philox_u01(param.seed, pos_abs, 0u, i);
+        const float u = philox_u01(param.seed, pos_abs, 0u, tk);
         const float g = -logf(-logf(u));
         const float sc = (z - max_z) * inv_t + g;
-        if (sc > best_s || (sc == best_s && (best_i < 0 || int32_t(i) < best_i))) {
+        if (sc > best_s || (sc == best_s && (best_i < 0 || int32_t(tk) < best_i))) {
             best_s = sc;
-            best_i = int32_t(i);
+            best_i = int32_t(tk);
         }
     }
     const int32_t escolhido = reduzir_max_cta_256(best_s, best_i, lds_v, lds_id);
     return (escolhido >= 0) ? escolhido : argmax_id;
+}
+
+/**
+ * `amostrar_nucleo_m16` sobre o vocabulário inteiro.
+ *
+ * @param logits ponteiro FP32 `[vocab]` dos logits da posição
+ * @param vocab tamanho do vocabulário
+ * @param param parâmetros de amostragem (`inv_temp`, `top_p`, `top_k`, `seed`)
+ * @param pos_abs posição absoluta deste token na sequência
+ * @param draft_id `< 0` para amostragem livre; `>= 0` para rejection sampling contra `draft_id`
+ * @return int32_t token escolhido (`0..vocab-1`), ou `-1` se qualquer logit não for finito
+ */
+__device__ inline int32_t amostrar_linha_nucleo_m16(const float* __restrict__ logits, uint32_t vocab,
+                                                    const ParamAmostragemDev& param, uint64_t pos_abs,
+                                                    int32_t draft_id) {
+    return amostrar_nucleo_m16(FonteVocabulario{logits, vocab}, param, pos_abs, draft_id);
 }
 
 /**
@@ -562,33 +628,6 @@ static __global__ void __launch_bounds__(256) amostrar_vocab_unico_m16(const flo
                                                                 int32_t* __restrict__ token_out) {
     const int32_t tok = amostrar_linha_nucleo_m16(logits, vocab, param, param.pos_base, -1);
     if (threadIdx.x == 0u) token_out[0] = tok;
-}
-
-/**
- * Amostra e verifica `m_verif` (`1..4`) posições do Mistral 5 Nano via rejection sampling (`Grid(m_verif) × Block(256)`).
- *
- * @param logits ponteiro device FP32 `[m_verif, vocab]`
- * @param vocab tamanho do vocabulário (`262144`)
- * @param m_verif quantidade de posições avaliadas (`1..4`)
- * @param tokens_entrada ponteiro device `int32_t[m_verif]` (`tokens_entrada[0]`=âncora, `[1..m_verif-1]`=drafts)
- * @param param_dev ponteiro device `ParamAmostragemDev[1]` (atualizado por H2D sem recapturar grafo)
- * @param token_out destino device `int32_t[m_verif]` (para `k < m_verif-1`: `draft[k]` se aceito ou corretivo `!= draft[k]`;
- *   para `k == m_verif-1`: token bônus amostrado livremente)
- * @return void
- */
-static __global__ void __launch_bounds__(256) amostrar_verificar_mtp_m5_m16(const float* __restrict__ logits,
-                                                                     uint32_t vocab,
-                                                                     uint32_t m_verif,
-                                                                     const int32_t* __restrict__ tokens_entrada,
-                                                                     const ParamAmostragemDev* __restrict__ param_dev,
-                                                                     int32_t* __restrict__ token_out) {
-    const uint32_t k = blockIdx.x;
-    if (k >= m_verif) return;
-    const ParamAmostragemDev p = *param_dev;
-    const int32_t draft_k = (k + 1u < m_verif) ? tokens_entrada[k + 1u] : -1;
-    const int32_t tok = amostrar_linha_nucleo_m16(logits + size_t(k) * size_t(vocab), vocab, p,
-                                                  p.pos_base + uint64_t(k), draft_k);
-    if (threadIdx.x == 0u) token_out[k] = tok;
 }
 
 #endif  // __HIPCC__

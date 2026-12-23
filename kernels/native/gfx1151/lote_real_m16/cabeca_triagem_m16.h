@@ -792,14 +792,16 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_lote_m16(
     const uint32_t v = blockIdx.x;
     const uint32_t lane = threadIdx.x;
     if (lane < uint32_t(TOKENS_POR_VAGA)) {
-        banco.vagas[v].argmax[lane] = int32_t(saida[v * uint32_t(TOKENS_POR_VAGA) + lane].id);
+        const f3s::ResultadoCabeca r = saida[v * uint32_t(TOKENS_POR_VAGA) + lane];
+        banco.vagas[v].argmax[lane] = u6_coluna_finita(r.chave, r.id);
     }
     if (lane == 0u) {
         const int32_t* entrada = banco.vagas[v].token_entrada;
         int32_t* out = banco.vagas[v].mtp_tokens;
         int32_t argm[TOKENS_POR_VAGA];
         for (uint32_t p = 0u; p < uint32_t(TOKENS_POR_VAGA); ++p) {
-            argm[p] = int32_t(saida[v * uint32_t(TOKENS_POR_VAGA) + p].id);
+            const f3s::ResultadoCabeca r = saida[v * uint32_t(TOKENS_POR_VAGA) + p];
+            argm[p] = u6_coluna_finita(r.chave, r.id);
         }
         bool rejeitado = false;
         int32_t bonus_idx = -1;

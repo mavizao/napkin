@@ -42,10 +42,11 @@ __device__ __forceinline__ float bf16_para_f32(uint16_t x) {
  * @llmdoc Preserva NaN canônico e evita truncamento tendencioso.
  */
 __device__ __forceinline__ uint16_t f32_para_bf16(float v) {
+    // As duas formas são calculadas e uma é escolhida: um desvio por valor custaria mais que a conta.
     const uint32_t u = __float_as_uint(v);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x0040u);
-    const uint32_t lsb = (u >> 16) & 1u;
-    return uint16_t((u + 0x7FFFu + lsb) >> 16);
+    const uint32_t alto = u >> 16;
+    const uint32_t perto = (u + 0x7FFFu + (alto & 1u)) >> 16;
+    return uint16_t(__builtin_isnan(v) ? (alto | 0x0040u) : perto);
 }
 
 /**
@@ -259,10 +260,11 @@ void wide_residual_ler_duplo_rmsnorm_m16(
  * @param retention_logit [3] BF16 logits de retenção
  * @param read_logit_a [3] BF16 logits de leitura A
  * @param peso_norm_a [OCULTO] BF16 RMSNorm A
- * @param saida_a [M, OCULTO] BF16 saída normalizada A
+ * @param saida_a [M, passo_saida] BF16 saída normalizada A
  * @param read_logit_b [3] BF16 logits de leitura B (ignorado sem `DUPLO`)
  * @param peso_norm_b [OCULTO] BF16 RMSNorm B (ignorado sem `DUPLO`)
- * @param saida_b [M, OCULTO] BF16 saída normalizada B (ignorado sem `DUPLO`)
+ * @param saida_b [M, passo_saida] BF16 saída normalizada B (ignorado sem `DUPLO`)
+ * @param passo_saida BF16 entre linhas de `saida_a` e `saida_b`
  * @param tokens quantidade M de tokens
  * @param max_forget limite máximo de esquecimento (`0.1`)
  * @param eps constante epsilon da RMSNorm (`1e-5`)
@@ -283,6 +285,7 @@ void wide_residual_escrever_ler_m5(
     const uint16_t* __restrict__ read_logit_b,
     const uint16_t* __restrict__ peso_norm_b,
     uint16_t* __restrict__ saida_b,
+    uint32_t passo_saida,
     uint32_t tokens,
     float max_forget,
     float eps
@@ -378,7 +381,7 @@ void wide_residual_escrever_ler_m5(
         uint32_t o[4];
         #pragma unroll
         for (uint32_t e = 0u; e < 4u; ++e) o[e] = f32_para_bf16(v[e] * inv * coluna(norma, e));
-        reinterpret_cast<uint2*>(saida + uint64_t(tok) * uint64_t(OC))[p * 256u + tid] =
+        reinterpret_cast<uint2*>(saida + uint64_t(tok) * uint64_t(passo_saida))[p * 256u + tid] =
             make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
     };
     #pragma unroll

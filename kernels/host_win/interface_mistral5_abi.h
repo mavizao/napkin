@@ -29,7 +29,7 @@ namespace megakernel::host_win::mistral5 {
 /** Assinatura mágica ("M5NAPKIN") para conferência da ABI entre residente e DLL. */
 inline constexpr uint64_t MAGICA_ABI_MISTRAL5 = 0x4D354E41504B494EULL;
 /** Versão vigente da estrutura `TabelaPesosMistral5ABI`. */
-inline constexpr uint32_t VERSAO_ABI_MISTRAL5 = 3u;
+inline constexpr uint32_t VERSAO_ABI_MISTRAL5 = 4u;
 
 /**
  * Estrutura C-POD com todos os ponteiros device dos pesos residentes do Mistral 5 Nano.

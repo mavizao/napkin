@@ -65,12 +65,12 @@
         "gpu_dedicated_gb": 64,
         "physical_ram_gb": 128,
         "measured": true,
-        "basis": "Measured on Ryzen AI Max+ 395 (64 GB GPU / 128 GB RAM, 85 W, kv_cache=fp8, Delta-E8M0, Pixtral 30L imagem_linhas_max=2048): resident GPU footprint is 48.62 GiB (--fast) / 50.58 GiB (Normal), with total DXCore run footprint 52.69-54.25 GiB (--fast) / 54.65-56.21 GiB (Normal) across 1x65536..4x65536 (3.13-3.17 GiB host RAM delta)."
+        "basis": "Measured on Ryzen AI Max+ 395 (64 GB GPU / 128 GB RAM, 85 W, kv_cache=fp8, Delta-E8M0, Pixtral 30L imagem_linhas_max=2048): resident GPU footprint is 49.23 GiB (--fast) / 51.01 GiB (Normal), with total DXCore run footprint 53.3-54.9 GiB (--fast) / 55.1-56.6 GiB (Normal) across 1x65536..4x65536 (3.13-3.17 GiB host RAM delta)."
       },
       "disk_gb": 60,
       "context_max": 262144,
       "context_per_slot_batch4": 65536,
-      "notes": "Native engine for Mistral 5 Nano (44 physical blocks: 32 GDP H=3 + 8 DSA MQA-16 + 28 Shortcut Latent MoE 512E top-10 + 4 Dense FFN + MTP depth=1 default / up to 3 + 30-layer Pixtral WMMA vision). Uses NAPKIN Delta-E8M0 SMEM compression (140 engine kernels + 4 resident kernels, 0 B/lane spill), 2-plane WMMA lm_head triage, GPU-deduplicated MoE verify, tiled WMMA 128x256x64 + batched sparse DSA block prefill, native FP8 KV cache (5.09 KiB/token), and pure-Python Tekken v15 tokenizer without PyTorch."
+      "notes": "Native engine for Mistral 5 Nano (44 physical blocks: 32 GDP H=3 + 8 DSA MQA-16 + 28 Shortcut Latent MoE 512E top-10 + 4 Dense FFN + MTP depth=1 default / up to 3 + 30-layer Pixtral WMMA vision). Uses NAPKIN Delta-E8M0 SMEM compression (165 engine kernels + 4 resident kernels, 0 B/lane spill), 1-bit lm_head triage with exact refinement, GPU-deduplicated MoE verify, tiled WMMA 128x256x64 + batched sparse DSA block prefill, native FP8 KV cache (5.09 KiB/token), and pure-Python Tekken v15 tokenizer without PyTorch."
     }
   ]
 }

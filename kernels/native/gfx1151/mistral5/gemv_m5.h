@@ -139,6 +139,28 @@ __device__ __forceinline__ void carregar_x_gemv_m5(const uint16_t* __restrict__ 
 }
 
 /**
+ * Atualiza os três streams residuais de uma linha com `delta` (`wide_pos`).
+ *
+ * @param base endereço da linha no primeiro stream; os outros ficam a `n` e `2 n`
+ * @param n linhas da projeção
+ * @param delta saída da projeção
+ * @param escrita `[3]` BF16 logits de escrita
+ * @param retencao `[3]` BF16 logits de retenção
+ * @return void
+ */
+__device__ __forceinline__ void somar_residual_m5(uint16_t* base, uint32_t n, float delta, const uint16_t* escrita, const uint16_t* retencao) {
+    const uint16_t antes[3] = {base[0], base[n], base[uint64_t(2u) * n]};
+    const float da = bf16_para_f32(f32_para_bf16(delta));
+    #pragma unroll
+    for (int st = 0; st < 3; ++st) {
+        const float sig_neg = 1.0f / (1.0f + expf(bf16_para_f32(retencao[st])));
+        const float rho = 1.0f - dimensoes_mistral5::WIDE_RESIDUAL_MAX_FORGET * sig_neg;
+        const float ww = 2.0f / (1.0f + expf(-bf16_para_f32(escrita[st])));
+        base[uint64_t(st) * n] = f32_para_bf16(fmaf(rho, bf16_para_f32(antes[st]), ww * da));
+    }
+}
+
+/**
  * Reduz os acumuladores da onda e grava as saídas de todas as linhas e tokens de uma vez.
  *
  * @tparam TM número máximo de tokens
@@ -185,19 +207,10 @@ __device__ __forceinline__ void gravar_saida_gemv_m5(float (&acc)[REP][TM], cons
     const float val = esc ? a * esc[linha] : a;
     const uint64_t idx = uint64_t(t_base + m) * n + linha;
     if constexpr (FUSAO_SAIDA == 1) {
-        uint16_t* base = wide_out_buf + uint64_t(t_base + m) * uint64_t(3u * n) + linha;
-        const uint16_t antes[3] = {base[0], base[n], base[uint64_t(2u) * n]};
-        const float delta = somar ? (bf16_para_f32(y_bf16[idx]) + val) : val;
-        const float da = bf16_para_f32(f32_para_bf16(delta));
-        #pragma unroll
-        for (int st = 0; st < 3; ++st) {
-            const float sig_neg = 1.0f / (1.0f + expf(bf16_para_f32(wide_out_ret[st])));
-            const float rho = 1.0f - dimensoes_mistral5::WIDE_RESIDUAL_MAX_FORGET * sig_neg;
-            const float ww = 2.0f / (1.0f + expf(-bf16_para_f32(wide_out_write[st])));
-            base[uint64_t(st) * n] = f32_para_bf16(fmaf(rho, bf16_para_f32(antes[st]), ww * da));
-        }
+        somar_residual_m5(wide_out_buf + uint64_t(t_base + m) * uint64_t(3u * n) + linha, n,
+                          somar ? (bf16_para_f32(y_bf16[idx]) + val) : val, wide_out_write, wide_out_ret);
     } else if constexpr (FUSAO_SAIDA == 2) {
-        y_bf16[idx] = f32_para_bf16(sqrelu_clamp_seguro_m5(val, dimensoes_mistral5::SQRELU_TANH_CLAMP));
+        y_bf16[idx] = f32_para_bf16(sqrelu_clamp_seguro_m5(val));
     } else if (y_f32) {
         y_f32[idx] = somar ? (y_f32[idx] + val) : val;
     } else if (y_bf16) {
@@ -369,6 +382,179 @@ void mistral5_gemv_int8_m16(
                                                                     wide_in_read_logit, wide_in_norm, wide_out_buf, wide_out_write, wide_out_ret);
 }
 
+/**
+ * Projeção MXFP4 guardada por coluna cuja entrada sai de `sqReLU`: lê só as colunas em que algum token não é zero.
+ *
+ * @tparam TM número máximo de tokens por ladrilho (`1`, `2` ou `4`)
+ * @param x `[M, k]` BF16
+ * @param w_col `[k, n / 2]` U8 pesos por coluna
+ * @param esc_col `[k / 32, n / 2]` U8 expoentes de 4 bits, seguidos de `[k / 32]` U8 bases
+ * @param y_bf16 `[M, n]` BF16 parcela já calculada, somada quando `somar == 1`
+ * @param tokens quantidade M
+ * @param n linhas de saída (múltiplo de 256)
+ * @param k colunas (múltiplo de 4096)
+ * @param somar quando 1, soma `y_bf16` antes de atualizar o residual
+ * @param wide_buf `[M, 3, n]` BF16 atualizado in-place
+ * @param escrita `[3]` BF16 logits de escrita
+ * @param retencao `[3]` BF16 logits de retenção
+ * @return void
+ * @llmdoc Grid: `(n / 256, ceil(tokens / TM))`, Block: `(512)`, `0 B/lane` spill. A onda `o` cuida de 256 colunas de cada fatia
+ *   de 4.096 e de todas as 256 linhas do grupo (8 por via): a cada 16 colunas, monta a máscara, pede as que contam e já deixa
+ *   as 16 seguintes pedidas. Somar uma coluna em que o token vale zero não muda a soma dele, então `M = 1` e `M = 2..4` dão os
+ *   mesmos bits. O código cabe no cache de instruções; token ausente entra como zero, sem desvio.
+ */
+template <int TM>
+__global__ __launch_bounds__(512, 1)
+void mistral5_gemv_w2_esparso_m5(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ w_col,
+    const uint8_t* __restrict__ esc_col,
+    const uint16_t* __restrict__ y_bf16,
+    uint32_t tokens,
+    uint32_t n,
+    uint32_t k,
+    uint32_t somar,
+    uint16_t* __restrict__ wide_buf,
+    const uint16_t* __restrict__ escrita,
+    const uint16_t* __restrict__ retencao
+) {
+    constexpr uint32_t FATIA = 4096u;                      // colunas na LDS por vez
+    constexpr uint32_t ONDAS = 16u;
+    constexpr uint32_t COLS_ONDA = FATIA / ONDAS;
+    constexpr uint32_t COLS = 16u;                         // colunas por bloco
+    constexpr uint32_t BLOCOS = COLS_ONDA / COLS;       // blocos por onda e fatia
+    alignas(16) __shared__ uint32_t lds[(TM > 1) ? TM : 2][FATIA / 2u];  // entrada da fatia; no fim, parcelas das ondas
+    const uint32_t t_base = blockIdx.y * uint32_t(TM);
+    if (t_base >= tokens) return;
+    const uint32_t tm = (tokens - t_base < uint32_t(TM)) ? (tokens - t_base) : uint32_t(TM);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t onda = tid >> 5;
+    const uint32_t passo_col = n / 2u;
+    const uint32_t desloca = blockIdx.x * 128u + lane * 4u;  // 8 linhas da via dentro da coluna
+    const uint8_t* bases = esc_col + uint64_t(k / 32u) * passo_col;
+
+    struct Bloco {
+        uint32_t w[COLS];                                  // colunas pedidas, na ordem da máscara
+        uint32_t x[TM];                                    // BF16 da coluna `lane % 16` de cada token
+        uint32_t nib;
+        uint32_t base;
+        uint32_t mascara;                                  // igual em todas as vias
+    };
+    float acc[TM][8];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) acc[m][r] = 0.0f;
+    }
+
+    auto pedir = [&](uint32_t col0, uint32_t b, Bloco& f) __attribute__((always_inline)) {
+        f.mascara = 0u;
+        #pragma unroll
+        for (uint32_t m = 0u; m < uint32_t(TM); ++m) {
+            f.x[m] = (m < tm) ? uint32_t(reinterpret_cast<const uint16_t*>(lds[m])[onda * COLS_ONDA + b * COLS + (lane & 15u)]) : 0u;
+            f.mascara |= __builtin_amdgcn_ballot_w32((f.x[m] & 0x7FFFu) != 0u) & 0xFFFFu;
+        }
+        const uint32_t col = col0 + onda * COLS_ONDA + b * COLS;
+        f.nib = *reinterpret_cast<const uint32_t*>(esc_col + uint64_t(col / 32u) * passo_col + desloca);
+        f.base = uint32_t(bases[col / 32u]);
+        const uint8_t* w0 = w_col + uint64_t(col) * passo_col + desloca;
+        uint32_t resta = f.mascara;
+        #pragma unroll
+        for (uint32_t q = 0u; q < COLS; ++q) {
+            if (resta != 0u) {
+                f.w[q] = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(w0 + uint32_t(__builtin_ctz(resta)) * passo_col));
+                resta &= resta - 1u;
+            }
+        }
+    };
+    auto somar_bloco = [&](const Bloco& f) __attribute__((always_inline)) {
+        uint32_t resta = f.mascara;
+        constexpr uint32_t SEL[4] = {0x040C000Cu, 0x050C010Cu, 0x060C020Cu, 0x070C030Cu};
+        const uint32_t e_lo = (f.nib << 2) & 0x3C3C3C3Cu;
+        const uint32_t e_hi = (f.nib >> 2) & 0x3C3C3C3Cu;
+        meio2_m5 escala[4];
+        #pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) escala[p] = __builtin_bit_cast(meio2_m5, __builtin_amdgcn_perm(e_hi, e_lo, SEL[p]) + 0x3C003C00u);
+        const float fator = __uint_as_float((__builtin_amdgcn_readfirstlane(f.base) + 14u) << 23);
+        #pragma unroll
+        for (uint32_t q = 0u; q < COLS; ++q) {
+            if (resta != 0u) {
+                const uint32_t via = uint32_t(__builtin_ctz(resta));
+                resta &= resta - 1u;
+                const uint32_t lo_b = ((f.w[q] << 4) & 0x80808080u) | ((f.w[q] << 1) & 0x0E0E0E0Eu);
+                const uint32_t hi_b = (f.w[q] & 0x80808080u) | ((f.w[q] >> 3) & 0x0E0E0E0Eu);
+                float h[TM];
+                #pragma unroll
+                for (int m = 0; m < TM; ++m) h[m] = __uint_as_float(__builtin_amdgcn_readlane(f.x[m], via) << 16) * fator;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const meio2_m5 pw = __builtin_bit_cast(meio2_m5, __builtin_amdgcn_perm(hi_b, lo_b, SEL[p])) * escala[p];
+                    #pragma unroll
+                    for (int m = 0; m < TM; ++m) {
+                        acc[m][2u * p] = fixar_vgpr_m5(fmaf(float(pw[0]), h[m], acc[m][2u * p]));
+                        acc[m][2u * p + 1u] = fixar_vgpr_m5(fmaf(float(pw[1]), h[m], acc[m][2u * p + 1u]));
+                    }
+                }
+            }
+        }
+    };
+
+    #pragma nounroll
+    for (uint32_t col0 = 0u; col0 < k; col0 += FATIA) {
+        uint32_t cru[TM][4];
+        #pragma unroll
+        for (uint32_t m = 0u; m < uint32_t(TM); ++m) {
+            const uint32_t mm = (m < tm) ? m : (tm - 1u);
+            const uint32_t* xp = reinterpret_cast<const uint32_t*>(x + uint64_t(t_base + mm) * k + col0) + tid;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) cru[m][i] = xp[i * 512u];
+        }
+        if (col0 > 0u) barreira_lds_m5();
+        #pragma unroll
+        for (uint32_t m = 0u; m < uint32_t(TM); ++m) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) lds[m][tid + i * 512u] = cru[m][i];
+        }
+        barreira_lds_m5();
+        Bloco fa, fb;
+        pedir(col0, 0u, fa);
+        #pragma nounroll
+        for (uint32_t b = 0u; b < BLOCOS; b += 2u) {
+            pedir(col0, b + 1u, fb);
+            somar_bloco(fa);
+            if (b + 2u < BLOCOS) pedir(col0, b + 2u, fa);
+            somar_bloco(fb);
+        }
+    }
+
+    // Soma das 16 ondas em ordem fixa, um token por vez; cada uma das 256 primeiras threads fecha uma linha.
+    float (&parcela)[ONDAS][256] = *reinterpret_cast<float (*)[ONDAS][256]>(&lds[0][0]);
+    static_assert(sizeof(parcela) <= sizeof(lds), "the partial sums reuse the LDS of the input slice");
+    const uint32_t linha = blockIdx.x * 256u + (tid & 255u);
+    #pragma unroll
+    for (uint32_t m = 0u; m < uint32_t(TM); ++m) {
+        barreira_lds_m5();
+        float4* dst = reinterpret_cast<float4*>(&parcela[onda][lane * 8u]);
+        dst[0] = make_float4(acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
+        dst[1] = make_float4(acc[m][4], acc[m][5], acc[m][6], acc[m][7]);
+        barreira_lds_m5();
+        if (tid < 256u && m < tm) {
+            float v[ONDAS];
+            #pragma unroll
+            for (uint32_t o = 0u; o < ONDAS; ++o) v[o] = parcela[o][tid];
+            #pragma unroll
+            for (uint32_t passo = ONDAS / 2u; passo >= 1u; passo >>= 1) {
+                #pragma unroll
+                for (uint32_t o = 0u; o < passo; ++o) v[o] += v[o + passo];
+            }
+            float delta = v[0];
+            if (somar) delta = bf16_para_f32(y_bf16[uint64_t(t_base + m) * n + linha]) + delta;
+            somar_residual_m5(wide_buf + uint64_t(t_base + m) * uint64_t(3u * n) + linha, n, delta, escrita, retencao);
+        }
+    }
+}
+
 /** Uma projeção INT8 de `3072` colunas dentro de um lançamento conjunto. */
 struct AlvoGemvInt8M5 {
     const uint16_t* x;    ///< `[M, 3072]` BF16
@@ -380,10 +566,13 @@ struct AlvoGemvInt8M5 {
     uint32_t bloco0;      ///< primeiro ladrilho desta projeção na grade
 };
 
-/** Até três projeções independentes que dividem a grade de um lançamento. */
+constexpr uint32_t GEMV_INT8_CONJUNTAS = 7u;   ///< projeções INT8 pequenas por lançamento
+constexpr uint32_t GEMV_MXFP4_CONJUNTAS = 3u;  ///< projeções MXFP4 por lançamento
+
+/** Projeções INT8 independentes que dividem a grade de um lançamento. */
 struct GrupoGemvInt8M5 {
-    AlvoGemvInt8M5 alvo[3];
-    uint32_t quantidade;  ///< alvos válidos (`1..3`)
+    AlvoGemvInt8M5 alvo[GEMV_INT8_CONJUNTAS];
+    uint32_t quantidade;  ///< alvos válidos
 };
 
 /**
@@ -392,15 +581,17 @@ struct GrupoGemvInt8M5 {
  * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
  * @param b ladrilho dentro da grade do grupo
  * @param lds `bytes_lds_gemv_m5(TM, 3)` bytes de LDS, alinhados a 16
- * @param grupo projeções
+ * @param grupo projeções, em ordem crescente de `bloco0`
  * @param tokens quantidade M
  * @return void
  */
 template <int TM>
 __device__ __forceinline__ void corpo_gemv_int8_grupo_m5(uint32_t b, void* lds, const GrupoGemvInt8M5& grupo, uint32_t tokens) {
-    const uint32_t i = (grupo.quantidade > 2u && b >= grupo.alvo[2].bloco0) ? 2u
-                       : (grupo.quantidade > 1u && b >= grupo.alvo[1].bloco0) ? 1u : 0u;
-    const AlvoGemvInt8M5 a = (i == 2u) ? grupo.alvo[2] : (i == 1u) ? grupo.alvo[1] : grupo.alvo[0];
+    AlvoGemvInt8M5 a = grupo.alvo[0];
+    #pragma unroll
+    for (uint32_t i = 1u; i < GEMV_INT8_CONJUNTAS; ++i) {
+        if (i < grupo.quantidade && b >= grupo.alvo[i].bloco0) a = grupo.alvo[i];
+    }
     corpo_gemv_int8_m5<TM, 1, 3u, 0, 0>(b - a.bloco0, lds, a.x, a.dados, a.escalas, a.y_bf16, a.y_f32, tokens, a.n,
                                         uint32_t(dimensoes_mistral5::OCULTO), 0u, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
@@ -606,27 +797,74 @@ struct ProjecaoGemvM5 {
     uint32_t k;              ///< colunas
 };
 
+/** Projeções de `3072` colunas que dividem a grade de um lançamento: as MXFP4 primeiro, depois as INT8 pequenas. */
+struct GrupoEntradaM5 {
+    ProjecaoGemvM5 mxfp4[GEMV_MXFP4_CONJUNTAS];
+    uint32_t bloco0[GEMV_MXFP4_CONJUNTAS];  ///< primeiro ladrilho de cada projeção MXFP4
+    uint32_t quantidade;                    ///< projeções MXFP4 válidas (`1..3`)
+    uint32_t blocos_mxfp4;                  ///< ladrilhos das projeções MXFP4
+    GrupoGemvInt8M5 int8;
+};
+
 /**
- * Projeção MXFP4 de entrada do GDP (`3072` colunas) junto com o grupo de projeções INT8 pequenas do mesmo bloco físico.
+ * Projeções MXFP4 e INT8 independentes de um bloco físico, todas de `3072` colunas, num lançamento só.
  *
  * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
- * @param p projeção MXFP4
- * @param grupo projeções INT8, independentes de `p`
+ * @param grupo projeções; nenhuma pode ler a saída de outra
  * @param tokens quantidade M
  * @return void
- * @llmdoc Grid: `(ceil(p.n / 32) + ladrilhos do grupo, ceil(tokens / TM))`, Block: `(256)`, `0 B/lane` spill. Mesmas contas
- *   dos lançamentos separados.
+ * @llmdoc Grid: `(blocos_mxfp4 + ladrilhos INT8, ceil(tokens / TM))`, Block: `(256)`, `0 B/lane` spill. Mesmas contas dos
+ *   lançamentos separados.
  */
 template <int TM>
 __global__ __launch_bounds__(256, 2)
-void mistral5_gemv_entrada_bloco_m5(ProjecaoGemvM5 p, GrupoGemvInt8M5 grupo, uint32_t tokens) {
+void mistral5_gemv_entrada_bloco_m5(GrupoEntradaM5 grupo, uint32_t tokens) {
     __shared__ uint4 lds[bytes_lds_gemv_m5(TM, 3u) / 16u];
-    const uint32_t blocos_p = (p.n + 31u) / 32u;
-    if (blockIdx.x < blocos_p) {
-        corpo_gemv_mxfp4_m5<TM, 4, 3u, 0, 0>(blockIdx.x, lds, p.x, p.dados, static_cast<const uint8_t*>(p.escalas), p.y, tokens,
-                                             p.n, p.k, 0u, nullptr, nullptr, nullptr, nullptr, nullptr);
+    const uint32_t b = blockIdx.x;
+    if (b < grupo.blocos_mxfp4) {
+        ProjecaoGemvM5 p = grupo.mxfp4[0];
+        uint32_t bloco0 = 0u;
+        #pragma unroll
+        for (uint32_t i = 1u; i < GEMV_MXFP4_CONJUNTAS; ++i) {
+            if (i < grupo.quantidade && b >= grupo.bloco0[i]) {
+                p = grupo.mxfp4[i];
+                bloco0 = grupo.bloco0[i];
+            }
+        }
+        corpo_gemv_mxfp4_m5<TM, 4, 3u, 0, 0>(b - bloco0, lds, p.x, p.dados, static_cast<const uint8_t*>(p.escalas), p.y, tokens,
+                                             p.n, uint32_t(dimensoes_mistral5::OCULTO), 0u, nullptr, nullptr, nullptr, nullptr, nullptr);
     } else {
-        corpo_gemv_int8_grupo_m5<TM>(blockIdx.x - blocos_p, lds, grupo, tokens);
+        corpo_gemv_int8_grupo_m5<TM>(b - grupo.blocos_mxfp4, lds, grupo.int8, tokens);
+    }
+}
+
+/**
+ * `w_in` (MXFP4) e `w_beta_decay` (INT8) de um bloco GDP sem MoE, ambas lendo o residual por `wide_residual_ler + RMSNorm`.
+ *
+ * @tparam TM número máximo de tokens por ladrilho (`1` ou `4`)
+ * @param w_in projeção MXFP4 com `x = wide_buf`
+ * @param beta_decay projeção INT8 pequena com `x = wide_buf`
+ * @param read_logit `[3]` BF16 logits de leitura
+ * @param norma `[3072]` BF16 RMSNorm
+ * @param tokens quantidade M
+ * @return void
+ * @llmdoc Grid: `(ceil(w_in.n / 32) + ceil(beta_decay.n / 8), ceil(tokens / TM))`, Block: `(256)`, `0 B/lane` spill. Mesmas
+ *   contas dos lançamentos separados.
+ */
+template <int TM>
+__global__ __launch_bounds__(256, 2)
+void mistral5_gemv_entrada_gdp_m5(ProjecaoGemvM5 w_in, AlvoGemvInt8M5 beta_decay, const uint16_t* __restrict__ read_logit,
+                                  const uint16_t* __restrict__ norma, uint32_t tokens) {
+    __shared__ uint4 lds[bytes_lds_gemv_m5(TM, 3u) / 16u];
+    constexpr uint32_t K = uint32_t(dimensoes_mistral5::OCULTO);
+    const uint32_t blocos_in = (w_in.n + 31u) / 32u;
+    if (blockIdx.x < blocos_in) {
+        corpo_gemv_mxfp4_m5<TM, 4, 3u, 1, 0>(blockIdx.x, lds, w_in.x, w_in.dados, static_cast<const uint8_t*>(w_in.escalas), w_in.y,
+                                             tokens, w_in.n, K, 0u, read_logit, norma, nullptr, nullptr, nullptr);
+    } else {
+        corpo_gemv_int8_m5<TM, 1, 3u, 1, 0>(blockIdx.x - blocos_in, lds, beta_decay.x, beta_decay.dados, beta_decay.escalas,
+                                            beta_decay.y_bf16, nullptr, tokens, beta_decay.n, K, 0u, read_logit, norma,
+                                            nullptr, nullptr, nullptr);
     }
 }
 

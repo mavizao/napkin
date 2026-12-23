@@ -570,8 +570,9 @@ __global__ void __launch_bounds__(256) argmax_verificar_mtp_adaptativo_b1(BancoA
         }
     }
     if (lane == 0u) {
-        banco.sai->argmax[t] = int32_t(indice);
-        greedy_vaga[t] = int32_t(indice);
+        const int32_t coluna = u6_coluna_finita(chave, indice);
+        banco.sai->argmax[t] = coluna;
+        greedy_vaga[t] = coluna;
     }
     __syncthreads();
 
@@ -617,14 +618,14 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_adaptativo_b1
     const f3s::ResultadoCabeca* __restrict__ saida) {
     const uint32_t lane = threadIdx.x;
     if (lane < uint32_t(ADAPT_T8)) {
-        banco.sai->argmax[lane] = int32_t(saida[lane].id);
+        banco.sai->argmax[lane] = u6_coluna_finita(saida[lane].chave, saida[lane].id);
     }
     if (lane == 0u) {
         const int32_t* entrada = banco.ent->tokens;
         int32_t* out = banco.sai->mtp_tokens;
         int32_t argm[ADAPT_T8];
         for (uint32_t p = 0u; p < uint32_t(ADAPT_T8); ++p) {
-            argm[p] = int32_t(saida[p].id);
+            argm[p] = u6_coluna_finita(saida[p].chave, saida[p].id);
         }
         bool rejeitado = false;
         int32_t bonus_idx = -1;

@@ -46,7 +46,8 @@ from typing import Callable, Iterator
 
 from .montador import MontadorTexto
 from .prefixo_kv import (ArvorePrefixoRadix, chave_igual_prefixo, deve_guardar_fronteira_prefixo, empacotar_ids_i32,
-                         fnv1a64_ids, fnv1a64_prefixo_com_ids, guarda_prefixo, plano_prefill_reaproveitado, tem_marcas)
+                         fnv1a64_ids, fnv1a64_prefixo_com_ids, guarda_prefixo, plano_prefill_reaproveitado, tem_marcas,
+                         ultima_fronteira_prefixo)
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocoloLote, RecusaLinha,
                              RecusaSequencia, ler_aceitos_lote, ler_argmax, ler_argmax_logprobs,
                              ler_entrada, ler_fim, ler_imagem, linha_bloco, linha_entrar, linha_fim, linha_imagem,
@@ -201,7 +202,7 @@ class CondutorLote:
                  janela_d0_s: float = JANELA_NPU_D0_PADRAO_S,
                  limite_blocos_d0_com_decode: int = 4,
                  fatiar_prefill_com_decode: bool = False,
-                 radix_ativo: bool = True):
+                 radix_ativo: bool = True, guarda_no_bloco: bool = False):
         """Guarda o canal e sobe a thread do condutor.
 
         @param comando função que envia uma linha (sem quebra) e devolve a resposta (sem espaços nas pontas).
@@ -221,6 +222,7 @@ class CondutorLote:
         @param fatiar_prefill_com_decode fatiar blocos de prefill grandes quando há decode ativo em paralelo.
         @param radix_ativo quando falso (ex.: Mistral 5 Fase 1 sem pool Radix cross-vaga no HOST), mantém apenas o
                prefixo local por vaga sem popular o espelho `ArvorePrefixoRadix`.
+        @param guarda_no_bloco verdadeiro quando o HOST guarda o prefixo no meio do bloco (Mistral 5), sem cortar a linha.
         @return None
         @throws ValueError capacidade < 1, prefixo por vaga sem capacidade de linha >= 2048, política inválida ou
                 janela_d0_s <= 0.
@@ -253,6 +255,7 @@ class CondutorLote:
         self._passos_lote = self._entradas_mtp = self._linhas = 0
         self.prefixo_por_vaga = prefixo_por_vaga
         self.capacidade_linha = capacidade_linha
+        self.guarda_no_bloco = bool(guarda_no_bloco)
         self.politica_lote_npu = politica_validada
         self._janela_d0_s = float(janela_d0_s)
         self._limite_blocos_d0_com_decode = int(limite_blocos_d0_com_decode)
@@ -386,7 +389,8 @@ class CondutorLote:
                         self._condicao.wait()
                         continue
                     livre, base, fnv_escolhido, via_radix = escolha
-                    plano_base = [n for _posicao, n in plano_prefill_reaproveitado(len(ids), base, self.capacidade_linha)]
+                    plano_base = [n for _posicao, n in plano_prefill_reaproveitado(
+                        len(ids), base, self.capacidade_linha, self.guarda_no_bloco)]
                     preaquecimento = preaquecer(base, plano_base) if preaquecer is not None else None
                     self._ordem += 1
                     if base:
@@ -790,7 +794,8 @@ class CondutorLote:
                 há desconto a desfazer aqui. Com imagens publicadas para a base antiga (alguma com a fonte `prefixo`,
                 sem pixels na seção), a seção é solta e a sequência volta a esperar a publicação para a base 0.
         """
-        plano = [n for _posicao, n in plano_prefill_reaproveitado(len(s.ids), 0, self.capacidade_linha)]
+        plano = [n for _posicao, n in plano_prefill_reaproveitado(
+            len(s.ids), 0, self.capacidade_linha, self.guarda_no_bloco)]
         preaquecimento = s.preaquecer(0, plano) if s.preaquecer is not None else None
         s.base, s.fnv_base, s.consumidos, s.consumidos_item, s.via_radix, s.plano = 0, None, 0, 0, False, plano
         s.fnv_ids_pos, s.fnv_ids_acum = 0, None
@@ -1146,7 +1151,7 @@ class CondutorLote:
                 prefixo por vaga, o prefixo dela é esquecido (escolha conservadora, como na recusa do `entrar`). Com o
                 prefixo por vaga, a resposta à linha `bloco` que termina na guarda (acima da base) quer dizer que o
                 HOST guardou o prefixo [0, G) da vaga antes de atender a linha seguinte: o condutor anota esses ids,
-                com o fnv calculado na admissão. E16: antes de cada linha `bloco`, o pré-aquecimento da sequência (se
+                com o fnv calculado na admissão; com `guarda_no_bloco`, basta a linha passar por G. E16: antes de cada linha `bloco`, o pré-aquecimento da sequência (se
                 houver) libera o pedaço seguinte; a chamada só atualiza o limite da thread dele e nunca bloqueia. Os
                 passos M1 vêm só na cauda do plano, então o índice no plano de uma linha `bloco` é o índice do pedaço.
         """
@@ -1162,7 +1167,7 @@ class CondutorLote:
             if ha_decode:
                 sobra = restante_item - BLOCO_NPU_MINIMO
                 if sobra == 0 or sobra >= 16:
-                    if (not self.prefixo_por_vaga or s.consumidos >= s.guarda
+                    if (not self.prefixo_por_vaga or self.guarda_no_bloco or s.consumidos >= s.guarda
                             or s.consumidos + BLOCO_NPU_MINIMO <= s.guarda):
                         m = BLOCO_NPU_MINIMO
         trecho = s.ids[s.consumidos:s.consumidos + m]
@@ -1189,25 +1194,26 @@ class CondutorLote:
                 s.caixa.put(("recusa", recusa))
             return
         pos_novo = s.consumidos + m
-        guardar_fronteira = (
-            self.prefixo_por_vaga
-            and m > 1
-            and bool(s.guarda)
-            and deve_guardar_fronteira_prefixo(pos_novo, s.base, s.guarda)
-        )
+        fronteira = 0
+        if self.prefixo_por_vaga and m > 1 and s.guarda:
+            if self.guarda_no_bloco:
+                fronteira = ultima_fronteira_prefixo(s.consumidos, pos_novo, s.base, s.guarda)
+            elif deve_guardar_fronteira_prefixo(pos_novo, s.base, s.guarda):
+                fronteira = pos_novo
         novo_cursor_pos = s.fnv_ids_pos
         novo_cursor_acum = s.fnv_ids_acum
         fnv_pos = None
-        if self.prefixo_por_vaga and s.guarda and pos_novo <= s.guarda:
+        pos_hash = fronteira or pos_novo
+        if self.prefixo_por_vaga and s.guarda and pos_hash <= s.guarda:
             # Avança o FNV-1a dos IDs incrementalmente O(m) fora de self._condicao (total O(N) sem bloquear decode/HTTP).
-            if pos_novo > novo_cursor_pos:
-                novo_cursor_acum = fnv1a64_ids(s.ids[novo_cursor_pos:pos_novo], novo_cursor_acum)
-                novo_cursor_pos = pos_novo
-            if guardar_fronteira:
-                if pos_novo == s.guarda and s.fnv_guarda is not None:
+            if pos_hash > novo_cursor_pos:
+                novo_cursor_acum = fnv1a64_ids(s.ids[novo_cursor_pos:pos_hash], novo_cursor_acum)
+                novo_cursor_pos = pos_hash
+            if fronteira:
+                if fronteira == s.guarda and s.fnv_guarda is not None:
                     fnv_pos = s.fnv_guarda
                 elif tem_marcas(s.chave):
-                    fnv_pos = fnv1a64_prefixo_com_ids(s.chave[:pos_novo], novo_cursor_acum)
+                    fnv_pos = fnv1a64_prefixo_com_ids(s.chave[:fronteira], novo_cursor_acum)
                 else:
                     fnv_pos = novo_cursor_acum
         with self._condicao:
@@ -1221,13 +1227,13 @@ class CondutorLote:
                 s.consumidos_item = 0
             if self._vaga_bloco_npu_ativa == s.vaga and not self._proximo_eh_bloco_npu(s):
                 self._vaga_bloco_npu_ativa = None
-            if guardar_fronteira:
-                self._prefixos[s.vaga] = s.chave[:pos_novo]
-                self._prefixos_mv[s.vaga] = s.chave_mv[:pos_novo] if s.chave_mv is not None else None
+            if fronteira:
+                self._prefixos[s.vaga] = s.chave[:fronteira]
+                self._prefixos_mv[s.vaga] = s.chave_mv[:fronteira] if s.chave_mv is not None else None
                 self._fnv_prefixos[s.vaga] = fnv_pos
                 self._uso_prefixos[s.vaga] = s.ordem
                 if self._radix_ativo and fnv_pos is not None:
-                    self._radix.registrar(s.chave[:pos_novo], pos_novo, fnv_pos)
+                    self._radix.registrar(s.chave[:fronteira], fronteira, fnv_pos)
                 self._geracao_admissao += 1
                 self._condicao.notify_all()
             if not s.prompt_consumido():

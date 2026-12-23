@@ -1864,6 +1864,18 @@ private:
         if(token<0 || token>=vocab_) throw std::runtime_error("MTP token outside the vocabulary");
     }
     /**
+     * Confere a escolha do alvo numa posição do verify.
+     * @param token id escolhido pela GPU, ou `-1` quando o maior logit não é finito
+     * @param posicao posição absoluta do token de entrada
+     * @return void
+     * @throws std::runtime_error logits não finitos, ou token fora de [0, vocabulário)
+     * @llmdoc Roda antes de qualquer token do passo ser entregue ou de o estado avançar.
+     */
+    void validar_escolha(int64_t token,int32_t posicao) const {
+        if(token==-1) throw std::runtime_error("MTP verify: non-finite logits at position "+std::to_string(posicao));
+        validar_token(token);
+    }
+    /**
      * Escreve as tabelas de páginas da QSA de um programa.
      * @param ls ligações do programa
      * @param ex executor do programa
@@ -3414,7 +3426,7 @@ private:
         const double verify_ms=ms_desde(t_verify);
 
         // 4) Valida CORPO64 estrito nas 8 posições (greedy δ = 0 em T = 0; rejection sampling exato em T > 0).
-        for(int j=0;j<8;++j) validar_token(res.greedy[size_t(j)]);
+        for(int j=0;j<8;++j) validar_escolha(res.greedy[size_t(j)],posicao+j);
         int32_t prefixo=0;
         while(prefixo<7 && entradas[size_t(prefixo+1)]==res.greedy[size_t(prefixo)]) ++prefixo;
         if(prefixo!=res.bonus) throw std::runtime_error("adaptive T=8 CORPO64 diverged from the verified prefix");
@@ -3597,7 +3609,7 @@ private:
         verificar_em_lote(entradas,posicao,publicarNoVerify,!hiddenNaGPU,entradasAntecipadas);
         const double verify_ms=ms_desde(t_verify),verify_GPU_ms=loteDecode_->ultimo_GPU_ms(),verify_engram_ms=engram_ms_;
         const std::vector<int32_t> greedy(area.verify_argmax,area.verify_argmax+AreaFixadaDecodeMTP::LINHAS_VERIFY);
-        for(const auto id:greedy) validar_token(id);
+        for(size_t j=0;j<greedy.size();++j) validar_escolha(greedy[j],posicao+int32_t(j));
         const int32_t bonus=area.verify_bonus;
         std::vector<int32_t> saidas(area.verify_saidas,area.verify_saidas+AreaFixadaDecodeMTP::LINHAS_VERIFY);
         const int32_t n=conferir_CORPO64(entradas,greedy,bonus,saidas,limite,forcado);

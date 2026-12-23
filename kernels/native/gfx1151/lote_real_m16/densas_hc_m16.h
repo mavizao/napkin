@@ -962,8 +962,9 @@ __global__ void __launch_bounds__(128) argmax_verificar_mtp_lote_m16(BancoVagasV
         }
     }
     if (lane == 0u) {
-        banco.vagas[v].argmax[t] = int32_t(indice);
-        greedy_vaga[t] = int32_t(indice);
+        const int32_t coluna = u6_coluna_finita(chave, indice);
+        banco.vagas[v].argmax[t] = coluna;
+        greedy_vaga[t] = coluna;
     }
     __syncthreads();
 

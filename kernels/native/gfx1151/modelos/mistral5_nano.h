@@ -32,6 +32,7 @@ inline constexpr int CAMADAS_DENSA = 4;             ///< blocos Dense FFN puros 
 inline constexpr int CAMADA_MTP = 72;               ///< índice lógico do bloco mtp_layers.0
 inline constexpr int MTP_PROFUNDIDADE = 3;          ///< mtp.depth
 
+inline constexpr int TOKEN_FIM = 2;                 ///< `</s>`, que encerra a resposta
 inline constexpr int VOCABULARIO = 262144;          ///< vocab_size (Tekken v15: 1000 especiais + 261144 BPE)
 inline constexpr int CONTEXTO_MAX_NATIVO = 1048576; ///< max_position_embeddings (1M tokens)
 
@@ -87,7 +88,8 @@ inline constexpr int MXFP4_GRUPO = 32;
 inline constexpr int MOE_W1_GRUPOS_K = MOE_LATENTE / MXFP4_GRUPO;          ///< 24 grupos (384 B dados, 24 B escalas)
 inline constexpr int MOE_W2_GRUPOS_K = MOE_INTERMEDIARIO / MXFP4_GRUPO;    ///< 128 grupos (2048 B dados, 128 B escalas)
 inline constexpr uint32_t MOE_W1_SB_POR_BANCO = uint32_t((uint64_t(EXPERTS) * MOE_INTERMEDIARIO * MOE_W1_GRUPOS_K) / 256ull);  ///< 196608
-inline constexpr uint32_t MOE_W2_SB_POR_BANCO = uint32_t((uint64_t(EXPERTS) * MOE_LATENTE * MOE_W2_GRUPOS_K) / 256ull);        ///< 196608
+inline constexpr uint32_t MOE_W2_BYTES_COLUNA = uint32_t(MOE_LATENTE) / 2u;      ///< 384 B: uma coluna de `w2`, 4 bits por linha
+inline constexpr uint32_t MOE_W2_BYTES_ESC_EXPERT = uint32_t(MOE_W2_GRUPOS_K) * MOE_W2_BYTES_COLUNA;  ///< 49.152 B de expoentes por expert
 
 // Torre de Visão Pixtral (30 camadas, patch=14, merge=2x2, SwiGLU)
 inline constexpr int VISAO_CAMADAS = 30;
@@ -178,10 +180,21 @@ static_assert(MOE_LATENTE % MXFP4_GRUPO == 0 && MOE_INTERMEDIARIO % MXFP4_GRUPO 
               "MoE dimensions must close in MXFP4 groups of 32");
 static_assert(MOE_W1_GRUPOS_K % 8 == 0 && MOE_W2_GRUPOS_K % 8 == 0,
               "MoE K groups must close at L=8 lanes per row");
-static_assert(MOE_W1_SB_POR_BANCO == MOE_W2_SB_POR_BANCO,
-              "w1 and w2 of the Latent MoE have exactly the same number of Delta-E8M0 super-blocks (196.608)");
 static_assert(DSA_Q_POR_KV == 16, "MQA 16:1 fills exactly 16 WMMA columns");
-static_assert(VOCABULARIO % 256 == 0, "Tekken vocab 262144 aligned for 2-plane triage");
+static_assert(VOCABULARIO % 256 == 0, "Tekken vocab 262144 aligned for the lm_head triage");
+
+/** Colunas do estado oculto que a triagem da `lm_head` soma com o peso exato. */
+inline constexpr int CABECA_EXATAS = 64;
+/**
+ * As de maior energia média em 1.005 estados finais reais (~50% de ||x||^2), em ordem crescente. Outra lista não muda a janela de
+ * poda, só quantas linhas sobram para o refino.
+ */
+inline constexpr uint16_t CABECA_COLUNAS_EXATAS[CABECA_EXATAS] = {
+    79, 155, 162, 166, 264, 281, 326, 456, 460, 462, 466, 515, 568, 609, 662, 729,
+    809, 952, 953, 1337, 1417, 1445, 1477, 1491, 1513, 1560, 1573, 1604, 1622, 1647, 1683, 1721,
+    1750, 1866, 1883, 2046, 2131, 2186, 2189, 2194, 2224, 2245, 2285, 2287, 2308, 2323, 2349, 2389,
+    2504, 2550, 2611, 2643, 2671, 2697, 2703, 2721, 2726, 2733, 2817, 2835, 2953, 2967, 2983, 3011
+};
 static_assert(VISAO_DIM_CABECA == 128, "Pixtral head_dim=128 without WMMA padding");
 
 }  // namespace dimensoes_mistral5

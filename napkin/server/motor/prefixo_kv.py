@@ -242,12 +242,32 @@ def deve_guardar_fronteira_prefixo(posicao: int, base: int, guarda: int) -> bool
     return ((posicao - base) % passo_tokens) == 0
 
 
-def plano_prefill_reaproveitado(total: int, base: int, capacidade: int) -> list[tuple[int, int]]:
+def ultima_fronteira_prefixo(inicio: int, fim: int, base: int, guarda: int) -> int:
+    """Última fronteira de prefixo dentro de uma linha `bloco` que não é cortada na guarda (paridade com o HOST C++).
+
+    @param inicio tokens consumidos na vaga antes da linha.
+    @param fim tokens consumidos na vaga depois da linha.
+    @param base posição base reaproveitada na admissão (múltiplo de 2048, `>= 0`).
+    @param guarda guarda final `G` da requisição (`guarda_prefixo(total)`).
+    @return int maior posição em `(inicio, fim]` que `deve_guardar_fronteira_prefixo` aceita, ou 0.
+    """
+    posicao = min(fim, guarda) // SUBBLOCO_PREFIXO * SUBBLOCO_PREFIXO
+    while posicao > inicio:
+        if deve_guardar_fronteira_prefixo(posicao, base, guarda):
+            return posicao
+        posicao -= SUBBLOCO_PREFIXO
+    return 0
+
+
+def plano_prefill_reaproveitado(total: int, base: int, capacidade: int,
+                                guarda_no_bloco: bool = False) -> list[tuple[int, int]]:
     """Linhas `bloco` (posição, tokens) e passos M1 do prompt a partir da base, com a linha cortada na guarda.
 
     @param total tokens do prompt.
     @param base 0 ou a guarda vigente (múltiplo de 2048, no máximo G do prompt).
     @param capacidade maior linha do executor (prefill_pedaco_M8B, ou o prefixo inteiro sem pedaços).
+    @param guarda_no_bloco verdadeiro quando o HOST guarda o prefixo no meio do bloco (Mistral 5): as linhas vão cheias
+           até o fim do prompt, sem corte na guarda nem passos M1 na cauda.
     @return list de (posição, tokens); tokens = 1 é um `passo` (cauda abaixo de 16).
     @throws ValueError base fora do contrato ou capacidade abaixo de 2048.
     @llmdoc Mesma regra do HOST: até G, linhas de min(capacidade, G − consumidos); depois de G, linhas de
@@ -258,6 +278,8 @@ def plano_prefill_reaproveitado(total: int, base: int, capacidade: int) -> list[
     if base < 0 or base % SUBBLOCO_PREFIXO or base > guarda or total <= base or capacidade < SUBBLOCO_PREFIXO:
         raise ValueError("reused prefix plan outside the contract: total=%r base=%r capacidade=%r" % (
             total, base, capacidade))
+    if guarda_no_bloco:
+        return [(p, min(capacidade, total - p)) for p in range(base, total, capacidade)]
     cauda = total - guarda
     prefixo = guarda + (cauda if cauda >= CAUDA_MINIMA else 0)
     plano, consumidos = [], base

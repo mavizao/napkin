@@ -19,6 +19,17 @@ __device__ int32_t u6_chave(float x) {
     const int32_t ordenada=bits^((bits>>31)&0x7fffffff);
     return (bits&0x7fffffff)>0x7f800000 ? U6_CHAVE_NAN : ordenada;
 }
+/**
+ * Resultado final do argmax: a coluna vencedora, ou `-1` quando o maior logit não é finito.
+ * @param chave chave ordenada do vencedor (`u6_chave`)
+ * @param id coluna do vencedor
+ * @return int32_t coluna, ou `-1` se a chave é de NaN, `+inf` ou `-inf`
+ * @llmdoc NaN e `+inf` vencem qualquer valor real, então basta olhar o vencedor. O `-1` é a mesma marca da rota estocástica, e o
+ *   HOST a transforma em erro.
+ */
+__device__ int32_t u6_coluna_finita(int32_t chave,uint32_t id) {
+    return (chave>=0x7f800000 || chave<=int32_t(0x807fffffu)) ? -1 : int32_t(id);
+}
 // Ordem total estrita em (chave, -coluna): qualquer arvore de reducao da o mesmo vencedor.
 __device__ bool u6_melhor(int32_t chave,uint32_t id,int32_t chave_atual,uint32_t id_atual) {
     return chave>chave_atual || (chave==chave_atual && id<id_atual);

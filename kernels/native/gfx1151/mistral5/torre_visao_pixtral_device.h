@@ -466,6 +466,7 @@ void pixtral_atencao_bidirecional_128(
                 somaParcial += prob;
                 meus[i] = f32_para_bf16(prob);
             }
+            __builtin_amdgcn_sched_barrier(0);  // adiantar as do ladrilho seguinte não caberia em registrador
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 outros[i] = uint16_t(__builtin_amdgcn_permlanex16(
@@ -490,6 +491,7 @@ void pixtral_atencao_bidirecional_128(
                 saida[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
                     fragmento_pixtral(valoresT, c * 16 + colunaVia, kt * 16, PASSO_V), probs, saida[c]);
             }
+            __builtin_amdgcn_sched_barrier(0);
         }
         __syncthreads();
     }

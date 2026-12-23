@@ -1215,6 +1215,11 @@ public:
         });
         if (zeragemBloco)
             throw std::logic_error("deferred opening zeroing was not consumed by the native executor");
+        // Falha antes de publicar os controles, para nada deste bloco entrar no prefixo guardado.
+        if (!resultado_.cabecaPulada && (resultado_.cabeca.chave >= 0x7f800000 ||
+                                         resultado_.cabeca.chave <= int32_t(0x807fffffu)))
+            throw std::runtime_error("large prefill: non-finite logits at position " +
+                                     std::to_string(posicao + int32_t(pedido.quantidade) - 1));
         uint64_t posterior = uint64_t(proxima);
         prefill_grande::medir_HOST_prefill("publicacao_controles", [&] {
             publicar_controles_prefill(ligacao, programas, pedido, resultado_, ciclo_, contexto, posterior);

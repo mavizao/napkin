@@ -2136,8 +2136,22 @@ class SessaoTroca:
             self._guardar_fora_protocolo(resto, linhas)
         return linhas[-LINHAS_FORA_PROTOCOLO:] + ([nota] if nota else [])
 
+    def causa_da_falha(self) -> str | None:
+        """Exceção com que o motor encerrou esta troca, como ele a gravou no stderr.
+
+        @return str | None o texto depois de `failed with exception: ` na última linha dessas, ou None se não há.
+        @llmdoc O motor grava a linha e a descarrega antes de fechar o protocolo, então ela já está no arquivo quando a leitura
+                do protocolo chega ao fim. Sem ela, o erro diria só que o motor saiu.
+        """
+        try:
+            dados = self.caminho_stderr.read_bytes()
+        except OSError:
+            return None
+        achadas = re.findall(rb"^RESULTADO \S+ failed with exception: (.+?)\s*$", dados, re.MULTILINE)
+        return achadas[-1].decode("utf-8", errors="replace") if achadas else None
+
     def com_saida_fora_protocolo(self, mensagem: str, linhas: list[str]) -> str:
-        """Acrescenta à mensagem de erro as linhas do motor fora do protocolo do intervalo da falha.
+        """Acrescenta à mensagem de erro a causa gravada pelo motor e as linhas dele fora do protocolo do intervalo da falha.
 
         @param mensagem mensagem do erro.
         @param linhas linhas do intervalo (de `drenar_saida` ou da chamada de `comando_bruto`).
@@ -2148,6 +2162,11 @@ class SessaoTroca:
         @llmdoc Usada nos erros de saída do motor (`aguardar_pronto`, `comando_bruto`, `encerrar`). Não repete linhas
                 antigas do arquivo no erro (elas podem ser de sucesso, como a da carga), só aponta onde estão.
         """
+        causa = self.causa_da_falha()
+        if causa is not None:
+            mensagem = "%s; engine error: %s" % (mensagem, causa)
+            if not linhas:
+                return mensagem
         if not linhas:
             if self.caminho_fora_protocolo.is_file() and self.caminho_fora_protocolo.stat().st_size:
                 return "%s; no new engine output outside the protocol, earlier lines of this exchange in %s" % (
@@ -3425,7 +3444,8 @@ class MotorReal(Engine):
             raise ValueError("empty prompt" if pedido.get("prompt") is not None
                              else "empty prompt after the chat template")
         if self.modo == "batch" and self.reaproveitar_prefixo:
-            plano = [n for _posicao, n in plano_prefill_reaproveitado(len(ids), 0, self.pedaco_lote)]
+            plano = [n for _posicao, n in plano_prefill_reaproveitado(
+                len(ids), 0, self.pedaco_lote, getattr(self, "_motor_nativo", None) == "mistral5")]
         elif self.modo == "batch":
             plano = plano_prefill(len(ids), BLOCO_EXTERNO, True, self.pedaco_lote)
         else:
@@ -4505,7 +4525,8 @@ class MotorReal(Engine):
                                     prefixo_por_vaga=self.reaproveitar_prefixo, capacidade_linha=self.pedaco_lote,
                                     politica_lote_npu=self.politica_lote_npu,
                                     fatiar_prefill_com_decode=suporta_subbloco,
-                                    radix_ativo=(getattr(self, "_motor_nativo", None) != "mistral5"))
+                                    radix_ativo=(getattr(self, "_motor_nativo", None) != "mistral5"),
+                                    guarda_no_bloco=(getattr(self, "_motor_nativo", None) == "mistral5"))
             with self._trava_lote:
                 self._sessao_lote, self._condutor = sessao, condutor
             self._atualizar(state="idle", detalhe={"session": "ready", "last_error": None,

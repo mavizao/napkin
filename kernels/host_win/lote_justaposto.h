@@ -898,6 +898,7 @@ private:
     std::mutex m_;
     std::condition_variable cv_;
     std::vector<std::unique_ptr<Fio>> fios_;
+    std::string causa_="unknown cause";     ///< mensagem da última tarefa que falhou por conta própria, sob m_
     std::vector<AreaFixadaDecodeMTP*> areas_;
     std::vector<std::unique_ptr<LoteSequenciaDecode>> lotes_;
     std::vector<std::unique_ptr<ExecutorSequenciaLote>> procuradores_;
@@ -922,7 +923,8 @@ private:
      * @param f fio da thread
      * @return void
      * @llmdoc Termina quando o destrutor pede saída. Grava a vaga na marca do stderr da thread (marca_sequencia.h):
-     *   as linhas de métrica do laço e do prefill dessa vaga saem com ` seq=<s>`.
+     *   as linhas de métrica do laço e do prefill dessa vaga saem com ` seq=<s>`. A falha própria da tarefa fica em causa_,
+     *   que as sequências abortadas por ela citam.
      */
     void laco_fio(Fio* f) {
         contexto_={this,f};
@@ -935,11 +937,16 @@ private:
             auto res=f->resultado;
             const bool abortada=f->abortar;
             g.unlock();
-            std::string r;
+            std::string r,causa;
             std::exception_ptr e;
             if(abortada) e=std::make_exception_ptr(std::runtime_error("juxtaposed batch: task aborted by another sequence's failure"));
-            else try { r=tarefa(); } catch(...) { e=std::current_exception(); }
+            else {
+                try { r=tarefa(); }
+                catch(const std::exception& x) { e=std::current_exception();causa=x.what(); }
+                catch(...) { e=std::current_exception();causa="non-standard exception"; }
+            }
             g.lock();
+            if(!causa.empty() && !f->abortar) causa_=std::move(causa);
             res->resposta=std::move(r);res->erro=e;
             f->ponto=Ponto::TERMINOU;f->vez=false;f->abortar=false;
             cv_.notify_all();
@@ -979,11 +986,11 @@ private:
     void ceder(Ponto p) {
         Fio* f=contexto_.f;
         std::unique_lock<std::mutex> g(m_);
-        if(f->abortar || f->sair) throw std::runtime_error("juxtaposed batch: round aborted by another sequence's failure");
+        if(f->abortar || f->sair) throw std::runtime_error("juxtaposed batch: round aborted by another sequence's failure: "+causa_);
         f->ponto=p;f->vez=false;
         cv_.notify_all();
         cv_.wait(g,[&] { return f->vez; });
-        if(f->abortar || f->sair) throw std::runtime_error("juxtaposed batch: round aborted by another sequence's failure");
+        if(f->abortar || f->sair) throw std::runtime_error("juxtaposed batch: round aborted by another sequence's failure: "+causa_);
     }
     /**
      * Cede dentro de uma tarefa deste coordenador; fora dela (thread do host, sem rodada) resolve na hora.

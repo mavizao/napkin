@@ -317,7 +317,6 @@ struct OpcoesMistral5 {
     bool mtp_hibrido=true;
     bool usar_lookup=true;
     bool dedup_moe_m4=true;
-    bool usar_grafo=true;
     bool usar_triagem=true;
     bool usar_prefill_wmma=true;
     bool prefixo_por_vaga=false;
@@ -381,7 +380,7 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
     OpcoesMistral5 o;
     bool viu_pesos=false,viu_modo=false,viu_ctx=false,viu_vagas=false,viu_kv=false;
     bool viu_mtp=false,viu_mtp_prof=false,viu_mtp_adapt=false,viu_mtp_hib=false,viu_lookup=false,viu_dedup=false;
-    bool viu_grafo=false,viu_triagem=false,viu_prefill_wmma=false,viu_prefixo=false,viu_perfil=false;
+    bool viu_triagem=false,viu_prefill_wmma=false,viu_prefixo=false,viu_perfil=false;
     for(int i=1;i<argc;++i) {
         const std::string arg=argv[i];
         const size_t eq=arg.find('=');
@@ -472,12 +471,6 @@ OpcoesMistral5 ler_opcoes_mistral5(int argc,char** argv) {
             else if(v=="0" || v=="nao" || v=="false") o.dedup_moe_m4=false;
             else throw std::runtime_error("mistral5: invalid dedup_moe: "+v);
             viu_dedup=true;
-        } else if(k=="grafo") {
-            if(viu_grafo) throw std::runtime_error("mistral5: grafo= repeated");
-            if(v=="1" || v=="sim" || v=="true") o.usar_grafo=true;
-            else if(v=="0" || v=="nao" || v=="false") o.usar_grafo=false;
-            else throw std::runtime_error("mistral5: invalid grafo: "+v);
-            viu_grafo=true;
         } else if(k=="triagem") {
             if(viu_triagem) throw std::runtime_error("mistral5: triagem= repeated");
             if(v=="1" || v=="sim" || v=="true") o.usar_triagem=true;
@@ -559,14 +552,14 @@ void resetar_vaga_mistral5_inplace(EstadoVagaMistral5HIP& vaga,const BlocoZerosG
         throw std::runtime_error("mistral5: D2D reset of GDP states failed");
     }
     vaga.posicao_atual=0u;
+    vaga.pode_adiantar=false;
     vaga.mtp_kv_posicao=0u;
     vaga.ultimo_oculto_pronto=false;
     vaga.mtp_ema_aceitos=2.5f;
     vaga.mtp_pular_restantes=0u;
     vaga.mtp_pausa_atual=4u;
     vaga.mtp_rodadas_baixas=0u;
-    vaga.mtp_streak_cheio=0u;
-    vaga.mtp_em_m4=false;
+    vaga.escolha_mtp={};
     vaga.historico_tokens.clear();
     vaga.lookup_falhas_seguidas=0u;
     vaga.lookup_pular_restantes=0u;
@@ -723,6 +716,42 @@ bool deve_guardar_fronteira_prefixo_m5(uint32_t pos,uint32_t base,uint32_t guard
 }
 
 /**
+ * Última fronteira de salvamento dentro de um bloco (idêntica a `prefixo_kv.ultima_fronteira_prefixo`).
+ *
+ * @param ini posição da vaga antes do bloco
+ * @param fim posição da vaga depois do bloco
+ * @param base base reaproveitada na admissão (múltiplo de 2048)
+ * @param guarda guarda final `G`
+ * @return uint32_t maior posição em `(ini, fim]` a guardar, ou `0`
+ */
+uint32_t ultima_fronteira_prefixo_m5(uint32_t ini,uint32_t fim,uint32_t base,uint32_t guarda) noexcept {
+    for(uint32_t pos=(std::min(fim,guarda)/2048u)*2048u;pos>ini;pos-=2048u) {
+        if(deve_guardar_fronteira_prefixo_m5(pos,base,guarda)) return pos;
+    }
+    return 0u;
+}
+
+/**
+ * Registra no host o prefixo `[0, pos)` cujo estado recorrente já está em `prefixo`.
+ *
+ * @param vaga vaga cujo prefill passou por `pos`
+ * @param prefixo prefixo da vaga
+ * @param pos posição da fronteira (`> 0`, múltiplo de 2048)
+ * @param imagens lista de imagens registradas na sessão
+ * @return void
+ */
+void registrar_prefixo_vaga_mistral5(const EstadoVagaMistral5HIP& vaga,PrefixoSalvoMistral5HIP& prefixo,
+                                     uint32_t pos,const std::vector<ImagemVagaM5>& imagens) {
+    prefixo.imagens_guarda.clear();
+    for(const auto& im:imagens) {
+        if(im.inicio<pos) prefixo.imagens_guarda.push_back({im.inicio,im.h_m,im.w_m,im.hash});
+    }
+    prefixo.historico_tokens.assign(vaga.historico_tokens.begin(),vaga.historico_tokens.begin()+ptrdiff_t(pos));
+    prefixo.posicao_guarda=pos;
+    prefixo.fnv_guarda=fnv1a64_prefixo_m5(prefixo.historico_tokens.data(),pos,imagens,prefixo.imagens_guarda);
+}
+
+/**
  * Salva o snapshot recorrente da vaga (`30,19 MiB`) em `prefixo` na fronteira `pos` via D2D assíncrono + sync.
  *
  * @param vaga vaga cujo prefill acabou de atingir `pos`
@@ -749,13 +778,7 @@ void salvar_prefixo_vaga_mistral5(EstadoVagaMistral5HIP& vaga,PrefixoSalvoMistra
         prefixo.invalidar();
         throw std::runtime_error("mistral5: D2D save of per-slot prefix snapshot failed");
     }
-    prefixo.imagens_guarda.clear();
-    for(const auto& im:imagens) {
-        if(im.inicio<pos) prefixo.imagens_guarda.push_back({im.inicio,im.h_m,im.w_m,im.hash});
-    }
-    prefixo.historico_tokens.assign(vaga.historico_tokens.begin(),vaga.historico_tokens.begin()+ptrdiff_t(pos));
-    prefixo.posicao_guarda=pos;
-    prefixo.fnv_guarda=fnv1a64_prefixo_m5(prefixo.historico_tokens.data(),pos,imagens,prefixo.imagens_guarda);
+    registrar_prefixo_vaga_mistral5(vaga,prefixo,pos,imagens);
 }
 
 /**
@@ -786,14 +809,14 @@ void restaurar_vaga_do_prefixo_mistral5(EstadoVagaMistral5HIP& vaga,const Prefix
     }
     const uint32_t g=prefixo.posicao_guarda;
     vaga.posicao_atual=g;
+    vaga.pode_adiantar=false;
     vaga.mtp_kv_posicao=g-1u;
     vaga.ultimo_oculto_pronto=true;
     vaga.mtp_ema_aceitos=2.5f;
     vaga.mtp_pular_restantes=0u;
     vaga.mtp_pausa_atual=4u;
     vaga.mtp_rodadas_baixas=0u;
-    vaga.mtp_streak_cheio=0u;
-    vaga.mtp_em_m4=false;
+    vaga.escolha_mtp={};
     vaga.historico_tokens=prefixo.historico_tokens;
     vaga.lookup_falhas_seguidas=0u;
     vaga.lookup_pular_restantes=0u;
@@ -956,7 +979,7 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                                      std::to_string(residentes.quantidade_bancos));
         }
 
-        ExecutorMistral5HIP executor(*pesos_ativos,o.usar_mtp,o.usar_grafo,o.perfil,o.usar_triagem,
+        ExecutorMistral5HIP executor(*pesos_ativos,o.usar_mtp,o.perfil,o.usar_triagem,
                                      o.mtp_profundidade,o.mtp_adaptativo,o.dedup_moe_m4,o.mtp_hibrido,o.usar_lookup);
         std::unique_ptr<ExecutorTorrePixtralHIP> torre_pixtral;
         if(o.imagem_linhas_max>0u) {
@@ -1014,6 +1037,10 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
             std::string cmd;
             if(!(iss>>cmd)) continue;
 
+            // Os demais comandos podem usar a GPU em outra vaga: antes, o passo adiantado termina. Ele só é desfeito quando a
+            // vaga dele muda de requisição.
+            if(cmd!="mtp_lote") for(auto& s:sessoes) executor.esperar_passo_adiantado(s.vaga);
+
             if(cmd=="entrar") {
                 std::string s_slot,s_total,s_max,extra;
                 if(!(iss>>s_slot>>s_total>>s_max)) { responder_recusado("malformed entrar"); continue; }
@@ -1066,6 +1093,7 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 }
                 auto& s=sessoes[size_t(slot)];
                 if(s.ativa) { responder_recusado_seq(uint32_t(slot),"slot occupied"); continue; }
+                executor.descartar_passo_adiantado(s.vaga);
                 if(base_reap>0ull) {
                     if(base_reap>=total) {
                         responder_recusado_seq(uint32_t(slot),"reaproveitar outside 1 to total-1");
@@ -1255,10 +1283,11 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 for(size_t off=0u;off<ids.size();) {
                     const size_t rem=ids.size()-off;
                     size_t lim_chunk=rem;
-                    if(o.prefixo_por_vaga && s.recebidos<s.guarda_alvo) {
+                    const bool usar_wmma=(o.usar_prefill_wmma && rem>=16u);
+                    // O bloco grande guarda o prefixo no meio; o passo pequeno só no fim, então é cortado na guarda.
+                    if(!usar_wmma && o.prefixo_por_vaga && s.recebidos<s.guarda_alvo) {
                         lim_chunk=std::min<size_t>(lim_chunk,size_t(s.guarda_alvo-s.recebidos));
                     }
-                    const bool usar_wmma=(o.usar_prefill_wmma && lim_chunk>=16u);
                     const uint32_t chunk=usar_wmma
                         ? uint32_t(std::min<size_t>(ArenaPrefillMistral5HIP::M_MAX,lim_chunk))
                         : uint32_t(std::min<size_t>(16u,lim_chunk));
@@ -1267,10 +1296,19 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                     if(map_rc>0) {
                         for(uint32_t k=0u;k<chunk;++k) if(vis_idx_total[off+k]>=0) { tem_v=true; break; }
                     }
+                    uint32_t fronteira=0u;
                     if(usar_wmma) {
+                        GuardaPrefixoBloco guarda_bloco;
+                        if(o.prefixo_por_vaga) {
+                            fronteira=ultima_fronteira_prefixo_m5(s.recebidos,s.recebidos+chunk,s.base_reaproveitada,s.guarda_alvo);
+                        }
+                        if(fronteira>0u) {
+                            s.prefixo.invalidar();
+                            guarda_bloco={fronteira-s.recebidos,s.prefixo.gdp_s,s.prefixo.gdp_conv,s.prefixo.oculto_ultimo};
+                        }
                         s.ultimo_token=executor.executar_prefill_bloco(
                             s.vaga,ids.data()+off,chunk,eh_ultimo,nullptr,
-                            tem_v ? (vis_idx_total.data()+off) : nullptr);
+                            tem_v ? (vis_idx_total.data()+off) : nullptr,guarda_bloco);
                     } else {
                         s.ultimo_token=executor.executar_passo_alvo(
                             s.vaga,ids.data()+off,chunk,nullptr,
@@ -1278,7 +1316,10 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                     }
                     s.recebidos+=chunk;
                     off+=chunk;
-                    if(o.prefixo_por_vaga && deve_guardar_fronteira_prefixo_m5(s.recebidos,s.base_reaproveitada,s.guarda_alvo)) {
+                    if(fronteira>0u) {
+                        registrar_prefixo_vaga_mistral5(s.vaga,s.prefixo,fronteira,s.imagens);
+                    } else if(!usar_wmma && o.prefixo_por_vaga &&
+                              deve_guardar_fronteira_prefixo_m5(s.recebidos,s.base_reaproveitada,s.guarda_alvo)) {
                         salvar_prefixo_vaga_mistral5(s.vaga,s.prefixo,s.recebidos,s.imagens);
                     }
                 }
@@ -1365,17 +1406,63 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                 if(!ok_lote || entradas.empty()) {
                     responder_recusado("invalid mtp_lote"); continue;
                 }
+                for(size_t i=0u;i<sessoes.size();++i) {
+                    if(entradas.size()>1u || i!=size_t(entradas[0].slot)) executor.esperar_passo_adiantado(sessoes[i].vaga);
+                }
                 std::string resp="aceitos_lote";
-                for(const auto& e:entradas) {
-                    auto& s=sessoes[e.slot];
-                    int32_t aceitos_ids[4]={0,0,0,0};
-                    const uint32_t n_ac=executor.executar_verificar_mtp_m4(s.vaga,e.ancora,e.lim,aceitos_ids);
-                    s.ultimo_token=aceitos_ids[n_ac-1u];
-                    resp+=" "+std::to_string(e.slot)+" "+std::to_string(n_ac);
-                    for(uint32_t i=0u;i<n_ac;++i) resp+=" "+std::to_string(aceitos_ids[i]);
+                struct SaidaMTP { int32_t ids[4]={0,0,0,0}; uint32_t n=0u; };
+                std::vector<SaidaMTP> saidas(entradas.size());
+                auto sozinha=[&](size_t i) {
+                    auto& s=sessoes[entradas[i].slot];
+                    s.vaga.pode_adiantar=(entradas.size()==1u && s.max_saida-1u-(s.vaga.posicao_atual-s.total_prompt)>=2u);
+                    saidas[i].n=executor.executar_verificar_mtp_m4(s.vaga,entradas[i].ancora,entradas[i].lim,saidas[i].ids);
+                };
+                // Quem já tem o passo na fila só lê o resultado. As outras dividem passos do tronco, até 4 por vez; a que sobra
+                // sozinha segue com o MTP inteiro.
+                std::vector<size_t> juntas;
+                for(size_t i=0u;i<entradas.size();++i) {
+                    const auto& v=sessoes[entradas[i].slot].vaga;
+                    if(v.passo_adiantado || v.plano_mtp.na_fila) sozinha(i);
+                    else juntas.push_back(i);
+                }
+                for(size_t ini=0u;ini<juntas.size();) {
+                    const size_t qtd=std::min<size_t>(juntas.size()-ini,4u);
+                    if(qtd==1u) {
+                        sozinha(juntas[ini]);
+                    } else {
+                        std::array<EstadoVagaMistral5HIP*,4> vagas{};
+                        std::array<int32_t,4> ancoras{};
+                        std::array<uint32_t,4> limites{},n_ac{};
+                        int32_t ids[4][4]={};
+                        for(size_t i=0u;i<qtd;++i) {
+                            const auto& e=entradas[juntas[ini+i]];
+                            vagas[i]=&sessoes[e.slot].vaga; ancoras[i]=e.ancora; limites[i]=e.lim;
+                        }
+                        executor.executar_passo_conjunto({vagas.data(),qtd},{ancoras.data(),qtd},{limites.data(),qtd},{ids,qtd},{n_ac.data(),qtd});
+                        for(size_t i=0u;i<qtd;++i) {
+                            auto& r=saidas[juntas[ini+i]];
+                            r.n=n_ac[i];
+                            std::copy_n(ids[i],4,r.ids);
+                        }
+                    }
+                    ini+=qtd;
+                }
+                for(size_t i=0u;i<entradas.size();++i) {
+                    const auto& r=saidas[i];
+                    sessoes[entradas[i].slot].ultimo_token=r.ids[r.n-1u];
+                    resp+=" "+std::to_string(entradas[i].slot)+" "+std::to_string(r.n);
+                    for(uint32_t k=0u;k<r.n;++k) resp+=" "+std::to_string(r.ids[k]);
                 }
                 std::fprintf(protocolo,"%s\n",resp.c_str());
                 std::fflush(protocolo);
+                // O passo seguinte entra na fila enquanto a resposta viaja; se a requisição acabar aqui, ele é descartado.
+                if(entradas.size()==1u) {
+                    auto& s=sessoes[entradas[0].slot];
+                    const uint32_t restante=s.max_saida-1u-(s.vaga.posicao_atual-s.total_prompt);
+                    if(restante>1u && s.ultimo_token!=dimensoes_mistral5::TOKEN_FIM) {
+                        executor.adiantar_passo_mtp(s.vaga,s.ultimo_token,std::min<uint32_t>(restante,4u));
+                    }
+                }
             } else if(cmd=="fim") {
                 std::string s_slot,extra;
                 if(!(iss>>s_slot)) break;  // `fim` sem argumentos encerra o laço do motor limpo
@@ -1385,6 +1472,7 @@ int executar_motor_mistral5(int argc,char** argv,const InterfaceMotor& residente
                     responder_recusado("invalid slot in fim"); continue;
                 }
                 auto& s=sessoes[size_t(slot)];
+                executor.descartar_passo_adiantado(s.vaga);
                 if(!s.ativa) { responder_recusado_seq(uint32_t(slot),"free slot"); continue; }
                 if(s.recebidos<s.total_prompt) {
                     responder_recusado_seq(uint32_t(slot),"fim before consuming the prompt"); continue;

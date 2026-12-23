@@ -87,6 +87,8 @@ struct MatrizDensaGPU {
     uint8_t* dados = nullptr;        ///< `int8_t[N, K]` (INT8) ou `uint8_t[N, K/2]` (MXFP4)
     float* escalas_f32 = nullptr;    ///< `float[N]` quando `INT8PorCanal`
     uint8_t* escalas_e8m0 = nullptr; ///< `uint8_t[N, K/32]` quando `MXFP4Bloco32`
+    uint8_t* dados_coluna = nullptr;   ///< cópia MXFP4 por coluna `[K, N/2]` para o decode esparso, ou nullptr
+    uint8_t* escalas_coluna = nullptr; ///< `[K/32, N/2]` expoentes de 4 bits por coluna + `[K/32]` bases, ou nullptr
 
     /** @return bool verdadeiro se a matriz estiver alocada na GPU com ponteiros consistentes. */
     bool pronta() const noexcept {
@@ -161,8 +163,8 @@ struct PesosBlocoMoEGPU {
     MatrizDensaGPU shared_w2;                ///< [3072, 4096]
     uint8_t* w1_dados = nullptr;             ///< U8[512, 4096, 384] MXFP4
     uint8_t* w1_escalas = nullptr;           ///< Delta-E8M0 (se `delta_e8m0=true`) ou U8[512, 4096, 24]
-    uint8_t* w2_dados = nullptr;             ///< U8[512, 768, 2048] MXFP4
-    uint8_t* w2_escalas = nullptr;           ///< Delta-E8M0 (se `delta_e8m0=true`) ou U8[512, 768, 128]
+    uint8_t* w2_dados = nullptr;             ///< U8[512, 4096, 384] MXFP4 por coluna (`transpor_mxfp4`)
+    uint8_t* w2_escalas = nullptr;           ///< U8[512, 128, 384] expoentes de 4 bits por coluna + U8[512, 128] bases (`empacotar_escalas_coluna`)
 };
 
 /** Pesos residentes da cabeça MTP (`mtp_layers.0`, `depth = 3`): fusão + DSA + Shortcut Latent-MoE + norm final. */
@@ -759,6 +761,84 @@ inline uint8_t* finalizar_banco_escalas_moe(PesosMistral5GPU& pesos, uint8_t* br
 }
 
 /**
+ * Transpõe pesos MXFP4 de `[linhas, colunas]` para `[colunas, linhas]`.
+ *
+ * @param origem `[linhas, colunas / 2]` U8 (nibble baixo = coluna par)
+ * @param destino `[colunas, linhas / 2]` U8 (nibble baixo = linha par)
+ * @param linhas múltiplo de 16
+ * @param colunas múltiplo de 16
+ * @return void
+ * @llmdoc A entrada das `w2` sai de `sqReLU` e é zero exato em ~88% das colunas nos experts, ~72% nas densas e ~50% no ramo
+ *   compartilhado: por coluna, o decode lê só as que contam. A troca é feita em duas etapas, pares de nibbles e depois blocos
+ *   de 8x8 bytes.
+ */
+inline void transpor_mxfp4(const uint8_t* origem, uint8_t* destino, size_t linhas, size_t colunas) {
+    const size_t BK = colunas / 2u, BL = linhas / 2u;
+    if (BL % 8u != 0u || BK % 8u != 0u) throw std::runtime_error("transpor_mxfp4: dimensions must be multiples of 16");
+    std::vector<uint8_t> pares(8u * 2u * BK);
+    uint8_t* baixos = pares.data();                        // [8 pares de linhas][BK]: colunas pares
+    uint8_t* altos = baixos + 8u * BK;                     // colunas ímpares
+    for (size_t p0 = 0u; p0 < BL; p0 += 8u) {
+        for (size_t p = 0u; p < 8u; ++p) {
+            const uint8_t* a = origem + (2u * (p0 + p)) * BK;
+            const uint8_t* b = a + BK;
+            for (size_t j = 0u; j < BK; ++j) {
+                baixos[p * BK + j] = uint8_t((a[j] & 0x0Fu) | (b[j] << 4));
+                altos[p * BK + j] = uint8_t((a[j] >> 4) | (b[j] & 0xF0u));
+            }
+        }
+        for (size_t metade = 0u; metade < 2u; ++metade) {
+            const uint8_t* m = (metade == 0u) ? baixos : altos;
+            for (size_t j0 = 0u; j0 < BK; j0 += 8u) {
+                uint64_t x[8];
+                for (size_t p = 0u; p < 8u; ++p) std::memcpy(&x[p], m + p * BK + j0, 8u);
+                auto trocar = [&](size_t dist, uint32_t desloca, uint64_t mascara) {
+                    for (size_t p = 0u; p < 8u; ++p) {
+                        if (p & dist) continue;
+                        const uint64_t d = ((x[p] >> desloca) ^ x[p + dist]) & mascara;
+                        x[p] ^= d << desloca;
+                        x[p + dist] ^= d;
+                    }
+                };
+                trocar(4u, 32u, 0x00000000FFFFFFFFull);
+                trocar(2u, 16u, 0x0000FFFF0000FFFFull);
+                trocar(1u, 8u, 0x00FF00FF00FF00FFull);
+                for (size_t c = 0u; c < 8u; ++c) std::memcpy(destino + (2u * (j0 + c) + metade) * BL + p0, &x[c], 8u);
+            }
+        }
+    }
+}
+
+/**
+ * Empacota escalas E8M0 por coluna, em 4 bits acima de uma base por bloco de 32 colunas.
+ *
+ * @param origem `[L, G]` U8 expoentes por linha e bloco
+ * @param destino `[G, L / 2]` U8, dois expoentes por byte (nibble baixo = linha par)
+ * @param bases `[G]` U8 saída: o expoente original é `bases[bloco] + nibble`
+ * @param L linhas (par)
+ * @param G blocos de 32 colunas
+ * @param nome etiqueta diagnóstica
+ * @return void
+ * @throws std::runtime_error se a faixa de um bloco passar de 15 ou houver escala não finita
+ */
+inline void empacotar_escalas_coluna(const uint8_t* origem, uint8_t* destino, uint8_t* bases, size_t L, size_t G, const std::string& nome) {
+    for (size_t g = 0u; g < G; ++g) {
+        uint8_t menor = 255u, maior = 0u;
+        for (size_t l = 0u; l < L; ++l) {
+            menor = std::min(menor, origem[l * G + g]);
+            maior = std::max(maior, origem[l * G + g]);
+        }
+        if (maior - menor > 15 || maior > 240u) {
+            throw std::runtime_error("scale exponents outside the 4-bit range in " + nome);
+        }
+        bases[g] = menor;
+        for (size_t p = 0u; p < L / 2u; ++p) {
+            destino[g * (L / 2u) + p] = uint8_t((origem[2u * p * G + g] - menor) | ((origem[(2u * p + 1u) * G + g] - menor) << 4));
+        }
+    }
+}
+
+/**
  * Extrai e valida o índice numérico de expert (`0..511`) e o sufixo a partir de `*.experts.<id>.<sub>`.
  *
  * @param nome nome canônico do tensor
@@ -797,7 +877,7 @@ inline void extrair_expert_id_e_sufixo(const std::string& nome, uint32_t& exp_id
  *
  * @param pasta_pesos diretório contendo `consolidated.safetensors.index.json` e os 4 shards `.safetensors`
  * @param modo `ModoCargaMistral5::NormalINT8` (`δ = 0`) ou `ModoCargaMistral5::FastMXFP4` (`--fast`)
- * @param usar_delta_e8m0 ativa compressão lossless `Delta-E8M0` nos 58 bancos de escalas MoE (`~2,1 GiB` economizados)
+ * @param usar_delta_e8m0 ativa compressão lossless `Delta-E8M0` nos 29 bancos de escalas de `w1` do MoE
  * @return PesosMistral5GPU pesos completos, validados e prontos para `ExecutorMistral5HIP`
  * @throws std::runtime_error se índice, shard, tensor, dtype, dimensão, completude ou `hipMalloc` falhar
  * @llmdoc Lê os 4 shards em paralelo (1 worker por shard em janelas sequenciais de 64 MiB e quantização CPU fora do
@@ -836,11 +916,9 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
     constexpr uint32_t BYTES_W1_EXP = uint32_t(MOE_INTERMEDIARIO) * (MOE_LATENTE / 2u);
     constexpr uint32_t BYTES_W2_EXP = uint32_t(MOE_LATENTE) * (MOE_INTERMEDIARIO / 2u);
     constexpr uint32_t ESC_W1_EXP = uint32_t(MOE_INTERMEDIARIO) * MOE_W1_GRUPOS_K;
-    constexpr uint32_t ESC_W2_EXP = uint32_t(MOE_LATENTE) * MOE_W2_GRUPOS_K;
     constexpr uint32_t BYTES_ESC_BANCO = uint32_t(EXPERTS) * ESC_W1_EXP;
 
     std::array<uint8_t*, CAMADAS_MOE + 1> esc_w1_bruto{};
-    std::array<uint8_t*, CAMADAS_MOE + 1> esc_w2_bruto{};
     std::array<std::array<uint8_t, EXPERTS>, CAMADAS_MOE + 1> exp_mask{};
     std::array<uint8_t, CAMADAS_GDP> gdp_in_mask{};
     std::array<uint8_t, CAMADAS_GDP> gdp_conv_mask{};
@@ -851,7 +929,6 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
 
     auto limpar_brutos = [&]() noexcept {
         for (auto*& p : esc_w1_bruto) if (p) { (void)hipFree(p); p = nullptr; }
-        for (auto*& p : esc_w2_bruto) if (p) { (void)hipFree(p); p = nullptr; }
     };
 
     try {
@@ -895,8 +972,9 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 pesos.alocar(size_t(EXPERTS) * BYTES_W1_EXP, tag + ".w1_dados", false));
             dst.w2_dados = static_cast<uint8_t*>(
                 pesos.alocar(size_t(EXPERTS) * BYTES_W2_EXP, tag + ".w2_dados", false));
-            if (hipMalloc(reinterpret_cast<void**>(&esc_w1_bruto[m]), BYTES_ESC_BANCO) != hipSuccess ||
-                hipMalloc(reinterpret_cast<void**>(&esc_w2_bruto[m]), BYTES_ESC_BANCO) != hipSuccess) {
+            dst.w2_escalas = static_cast<uint8_t*>(
+                pesos.alocar(size_t(EXPERTS) * (MOE_W2_BYTES_ESC_EXPERT + MOE_W2_GRUPOS_K), tag + ".w2_escalas", false));
+            if (hipMalloc(reinterpret_cast<void**>(&esc_w1_bruto[m]), BYTES_ESC_BANCO) != hipSuccess) {
                 throw std::runtime_error("hipMalloc of raw MoE scales failed at " + tag);
             }
         }
@@ -1148,6 +1226,7 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             std::vector<uint8_t> janela_arq;
             janela_arq.reserve(size_t(tam_janela_seq));
             std::vector<uint8_t> buf_host;
+            std::vector<uint8_t> buf_w2;                   // `w2` do expert já por coluna
             uint64_t jan_ini = 0u, jan_fim = 0u;
             uint64_t bytes_itens_total = 0u;
             for (const auto& it : itens_shard) bytes_itens_total += (it.fim - it.ini);
@@ -1203,15 +1282,28 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     }
                 };
 
-                auto gravar_densa = [&](MatrizDensaGPU& dst, uint32_t n_esp, uint32_t k_esp, bool permite_fast) {
+                // `por_coluna`: a matriz recebe a saída de uma `sqReLU` e ganha uma cópia por coluna para o decode esparso.
+                auto gravar_densa = [&](MatrizDensaGPU& dst, uint32_t n_esp, uint32_t k_esp, bool permite_fast, bool por_coluna = false) {
                     validar_meta_tensor(meta, nome, "BF16", {n_esp, k_esp}, tam);
                     if (permite_fast && modo == ModoCargaMistral5::FastMXFP4 && (k_esp % 32u == 0u)) {
                         const auto host = quantizar_bf16_para_mxfp4_host(
                             reinterpret_cast<const uint16_t*>(buf_host.data()), n_esp, k_esp, nome);
+                        std::vector<uint8_t> dados_col, esc_col;
+                        if (por_coluna) {
+                            dados_col.resize(host.dados.size());
+                            transpor_mxfp4(host.dados.data(), dados_col.data(), n_esp, k_esp);
+                            const size_t blocos = k_esp / 32u, bytes_nib = blocos * (n_esp / 2u);
+                            esc_col.resize(bytes_nib + blocos);
+                            empacotar_escalas_coluna(host.escalas.data(), esc_col.data(), esc_col.data() + bytes_nib, n_esp, blocos, nome);
+                        }
                         std::lock_guard<std::mutex> lk(mtx_gpu);
                         if (dst.pronta()) throw std::runtime_error("tensor denso duplicado: " + nome);
                         dst = subir_matriz_mxfp4_gpu(pesos, host, n_esp, k_esp, nome);
-                        contabilizar_sync_posix_sob_lock(host.dados.size() + host.escalas.size());
+                        if (por_coluna) {
+                            dst.dados_coluna = static_cast<uint8_t*>(enviar_bruto_gpu(pesos, dados_col.data(), dados_col.size(), nome + ".col"));
+                            dst.escalas_coluna = static_cast<uint8_t*>(enviar_bruto_gpu(pesos, esc_col.data(), esc_col.size(), nome + ".col.e8m0"));
+                        }
+                        contabilizar_sync_posix_sob_lock(host.dados.size() + host.escalas.size() + dados_col.size() + esc_col.size());
                     } else {
                         const auto host = quantizar_bf16_para_int8_host(
                             reinterpret_cast<const uint16_t*>(buf_host.data()), n_esp, k_esp, nome);
@@ -1266,6 +1358,9 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                         : size_t(BLOCOS_FISICOS[cls.bloco_fisico].indice_moe);
                     PesosBlocoMoEGPU& dst = (m_idx < CAMADAS_MOE) ? pesos.moe[m_idx] : pesos.mtp.moe;
                     void* alvo = nullptr;
+                    const uint8_t* fonte = buf_host.data();
+                    size_t tam_gpu = tam;
+                    std::array<uint8_t, MOE_W2_GRUPOS_K> bases_esc{};
                     uint8_t bit = 0u;
                     if (sub == "w1.weight") {
                         validar_meta_tensor(meta, nome, "U8", {MOE_INTERMEDIARIO, MOE_LATENTE / 2u}, tam);
@@ -1274,6 +1369,9 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                     } else if (sub == "w2.weight") {
                         validar_meta_tensor(meta, nome, "U8", {MOE_LATENTE, MOE_INTERMEDIARIO / 2u}, tam);
                         alvo = dst.w2_dados + size_t(exp_id) * BYTES_W2_EXP;
+                        buf_w2.resize(BYTES_W2_EXP);
+                        transpor_mxfp4(buf_host.data(), buf_w2.data(), MOE_LATENTE, MOE_INTERMEDIARIO);
+                        fonte = buf_w2.data();
                         bit = 0x02u;
                     } else if (sub == "w1.weight_scale") {
                         validar_meta_tensor(meta, nome, "U8", {MOE_INTERMEDIARIO, MOE_W1_GRUPOS_K}, tam);
@@ -1281,7 +1379,11 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                         bit = 0x04u;
                     } else if (sub == "w2.weight_scale") {
                         validar_meta_tensor(meta, nome, "U8", {MOE_LATENTE, MOE_W2_GRUPOS_K}, tam);
-                        alvo = esc_w2_bruto[m_idx] + size_t(exp_id) * ESC_W2_EXP;
+                        alvo = dst.w2_escalas + size_t(exp_id) * MOE_W2_BYTES_ESC_EXPERT;
+                        buf_w2.resize(MOE_W2_BYTES_ESC_EXPERT);
+                        empacotar_escalas_coluna(buf_host.data(), buf_w2.data(), bases_esc.data(), MOE_LATENTE, MOE_W2_GRUPOS_K, nome);
+                        fonte = buf_w2.data();
+                        tam_gpu = MOE_W2_BYTES_ESC_EXPERT;
                         bit = 0x08u;
                     } else {
                         throw std::runtime_error("subtensor expert inesperado: " + nome);
@@ -1291,7 +1393,9 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                         if ((exp_mask[m_idx][exp_id] & bit) != 0u) {
                             throw std::runtime_error("subtensor expert duplicado: " + nome);
                         }
-                        if (hipMemcpy(alvo, buf_host.data(), tam, hipMemcpyHostToDevice) != hipSuccess) {
+                        if (hipMemcpy(alvo, fonte, tam_gpu, hipMemcpyHostToDevice) != hipSuccess ||
+                            (bit == 0x08u && hipMemcpy(dst.w2_escalas + size_t(EXPERTS) * MOE_W2_BYTES_ESC_EXPERT + size_t(exp_id) * bases_esc.size(),
+                                                       bases_esc.data(), bases_esc.size(), hipMemcpyHostToDevice) != hipSuccess)) {
                             throw std::runtime_error("expert hipMemcpy failed at " + nome);
                         }
                         exp_mask[m_idx][exp_id] |= bit;
@@ -1422,12 +1526,12 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
                 } else if (cls.grupo == GrupoTensorMistral5::FFNDensa) {
                     auto& f = pesos.densa[desc.indice_densa];
                     if (sub == "ffn.ffn.w1.weight") gravar_densa(f.w1, DENSA_INTERMEDIARIO, OCULTO, true);
-                    else if (sub == "ffn.ffn.w2.weight") gravar_densa(f.w2, OCULTO, DENSA_INTERMEDIARIO, true);
+                    else if (sub == "ffn.ffn.w2.weight") gravar_densa(f.w2, OCULTO, DENSA_INTERMEDIARIO, true, true);
                     else throw std::runtime_error("subtensor FFNDensa inesperado: " + nome);
                 } else if (cls.grupo == GrupoTensorMistral5::ExpertCompartilhado) {
                     auto& m = pesos.moe[desc.indice_moe];
                     if (sub == "shared_experts.w1.weight") gravar_densa(m.shared_w1, SHARED_INTERMEDIARIO, OCULTO, true);
-                    else if (sub == "shared_experts.w2.weight") gravar_densa(m.shared_w2, OCULTO, SHARED_INTERMEDIARIO, true);
+                    else if (sub == "shared_experts.w2.weight") gravar_densa(m.shared_w2, OCULTO, SHARED_INTERMEDIARIO, true, true);
                     else throw std::runtime_error("subtensor ExpertCompartilhado inesperado: " + nome);
                 } else if (cls.grupo == GrupoTensorMistral5::MoELatente) {
                     auto& m = pesos.moe[desc.indice_moe];
@@ -1526,16 +1630,13 @@ inline PesosMistral5GPU carregar_pesos_mistral5_gpu(const std::filesystem::path&
             }
         }
 
-        // Comprime os 58 bancos de escalas MoE com Delta-E8M0 (validando roundtrip δ=0) e libera os brutos.
+        // Comprime os 29 bancos de escalas de w1 com Delta-E8M0 (validando roundtrip δ=0) e libera os brutos.
         for (size_t m = 0; m < CAMADAS_MOE + 1; ++m) {
             PesosBlocoMoEGPU& dst = (m < CAMADAS_MOE) ? pesos.moe[m] : pesos.mtp.moe;
             const std::string tag = (m < CAMADAS_MOE) ? ("moe" + std::to_string(m)) : "mtp_moe";
             uint8_t* b1 = esc_w1_bruto[m];
             esc_w1_bruto[m] = nullptr;
             dst.w1_escalas = finalizar_banco_escalas_moe(pesos, b1, BYTES_ESC_BANCO, tag + ".w1");
-            uint8_t* b2 = esc_w2_bruto[m];
-            esc_w2_bruto[m] = nullptr;
-            dst.w2_escalas = finalizar_banco_escalas_moe(pesos, b2, BYTES_ESC_BANCO, tag + ".w2");
         }
 
         pesos.validar_completude();
