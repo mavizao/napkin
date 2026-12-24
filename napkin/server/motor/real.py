@@ -94,6 +94,7 @@ from .bancada_windows import (NOME_GPU, ErroSonda, ErroSondaFechada, PossePOSIX,
                               SondaWindows)
 from .cache_trechos import CodificadorMensagens
 from .condutor_lote import CondutorLote, ErroLote, ErroSequenciaLote, conduzir_sequencia, estado_de_lote
+from .paginas_pdf import AVISO_PAGINA_EM_FERRAMENTA, DocumentoPreparado, preparar_pdf
 from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao
 from .prefixo_kv import plano_prefill_reaproveitado
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LOGPROBS_MAXIMO, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, ROTAS_LOTE,
@@ -508,17 +509,33 @@ def conferir_perfis_vagas(perfis) -> dict:
     return perfis
 
 
+def esforcos_do_modelo(familia_ui: str, formato: str) -> tuple[str, ...]:
+    """Níveis de raciocínio que o modelo aceita, que o chat e as APIs oferecem.
+
+    @param familia_ui `ui_family` do modelo ativo.
+    @param formato `"qwen"` ou `"mistral"`.
+    @return tuple[str, ...] níveis, do maior para o menor.
+    @llmdoc No Mistral, a lista é a de `model_settings_builder` do `tekken.json`. Nos Qwen, a que o chat template do
+            checkpoint confere: outro nível é erro do template.
+    """
+    if formato == "mistral":
+        return ("max", "high", "low")
+    return ("xhigh", "high", "low") if familia_ui == "qwen4-35b-a3b" else ("xhigh", "medium", "low")
+
+
 def _conteudo_template(papel: str, conteudo) -> str | list[dict]:
     """Conteúdo de uma mensagem do contrato na forma que o chat template consome.
 
     @param papel papel da mensagem (já conferido em `ROLES`).
-    @param conteudo texto, ou lista de partes `{"tipo": "texto", "texto"}` e `{"tipo": "midia", "midia"}`.
+    @param conteudo texto, ou lista de partes `{"type": "text", "text"}` e `{"type": "media", "media"}`.
     @return str | list[dict] o próprio texto, ou a lista de itens `{"type": "text", "text"}` e
-            `{"type": "image", "imagem": ImagemPreparada}` na ordem das partes.
+            `{"type": "image", "imagem": ImagemPreparada}` na ordem das partes; um PDF dá um item por texto ou página.
     @throws ValueError conteúdo que não é texto nem lista de partes válidas, ou imagem fora de mensagem `user` ou
             `tool`.
     @llmdoc Os dois templates (Flash-Next e Qwen4) aceitam esses itens: o texto entra sem separador e cada imagem
-            vira `<|vision_start|><|image_pad|><|vision_end|>`, expandido depois em `visao.montar_ids_prompt`.
+            vira `<|vision_start|><|image_pad|><|vision_end|>`, expandido depois em `visao.montar_ids_prompt`. O Mistral só
+            aceita imagem em mensagem `user`: a página escaneada de um PDF devolvido por ferramenta vira um aviso, porque a
+            recusa derrubaria também todos os turnos seguintes da conversa.
     """
     if isinstance(conteudo, str):
         return conteudo
@@ -529,13 +546,26 @@ def _conteudo_template(papel: str, conteudo) -> str | list[dict]:
         tipo = parte.get("type") if isinstance(parte, dict) else None
         if tipo == "text" and isinstance(parte.get("text"), str):
             itens.append({"type": "text", "text": parte["text"]})
-        elif tipo == "media" and isinstance(parte.get("media"), ImagemPreparada):
+        elif tipo == "media" and isinstance(parte.get("media"), (ImagemPreparada, DocumentoPreparado)):
             if papel not in ("user", "tool"):
                 raise ValueError("images are only accepted in user and tool messages (got %s)" % papel)
-            itens.append({"type": "image", "imagem": parte["media"]})
+            partes = _partes_da_midia(parte["media"])
+            if papel == "tool" and isinstance(parte["media"], DocumentoPreparado):
+                partes = tuple(AVISO_PAGINA_EM_FERRAMENTA if getattr(p, "formato", None) == "pixtral" else p for p in partes)
+            itens.extend({"type": "text", "text": item} if isinstance(item, str) else {"type": "image", "imagem": item}
+                         for item in partes)
         else:
             raise ValueError("invalid content part in message %s: %r" % (papel, parte))
     return itens
+
+
+def _partes_da_midia(midia: ImagemPreparada | DocumentoPreparado) -> tuple[str | ImagemPreparada, ...]:
+    """Textos e imagens de uma mídia preparada, na ordem.
+
+    @param midia o que `MotorReal.prepare_media` devolveu.
+    @return tuple[str | ImagemPreparada, ...] a própria imagem, ou as partes do PDF.
+    """
+    return midia.partes if isinstance(midia, DocumentoPreparado) else (midia,)
 
 
 def tem_imagens(pedido: dict) -> bool:
@@ -570,11 +600,13 @@ def tokens_imagem_do_pedido(pedido: dict, formato: str = "qwen") -> int:
         for parte in mensagem["content"]:
             if not isinstance(parte, dict) or parte.get("type") != "media":
                 continue
-            img = parte["media"]
-            if formato == "pixtral" and getattr(img, "formato", "qwen") != "pixtral":
-                total += _tokens_da_imagem(img.altura_original, img.largura_original, formato="pixtral")
-            else:
-                total += img.tokens
+            for img in _partes_da_midia(parte["media"]):
+                if isinstance(img, str):
+                    continue
+                if formato == "pixtral" and getattr(img, "formato", "qwen") != "pixtral":
+                    total += _tokens_da_imagem(img.altura_original, img.largura_original, formato="pixtral")
+                else:
+                    total += img.tokens
     return total
 
 
@@ -697,12 +729,11 @@ class TokenizadorCheckpoint(VariaveisTemplate):
 
         @param pasta_pesos pasta do checkpoint (tokenizer.json, tokenizer_config.json, generation_config.json).
         @param variaveis_template variáveis do template (`enable_thinking`, `reasoning_effort`); None = nenhuma,
-               e o template usa os padrões dele (pensa, esforço xhigh).
+               e o template usa os padrões dele (pensa, no nível padrão do modelo).
         @return None
-        @throws FileNotFoundError arquivos do checkpoint ausentes; ValueError EOS ausente ou esforço inválido;
+        @throws FileNotFoundError arquivos do checkpoint ausentes; ValueError EOS ausente ou variável desconhecida;
                 ImportError `tokenizers` ou `jinja2` ausentes.
-        @llmdoc As variáveis passam por `serve_395.variaveis_template`, que recusa valor fora do contrato. Os tokens de
-                visão não são exigidos aqui (`ids_visao`, tardio): o checkpoint só de texto sobe.
+        @llmdoc Os tokens de visão não são exigidos aqui (`ids_visao`, tardio): o checkpoint só de texto sobe.
         """
         from napkin.server import serve_395
 
@@ -878,8 +909,6 @@ class TokenizadorTekkenCheckpoint(VariaveisTemplate):
         if "reasoning_effort" in variaveis:
             esf = variaveis.pop("reasoning_effort")
             if esf is not None:
-                if not isinstance(esf, str) or esf not in ("none", "low", "medium", "high"):
-                    raise ValueError(f"invalid reasoning_effort for Tekken v15: {esf!r}")
                 self.variaveis["reasoning_effort"] = esf
         if variaveis:
             raise ValueError("unknown template variables: %s" % ", ".join(sorted(variaveis)))
@@ -899,8 +928,6 @@ class TokenizadorTekkenCheckpoint(VariaveisTemplate):
         variaveis = self._variaveis_efetivas(variaveis_template)
         pensar = variaveis.get("enable_thinking") is not False
         esforco = variaveis.get("reasoning_effort") if pensar else None
-        if esforco not in (None, "none", "low", "medium", "high"):
-            esforco = "high"
         return self._tekken.codificar_conversa(
             mensagens,
             ferramentas=ferramentas,
@@ -922,8 +949,6 @@ class TokenizadorTekkenCheckpoint(VariaveisTemplate):
         variaveis = self._variaveis_efetivas(variaveis_template)
         pensar = variaveis.get("enable_thinking") is not False
         esforco = variaveis.get("reasoning_effort") if pensar else None
-        if esforco not in (None, "none", "low", "medium", "high"):
-            esforco = "high"
         ids, imagens = self._tekken.codificar_conversa_multimodal(
             mensagens,
             ferramentas=ferramentas,
@@ -2351,13 +2376,18 @@ class MotorReal(Engine):
         self.modelo = self._modelo_ativo["id"]
         self.capabilities = Capabilities(
             slots=self.capacidade, max_context=self.contexto_max,
-            media=frozenset({"image"} if self.imagem_linhas_max is not None else ()),
+            media=frozenset({"image", "pdf"} if self.imagem_linhas_max is not None else ()),
             parameters=frozenset({"top_p", "top_k", "seed", "thinking_budget", "anti_loop", "ignore_eos",
                                   "cache_prompt"}),
             default_thinking=self.variaveis_template.get("enable_thinking") is not False,
+            thinking_efforts=esforcos_do_modelo(self._modelo_ativo["ui_family"], self._formato_modelo()),
             max_media_tokens=self.imagem_linhas_max, raw_prompt=True,
             # O motor nativo do Mistral 5 não devolve os logits pelo protocolo do lote.
             max_logprobs=LOGPROBS_MAXIMO if self._motor_nativo != "mistral5" else 0)
+        esforco = self.variaveis_template.get("reasoning_effort")
+        if esforco is not None and esforco not in self.capabilities.thinking_efforts:
+            raise ValueError("variaveis_template: reasoning_effort %r outside %s"
+                             % (esforco, "/".join(self.capabilities.thinking_efforts)))
         self._trava_gpu = trava_gpu if trava_gpu is not None else TravaGPU()
         self._garantir_trava()
         self._agendar_liberacao()
@@ -2389,14 +2419,16 @@ class MotorReal(Engine):
         """
         return len(self._tokenizar_pedido(request)[0])
 
-    def prepare_media(self, media_item: Media, budget: MediaBudget) -> ImagemPreparada:
-        """Decodifica e prepara uma imagem do pedido no formato do modelo servido.
+    def prepare_media(self, media_item: Media, budget: MediaBudget) -> ImagemPreparada | DocumentoPreparado:
+        """Decodifica e prepara uma imagem ou um PDF escaneado do pedido no formato do modelo servido.
 
-        @param media_item imagem já conferida pelo servidor.
+        @param media_item imagem ou PDF já conferido pelo servidor.
         @param budget orçamento de mídia do pedido.
-        @return ImagemPreparada só com o cabeçalho lido quando o pedido é uma contagem.
-        @throws ErroImagem imagem que não pode ser lida; InvalidRequest acima dos limites.
+        @return ImagemPreparada, ou DocumentoPreparado num PDF; só com o cabeçalho lido quando o pedido é uma contagem.
+        @throws ErroImagem imagem ou PDF que não pode ser lido; InvalidRequest acima dos limites.
         """
+        if media_item.kind == "pdf":
+            return preparar_pdf(media_item, budget, self.formato_visao())
         return imagem_de_bytes(media_item.data, media_item.mime, budget.reserve, so_cabecalho=budget.count_only,
                                formato=self.formato_visao())
 

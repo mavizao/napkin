@@ -15,8 +15,6 @@ import os
 import threading
 from pathlib import Path
 
-ESFORCOS_RACIOCINIO = ('xhigh', 'medium', 'low')
-
 
 def carregar_tokenizador(pasta_pesos):
     """Tokenizer do checkpoint.
@@ -149,20 +147,17 @@ def variaveis_template(enable_thinking=None, reasoning_effort=None):
     """Variáveis do chat template a partir dos dois parâmetros do serve; `None` = não definir no template.
 
     @param enable_thinking: True, False ou None (indefinido: o template pensa, como True)
-    @param reasoning_effort: 'xhigh', 'medium', 'low' ou None (indefinido: o template usa xhigh)
+    @param reasoning_effort: nível de raciocínio do modelo, ou None (indefinido: o template usa o padrão dele)
     @return: dict só com as variáveis definidas
-    @throws ValueError: reasoning_effort fora dos valores que o template aceita
     @llmdoc `None` tem de ficar de fora do dict: o template testa `enable_thinking is undefined` (pensa) e
       `enable_thinking is defined and is false` (bloco vazio); um `None` passado não é nem um nem outro e renderizaria
-      sem a instrução de esforço mas com `<think>\\n` aberto, que o checkpoint não produz. O esforço é conferido aqui
-      mesmo com enable_thinking=False (o template só o confere quando pensa).
+      sem a instrução de esforço mas com `<think>\\n` aberto, que o checkpoint não produz. Quem confere o nível é o
+      `MotorReal`, contra os que declara ao servidor.
     """
     variaveis = {}
     if enable_thinking is not None:
         variaveis['enable_thinking'] = bool(enable_thinking)
     if reasoning_effort is not None:
-        if reasoning_effort not in ESFORCOS_RACIOCINIO:
-            raise ValueError('reasoning_effort %r outside %s' % (reasoning_effort, '/'.join(ESFORCOS_RACIOCINIO)))
         variaveis['reasoning_effort'] = reasoning_effort
     return variaveis
 

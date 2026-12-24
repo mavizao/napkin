@@ -348,7 +348,7 @@ class TokenizadorTekken:
         @param mensagens lista de mensagens no contrato interno ou OpenAI.
         @param ferramentas lista opcional de definições `{"type": "function", "function": {...}}`.
         @param habilitar_pensamento quando verdadeiro, adiciona `ID_PENSAR` (`34`) ao final do prompt.
-        @param esforco_raciocinio opcional (`"none"`, `"low"`, `"medium"`, `"high"`).
+        @param esforco_raciocinio opcional (`"low"`, `"high"`, `"max"`).
         @param prefixo_forcado prefixo estrutural opcional (`"[TOOL_CALLS]"` ou `"[TOOL_CALLS]<nome>[ARGS]"`).
         @param adicionar_bos prefixa `ID_BOS` (`1`).
         @return list[int] sequência final de token IDs pronta para o motor.
@@ -384,7 +384,7 @@ class TokenizadorTekken:
                `ImagemPreparada` na chave `"imagem"`).
         @param ferramentas lista opcional de definições de função.
         @param habilitar_pensamento quando verdadeiro, adiciona `ID_PENSAR` (`34`) ao final do prompt.
-        @param esforco_raciocinio opcional (`"none"`, `"low"`, `"medium"`, `"high"`).
+        @param esforco_raciocinio opcional (`"low"`, `"high"`, `"max"`).
         @param prefixo_forcado prefixo estrutural opcional (`"[TOOL_CALLS]"` ou `"[TOOL_CALLS]<nome>[ARGS]"`).
         @param adicionar_bos prefixa `ID_BOS` (`1`).
         @param permitir_imagens falso recusa qualquer bloco de imagem (usado por `codificar_conversa`).

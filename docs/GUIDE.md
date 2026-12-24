@@ -153,6 +153,15 @@ NAPKIN:
 - `temperature`, `top_p`, `top_k` and `seed` work on the GPU. Without `temperature`, the default is `0.7`. With `temperature: 0`, the
   output is greedy.
 - The same `seed` gives the same text only when the other requests in progress are also the same. The distribution does not depend on them.
+- **Thinking levels.** The chat shows only the levels that the model has: `low`, `medium` and `xhigh` on Qwen3.8-Flash-Next, `low`, `high`
+  and `xhigh` on Qwen4-35B-A3B, `low`, `high` and `max` on Mistral 5 Nano. In the OpenAI APIs,
+  a `reasoning_effort` that the model does not have becomes the closest one; inside `chat_template_kwargs` it is an error. The Anthropic API
+  ignores `output_config.effort` and uses the default level of the model.
+- **Images and scanned PDF files.** A request takes up to 2,048 image tokens, for all the images of the conversation together. Each scanned
+  page of a PDF becomes an image, which takes up to 1,400 tokens and at least about 500. Four pages fit when they come in the same file, with
+  less detail in each one. Sent one at a time, a page has more detail, but only two fit in a conversation. In a PDF that also has pages with
+  text, the text is always read, and a note tells the model which scanned pages it did not get. Mistral 5 Nano takes images only in user
+  messages: in the result of a tool, a scanned page becomes a note.
 - `thinking_budget`, `anti_loop`, `ignore_eos` and `cache_prompt` are supported. `cache_prompt: false` reads the whole prompt again.
 - `POST /v1/completions` takes a prompt without the chat template, as text or as token ids. On the Qwen models it returns up to 20 log
   probabilities per token (`logprobs`); these requests do not use speculative decoding.

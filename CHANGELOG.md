@@ -2,6 +2,23 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 2.6.1 (2026-12-24)
+
+Scanned PDF files and the right thinking levels for each model. The engines did not change: the engine packages of 2.6.0
+are still the current ones, and the weights stay as they are.
+
+To update, run `git pull` and the installer, which adds `pypdfium2`, and start `napkin serve` again. The resident can stay
+loaded.
+
+- **The three models read scanned PDF files.** Each scanned page becomes an image. A file can have up to four scanned
+  pages, and more pages means less detail in each one; the [guide](docs/GUIDE.md#api-details) has the limits. Before,
+  NAPKIN refused these files.
+- **The chat shows only the thinking levels that the model has**: `low`, `medium` and `xhigh` on Qwen3.8-Flash-Next, `low`,
+  `high` and `xhigh` on Qwen4-35B-A3B, `low`, `high` and `max` on Mistral 5 Nano. In the OpenAI APIs, a
+  `reasoning_effort` that the model does not have becomes the closest one.
+- **Mistral 5 Nano can use the `max` level.** NAPKIN changed it to `high`.
+- **Qwen4-35B-A3B can use the `high` level**, and `medium`, which it does not have, no longer ends in an error.
+
 ## 2.6.0 (2026-12-24)
 
 The three models are faster, above all in long conversations and in decode. No weight and no quantization changed. The

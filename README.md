@@ -98,7 +98,8 @@ installation, see [Updating](#updating).
 | **Weights in GPU memory**, Normal | about 64 GiB | about 20 GiB | about 51 GiB |
 | **Longest context, one slot** | 262,144 | 262,144 | 262,144 |
 | **Longest context, four slots**, default KV cache | 65,536 each | 262,144 each | 262,144 each |
-| **Images** | yes | yes | yes |
+| **Images and scanned PDF files** | yes | yes | yes |
+| **Thinking levels** | low, medium, xhigh | low, high, xhigh | low, high, max |
 | **NPU in the prefill** (Windows) | optional | optional | no |
 
 - **Normal** keeps the dense layers in INT8. **`--fast`** moves part of them to a 4-bit format and is quicker. The experts, which
