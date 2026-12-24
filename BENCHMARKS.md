@@ -1,5 +1,17 @@
 # NAPKIN Official Performance Benchmark Suite — AMD Ryzen AI Max+ 395 (`gfx1151` + XDNA 2)
 
+**Where to look:**
+
+| Numbers | Version | Section |
+| :--- | :--- | :--- |
+| **The three models today, in tokens per second** | **v2.6.0** and v2.5.0 | [12.5](#125-v260-vs-v250-windows-11-85-w) |
+| Mistral 5 Nano, one slot and several slots, `--fast` and Normal, images | v2.5.0 and v2.4.0 | [12.3](#123-mistral-5-nano-nemochonk-nano-95b-a7b-preview-at-85-w) |
+| Qwen3.8-Flash-Next in 144 combinations of mode, slots, context and workload | v1.0.0 | [2](#2-executive-summary--cold-prefill-throughput-avg-toks) to 9 |
+| Qwen4-35B-A3B, Normal and `--fast` | v1.0.0 | [12.1 and 12.2](#121-qwen4-35b-a3b-cold-prefill--resident-weights-reference) |
+| How each one was measured | | [10](#10-benchmark-workload-design--methodology) |
+
+The rest of this header describes the v1.0.0 campaign of Sections 1 to 11.
+
 > **Models & Modes Tested:** `Qwen3.8-Flash-Next` in **Normal Mode** (`INT8` GDN/QSA/MTP dense) and **Opt-in `--fast` Mode** (`MK395_GDN_MXFP4=6` W4A16 GDN/QSA/MTP dense), both with lossless `Delta-E8M0` SMEM MoE scale compression (`δ = 0`) and `0 B/lane` register spill  
 > **Hardware:** AMD Ryzen AI Max+ 395 (Strix Halo, gfx1151 Radeon 8060S 40 RDNA 3.5 CUs + XDNA 2 NPU, 128 GB unified LPDDR5X-8000, 64 GB assigned to iGPU)  
 > **OS & Power Envelope:** Windows 11, verified High performance plan, G-Helper mode 1, 85 W (SPL = sPPT = fPPT = 85 W), unlocked session  
@@ -79,6 +91,21 @@ Average aggregate decode throughput (`tok/s`) after inference start (Non-thinkin
 | **Repetitive code creation** | **`98.8`** | **`95.7`** | **`95.7`** | **`85.9`** | **`99.9`** | **`97.5`** | **`96.5`** | **`99.5`** | **`148.1`** | **`139.8`** | **`140.8`** | **`144.3`** |
 | **Code edit** | **`80.4`** | **`87.7`** | **`89.7`** | **`84.7`** | **`105.7`** | **`98.5`** | **`99.5`** | **`96.6`** | **`160.6`** | **`149.4`** | **`142.8`** | **`137.2`** |
 | **Repetitive code edit** | **`95.8`** | **`93.3`** | **`92.6`** | **`89.3`** | **`95.8`** | **`94.7`** | **`93.7`** | **`96.0`** | **`146.6`** | **`142.9`** | **`137.6`** | **`141.6`** |
+
+### 3.3 Charts of the v1.0.0 Campaign
+
+<details>
+<summary>Decode by slots, decode by context, cold prefill and memory</summary>
+
+![Decode throughput of Qwen3.8-Flash-Next with 1, 2 and 4 slots](assets/charts/01_decode_scaling_b1_to_b4.png)
+
+![Decode throughput from 0 to 32k tokens of context](assets/charts/02_context_scaling_0_to_32k.png)
+
+![Cold prefill throughput](assets/charts/03_cold_prefill_85w.png)
+
+![Unified memory in use, and the kernel count of v1.0.0](assets/charts/04_unified_memory_and_kernels.png)
+
+</details>
 
 ---
 
@@ -500,8 +527,8 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Quantization & Scale Compression** | **Normal `INT8` Dense** & **Opt-in `MK395_GDN_MXFP4=6` (`--fast`)** + **Lossless `Delta-E8M0` v2.2** SMEM MoE scale compression | Cuts dense & MoE DRAM reads while shrinking 144 MoE scale banks by **−2.88 GiB** (`δ = 0` bit-exact) via `address_space(4)` scalar K$ prefetch in SGPRs. |
 | **Heterogeneous NPU + iGPU Prefill** | **XDNA 2 NPU E3 Bridge (`NPU_entrada`)** + **`128×256×64` WMMA (`Occ=8`)** + **`f4_moe_grande` VOPD (`Occ=8..10`)** + **`hipExtAnyOrderLaunch` GDN overlap** | Runs NPU prefill projections concurrently with RDNA 3.5 CUs; `pularCabeca` skips `finalHC + lm_head` on intermediate chunks; adaptive `2,048`-token slicing protects concurrent decode latency. |
 | **3-Tier Speculative Decoding (`B=1`)** | **Counter-Aware `Prompt Lookup`** (`n`-gram suffix disambiguation) + **`DFlash2 T=8` (`γ=7`)** 5-layer MXFP4 Split-K4 block-diffusion drafter + **`MTP k=3`** | Fills `8`-token WMMA verification tiles (`verify_t8`) in a single target forward pass; fused 5-tap target capture inside `densa_hc_cima` feeds `DFlash2` with zero extra launches. |
-| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `735` Windows COFF / `715` Linux ELF Flash-Next, `731` / `711` Qwen4, and `165` Mistral 5 Nano compiled `gfx1151` engine kernels (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes (`T = 0`) and amortizing MoE expert reads across concurrent slots. |
-| **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (`2,048`-token checkpoints) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
+| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `683` Flash-Next, `631` Qwen4, and `109` Mistral 5 Nano compiled `gfx1151` engine kernels on Windows (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes (`T = 0`) and amortizing MoE expert reads across concurrent slots. |
+| **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (checkpoints at `2,048`-token boundaries and near the end of each prompt) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
 
 ---
 
@@ -811,26 +838,70 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 - **Cold Boot / Resident Weight Load:** `~31–40 s` for `Qwen3.8-Flash-Next` (`~31–33 s` warm NVMe / `~40 s` cold boot; streaming safetensors read + lossless `Delta-E8M0` GPU scale compression).
 - **Windows Modern Standby Warning:** Locking the Windows 11 desktop session drops GPU throughput by `~3.7×` while keeping processes healthy; keep the desktop session unlocked during benchmarks.
 
+### 12.5 v2.6.0 vs v2.5.0 (Windows 11, `85 W`)
+
+Both versions ran on the same machine, in alternated pairs (`A, B, B, A, ...`), with a new engine process for each run. Conditions: `--fast`, `4` slots of `131,072` tokens (`65,536` on Qwen3.8-Flash-Next), `temperature 0.7`, `128` output tokens, one seed per pair, the same on both sides. The number of pairs was fixed before the first run. A measurement is not counted when other programs use more than `4` CPU cores; extra pairs ran only to reach the minimum number of valid pairs.
+
+All the numbers are in **tokens per second**. The two versions show the median of the valid pairs. The difference is the mean of the pairs with its `95%` interval, so it is not exactly the difference of the medians; it is "not proven" when the interval contains zero. The raw measurements are in [benchmarks/results_v2.6.0_vs_v2.5.0_85w.json](benchmarks/results_v2.6.0_vs_v2.5.0_85w.json).
+
+- **New prompt:** nothing in the prefix cache.
+- **Conversation:** three turns after a `32k` prompt, each with about `3,000` new tokens. The prefill speed counts only the tokens that the engine computes.
+- **Four requests together:** the tokens that the four produce, divided by the time of the whole group, with the prefill of the four prompts included.
+
+**Prefill (`tok/s`)**
+
+| Model | Case | v2.5.0 | v2.6.0 | Difference (`95%` interval) | Pairs |
+| :--- | :--- | ---: | ---: | :--- | ---: |
+| **Qwen3.8-Flash-Next** | New `32k` prompt | 1,462 | **1,495** | +40 (+26 to +55) | 4 |
+| | Conversation, turn 1 (`35k`) | 1,267 | **1,330** | +70 (+50 to +89) | 7 |
+| | Conversation, turn 2 (`38k`) | 1,199 | **1,301** | +97 (+78 to +116) | 7 |
+| | Conversation, turn 3 (`41k`) | 1,247 | **1,291** | +48 (+28 to +69) | 6 |
+| **Qwen4-35B-A3B** | New `32k` prompt | 2,640 | **2,852** | +211 (+189 to +234) | 6 |
+| | New `4k` prompt, prose | 2,709 | **2,811** | +99 (+55 to +143) | 9 |
+| | New `4k` prompt, code | 2,661 | **2,781** | +118 (+84 to +152) | 9 |
+| | Conversation, turn 1 (`35k`) | 2,293 | **2,605** | +313 (+233 to +393) | 4 |
+| | Conversation, turn 2 (`38k`) | 2,174 | **2,541** | +383 (+312 to +453) | 6 |
+| | Conversation, turn 3 (`41k`) | 2,275 | **2,539** | +260 (+232 to +288) | 5 |
+| **Mistral 5 Nano** | New `32k` prompt | 2,047 | 2,042 | −17 (−98 to +65), not proven | 6 |
+| | New `4k` prompt, prose | 2,128 | 2,151 | +12 (−145 to +169), not proven | 8 |
+| | New `4k` prompt, code | 2,091 | 2,097 | +35 (−56 to +126), not proven | 8 |
+| | Conversation, turn 1 (`35k`) | 1,931 | 1,970 | +6 (−166 to +177), not proven | 6 |
+| | Conversation, turn 2 (`38k`) | 1,922 | 1,961 | +32 (−10 to +74), not proven | 8 |
+| | Conversation, turn 3 (`41k`) | 1,866 | **1,942** | +72 (+32 to +111) | 5 |
+
+In a conversation, v2.6.0 also has less to read. It continues from a point nearer the end of the last prompt, so each turn computes about `3,000` to `3,100` tokens; v2.5.0 computes `3,200` to `4,300` for the same message. The two effects together give this prefill time, as the median over the three turns: `3,114` → `2,355 ms` on Qwen3.8-Flash-Next, `1,709` → `1,208 ms` on Qwen4-35B-A3B and `2,004` → `1,571 ms` on Mistral 5 Nano.
+
+**Decode (`tok/s`)**
+
+| Model | Case | v2.5.0 | v2.6.0 | Difference (`95%` interval) | Pairs |
+| :--- | :--- | ---: | ---: | :--- | ---: |
+| **Qwen3.8-Flash-Next** | Conversation, turn 1 (`35k`) | 37.0 | **45.1** | +7.3 (+5.5 to +9.1) | 7 |
+| | Conversation, turn 2 (`38k`) | 42.9 | **65.8** | +10.2 (+1.5 to +18.8) | 7 |
+| | Conversation, turn 3 (`41k`) | 92.0 | **109.0** | +14.0 (+7.9 to +20.2) | 6 |
+| | `4` requests together, total | 68.9 | 72.1 | +1.9 (−1.6 to +5.4), not proven | 5 |
+| **Qwen4-35B-A3B** | New `4k` prompt, prose | 61.4 | **81.0** | +18.6 (+16.5 to +20.7) | 9 |
+| | New `4k` prompt, code | 67.1 | **84.9** | +20.3 (+15.2 to +25.4) | 9 |
+| | Conversation, turn 1 (`35k`) | 56.5 | **78.1** | +21.9 (+15.2 to +28.6) | 4 |
+| | Conversation, turn 2 (`38k`) | 60.5 | **81.4** | +20.6 (+11.7 to +29.5) | 6 |
+| | Conversation, turn 3 (`41k`) | 154.2 | 209.4 | +22.3 (−60.3 to +104.9), not proven | 5 |
+| | `4` requests together, total | 98.1 | **112.8** | +14.4 (+10.1 to +18.7) | 8 |
+| **Mistral 5 Nano** | New `4k` prompt, prose | 71.9 | **86.1** | +11.4 (+6.0 to +16.8) | 8 |
+| | New `4k` prompt, code | 78.3 | **88.8** | +10.3 (+5.1 to +15.5) | 8 |
+| | Conversation, turn 1 (`35k`) | 66.8 | **80.0** | +12.8 (+7.6 to +18.1) | 6 |
+| | Conversation, turn 2 (`38k`) | 132.0 | 147.4 | +6.6 (−27.4 to +40.7), not proven | 8 |
+| | Conversation, turn 3 (`41k`) | 132.2 | **149.7** | +17.3 (+15.3 to +19.4) | 5 |
+| | `4` requests together, total | 81.3 | **110.3** | +28.8 (+26.9 to +30.8) | 6 |
+
+The decode speed depends on the text: when the answer repeats parts of the conversation, more drafted tokens are accepted. This is why turns 2 and 3 can be much faster than turn 1.
+
+Normal mode, the HTTP server and the time with cold files are not in this comparison. Qwen3.8-Flash-Next was not measured with new `4k` prompts.
+
 ---
 
-## 13. Reproducing the Official Suite
+## 13. Rendering This Report
 
-> **Harness Note:** `benchmarks/run_benchmarks.py` live execution currently targets the maintainer's `C:\mk395` 85 W campaign harness (`NAPKIN_BENCH_ROOT`, checking for the pre-packaging binary name `residente_pesos.exe` and `mk395_motor.dll`). On any `napkin pull` / `napkin build` checkout, `--render-only` regenerates only the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON — write to a separate target file (such as `benchmarks\BENCHMARKS_144.md`) so Sections 12.3–12.4 and header scope notes in `BENCHMARKS.md` are preserved.
+`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.5 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
 
 ```powershell
-# Re-render the core 144-cell report (Sections 1–12.2) on CPU without overwriting BENCHMARKS.md:
-python benchmarks\run_benchmarks.py --render-only `
-  --output-json benchmarks\results_ryzen_ai_max_395_85w.json `
-  --output-markdown benchmarks\BENCHMARKS_144.md
-
-# Maintainer 85 W live run (144 cells: 2 modes x 3 batch sizes x 4 contexts x 6 workloads):
-python -u benchmarks\run_benchmarks.py --modes fast,normal --manage-http-8080 --restore-production `
-  --output-json benchmarks\results_ryzen_ai_max_395_85w.json `
-  --output-markdown benchmarks\BENCHMARKS_144.md
-
-# Compare Cold Prefill vs Warm Radix Prefix Reuse at greedy T=0.0:
-python -u benchmarks\run_benchmarks.py --modes fast --cache-modes cold,warm `
-  --contexts 4096,8192,32768 --manage-http-8080 --restore-production `
-  --output-json benchmarks\results_radix_sweep.json `
-  --output-markdown benchmarks\BENCHMARKS_RADIX.md
+python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md
 ```

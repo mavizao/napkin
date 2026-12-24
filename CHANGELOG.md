@@ -2,6 +2,85 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 2.6.0 (2026-12-24)
+
+The three models are faster, above all in long conversations and in decode. No weight and no quantization changed. The
+kernels, options and probes that the engines did not use are gone: about 79,000 lines removed and 12,000 added. All three
+engine packages are new: `engine-mistral-5-nano-v8`, `engine-qwen4-35b-a3b-v7` and `engine-qwen3.8-flash-next-v7`.
+
+### Before you update
+
+- **Stop the resident, run the installer after `git pull`, then `napkin pull all`, and load the weights again.** This version
+  needs `llm-http-server` 1.3.0, which the installer adds. On the Qwen models the weights have a new layout in GPU memory,
+  and the new engine refuses weights loaded by the 2.5.0 resident with an error. See [Updating](README.md#updating).
+- `napkin serve --model` writes the engine configuration again. A configuration file that you keep by hand needs the new
+  template of `models/engines/`, which has fewer keys.
+
+### Speed
+
+Tokens per second on Windows 11, `--fast`, 4 slots, `temperature 0.7`, 85 W, against 2.5.0 in alternated runs:
+
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
+|---|---|---|---|
+| Prefill, new 32k prompt | 1,462 → 1,495 | 2,640 → 2,852 | no proven change |
+| Prefill, new 4k prompt (code) | not measured | 2,661 → 2,781 | no proven change |
+| Prefill, turn of a 38k conversation | 1,199 → 1,301 | 2,174 → 2,541 | no proven change |
+| Decode, after a new 4k prompt (code) | not measured | 67.1 → 84.9 | 78.3 → 88.8 |
+| Decode, in a 35k conversation | 37.0 → 45.1 | 56.5 → 78.1 | 66.8 → 80.0 |
+| Four requests together, total | no proven change | 98.1 → 112.8 | 81.3 → 110.3 |
+
+In a conversation, each turn also reads fewer old tokens again, on the three models. Every case, with its interval and
+conditions, is in Section 12.5 of [BENCHMARKS.md](BENCHMARKS.md).
+
+### HTTP server
+
+With `llm-http-server` [1.3.0](https://github.com/mavizao/llm-http-server/blob/main/CHANGELOG.md):
+
+- `POST /v1/responses`, the OpenAI Responses API, without stored responses.
+- The `x-ignored-parameters` header names the parameters of a request that NAPKIN does not support.
+- The dashboard shows the versions of NAPKIN and of the HTTP server.
+- A PDF that mixes pages with text and scanned pages says which pages were not read, instead of losing them in silence.
+
+### Output that can change
+
+- **With `temperature` above 0, the same `seed` can give another text than 2.5.0.** The sampler is new; the
+  distribution is the same.
+- **On the Qwen models, a request that reuses the start of an earlier prompt can give another text than 2.5.0.** The
+  prompt is split at another point, so the sums are rounded in another order.
+- **On Mistral 5 Nano, a new prompt that leaves 1 to 15 tokens in its last 4,096-token block can change a word**, for
+  the same reason.
+- In our tests at `temperature = 0`, all the other requests gave the same text as 2.5.0, except requests that run at the
+  same time on Qwen3.8-Flash-Next, which could already change from one run to the next in 2.5.0.
+
+### Fixes
+
+- **The Qwen engines no longer stop when the Engram hot tier fills the GPU memory and a conversation needs more.** The
+  hot tier now gives memory back.
+- When there is not enough memory to start, the message says how much the engine needs, how much is free and what to
+  do.
+- The server and the engine now keep the same list of saved prefixes. Before, with more than six long prompts, the
+  server could ask for a prefix that the engine had already dropped, and the prompt was read again.
+
+### Documentation
+
+- The README is new and short. What it had on requirements, Linux, ROCm, memory, network and Claude Code is in
+  [docs/GUIDE.md](docs/GUIDE.md), and the build instructions are in [docs/BUILDING.md](docs/BUILDING.md).
+
+### Removed
+
+- `napkin resident`: `--no-keep-alive` and `--no-delta-e8m0`, which the server refused, and `--control`, `--headers`,
+  `--model-config`, `--context`, `--batch` and `--tokens-per-step`, which repeated what the catalog decides.
+- `napkin config --show`: use `napkin config`.
+- The live runner of `benchmarks/run_benchmarks.py`, which needed a private folder. The script now only renders the
+  report from the recorded results.
+- The command lines of the weight converters. `napkin pull` still converts the weights.
+- Environment variables that switched kernels or turned on profiles inside the engines.
+
+### Known limits
+
+- The engine does not see GPU memory in use by other programs on Windows. On Qwen4-35B-A3B it can start with less free
+  memory than it needs. 2.5.0 has the same limit.
+
 ## 2.5.0 (2026-12-23)
 
 Mistral 5 Nano decodes 42 to 95% faster, reads prompts faster, and serves up to four requests at the same time. The
@@ -60,7 +139,7 @@ ROCm 10.3 installed once per user. All three engine packages are new: `engine-qw
 
 - **ROCm is installed once per user, outside the clone.** A new clone or a recreated `.venv` no longer downloads it
   again. `ROCM_PATH` is now accepted on Windows as on Linux, and a ROCm already inside `.venv` keeps working. See
-  [Which ROCm NAPKIN Uses](README.md#which-rocm-napkin-uses).
+  [Which ROCm NAPKIN uses](docs/GUIDE.md#which-rocm-napkin-uses).
 - **ROCm 10.3 is the default on Windows too**, and the Windows engines are now compiled with it.
 - **The installers no longer install the ROCm development files.** `napkin build` asks before installing what it needs;
   `napkin build <model id> --yes` installs without asking.

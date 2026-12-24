@@ -2,7 +2,7 @@
 
 Responsabilidades:
 - Ler diretamente os dados brutos medidos em `benchmarks/results_ryzen_ai_max_395_85w.json` (sem valores inventados);
-- Produzir 4 visualizações de alta resolução em tema escuro GitHub (`#0d1117`) para `README.md` e `BENCHMARKS.md`:
+- Produzir 4 visualizações de alta resolução em tema escuro GitHub (`#0d1117`) para `BENCHMARKS.md`:
   1. `01_decode_scaling_b1_to_b4.png`: escalabilidade de decode (`B=1, 2, 4`) `avg` + picos `max tok/s` (`--fast` vs Normal);
   2. `02_context_scaling_0_to_32k.png`: estabilidade de decode de `0` até `32,768` tokens de contexto (`B=1` e `B=4`);
   3. `03_cold_prefill_85w.png`: cold prefill `100%` frio (`cached_tokens = 0`) a 85 W (`Qwen3.8-Flash-Next` + `Qwen4-35B-A3B`);
