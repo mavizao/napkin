@@ -2,7 +2,7 @@
  * Dono forte e fronteira de término do HOST para o prefill E3.
  * Responsabilidades: conservar coordenador/contexto desde antes da montagem;
  * publicar impedimento persistente; impedir retorno cooperativo enquanto houver
- * capacidade viva; permitir nova tentativa explícita, serializada e sem espera ativa;
+ * capacidade viva;
  * oferecer a mesma espera com prazo (encerrar_e_aguardar_com_prazo), que devolve vazio sem soltar nada.
  * @package megakernel.gfx1151.NPU.E3.prefill
  * @llmdoc Não é fence do SO nem recuperação universal. Fatal indeterminado mantém
@@ -11,9 +11,7 @@
  *   impedimento de pé, encerra o processo com o código 70. Um processo encerrado externamente
  *   pode ter memória liberada pelo SO: esta classe não torna isso seguro. O registro
  *   imortal do provider não substitui esta fronteira. Nenhuma thread é criada aqui.
- *   A coleta GPU opt-in só é encaminhada explicitamente pelo término normal,
- *   com o coordenador ainda possuído, antes de qualquer destruição. O recibo de
- *   retenção distingue falha de liberação de usuário pendente antes de bloquear.
+ *   O recibo de retenção distingue falha de liberação de usuário pendente antes de bloquear.
  */
 #pragma once
 #include "adaptador_prefill_e3.hip.h"
@@ -42,11 +40,7 @@ struct ResultadoHOSTPrefillE3 {
  * @llmdoc A thread principal conserva esta instância durante o serve e o catch.
  *   encerrar_e_aguardar mantém o processo vivo em variável de condição, sem
  *   laço de dreno, polling ou timeout elevado; encerrar_e_aguardar_com_prazo é a mesma espera limitada, que devolve
- *   a decisão ao chamador sem soltar nada. Tentar novamente exige chamada
- *   explícita a tentar_encerrar_retidas por um condutor HOST; não há tal condutor
- *   automático nesta proposta. Não se promete recuperação do fatal. A coleta GPU
- *   opt-in é chamada explicitamente pelo HOST normal antes de encerrar; não faz
- *   parte de destrutores, tentativas de recuperação ou esperas do dono. */
+ *   a decisão ao chamador sem soltar nada. */
 class DonoHOSTPrefillE3 final {
     mutable std::mutex mutex_;
     std::condition_variable sinal_;
@@ -71,8 +65,7 @@ class DonoHOSTPrefillE3 final {
         }
         try {
             const auto& registro = e3::registro_retencao_E3();
-            const auto retidas = registro.listar();
-            resultado_.capacidades_retidas = std::max(resultado_.capacidades_retidas, retidas.size());
+            resultado_.capacidades_retidas = std::max(resultado_.capacidades_retidas, registro.quantidade());
             resultado_.fatais = registro.quantidade_fatal();
         } catch (...) {
             resultado_.diagnostico_incompleto = true;
@@ -112,61 +105,10 @@ public:
         contexto_ = std::move(contexto);
     }
 
-    /** Consulta o resultado HOST persistente.
-     * @return ResultadoHOSTPrefillE3 estado explícito e primeira falha disponível
-     * @llmdoc Não chama driver nem conclui capacidades. */
-    ResultadoHOSTPrefillE3 obter_resultado() const {
-        std::lock_guard<std::mutex> trava(mutex_);
-        return resultado_;
-    }
-
-    /** Encaminha coleta GPU somente quando o chamador confirmou término normal.
-     * @return void
-     * @throws std::exception plano, provas, consulta ou saída diagnóstica recusados
-     * @llmdoc Mantém coordenador/contexto fortes durante a coleta. Não chama
-     *   encerrar, não estabelece fence e não é invocado por catch ou destrutor. */
-    void coletar_sonda_GPU_normal() {
-        std::lock_guard<std::mutex> trava(mutex_);
-        if (plug_) plug_->coletar_sonda_GPU_normal();
-    }
-
-    /** Tenta reencerrar uma vez, somente pelo protocolo de prova do provider.
-     * @return ResultadoHOSTPrefillE3 estado posterior, que pode continuar impedido
-     * @llmdoc Fatal não recebe dreno; retenção drenável usa drenar com limite habitual;
-     *   quiescente com falha/liberação pode fechar de novo. Nenhum reuso ou delete
-     *   de ocupado. Se houver tarefa não aguardada, o coordenador continua forte. */
-    ResultadoHOSTPrefillE3 tentar_encerrar_retidas() {
-        std::lock_guard<std::mutex> trava(mutex_);
-        try {
-            if (plug_ && plug_->capacidades_retidas()) resultado_.ultimo_termino = plug_->tentar_encerrar_retida();
-        } catch (...) { resultado_.falha = std::current_exception(); }
-        atualizar();
-        sinal_.notify_all();
-        return resultado_;
-    }
-
-    /** Retém fatalmente o HOST antes de desenrolar uma cadeia HIP sem cerca normal.
-     * @param contexto dono real da sessão HIP, adquirido antes do prefill
-     * @return void não retorna cooperativamente
-     * @llmdoc Reusa mutex/variável de condição deste dono, conservando também plug
-     *   e contexto quando ainda não há run XRT. Não chama encerrar, drena, libera,
-     *   sincroniza GPU ou usa saída do SO como fence. Não existe condutor de
-     *   recuperação desta pendência indeterminada. Pressupõe a sincronização C++
-     *   normal, como encerrar_e_aguardar; não promete recuperação universal. */
-    void reter_prefill_pendente(std::shared_ptr<void> contexto) {
-        std::unique_lock<std::mutex> trava(mutex_);
-        if (!contexto_) contexto_ = std::move(contexto);
-        std::fprintf(stderr, "RESULTADO HOST prefill impedimento=HIP_sem_cerca_normal processo_retido=sim donos_preservados=sim saida_SO_nao_e_fence=sim\n");
-        std::fflush(stderr);
-        sinal_.wait(trava, [] { return false; });
-    }
-
     /** Fecha normalmente e barra EOF/fim/catch enquanto o HOST estiver impedido.
      * @return ResultadoHOSTPrefillE3 somente sem capacidades retidas/fatais
      * @llmdoc Conserva plug, arena, pesos e contexto durante toda a espera. Não
-     *   retorna rc3/4 nem imprime FIM ok. A variável de condição só acorda para
-     *   resultado liberado por tentativa explícita; acordar não é prova. Sem
-     *   condutor de recuperação, impedimento fatal é bloqueio sem prazo real.
+     *   retorna rc3/4 nem imprime FIM ok. Impedimento fatal é bloqueio sem prazo.
      *   Relata o desfecho retido antes de bloquear, inclusive FALHA_LIBERACAO;
      *   esse recibo não libera nem propaga erro enquanto restar impedimento.
      *   O contrato normal de sincronização C++ é pressuposto, não fence de hardware. */

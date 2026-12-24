@@ -5,10 +5,9 @@ Responsabilidades:
   little-endian dos ids.
 - Conferir a guarda, o plano de linhas cortado na guarda (com e sem pedaços, cauda em bloco e em passos M1) e a
   igualdade de partição entre a requisição retomada e a mesma requisição recalculada desde 0.
-- Conferir a base que o CachePrefixoSessao devolve (prefixo exato, sobra de um bloco, divergência de ids), o
-  registro, a invalidação e o bloco de estado; e o estado do MotorReal sem a troca aberta.
-- Conferir que a ArvorePrefixoRadix nunca devolve base igual ao total do prompt: o prompt com total múltiplo exato de
+- Conferir que a admissão nunca escolhe um nó Radix com base igual ao total do prompt: o prompt com total múltiplo exato de
   2048 (a alternância do raciocínio que encurta 4099 para 4096) cai no nó anterior.
+- Conferir que esquecer um nó recusado pelo HOST não apaga o nó que outra vaga fixou.
 
 @package testes
 @llmdoc unittest da biblioteca padrão; nada aqui abre residente, pipe ou GPU.
@@ -19,8 +18,9 @@ from __future__ import annotations
 import struct
 import unittest
 
-from napkin.server.motor.prefixo_kv import (ArvorePrefixoRadix, CachePrefixoSessao, fnv1a64_ids, guarda_prefixo,
-                                             linha_retomar, plano_prefill_reaproveitado)
+from napkin.server.motor.condutor_lote import CondutorLote
+from napkin.server.motor.prefixo_kv import (SUBBLOCO_MINIMO, ArvorePrefixoRadix, fnv1a64_ids, guarda_prefixo,
+                                             plano_prefill_reaproveitado)
 
 
 def fnv1a64_bytes(dados: bytes) -> int:
@@ -60,19 +60,6 @@ class TestFNV(unittest.TestCase):
         self.assertEqual(fnv1a64_ids(ids), fnv1a64_bytes(b"".join(struct.pack("<i", t) for t in ids)))
         self.assertNotEqual(fnv1a64_ids([1, 2]), fnv1a64_ids([2, 1]))
         self.assertEqual(fnv1a64_ids([]), 0xCBF29CE484222325)
-
-    def test_linha_retomar(self):
-        """Linha `retomar` com a base e o hash de 16 dígitos dos ids até a base.
-
-        @return None
-        @llmdoc Base nula ou acima do prompt é recusada.
-        """
-        ids = list(range(5000))
-        self.assertEqual(linha_retomar(4096, ids), "retomar 4096 %016x" % fnv1a64_ids(ids[:4096]))
-        with self.assertRaises(ValueError):
-            linha_retomar(0, ids)
-        with self.assertRaises(ValueError):
-            linha_retomar(6144, ids)
 
 
 class TestPlano(unittest.TestCase):
@@ -143,57 +130,6 @@ class TestPlano(unittest.TestCase):
                 plano_prefill_reaproveitado(total, base, capacidade)
 
 
-class TestCache(unittest.TestCase):
-    """Base da próxima requisição, registro e invalidação.
-
-    @llmdoc O cache só vale dentro da troca aberta; aqui não há troca.
-    """
-
-    def test_base_e_registro(self):
-        """Prefixo exato com sobra de um bloco devolve a guarda; o resto devolve 0.
-
-        @return None
-        @llmdoc Inclui ids divergentes dentro do prefixo e prompt que não avança um bloco.
-        """
-        cache = CachePrefixoSessao()
-        s1 = list(range(8232))
-        self.assertEqual(cache.consultar(s1), 0)
-        cache.registrar(s1, 8192)
-        self.assertEqual(cache.posicao, 8192)
-        s2 = s1 + list(range(9000, 17452))
-        self.assertEqual(cache.consultar(s2), 8192)
-        self.assertEqual(cache.consultar(s1 + [7] * 1000), 0)
-        divergente = list(s2)
-        divergente[100] = 99999
-        self.assertEqual(cache.consultar(divergente), 0)
-        with self.assertRaises(ValueError):
-            cache.registrar(s2, 8192)
-        cache.contar_reaproveitamento(8192)
-        estado = cache.estado(True, None)
-        self.assertEqual((estado["saved_position"], estado["reuses"], estado["reused_tokens"]),
-                         (8192, 1, 8192))
-        cache.invalidar("exchange_end")
-        self.assertEqual((cache.posicao, cache.consultar(s2), cache.invalidacoes), (0, 0, 1))
-        self.assertEqual(cache.estado(False, "x")["last_invalidation_reason"], "exchange_end")
-
-    def test_sessao_aberta_sem_sobra_minima(self):
-        """Na sessão aberta (sobra 0) o turno curto reaproveita; prompt que não passa da guarda não reaproveita.
-
-        @return None
-        @llmdoc JUNCAO-KV-SESSAO: o plug abre a requisição com zero blocos NPU quando a guarda nova é a base.
-        """
-        cache = CachePrefixoSessao()
-        s1 = list(range(8232))
-        cache.registrar(s1, 8192)
-        curto = s1 + list(range(9000, 9800))
-        self.assertEqual(cache.consultar(curto), 0)
-        self.assertEqual(cache.consultar(curto, 0), 8192)
-        self.assertEqual(cache.consultar(s1[:8192], 0), 0)
-        self.assertEqual(cache.consultar(s1[:8193], 0), 8192)
-        with self.assertRaises(ValueError):
-            cache.consultar(curto, -1)
-
-
 class TestArvoreRadixBorda(unittest.TestCase):
     """Base da árvore radix na borda de 2048.
 
@@ -210,13 +146,61 @@ class TestArvoreRadixBorda(unittest.TestCase):
         base_comum = list(range(100, 100 + 4094))
         prompt_fechado = base_comum + [248046, 198, 248047, 198, 198]
         prompt_aberto = base_comum + [248046, 198]
-        arvore = ArvorePrefixoRadix(max_nos=8)
+        arvore = ArvorePrefixoRadix(6)
         arvore.registrar(prompt_fechado[:2048], 2048, fnv1a64_ids(prompt_fechado[:2048]))
         arvore.registrar(prompt_fechado[:4096], 4096, fnv1a64_ids(prompt_fechado[:4096]))
         self.assertEqual(len(prompt_aberto), 4096)
-        self.assertEqual(arvore.consultar_melhor(prompt_aberto), (2048, fnv1a64_ids(prompt_aberto[:2048])))
+
+        def base_escolhida(prompt: list[int]) -> tuple:
+            """Escolha da admissão com uma vaga livre sem prefixo.
+
+            @param prompt IDs do prompt.
+            @return tuple (vaga, base, fnv da base, se veio da árvore).
+            """
+            return CondutorLote._avaliar_admissao_retrato(prompt, None, [], [(0, [], None, None, 0)],
+                                                          arvore.retrato_nos(), (1, SUBBLOCO_MINIMO))[1]
+
+        self.assertEqual(base_escolhida(prompt_aberto), (0, 2048, fnv1a64_ids(prompt_aberto[:2048]), True))
         self.assertEqual(plano_prefill_reaproveitado(len(prompt_aberto), 2048, 8192), [(2048, 2048)])
-        self.assertEqual(arvore.consultar_melhor(prompt_fechado[:4096] + [9001])[0], 4096)
+        self.assertEqual(base_escolhida(prompt_fechado[:4096] + [9001])[1], 4096)
+
+    def test_esquecer_poupa_o_descendente_fixado(self):
+        """Esquecer um nó recusado apaga os descendentes soltos e mantém, sem pai, o que outra vaga ainda vai restaurar.
+
+        @return None
+        @llmdoc O HOST despeja 1504 e 3008 por falta de páginas e depois guarda 3008 de novo, sem o pai. Uma vaga entra por
+                3008 e o fixa; outra é recusada em 1504. O nó fixado existe no HOST: a primeira linha dele tem de achá-lo.
+        """
+        ids = list(range(100, 100 + 4512))
+        nos = [(pos, fnv1a64_ids(ids[:pos])) for pos in (1504, 3008, 4512)]
+        for fixado in (1, 2):
+            with self.subTest(fixado=nos[fixado][0]):
+                arvore = ArvorePrefixoRadix(6)
+                for pos, fnv in nos:
+                    arvore.registrar(ids[:pos], pos, fnv)
+                arvore.fixar(*nos[fixado])
+                arvore.esquecer_chave(*nos[0])
+                self.assertEqual([arvore.tem(*no) for no in nos], [False, fixado == 1, True])
+                arvore.restaurar(*nos[fixado])
+                arvore.soltar(*nos[fixado])
+                arvore.esquecer_chave(*nos[fixado])
+                self.assertEqual(arvore.quantidade_nos, 0)
+
+    def test_no_recusado_e_fixado_deixa_de_ser_oferecido(self):
+        """O nó recusado que outra vaga fixou fica até ela o restaurar, mas não é mais oferecido.
+
+        @return None
+        @llmdoc Sem isso, a sequência recusada escolheria o mesmo nó de novo.
+        """
+        ids = list(range(100, 100 + 2048))
+        no = (2048, fnv1a64_ids(ids))
+        arvore = ArvorePrefixoRadix(6)
+        arvore.registrar(ids, *no)
+        arvore.fixar(*no)
+        arvore.esquecer_chave(*no)
+        self.assertEqual((arvore.tem(*no), arvore.retrato_nos()), (False, []))
+        arvore.restaurar(*no)
+        arvore.soltar(*no)
 
 
 if __name__ == "__main__":

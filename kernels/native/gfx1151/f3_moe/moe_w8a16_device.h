@@ -1,10 +1,9 @@
-// MoE W8A16 INT8 por canal do gfx1151 (PORTE-395 MOE-W8): gate+up com SiLU·mul e down dos experts do MTP, que a F1
-// grava pela regra int8_canal/v2 (quantizar_int8_por_canal da F5), em wave32, sem MFMA e sem WMMA (slots com
-// n_tok ≤ 8, decode do MTP).
+// MoE W8A16 INT8 por canal do gfx1151: gate+up com SiLU·mul e down dos experts do MTP em VALU, wave32 (slots com
+// n_tok ≤ 8).
 //
 // Responsabilidades:
-// - gate+up: g = GS[e][n]·Σ_k q_gate[e][n][k]·x[tok][k], idem u (a conta e a ordem de soma do GEMV
-//   f3_gdn::gemv_w8a16_onda_escrita, K = 2560, com gate e up na mesma passada), h[base + j][n] =
+// - gate+up: g = GS[e][n]·Σ_k q_gate[e][n][k]·x[tok][k], idem u (gate e up na mesma
+//   passada), h[base + j][n] =
 //   BF16 RNE(g/(1 + expf(−g))·u), por item (slot, pedaço de linhas) com passo P;
 // - down: y_slot[base + j][n] = coef_j·(DS[e][n]·Σ_k q_down[e][n][k]·h[base + j][k]), K = 640 = 40 pedaços de 16 B
 //   (a lane l soma o pedaço l e, com l < 8, o pedaço l + 32), soma entre lanes por f3_gdn::somar_onda;
@@ -16,13 +15,8 @@
 // compactas da tabela de slots); y_slot F32 [M·11][2560].
 //
 // @package megakernel.native.gfx1151.f3_moe
-// @llmdoc Device só, sem __shared__ e sem instrumentação: a LDS vem por argumento (a arena LDS-UNICA no core, um
-//   __shared__ do kernel na prova isolada) e a partição (p, P) também, para o core (moe_w8a16.h, tarefas 43/45 do
-//   persistente) e a primitiva isolada (integ/prova_integ_moe_w8.hip) chamarem as mesmas funções. A ordem de soma
-//   em k é fixa por (lane, pedaço de 16 B), sem atomic: o resultado de cada linha não depende de P nem de TAMANHO.
-//   Contrato numérico em docs/PORTE-GFX1151-STUBS.md §9.moe-w8. O W8_JA = 4 atende também a cabeça podada do draft
-//   em lote real do persistente (propriedade do modelo, ligada no Qwen3.8-Flash-Next); o static_assert que o exige é
-//   verdadeiro em qualquer modelo e não gera código, por isso vale também na DLL, que não tem lote real.
+// @llmdoc Só funções de device, sem __shared__: a LDS e a partição (p, P) vêm por argumento. A ordem de soma em k é fixa
+//   por (lane, pedaço de 16 B), sem atomic: o resultado de cada linha não depende de P.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -33,18 +27,9 @@ namespace f3moe {
 
 constexpr int W8_M_MAX = 8;   // só o caminho VALU (n_tok ≤ 8)
 constexpr int W8_JA = 4;      // tokens de x por passada na LDS (gate+up): até 3 na arena + 1 na FOLHA
-// Vale em todos os modelos; quem depende dele é a cabeça podada do draft em lote real do persistente (V ≤ 4).
-static_assert(W8_JA >= 4, "B7.4 draft real batch (V <= 4): requires W8_JA >= 4 for single read in shared_expert");
-constexpr int W8_LDS_GATE_UP = (W8_JA > 3 ? 3 : W8_JA) * OCULTO * 2;    // bytes na arena LDS-UNICA (até 3 linhas)
-constexpr int W8_LDS_GATE_UP_FOLHA = (W8_JA > 3 ? (W8_JA - 3) : 0) * OCULTO * 2;  // 4ª linha na FOLHA
-constexpr int W8_LDS_DOWN = W8_M_MAX * INTER * 2;     // bytes de LDS do down
-// Linhas por wave com as cargas em voo juntas. Os tamanhos são os que mantêm os registradores de cada função MoE W8
-// (mw8_*) dentro dos da produção: registrador a mais numa delas muda a alocação do `persistente` que as chama
-// (IPRA: a máscara de registradores destruídos pela chamada vem do uso real da função), e o lote de 8 do down da
-// drafts-r1 levou o spill de SGPR do `persistente` de 237 a 260.
+// Linhas por wave com as cargas em voo juntas.
 constexpr int W8_RL_GATE_UP = 1;  // gate+up (5 KB por linha): 1, só o agrupamento por slot
 constexpr int W8_RL_DOWN = 4;     // down com MC = 1 (640 B por linha); MC 4 e 8 ficam com 1
-static_assert(OCULTO % 512 == 0, "gate+up W8: K multiple of 512 (gemv_w8a16_onda_escrita)");
 static_assert(INTER % 16 == 0 && INTER / 16 <= 64, "W8 down: up to 2 chunks of 16 B per lane");
 
 /**
@@ -56,31 +41,6 @@ static_assert(INTER % 16 == 0 && INTER / 16 <= 64, "W8 down: up to 2 chunks of 1
  */
 __device__ __forceinline__ uint32_t w8_uniforme(uint32_t v) { return __builtin_amdgcn_readfirstlane(v); }
 
-/**
- * Gate+up de RL linhas do expert (as cargas das RL linhas em voo juntas) para J tokens de x já na LDS
- * (BF16 [J][2560]) e gravação de h.
- *
- * @tparam J tokens desta passada (1..W8_JA)
- * @tparam RL linhas do lote
- * @param gw peso INT8 do gate do expert [640][2560]
- * @param gs escala F32 do gate do expert [640]
- * @param uw peso INT8 do up do expert
- * @param us escala F32 do up do expert
- * @param xl x dos J tokens na LDS
- * @param ln linha de cada posição (0..639; 0 nas posições fora do grupo)
- * @param ok a posição grava h
- * @param h h BF16 [M·11][640]
- * @param linha0 linha compacta do primeiro token da passada
- * @return void
- * @llmdoc A conta do f3_gdn::gemv_w8a16_onda_escrita (R = 1) para gate e up na mesma passada, com o x de cada pedaço
- *   lido da LDS uma vez para todas as linhas. A ordem de soma de cada acumulador (linha r, token m) é a do GEMV da
- *   F3-GDN (pedaço g·32 + lane crescente, elemento crescente, FMA FP32; borboleta de somar_onda; escala depois), a
- *   mesma de uma linha sozinha: o lote só intercala as linhas, então g e u têm os mesmos bits. Os 5 pedaços de 16 B
- *   por lane passam num laço de verdade (unroll 1) com as cargas 2 pedaços adiante (4·RL a 6·RL cargas b128 em voo
- *   por lane): com os 5 pedaços desenrolados o compilador antecipava a extração dos bytes de todos e passava dos VGPR
- *   que a ABI não manda salvar (salvamento no prólogo do corpo). Posição fora (ok falso) lê a linha 0 e não grava.
- *   A lane 0 grava h = BF16 RNE(g/(1 + expf(−g))·u).
- */
 /**
  * Gate+up de RL linhas do expert (as cargas das RL linhas em voo juntas) para J tokens de x já na LDS
  * (linhas 0..2 na arena e linha 3 opcional na FOLHA) e gravação de h.
@@ -97,7 +57,10 @@ __device__ __forceinline__ uint32_t w8_uniforme(uint32_t v) { return __builtin_a
  * @param h h BF16 [M·LINHAS_TOKEN][INTER]
  * @param linha0 linha compacta do primeiro token da passada
  * @return void
- * @llmdoc A2.4: com J = 4 (W8_JA = 4), elimina a 2ª passada sobre os pesos em n_tok = 4 (shared_expert em M4)
+ * @llmdoc A ordem de soma de cada acumulador (linha r, token m) é pedaço g·32 + lane crescente e elemento crescente, em FMA
+ *   FP32, depois a borboleta de somar_onda e a escala: o lote só intercala as linhas. Os pedaços de 16 B por lane passam
+ *   num laço de verdade (unroll 1) com as cargas 2 pedaços adiante, para não passar dos VGPRs. Posição fora (ok falso)
+ *   lê a linha 0 e não grava. A lane 0 grava h = BF16 RNE(g/(1 + expf(−g))·u). Com J = 4 os pesos são lidos uma vez só,
  *   carregando px em pares de até 2 tokens por vez quando J > 3 para preservar VGPRs sem spill (mesma ordem fmaf, δ = 0).
  */
 template <int J, int RL>
@@ -333,8 +296,8 @@ __device__ __forceinline__ void corpo_gate_up_w8(const uint16_t* x, const Tabela
  * @param hl 16 BF16 de h (LDS, alinhados a 32 B)
  * @param acc acumulador FP32 do token
  * @return float acumulador atualizado
- * @llmdoc INT8 → FP32 e BF16 → FP32 exatos; FMA FP32 em k crescente dentro do pedaço (a mesma conversão e ordem do
- *   gemv_w8a16_onda_escrita).
+ * @llmdoc INT8 → FP32 e BF16 → FP32 exatos; FMA FP32 em k crescente dentro do pedaço (a mesma conversão e ordem
+ *   do gate+up).
  */
 __device__ __forceinline__ float w8_pedaco(const ::f3_gdn::v4i32 w, const uint16_t* hl, float acc) {
     const uint4 a = reinterpret_cast<const uint4*>(hl)[0], b = reinterpret_cast<const uint4*>(hl)[1];

@@ -51,6 +51,7 @@ __device__ __forceinline__ void ler_parte_k_lds(const float* vetor, uint32_t col
 }
 
 constexpr uint32_t GDP_BYTES_LDS = 3328u;  ///< LDS de `corpo_gdp_recorrencia_m5`
+constexpr uint32_t SNAP_NENHUM = 0xFFFFFFFFu;  ///< `snap_outro` sem segundo token a guardar
 
 /**
  * Corpo de `gdp_recorrencia_h3_m16` para uma cabeça. Demais parâmetros como no kernel.
@@ -60,6 +61,7 @@ constexpr uint32_t GDP_BYTES_LDS = 3328u;  ///< LDS de `corpo_gdp_recorrencia_m5
  * @param snap_ini primeiro token com estado gravado em `snap_*_out`
  * @param snap_qtd tokens seguidos com estado gravado, um por `stride_snap_*`
  * @param snap_desl posição do primeiro deles no anel de 4 versões
+ * @param snap_outro mais um token com estado gravado, um `stride_snap_*` depois do primeiro, ou `SNAP_NENHUM`
  * @return void
  */
 __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
@@ -85,7 +87,8 @@ __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
     uint64_t stride_snap_conv,
     uint32_t snap_ini,
     uint32_t snap_qtd,
-    uint32_t snap_desl
+    uint32_t snap_desl,
+    uint32_t snap_outro
 ) {
     // 1 CTA = 1 cabeça (Grid = 24 CTAs; 256 threads = 64 colunas V × 4 partes de 32 linhas K = 128 linhas K)
     if (cabeca >= uint32_t(dimensoes_mistral5::GDP_CABECAS_V) || tokens == 0u) return;
@@ -202,6 +205,10 @@ __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
         return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(x), via));
     };
     pedir_bd(0u);
+    auto guarda_estado = [&](uint32_t t) __attribute__((always_inline)) { return t == snap_outro || t - snap_ini < snap_qtd; };
+    auto banco_estado = [&](uint32_t t) __attribute__((always_inline)) {
+        return uint64_t((t == snap_outro) ? 1u : ((t - snap_ini + snap_desl) & 3u));
+    };
 
     auto passo = [&](uint32_t t, EntradaToken& e) __attribute__((always_inline)) {
         // L2-norm em q (escalado por 1/sqrt(128)) e k[0..2]: a onda inteira segura um vetor de 128
@@ -218,10 +225,10 @@ __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
                 h1[i] = h2[i];
                 h2[i] = x;
             }
-            if (snap_conv_out != nullptr && t - snap_ini < snap_qtd) {
+            if (snap_conv_out != nullptr && guarda_estado(t)) {
                 #pragma unroll
                 for (uint32_t i = 0; i < 4u; ++i) {
-                    float* dst = snap_conv_out + uint64_t((t - snap_ini + snap_desl) & 3u) * stride_snap_conv + uint64_t(canal0 + i * 32u) * 3ull;
+                    float* dst = snap_conv_out + banco_estado(t) * stride_snap_conv + uint64_t(canal0 + i * 32u) * 3ull;
                     dst[0] = h0[i];
                     dst[1] = h1[i];
                     dst[2] = h2[i];
@@ -273,8 +280,8 @@ __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
         }
 
         // Estado S exato após o token t (8 × float4), para o rollback do MTP e para o prefixo guardado
-        if (snap_s_out != nullptr && t - snap_ini < snap_qtd) {
-            float4* dst_snap4 = reinterpret_cast<float4*>(snap_s_out + uint64_t((t - snap_ini + snap_desl) & 3u) * stride_snap_floats + off_s);
+        if (snap_s_out != nullptr && guarda_estado(t)) {
+            float4* dst_snap4 = reinterpret_cast<float4*>(snap_s_out + banco_estado(t) * stride_snap_floats + off_s);
             #pragma unroll
             for (uint32_t i = 0; i < 8u; ++i) {
                 dst_snap4[i] = make_float4(s_reg[i * 4u + 0u], s_reg[i * 4u + 1u],
@@ -371,7 +378,8 @@ __device__ __forceinline__ void corpo_gdp_recorrencia_m5(
  * @param stride_snap_conv stride em floats entre snapshots consecutivos, ignorado se `snap_conv_out == nullptr`
  * @param snap_ini primeiro token com estado gravado (`0` no verify MTP; o último token do prefixo no prefill)
  * @param snap_qtd tokens seguidos com estado gravado (`tokens - 1` no verify MTP; `1` no prefill)
- * @param snap_desl posição do primeiro deles no anel de 4 versões (o prefill usa stride `0`)
+ * @param snap_desl posição do primeiro deles no anel de 4 versões
+ * @param snap_outro no prefill, último token do segundo prefixo guardado no mesmo bloco, ou `SNAP_NENHUM`
  * @return void
  * @llmdoc Grid: `(24)` (`1` CTA por cabeça `0..23`), Block: `(256)` (`8` waves32; cada grupo de 4 threads consecutivas
  *   cobre 1 coluna V `0..63`, com cada thread retendo `32` linhas K do estado `S[24, 64, 128]` em `32 VGPRs`,
@@ -403,12 +411,13 @@ void gdp_recorrencia_h3_m16(
     uint64_t stride_snap_conv = 0ull,
     uint32_t snap_ini = 0u,
     uint32_t snap_qtd = 3u,
-    uint32_t snap_desl = 0u
+    uint32_t snap_desl = 0u,
+    uint32_t snap_outro = SNAP_NENHUM
 ) {
     __shared__ uint4 lds[GDP_BYTES_LDS / 16u];
     corpo_gdp_recorrencia_m5(blockIdx.x, lds, entrada_in, peso_conv, estado_conv, estado_conv_saida, beta_decay_bruto, a_log, dt_bias,
                              o_norm_peso, estado_s, estado_s_saida, saida_o, tokens, escala_beta, eps_norm, snap_s_out, stride_snap_floats,
-                             snap_conv_out, stride_snap_conv, snap_ini, snap_qtd, snap_desl);
+                             snap_conv_out, stride_snap_conv, snap_ini, snap_qtd, snap_desl, snap_outro);
 }
 
 }  // namespace megakernel::mistral5

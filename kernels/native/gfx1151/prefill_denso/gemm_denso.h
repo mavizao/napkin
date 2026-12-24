@@ -1,13 +1,12 @@
 /**
- * GEMMs W8A16 de produção em blocos para o prefill Windows 395, extraídos da F7A-PICO.
+ * GEMMs W8A16 de produção em blocos para o prefill Windows 395.
  *
  * Responsabilidades:
  * - reaproveitar fragmentos de pesos/ativações entre tokens e colunas via WMMA BF16;
  * - ordenar a grade densa por grupos de linhas de M quando o plano pede grupoM>1;
- * - publicar os epílogos densos, HC baixo e HC cima sem infraestrutura de bancada;
+ * - publicar os epílogos densos, HC baixo e HC cima;
  * - fechar split-K S8 com parciais FP32 e contador inteiro, na ordem da referência,
  *   somando fragmento a fragmento no epílogo para não derramar VGPR;
- * - capturar registradores já calculados do publicador no opt-in532, sem nova aritmética;
  * - publicar a projeção GDN selecionada em blocos físicos de dezesseis tokens, no mesmo banco;
  * - transpor somente os espaços privados Q/K da projeção QSA, mantendo as demais parcelas lineares;
  * - reconstruir os bits do normado HC cima por pares de canais e transporte inteiro XOR1 entre vias;
@@ -20,8 +19,6 @@
  *   em vez de 4; para o corpo caber no teto sem derrame, pedir A e B por origem uniforme, trocar os fragmentos de
  *   A um a um na virada de subpasso, derivar os destinos da LDS de uma base por thread e recalcular os índices do
  *   epílogo depois do laço K.
- * - pedir na entrada QSA 128x128 K32 os fragmentos da LDS um par à frente, com os fragmentos de A trocados um a um
- *   na virada de subpasso, como no HC cima 128x128.
  * - desquantizar os pesos INT8 das instâncias N256 e da saída K=6144 pelo número mágico F32
  *   (converter_peso_denso_magico), com os mesmos bits BF16 da conversão por v_cvt_f32_i32.
  * - na instância F32 128x256x64/S1 (segunda metade da saída GDN e o_proj QSA M2048), repetir o laço da entrada GDN
@@ -33,16 +30,16 @@
  *   palavras entre vias vizinhas por DPP em vez de ds_bpermute.
  *
  * @package megakernel.native.gfx1151.prefill_denso
- * @llmdoc Preserva o desenho de gemm_denso_w8a16_blocos da bancada: LDS dupla em
+ * @llmdoc LDS dupla em
  *   XOR, FM2, FN3/4, WMMA com A=ativação e B=peso. HC cima usa quarteto na lane e
- *   cadeia FMA da mistura; não incorpora sigmoide alternativa, ablações nem cronômetro.
+ *   cadeia FMA da mistura.
  *   No HC cima, todas as vias copiam pares de canais BF16 dos ramos escolhidos pela
  *   paridade da via e trocam palavras inteiras por XOR1, sem LDS de usuário ou barreira adicional.
  *   Os quatro ramos originais dos oito tokens de cada fragmento são reconstruídos antes
  *   das sigmoides e gravações, com alinhamento de dois bytes e o mesmo token limitado.
- *   Nas saídas F32/BF16 sem split-K, as escalas dos FN fragmentos de canais saem no prólogo.
+ *   Nas saídas F32 sem split-K, as escalas dos FN fragmentos de canais saem no prólogo.
  *   O máximo de threads declarado é arredondado a múltiplo de 4 ondas (limite_threads_denso).
- *   O HC baixo (sem PUBLICACAO) e as saídas F32/BF16 S1 pedem as cargas globais com dois passos de
+ *   O HC baixo e as saídas F32 S1 pedem as cargas globais com dois passos de
  *   antecedência, em dois jogos de registradores, e sincronizam o passo com uma barreira que ordena só a LDS.
  *   O HC cima segue com um passo de antecedência e __syncthreads, salvo a instância 128x256x64 (HC cima N256),
  *   que usa o laço da entrada GDN N256.
@@ -50,42 +47,23 @@
  *   WMMA do par corrente, em dois jogos de registradores. O HC cima 128x128 faz o mesmo no K32 e guarda B num
  *   banco único da LDS, reciclado por uma barreira só de LDS entre os WMMA e a gravação do passo seguinte, pede A e
  *   B por origem uniforme e, na virada de subpasso, troca os fragmentos de A um a um, atrás de cada WMMA.
- *   Contrato A16 e validação na GPU continuam necessários antes da adoção no serve.
  *   F32_GDN_BLOCADA conserva a cadeia FP e publica os produtos escalares privados por
  *   cópias de bits em [token/16][canal][paridade][token_local/2]. O leitor usa a mesma
  *   bijeção no banco original, sem ampliar alinhamento, capacidade ou participação.
  *   F32_QSA_BLOCADA transpõe os índices de oito tokens da mesma paridade e oito
  *   dimensões somente nos espaços Q/K; mantém os produtos antes das guardas lógicas,
  *   a norma/RoPE do leitor e as posições lineares de gates, V, IQ e raw.
- *   MK_DENSA_ORIGEM_UNIFORME (padrão 1) liga, só nas instâncias F32_GDN_BLOCADA e F32_QSA_BLOCADA,
- *   a carga por origem uniforme: mesmos endereços, mesmos bytes e mesma ordem das cargas; com 0 o texto
- *   do kernel volta a ser o anterior nas instâncias que não usam a carga por buffer.
- *   A carga por buffer (descritores de buffer, CARGA_BUFFER_GDN) vale na projeção de entrada GDN blocada
- *   128x128x32/S1 e nas instâncias N256 (o laço da entrada GDN N256), onde substitui a origem uniforme. Mantém a
- *   ordem de grade de K32, o transporte da base e a cadeia de WMMA por acumulador.
+ *   As instâncias F32_GDN_BLOCADA e F32_QSA_BLOCADA da cauda (64x128) carregam por origem uniforme (base SGPR mais
+ *   deslocamento de 32 bits por thread); as instâncias N256 carregam por descritores de buffer (CARGA_BUFFER_GDN).
  *   Nas instâncias N256 a última volta do laço não tem os dois pedidos repetidos do último passo K64, a espera por
  *   eles nem a barreira final sem gravação, com desvios escalares uniformes dentro do mesmo laço (o corpo não é
  *   duplicado). Mesmos bytes na LDS, mesmos WMMA na mesma ordem por acumulador e mesmo epílogo.
- *   Na entrada QSA 128x128x32/S1 (F32_QSA_BLOCADA sem PUBLICACAO) o laço usa o escalonador de fragmentos
- *   antecipados com A_POR_FRAGMENTO: no lugar de 16 esperas lgkmcnt(0) por volta, uma antes de cada par de WMMA,
- *   ficam esperas parciais com o par seguinte em voo. Mesmos bytes na LDS, mesmos operandos em cada WMMA, mesma
- *   ordem por acumulador e mesmo epílogo.
  */
 #pragma once
 #include <type_traits>
 #include <hip/hip_runtime.h>
 #include "contrato_denso.h"
 #include "../dimensoes_modelo.h"
-
-/**
- * Seletor de compilação da carga por origem uniforme nas projeções densas de entrada.
- * @llmdoc 1 (padrão desta candidata): F32_GDN_BLOCADA e F32_QSA_BLOCADA pedem A e B como base SGPR
- *   (banco + início de K do passo) mais deslocamento de 32 bits em bytes por thread. 0: texto anterior.
- *   As demais instâncias (F32/BF16 lineares, HC baixo, HC cima, K64) não dependem do seletor.
- */
-#ifndef MK_DENSA_ORIGEM_UNIFORME
-#define MK_DENSA_ORIGEM_UNIFORME 1
-#endif
 
 namespace megakernel::prefill_denso {
 
@@ -167,7 +145,7 @@ __device__ __forceinline__ int menor_denso(int a, int b) { return a < b ? a : b;
  * @param pedaco pedaço de oito BF16 na linha.
  * @return Deslocamento em elementos BF16.
  * @throws Não lança.
- * @llmdoc Mesmo mapa sem folga do kernel aprovado da bancada.
+ * @llmdoc Mapa sem folga.
  */
 template <int KT>
 __device__ __forceinline__ int deslocamento_denso(int linha, int pedaco) {
@@ -184,7 +162,7 @@ __device__ __forceinline__ int deslocamento_denso(int linha, int pedaco) {
  * @param alto elementos 8..15 em quatro palavras.
  * @return Nada.
  * @throws Não lança.
- * @llmdoc Inteiros INT8 cabem exatamente no BF16; conserva v_perm da bancada.
+ * @llmdoc Inteiros INT8 cabem exatamente no BF16; a junção é por v_perm.
  */
 __device__ __forceinline__ void converter_peso_denso(Palavra4 peso, Palavra4& baixo, Palavra4& alto) {
     uint32_t dados[8];
@@ -244,7 +222,7 @@ __device__ __forceinline__ void converter_peso_denso_magico(Palavra4 peso, Palav
  * @throws Não lança.
  * @llmdoc As duas formas dão os mesmos bits; a escolha é só de instruções. O kernel pede o número mágico
  *   (DESQUANT_MAGICA_GDN) nas instâncias N256, na gemm_denso_blocos<128,128,64,4,1,F32> (saída K=6144: out_proj GDN
- *   e o_proj QSA) e no HC_BAIXO sem PUBLICACAO, sempre com PESO_MXFP4 falso; as demais usam converter_peso_denso.
+ *   e o_proj QSA) e no HC_BAIXO, sempre com PESO_MXFP4 falso; as demais usam converter_peso_denso.
  */
 template <bool MAGICA>
 __device__ __forceinline__ void converter_peso_denso_escolhido(Palavra4 peso, Palavra4& baixo, Palavra4& alto) {
@@ -279,46 +257,6 @@ __device__ __forceinline__ void converter_mxfp4_palavra_bf16(uint32_t palavra, f
         const float alto = float(parMeio[1]) * escala;
         saida[indice] = __builtin_amdgcn_perm(__builtin_bit_cast(uint32_t, alto),
                                               __builtin_bit_cast(uint32_t, baixo), 0x07060302u);
-    }
-}
-
-/**
- * Converte um grupo MXFP4 completo (32 pesos E2M1 + 1 byte E8M0) em 32 BF16 contíguos.
- * @param peso dezesseis bytes com 32 códigos E2M1 do grupo K32.
- * @param e8m0 expoente E8M0 compartilhado do grupo (0..240).
- * @param saida quatro Palavra4 (32 BF16 contíguos: 0..7, 8..15, 16..23, 24..31).
- * @return Nada.
- * @throws Não lança.
- * @llmdoc A escala corrigida 2^(e8m0 − 113) cancela exatamente o fator 2^−14 do desquant FP16, produzindo
- *   o peso BF16 exato já escalado na LDS; o laço WMMA e o epílogo permanecem inalterados sem escala por canal.
- */
-__device__ __forceinline__ void converter_mxfp4_grupo32_bf16(Palavra4 peso, uint8_t e8m0, Palavra4 (&saida)[4]) {
-    const float escala = __uint_as_float((uint32_t(e8m0) + 14u) << 23);
-    #pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        uint32_t palavras[4];
-        converter_mxfp4_palavra_bf16(peso[d], escala, palavras);
-        saida[d] = Palavra4{palavras[0], palavras[1], palavras[2], palavras[3]};
-    }
-}
-
-/**
- * Converte meia fatia de um grupo MXFP4 (16 pesos E2M1 + escala E8M0 do grupo) em 16 BF16 contíguos.
- * @param peso oito bytes com 16 códigos E2M1 (primeira ou segunda metade do grupo K32).
- * @param e8m0 expoente E8M0 compartilhado do grupo (0..240).
- * @param saida duas Palavra4 (16 BF16 contíguos).
- * @return Nada.
- * @throws Não lança.
- * @llmdoc Usada no ladrilho 128x128x32 (256 threads para 128 grupos K32), onde duas threads dividem
- *   os dois subgrupos de 16 pesos do mesmo grupo K32 e compartilham o mesmo byte E8M0.
- */
-__device__ __forceinline__ void converter_mxfp4_meio_grupo16_bf16(Palavra2 peso, uint8_t e8m0, Palavra4 (&saida)[2]) {
-    const float escala = __uint_as_float((uint32_t(e8m0) + 14u) << 23);
-    #pragma unroll
-    for (int d = 0; d < 2; ++d) {
-        uint32_t palavras[4];
-        converter_mxfp4_palavra_bf16(peso[d], escala, palavras);
-        saida[d] = Palavra4{palavras[0], palavras[1], palavras[2], palavras[3]};
     }
 }
 
@@ -375,52 +313,19 @@ __device__ __forceinline__ uint32_t palavra_via_vizinha_HC_cima(uint32_t palavra
  * @param valor acumulador já multiplicado pela escala do canal.
  * @return Nada.
  * @throws Não lança.
- * @tparam PUBLICACAO captura opt-in dos valores já calculados pelo mesmo epílogo.
- * @param acumulador acumulador original antes da escala, somente no opt-in.
- * @param escala escala realmente carregada, somente no opt-in.
  * @llmdoc HC baixo: silu(valor/4) BF16 nas 320 primeiras linhas; demais quatro
  *   linhas publicam inject FP32. N320 não acessa o ponteiro do inject.
- *   Testemunho seleciona NaN por CASrelaxado, não primeiro produtor físico. Os
- *   leitores dependem do fim do kernel/stream, nunca do estado como cerca.
  */
-template <ModoSaidaDensa MODO, bool PUBLICACAO = false>
-__device__ __forceinline__ void publicar_denso(const ParametrosDensos& p, int m, int n, float valor,
-    float acumulador = 0.0f, float escala = 0.0f) {
+template <ModoSaidaDensa MODO>
+__device__ __forceinline__ void publicar_denso(const ParametrosDensos& p, int m, int n, float valor) {
     if (m >= p.m || n >= p.n) return;
     if constexpr (MODO == ModoSaidaDensa::F32) p.saidaF32[size_t(m) * p.passoSaidaF32 + n] = valor;
-    else if constexpr (MODO == ModoSaidaDensa::BF16) p.saidaBF16[size_t(m) * p.n + n] = arredondar_denso(valor);
     else {
         static_assert(MODO == ModoSaidaDensa::HC_BAIXO, "HC up requires per-quartet epilogue");
         if (n < dimensoes_modelo::HC_POSTO) {
             const float entrada = valor * 0.25f;
-            if constexpr (PUBLICACAO) {
-                const float resultado = entrada / (1.0f + __builtin_expf(-entrada));
-                const uint16_t bitsPublicar = arredondar_denso(resultado);
-                auto* destino = p.saidaBF16 + size_t(m) * dimensoes_modelo::HC_POSTO + n;
-                *destino = bitsPublicar;
-                const uint32_t bitsResultado = __builtin_bit_cast(uint32_t, resultado);
-                uint32_t esperado = 0;
-                if (((bitsResultado & 0x7fffffffu) > 0x7f800000u ||
-                     (uint32_t(bitsPublicar) & 0x7fffu) > 0x7f80u) &&
-                    __hip_atomic_compare_exchange_strong(&p.publicacaoHCAtencao->estado, &esperado, 1u,
-                        __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
-                    auto& registro = *p.publicacaoHCAtencao;
-                    registro.identidade = p.identidadePublicacao;
-                    registro.token = uint32_t(m); registro.canal = uint32_t(n);
-                    registro.bloco = uint32_t(blockIdx.x); registro.parteK = uint32_t(blockIdx.x) % 8;
-                    registro.fio = uint32_t(threadIdx.x); registro.via = uint32_t(threadIdx.x) & 31;
-                    registro.antesSILUF32Bits = __builtin_bit_cast(uint32_t, entrada);
-                    registro.resultadoF32Bits = bitsResultado; registro.publicarBF16Bits = bitsPublicar;
-                    registro.acumuladorF32Bits = __builtin_bit_cast(uint32_t, acumulador);
-                    registro.escalaF32Bits = __builtin_bit_cast(uint32_t, escala);
-                    registro.endereco = reinterpret_cast<uintptr_t>(destino);
-                    registro.baseSaida = reinterpret_cast<uintptr_t>(p.saidaBF16);
-                    __hip_atomic_store(&registro.estado, 2u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                }
-            } else {
-                p.saidaBF16[size_t(m) * dimensoes_modelo::HC_POSTO + n] =
-                    arredondar_denso(entrada / (1.0f + __builtin_expf(-entrada)));
-            }
+            p.saidaBF16[size_t(m) * dimensoes_modelo::HC_POSTO + n] =
+                arredondar_denso(entrada / (1.0f + __builtin_expf(-entrada)));
         } else p.saidaF32[size_t(m) * dimensoes_modelo::HC_RAMOS + n - dimensoes_modelo::HC_POSTO] = valor;
     }
 }
@@ -465,8 +370,7 @@ constexpr bool banco_unico_HC_cima_denso(int linhas, int colunas, ModoSaidaDensa
  * @return verdadeiro só no HC cima 128x256 com passo K64.
  * @throws Não lança.
  * @llmdoc Fonte única da condição HC_CIMA_N256 do kernel e do teto de ocupação de ondas_minimas_denso. FN 4 e S1
- *   são os únicos valores que o quarteto aceita (static_assert do kernel), e o lançador só instancia PROPRIO e
- *   PUBLICACAO falsos.
+ *   são os únicos valores que o quarteto aceita (static_assert do kernel), e o lançador só instancia PROPRIO falso.
  */
 constexpr bool HC_cima_N256_denso(int linhas, int colunas, int passoK, ModoSaidaDensa modo) {
     return modo == ModoSaidaDensa::HC_CIMA && linhas == 128 && colunas == 256 && passoK == 64;
@@ -571,12 +475,11 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  * @tparam S partes de K, oito no HC baixo e uma nas demais formas.
  * @tparam MODO epílogo contratado.
  * @tparam PROPRIO usa o parcial do último bloco em registrador, sem reordenar a soma.
- * @tparam PUBLICACAO usa prefixo4752bytes do epílogo/contadores no registro532.
  * @tparam PESO_MXFP4 verdadeiro para pesos densos MXFP4 [N,K/2] + escala E8M0 [N,K/32] (padrão falso = INT8).
  * @param p bancos do lançamento.
  * @return Nada.
  * @throws Não lança; o host valida a forma e reserva scratch antes do lançamento.
- * @llmdoc Grade linear por ladrilho, com as S partes vizinhas. Em F32/BF16 com
+ * @llmdoc Grade linear por ladrilho, com as S partes vizinhas. Em F32 com
  *   p.grupoM>1, ladrilhos vizinhos percorrem primeiro as grupoM linhas de M da mesma
  *   coluna de N (bijeção; o último grupo pode ter menos linhas): as CTAs residentes
  *   dividem a mesma fatia de peso, que deixa de ser relida da DRAM a cada linha de M.
@@ -584,10 +487,7 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   primeira coluna de um grupo é a última do anterior, cujo peso foi lido por último.
  *   Só muda qual CTA calcula cada ladrilho; a soma de cada elemento é a mesma. S8 divide as
  *   iterações de K128 nas mesmas fronteiras da primitiva U4; a soma é p0+p1+...+p7.
- *   Contadores são privados do lançamento, zerados antes pelo mesmo stream.
- *   No opt-in, entrada marca chegada por ladrilho antes das cargas, não finalização.
- *   Thread0 guarda retorno real do incremento por CTA e sinal de fechamento já
- *   calculado; a máscara de partes registra os trechos observados sem mudar S8.
+ *   Contadores são privados do lançamento, zerados antes no mesmo stream.
  *   O CTA que fecha soma as S partes por fragmento (f,t), logo antes do epílogo
  *   desse fragmento: cada elemento continua p0+p1+...+p7 em FP32, mas só um
  *   fragmento de parciais (S*8 FP32) fica vivo por vez, separado do próximo pelos
@@ -613,7 +513,7 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   total[v] * escala e a ordem das gravações são os mesmos, então os bits não mudam.
  *   HC baixo (S8) mantém o carregamento de escalas no epílogo; HC cima usa o transporte
  *   inteiro descrito acima, sem mudar suas operações FP ou o carregamento das escalas.
- *   HC baixo sem PUBLICACAO (PRECARGA_DUPLA): na 905 a espera da carga de A logo depois dos WMMA era de ~2 200
+ *   HC baixo (PRECARGA_DUPLA): na 905 a espera da carga de A logo depois dos WMMA era de ~2 200
  *   tiques por passo, mesmo com a carga pedida antes deles, porque o __syncthreads do fim do passo esperava vmcnt(0)
  *   e nada podia ficar em voo por mais de um passo. Agora o passo s pede o passo s+2 num dos dois jogos (laço
  *   desenrolado em pares, para os jogos terem registradores fixos), espera vmcnt(APT+BPT) para o jogo do passo
@@ -641,13 +541,13 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   local 8x8. Os oito produtos de cada via são avaliados antes das mesmas exclusões
  *   de M, inclusive no ladrilho incompleto M1856. Os demais canais usam o epílogo
  *   F32 linear literal. Nenhum participante FP, banco ou sincronização é acrescentado.
- *   HC baixo e HC cima sem PUBLICACAO leem p.linhasInvertidas: verdadeiro troca a linha de ladrilho L
+ *   HC baixo e HC cima leem p.linhasInvertidas: verdadeiro troca a linha de ladrilho L
  *   por linhas-1-L (bijeção sobre a grade). No HC baixo as S partes do ladrilho continuam com o mesmo
  *   índice `ladrilho` de parciais e contadores e o mesmo m0, então a soma p0+...+p7 e o CTA que fecha
  *   não mudam de regra; no HC cima cada elemento continua com um único escritor. Só a ordem temporal
  *   em que os tokens são lidos e gravados muda.
- *   ORIGEM_UNIFORME (F32_GDN_BLOCADA e F32_QSA_BLOCADA K32/ETAPA_DUPLA S1 com MK_DENSA_ORIGEM_UNIFORME, PESO_MXFP4
- *   e HC_BAIXO sem PUBLICACAO): em vez de
+ *   ORIGEM_UNIFORME (F32_GDN_BLOCADA, F32_QSA_BLOCADA, PESO_MXFP4
+ *   e HC_BAIXO): em vez de
  *   ponteiros de 64 bits por thread somados ao passo na VALU a cada carga, cada thread guarda o deslocamento
  *   em bytes de cada pedaço (linha limitada * k + pedaço) em 32 bits, e o passo entra na origem uniforme
  *   (p.x ou p.peso + kInicial + passo*KT), calculada na SALU. A forma base SGPR + deslocamento VGPR de 32 bits
@@ -709,14 +609,6 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   ORIGEM_UNIFORME continua só nas instâncias blocadas e a carga por buffer a substitui. O epílogo é o F32 linear das
  *   demais saídas (publicar_denso com a escala antecipada). Cada acumulador recebe os WMMA dos subpassos K16 na ordem
  *   k crescente, como na 128x128x64 F32, e cada elemento sai como total * escala: bits iguais.
- *   ENTRADA_QSA_ANTECIPADA (entrada QSA 128x128x32/S1 sem PUBLICACAO): pedir a cada par (subpasso, fragmento B) os
- *   operandos à LDS e esperar lgkmcnt(0) antes dos 2 WMMA do par custaria 16 esperas por volta (2 estágios), com só
- *   24 VGPR de operandos. Por isso o par usa o mesmo escalonador do K64 e do HC
- *   cima 128x128 (FRAGMENTOS_ANTECIPADOS com A_POR_FRAGMENTO): o par seguinte já está em voo quando os WMMA do
- *   corrente esperam. B fica com dois bancos (sem a barreira de reciclagem), a pré-carga dupla, as cargas
- *   globais, as barreiras, o __launch_bounds__ e o epílogo não mudam. Cada WMMA lê os mesmos operandos e cada
- *   acumulador recebe os mesmos WMMA na mesma ordem em K, então os bits não mudam. A instância 64x128 da cauda
- *   M1856 fica no texto anterior.
  *   ENTRADA_QSA_N256 (gemm_denso_blocos<128,256,64,4,1,F32_QSA_BLOCADA>, para a entrada QSA M2048): entra em ETAPA_DUPLA_GDN e, por NT 256, em REUSO_ATIVACAO_GDN, CARGA_BUFFER_GDN,
  *   ULTIMA_VOLTA_SEM_RECARGA e DESQUANT_MAGICA_GDN; laço, LDS (A em dois estágios, B num banco), pré-carga, cargas e
  *   conversão dos pesos são os da entrada GDN N256. A carga por buffer substitui ORIGEM_UNIFORME, como na GDN. O
@@ -742,8 +634,7 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   (palavra_via_vizinha_HC_cima). As contas e as gravações são as do texto de sempre, na mesma ordem; o HOST exige
  *   normado e saidaBF16 disjuntos, então antecipar as cargas não muda nenhum valor lido.
  */
-template <int MT, int NT, int KT, int FN, int S, ModoSaidaDensa MODO, bool PROPRIO = false, bool PUBLICACAO = false,
-          bool PESO_MXFP4 = false>
+template <int MT, int NT, int KT, int FN, int S, ModoSaidaDensa MODO, bool PROPRIO = false, bool PESO_MXFP4 = false>
 __global__ void __launch_bounds__(limite_threads_denso(32 * (MT / 32) * (NT / (16 * FN))),
                                   ondas_minimas_denso(MT, NT, KT, MODO))
 gemm_denso_blocos(const ParametrosDensos p) {
@@ -762,28 +653,27 @@ gemm_denso_blocos(const ParametrosDensos p) {
     constexpr bool QUARTETO = MODO == ModoSaidaDensa::HC_CIMA;
     constexpr bool PROJECAO_BLOCADA = MODO == ModoSaidaDensa::F32_GDN_BLOCADA;
     constexpr bool PROJECAO_QSA_BLOCADA = MODO == ModoSaidaDensa::F32_QSA_BLOCADA;
-    static_assert(!PESO_MXFP4 || (S == 1 && !QUARTETO && !PUBLICACAO &&
+    static_assert(!PESO_MXFP4 || (S == 1 && !QUARTETO &&
         (MODO == ModoSaidaDensa::F32 || PROJECAO_BLOCADA)),
         "PESO_MXFP4 supports only F32 and F32_GDN_BLOCADA modes with S1");
     static_assert(!PESO_MXFP4 || MEIA_FATIA_MXFP4 || (GRUPOS_B_MXFP4 % THREADS == 0),
         "PESO_MXFP4 requires exact division of K32 groups or half-slices per thread");
     // A instância F32 N256 serve à segunda metade da saída GDN e ao o_proj QSA M2048 e usa o laço da entrada N256.
     constexpr bool SAIDA_F32_N256 = MODO == ModoSaidaDensa::F32 && MT == 128 && NT == 256 && KT == 64 && FN == 4 &&
-        S == 1 && !PROPRIO && !PUBLICACAO;
+        S == 1 && !PROPRIO;
     // A instância QSA blocada N256 serve à entrada QSA M2048 e usa o laço da GDN N256.
     constexpr bool ENTRADA_QSA_N256 = PROJECAO_QSA_BLOCADA && MT == 128 && NT == 256 && KT == 64 && FN == 4 &&
-        S == 1 && !PROPRIO && !PUBLICACAO;
+        S == 1 && !PROPRIO;
     // A instância HC cima N256 serve ao HC cima M2048 e usa o laço da entrada N256.
-    constexpr bool HC_CIMA_N256 = HC_cima_N256_denso(MT, NT, KT, MODO) && FN == 4 && S == 1 && !PROPRIO && !PUBLICACAO;
-    constexpr bool ETAPA_DUPLA_GDN = (PROJECAO_BLOCADA && MT == 128 && (NT == 128 || NT == 256) &&
-        KT == 64 && FN == 4 && S == 1 && !PROPRIO && !PUBLICACAO) || SAIDA_F32_N256 || ENTRADA_QSA_N256 ||
-        HC_CIMA_N256;
-    constexpr bool REUSO_ATIVACAO_GDN = ETAPA_DUPLA_GDN && NT == 256;
+    constexpr bool HC_CIMA_N256 = HC_cima_N256_denso(MT, NT, KT, MODO) && FN == 4 && S == 1 && !PROPRIO;
+    constexpr bool ETAPA_DUPLA_GDN = (PROJECAO_BLOCADA && MT == 128 && NT == 256 &&
+        KT == 64 && FN == 4 && S == 1 && !PROPRIO) || SAIDA_F32_N256 || ENTRADA_QSA_N256 || HC_CIMA_N256;
+    static_assert(!(PROJECAO_BLOCADA || PROJECAO_QSA_BLOCADA) || ETAPA_DUPLA_GDN || (MT == 64 && KT == 32 && S == 1),
+        "blocked projections use the 128x256x64 tile and the 64x128x32 tail");
+    constexpr bool REUSO_ATIVACAO_GDN = ETAPA_DUPLA_GDN;
     constexpr bool ULTIMA_VOLTA_SEM_RECARGA = REUSO_ATIVACAO_GDN;
     constexpr bool BANCO_UNICO_HC_CIMA = banco_unico_HC_cima_denso(MT, NT, MODO);
-    constexpr bool ENTRADA_QSA_ANTECIPADA = PROJECAO_QSA_BLOCADA && MT == 128 && NT == 128 && KT == 32 && FN == 4 &&
-        S == 1 && !PUBLICACAO;
-    constexpr bool DESQUANT_MAGICA_GDN = !PESO_MXFP4 && !PUBLICACAO &&
+    constexpr bool DESQUANT_MAGICA_GDN = !PESO_MXFP4 &&
         ((!PROPRIO && S == 1 && (REUSO_ATIVACAO_GDN ||
           (MODO == ModoSaidaDensa::F32 && MT == 128 && NT == 128 && KT == 64 && FN == 4))) ||
          MODO == ModoSaidaDensa::HC_BAIXO);
@@ -807,7 +697,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
     const int colunasGrade = (nEfetivo + NT - 1) / NT;
     const int bloco = int(blockIdx.x), ladrilho = bloco / S, trecho = bloco % S;
     int linhaGrade = ladrilho / colunasGrade, colunaGrade = ladrilho % colunasGrade;
-    if constexpr (SAIDA_F32 || MODO == ModoSaidaDensa::BF16) {
+    if constexpr (SAIDA_F32) {
         if (p.grupoM > 1) {
             const int linhasGrade = (p.m + MT - 1) / MT, porGrupo = p.grupoM * colunasGrade;
             const int grupo = ladrilho / porGrupo, primeiraLinha = grupo * p.grupoM;
@@ -819,15 +709,11 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 if (grupo & 1) colunaGrade = colunasGrade - 1 - colunaGrade;
         }
     }
-    if constexpr (!PUBLICACAO && (MODO == ModoSaidaDensa::HC_BAIXO || MODO == ModoSaidaDensa::HC_CIMA)) {
+    if constexpr (MODO == ModoSaidaDensa::HC_BAIXO || MODO == ModoSaidaDensa::HC_CIMA) {
         if (p.linhasInvertidas) linhaGrade = (p.m + MT - 1) / MT - 1 - linhaGrade;
     }
     const int m0 = linhaGrade * MT;
     const int n0 = colunaGrade * NT;
-    if constexpr (PUBLICACAO) {
-        if (tid == 0) __hip_atomic_fetch_or(&p.publicacaoHCAtencao->mascaraEntrada,
-            uint64_t(1) << ladrilho, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    }
     int kInicial = 0, passos = p.k / KT;
     if constexpr (S > 1) {
         const int iteracoes = p.k / 128;
@@ -835,12 +721,12 @@ gemm_denso_blocos(const ParametrosDensos p) {
         kInicial = primeira * 128;
         passos = (ultima - primeira) * (128 / KT);
     }
-    constexpr bool ORIGEM_UNIFORME = (MK_DENSA_ORIGEM_UNIFORME != 0 && (KT == 32 || ETAPA_DUPLA_GDN) &&
-        S == 1 && !PUBLICACAO && (PROJECAO_BLOCADA || PROJECAO_QSA_BLOCADA)) || PESO_MXFP4 ||
-        (MODO == ModoSaidaDensa::HC_BAIXO && !PUBLICACAO);
+    [[maybe_unused]] const size_t passoLinhaB = leiaute_densas::passo_linha_int8(uint64_t(p.k));
+    [[maybe_unused]] const size_t passoLadrilhoB = leiaute_densas::passo_ladrilho_mxfp4(uint64_t(p.k));
+    constexpr bool ORIGEM_UNIFORME = PROJECAO_BLOCADA || PROJECAO_QSA_BLOCADA || PESO_MXFP4 ||
+        MODO == ModoSaidaDensa::HC_BAIXO;
 #if defined(__HIP_DEVICE_COMPILE__)
-    constexpr bool CARGA_BUFFER_GDN = ETAPA_DUPLA_GDN || (PROJECAO_BLOCADA && MT == 128 && NT == 128 && KT == 32 &&
-        FN == 4 && S == 1 && !PROPRIO && !PUBLICACAO);
+    constexpr bool CARGA_BUFFER_GDN = ETAPA_DUPLA_GDN;
     [[maybe_unused]] __amdgpu_buffer_rsrc_t recursoA, recursoB, recursoE;
     if constexpr (CARGA_BUFFER_GDN) {
         // V# RDNA3: buffer linear com stride 0, formato 32_UINT, seleção de canais identidade e limite bruto em bytes.
@@ -850,17 +736,19 @@ gemm_denso_blocos(const ParametrosDensos p) {
             uint32_t(p.m) * uint32_t(p.k) * uint32_t(sizeof(uint16_t)), CAMPOS_RECURSO);
         if constexpr (PESO_MXFP4) {
             recursoB = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.pesoMXFP4), 0,
-                uint32_t(nEfetivo) * uint32_t(p.k >> 1), CAMPOS_RECURSO);
+                uint32_t((nEfetivo + 15) >> 4) * uint32_t(passoLadrilhoB), CAMPOS_RECURSO);
             recursoE = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.escalaE8M0), 0,
                 uint32_t(nEfetivo) * uint32_t(p.k >> 5), CAMPOS_RECURSO);
         } else {
             recursoB = __builtin_amdgcn_make_buffer_rsrc(const_cast<int8_t*>(p.peso), 0,
-                uint32_t(p.n) * uint32_t(p.k), CAMPOS_RECURSO);
+                uint32_t(p.n) * uint32_t(passoLinhaB), CAMPOS_RECURSO);
         }
     }
 #else
     constexpr bool CARGA_BUFFER_GDN = false;
 #endif
+    // O HC baixo lê o banco normado, que tem folga entre tokens; nas outras projeções as linhas de x são seguidas.
+    const int passoX = MODO == ModoSaidaDensa::HC_BAIXO ? dimensoes_modelo::PASSO_NORMADO : p.k;
     const uint16_t* fontesA[APT];
     [[maybe_unused]] const int8_t* fontesB[N_B_INT8];
     [[maybe_unused]] uint32_t deslocamentosA[APT], deslocamentosB[N_B_INT8];
@@ -877,10 +765,10 @@ gemm_denso_blocos(const ParametrosDensos p) {
         const int q = tid + u * THREADS;
         usaA[u] = q < PEDACOS_A;
         const int indice = usaA[u] ? q : 0, linha = indice / C, pedaco = indice % C;
-        fontesA[u] = p.x + size_t(menor_denso(m0 + linha, p.m - 1)) * p.k + kInicial + pedaco * 8;
+        fontesA[u] = p.x + size_t(menor_denso(m0 + linha, p.m - 1)) * passoX + kInicial + pedaco * 8;
         if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN || BANCO_UNICO_HC_CIMA)
-            deslocamentosA[u] = (uint32_t(menor_denso(m0 + linha, p.m - 1)) * uint32_t(p.k) + uint32_t(pedaco * 8)) *
-                                uint32_t(sizeof(uint16_t));
+            deslocamentosA[u] = (uint32_t(menor_denso(m0 + linha, p.m - 1)) * uint32_t(passoX) +
+                                 uint32_t(pedaco * 8)) * uint32_t(sizeof(uint16_t));
         destinosA[u] = deslocamento_denso<KT>(linha, pedaco);
     }
     if constexpr (PESO_MXFP4) {
@@ -898,10 +786,11 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 const size_t l16Abs = size_t(linhaLimitada & 15);
                 const size_t baseE0 = tileAbs * gruposK * 16u + l16Abs;
                 const size_t baseEIni = (tileAbs * gruposK + size_t(kInicial >> 5)) * 16u + l16Abs;
-                fontesBMX[u] = p.pesoMXFP4 + baseEIni * 16u + size_t(metadeGrupo * 8);
+                const size_t baseB0 = tileAbs * passoLadrilhoB + l16Abs * 16u;
+                fontesBMX[u] = p.pesoMXFP4 + baseB0 + size_t(kInicial >> 5) * 256u + size_t(metadeGrupo * 8);
                 fontesEMX[u] = p.escalaE8M0 + baseEIni;
                 if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN) {
-                    deslocamentosBMX[u] = uint32_t(baseE0 * 16u + size_t(metadeGrupo * 8));
+                    deslocamentosBMX[u] = uint32_t(baseB0 + size_t(metadeGrupo * 8));
                     deslocamentosEMX[u] = uint32_t(baseE0);
                 }
                 destinosBMX[u] = deslocamento_denso<KT>(linha, 2 * metadeGrupo);
@@ -915,10 +804,11 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 const size_t l16Abs = size_t(linhaLimitada & 15);
                 const size_t baseE0 = (tileAbs * gruposK + size_t(grupo)) * 16u + l16Abs;
                 const size_t baseEIni = (tileAbs * gruposK + size_t(kInicial >> 5) + size_t(grupo)) * 16u + l16Abs;
-                fontesBMX[u] = p.pesoMXFP4 + baseEIni * 16u;
+                const size_t baseB0 = tileAbs * passoLadrilhoB + (size_t(grupo) * 16u + l16Abs) * 16u;
+                fontesBMX[u] = p.pesoMXFP4 + baseB0 + size_t(kInicial >> 5) * 256u;
                 fontesEMX[u] = p.escalaE8M0 + baseEIni;
                 if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN) {
-                    deslocamentosBMX[u] = uint32_t(baseE0 * 16u);
+                    deslocamentosBMX[u] = uint32_t(baseB0);
                     deslocamentosEMX[u] = uint32_t(baseE0);
                 }
                 destinosBMX[u] = deslocamento_denso<KT>(linha, 4 * grupo);
@@ -931,9 +821,9 @@ gemm_denso_blocos(const ParametrosDensos p) {
             usaB[u] = q < UNIDADES_B;
             const int indice = usaB[u] ? q : 0, linha = indice / (C / 2), par = indice % (C / 2);
             const int linhaPeso = QUARTETO ? 4 * ((linha >> 6) * 16 + (linha & 15)) + ((linha >> 4) & 3) : linha;
-            fontesB[u] = p.peso + size_t(menor_denso(n0 + linhaPeso, p.n - 1)) * p.k + kInicial + par * 16;
+            fontesB[u] = p.peso + size_t(menor_denso(n0 + linhaPeso, p.n - 1)) * passoLinhaB + kInicial + par * 16;
             if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN || BANCO_UNICO_HC_CIMA)
-                deslocamentosB[u] = uint32_t(menor_denso(n0 + linhaPeso, p.n - 1)) * uint32_t(p.k) + uint32_t(par * 16);
+                deslocamentosB[u] = uint32_t(menor_denso(n0 + linhaPeso, p.n - 1)) * uint32_t(passoLinhaB) + uint32_t(par * 16);
             destinosB0[u] = deslocamento_denso<KT>(linha, 2 * par);
             destinosB1[u] = deslocamento_denso<KT>(linha, 2 * par + 1);
         }
@@ -1053,15 +943,14 @@ gemm_denso_blocos(const ParametrosDensos p) {
         #pragma unroll
         for (int t = 0; t < FN; ++t) acc[f][t] = Real8{};
     const bool ativa = m0 + wm * 32 < p.m && n0 + wn * 16 * FN < nEfetivo;
-    constexpr bool ESCALAS_ANTECIPADAS = !PESO_MXFP4 && S == 1 && (SAIDA_F32 || MODO == ModoSaidaDensa::BF16);
+    constexpr bool ESCALAS_ANTECIPADAS = !PESO_MXFP4 && S == 1 && SAIDA_F32;
     [[maybe_unused]] float escalasAntecipadas[ESCALAS_ANTECIPADAS ? FN : 1];
-    constexpr bool PRECARGA_DUPLA = !PUBLICACAO && (MODO == ModoSaidaDensa::HC_BAIXO ||
-        (S == 1 && (SAIDA_F32 || MODO == ModoSaidaDensa::BF16)) || HC_CIMA_N256);
+    constexpr bool PRECARGA_DUPLA = MODO == ModoSaidaDensa::HC_BAIXO || (S == 1 && SAIDA_F32) || HC_CIMA_N256;
     static_assert(!ETAPA_DUPLA_GDN || PRECARGA_DUPLA, "the double GDN input stage only exists in the double preload loop");
     static_assert(!ORIGEM_UNIFORME || PRECARGA_DUPLA, "uniform origin only in the double preload loop");
     static_assert(!PESO_MXFP4 || PRECARGA_DUPLA, "MXFP4 weight only exists in the double preload loop");
     static_assert(!CARGA_BUFFER_GDN ||
-        (PRECARGA_DUPLA && APT == (REUSO_ATIVACAO_GDN ? 2 : KT / 16) && BPT == KT / 32),
+        (PRECARGA_DUPLA && APT == 2 && BPT == KT / 32),
         "the GDN per-buffer load requires the chunks of the respective tile");
     Palavra4 segundoA[APT];
     [[maybe_unused]] Palavra4 segundoB[N_B_INT8];
@@ -1081,7 +970,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
      *   Com CARGA_BUFFER_GDN a base do banco fica no descritor, deslocamentosA/B ficam no voffset e apenas
      *   kInicial + passo*KT, em bytes do operando, muda no soffset. No último passo, a última carga de uma
      *   linha começa 16 bytes antes do fim, inclusive na réplica da cauda de canais; nenhuma leitura sai do banco.
-     *   O N128 usa dois pedaços A e uma unidade B por K32; o N256 usa dois de cada por K64.
+     *   São dois pedaços A e duas unidades B por K64.
      *   A política de cache e a conversão das unidades B não mudam.
      */
     auto carregarJogo = [&](Palavra4 (&jogoA)[APT], Palavra4 (&jogoB)[N_B_INT8], int passo) {
@@ -1227,8 +1116,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
         }
     };
     constexpr bool FRAGMENTOS_ANTECIPADOS = (PRECARGA_DUPLA && KT == 64 && !ETAPA_DUPLA_GDN && !PESO_MXFP4) ||
-        (REUSO_ATIVACAO_GDN && !HC_CIMA_N256) || BANCO_UNICO_HC_CIMA || ENTRADA_QSA_ANTECIPADA ||
-        (MODO == ModoSaidaDensa::HC_BAIXO && !PUBLICACAO);
+        (REUSO_ATIVACAO_GDN && !HC_CIMA_N256) || BANCO_UNICO_HC_CIMA || MODO == ModoSaidaDensa::HC_BAIXO;
     /**
      * Acumula os WMMA de um estágio da LDS.
      * @param estagio zero ou um.
@@ -1236,13 +1124,13 @@ gemm_denso_blocos(const ParametrosDensos p) {
      * @throws Não lança.
      * @llmdoc SUB subpassos de 16 colunas; em cada um, FM fragmentos de A e FN de B, na ordem de sempre.
      *   Com FRAGMENTOS_ANTECIPADOS (K64 128x128 INT8 com PRECARGA_DUPLA sem etapa dupla, as instâncias N256
-     *   REUSO_ATIVACAO_GDN exceto HC_CIMA_N256 em INT8 e PESO_MXFP4, o HC cima 128x128 em K32 com B em banco único,
-     *   a entrada QSA 128x128 em K32 com ENTRADA_QSA_ANTECIPADA, ou o HC_BAIXO sem PUBLICACAO), os SUB*FN pares (subpasso, fragmento B) viram uma
+     *   REUSO_ATIVACAO_GDN exceto HC_CIMA_N256 em INT8 e PESO_MXFP4, o HC cima 128x128 em K32 com B em banco único
+     *   ou o HC_BAIXO), os SUB*FN pares (subpasso, fragmento B) viram uma
      *   sequência em que os operandos do par seguinte são pedidos à LDS antes dos FM WMMA do par corrente: dois jogos
      *   de A (alternam por subpasso) e dois de B (alternam por par). Os endereços, os operandos de cada WMMA e a
      *   ordem dos WMMA em cada acumulador são os mesmos do texto anterior, então os bits não mudam.
-     *   A_POR_FRAGMENTO (o HC cima 128x128, a entrada QSA 128x128 antecipada, as instâncias N256 REUSO_ATIVACAO_GDN
-     *   exceto HC_CIMA_N256 e o HC_BAIXO sem PUBLICACAO): no par que vira o subpasso, só o
+     *   A_POR_FRAGMENTO (o HC cima 128x128, as instâncias N256 REUSO_ATIVACAO_GDN
+     *   exceto HC_CIMA_N256 e o HC_BAIXO): no par que vira o subpasso, só o
      *   fragmento 0 de A do subpasso seguinte (com o B do par seguinte) sai antes do 1º WMMA; o fragmento f+1 sai
      *   logo depois do WMMA f, que é a última leitura do fragmento f do subpasso atual, e pode ocupar os
      *   registradores dele. No ISA da r1 do HC cima a virada tinha seis fragmentos vivos (A atual, B atual, A
@@ -1255,8 +1143,8 @@ gemm_denso_blocos(const ParametrosDensos p) {
             const uint16_t* baseB = lds + 2 * MT * KT + (B_BANCO_UNICO ? 0 : estagio * NT * KT);
             if constexpr (FRAGMENTOS_ANTECIPADOS) {
                 constexpr int PARES = SUB * FN;
-                constexpr bool A_POR_FRAGMENTO = BANCO_UNICO_HC_CIMA || ENTRADA_QSA_ANTECIPADA ||
-                    (REUSO_ATIVACAO_GDN && !HC_CIMA_N256) || (MODO == ModoSaidaDensa::HC_BAIXO && !PUBLICACAO);
+                constexpr bool A_POR_FRAGMENTO = BANCO_UNICO_HC_CIMA ||
+                    (REUSO_ATIVACAO_GDN && !HC_CIMA_N256) || MODO == ModoSaidaDensa::HC_BAIXO;
                 // Máscaras de classe de instrução do __builtin_amdgcn_sched_group_barrier (contrato do LLVM AMDGPU).
                 constexpr int WMMA_GRUPO = 0x008, LEITURA_LDS_GRUPO = 0x100;
                 Curto16 jogosA[2][FM], jogosB[2];
@@ -1390,11 +1278,6 @@ gemm_denso_blocos(const ParametrosDensos p) {
         }
     } else if constexpr (!PESO_MXFP4) {
         carregar(0);
-        if constexpr (ESCALAS_ANTECIPADAS) {
-            #pragma unroll
-            for (int t = 0; t < FN; ++t)
-                escalasAntecipadas[t] = p.escala[menor_denso(n0 + wn * 16 * FN + t * 16 + colunaLane, p.n - 1)];
-        }
         gravar(0);
         __syncthreads();
         for (int passo = 0; passo < passos; ++passo) {
@@ -1436,7 +1319,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
      * @param metadeVetor primeira ou segunda metade do acumulador.
      * @return Ponteiro de quatro FP32 alinhados.
      * @throws Não lança.
-     * @llmdoc Leiaute preservado da bancada; cada parcial ocupa MT*NT FP32. Só é
+     * @llmdoc Cada parcial ocupa MT*NT FP32. Só é
      *   chamado com S>1, quando p.parciais foi reservado e validado pelo host.
      */
     auto endereco = [&](int parte, int f, int t, int metadeVetor) {
@@ -1458,7 +1341,6 @@ gemm_denso_blocos(const ParametrosDensos p) {
         if (tid == 0) {
             const unsigned anterior = __hip_atomic_fetch_add(&p.contadores[ladrilho], 1u,
                                                               __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-            if constexpr (PUBLICACAO) p.publicacaoHCAtencao->anteriores[bloco] = anterior;
             sinal[0] = anterior == unsigned(S - 1);
             if (anterior == unsigned(S - 1))
                 __hip_atomic_store(&p.contadores[ladrilho], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -1466,13 +1348,6 @@ gemm_denso_blocos(const ParametrosDensos p) {
         __syncthreads();
         const bool fecha = sinal[0] != 0;
         __syncthreads();
-        if constexpr (PUBLICACAO) {
-            if (tid == 0) {
-                p.publicacaoHCAtencao->sinais[bloco] = uint32_t(fecha);
-                __hip_atomic_fetch_or(&p.publicacaoHCAtencao->partesObservadas[ladrilho],
-                    uint32_t(1) << trecho, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            }
-        }
         if (!fecha) return;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
@@ -1493,7 +1368,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 for (int v = 0; v < 8; ++v) {
                     const uint16_t* normado = p.normado +
                         size_t(menor_denso(m0 + wm * 32 + f * 16 + 2 * v + metade, p.m - 1)) *
-                        dimensoes_modelo::HC_LARGURA + canalPar;
+                        dimensoes_modelo::PASSO_NORMADO + canalPar;
                     #pragma unroll
                     for (int grupoRamos = 0; grupoRamos < 2; ++grupoRamos) {
                         uint16_t parCanais[2];
@@ -1562,7 +1437,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
             for (int v = 0; v < 8; ++v) {
                 const uint16_t* normado = p.normado +
                     size_t(menor_denso(m0 + wmQuarteto * 32 + f * 16 + 2 * v + metadeQuarteto, p.m - 1)) *
-                    dimensoes_modelo::HC_LARGURA +
+                    dimensoes_modelo::PASSO_NORMADO +
                     canalPar;
                 #pragma unroll
                 for (int grupoRamos = 0; grupoRamos < 2; ++grupoRamos) {
@@ -1599,12 +1474,6 @@ gemm_denso_blocos(const ParametrosDensos p) {
             }
         }
     } else {
-        if constexpr (PUBLICACAO) {
-            static_assert(MODO == ModoSaidaDensa::HC_BAIXO && MT == 32 && NT == 336 && KT == 32 && FN == 3 && S == 8 && !PROPRIO,
-                "testemunhoHCbaixo only in the original instanciaMT32/S8");
-            if (tid == 0) __hip_atomic_fetch_or(&p.publicacaoHCAtencao->mascaraLadrilhos,
-                uint64_t(1) << ladrilho, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
         #pragma unroll
         for (int t = 0; t < FN; ++t) {
             const int n = n0 + wn * 16 * FN + t * 16 + colunaLane;
@@ -1683,12 +1552,8 @@ gemm_denso_blocos(const ParametrosDensos p) {
                     if (n < nEfetivo) {
                         #pragma unroll
                         for (int v = 0; v < 8; ++v) {
-                            if constexpr (PUBLICACAO)
-                                publicar_denso<MODO, true>(p, m0 + wm * 32 + f * 16 + 2 * v + metade, n,
-                                    total[v] * escala, total[v], escala);
-                            else
-                                publicar_denso<MODO>(p, m0 + wm * 32 + f * 16 + 2 * v + metade, n,
-                                    PESO_MXFP4 ? total[v] : (total[v] * escala));
+                            publicar_denso<MODO>(p, m0 + wm * 32 + f * 16 + 2 * v + metade, n,
+                                PESO_MXFP4 ? total[v] : (total[v] * escala));
                         }
                     }
                 }

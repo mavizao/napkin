@@ -28,11 +28,11 @@
  *   Com tokens_lds e ordens_lds em arranjos dedicados de LDS (disjuntos de memoria), a etapa terminal da redução
  *   larga e o fim do laço VALU da redução pequena dispensam a barreira antes de esperar_vez_acumulador, cuja própria
  *   barreira cerca o fim das leituras de memoria e a publicação de bilhete/faixa antecipados.
- *   No down VOPD (calcular_reducao_VOPD), a thread 0 pede o bilhete do item seguinte logo depois de ler o do item
+ *   Em calcular_reducao, a thread 0 pede o bilhete do item seguinte logo depois de ler o do item
  *   corrente, com a resposta do atômico em voo durante o item; no epílogo, logo antes de esperar_vez_acumulador
  *   (após a barreira do prólogo do item), grava bilhete_lido e faixa_lida na LDS, ficando visíveis a todas as ondas
  *   pelas barreiras de esperar_vez_acumulador e liberar_vez_acumulador, sem barreira extra no fim da volta.
- *   O acumulador vem de Saidas::acumulador (candidata K12b); a cópia do acumulador para a saída não existe mais.
+ *   O acumulador vem de Saidas::acumulador.
  */
 #pragma once
 #include "interface.h"
@@ -41,20 +41,6 @@
 
 namespace moe_grande {
 
-/**
- * Antecipação vazia do epílogo do down: o padrão de reducao_pequena e reducao_larga.
- * @llmdoc Chamada antes de esperar_vez_acumulador; sem corpo, não gera instrução, e os chamadores que não passam
- *   antecipação ficam com o texto de antes.
- */
-struct SemAntecipacaoFaixa {
-    /**
-     * Não faz nada.
-     * @return void
-     * @throws Não lança.
-     * @llmdoc Corpo vazio: a instância padrão compila igual à base.
-     */
-    __device__ __forceinline__ void operator()() const {}
-};
 /** Etapas K32 da redução larga (K = INTERMEDIARIO). */
 constexpr uint32_t ETAPAS_REDUCAO = INTERMEDIARIO / COLUNAS_ETAPA;
 /** uint4 da LDS de calcular_reducao: quatro buffers de etapa (20480 B) para superetapas em 1..4 ladrilhos sem perder ocupação (6 CTAs/WGP >= 5). */
@@ -100,7 +86,7 @@ __device__ __forceinline__ ReuniaoEtapa<lote_par_reducao<LADRILHOS>()> preparar_
         const uint32_t posicao = thread + r * TAMANHO_BLOCO_REDUCAO, linha = posicao / BLOCOS_PAR;
         reuniao.ativos[r] = linha < LADRILHOS * 16;
         reuniao.validos[r] = linha < f.quantidade;
-        reuniao.deslocamentos[r] = (f.primeira + (reuniao.validos[r] ? linha : 0u)) * INTERMEDIARIO +
+        reuniao.deslocamentos[r] = (f.primeira + (reuniao.validos[r] ? linha : 0u)) * PASSO_INTERMEDIARIO +
             (posicao % BLOCOS_PAR) * 8;
     }
     return reuniao;
@@ -133,17 +119,11 @@ __device__ __forceinline__ void gravar_reuniao_par_reducao(const ReuniaoEtapa<lo
     }
 }
 
-/** Bytes totais de LDS dedicada por CTA nos kernels de redução (memoria + tokens_lds + ordens_lds + bilhete/faixa). */
-constexpr size_t BYTES_LDS_CTA_REDUCAO = UINT4_LDS_REDUCAO * sizeof(uint4) +
-    2 * TOKENS_POR_FAIXA * sizeof(uint32_t) + sizeof(uint32_t) + sizeof(FaixaEspecialista);
 static_assert(TOKENS_POR_FAIXA <= TAMANHO_BLOCO, "one thread per range token waits its turn at the accumulator");
-static_assert(5 * BYTES_LDS_CTA_REDUCAO <= 131072,
-    "CTA dedicated LDS fits at least 5 CTAs per WGP (10 waves/SIMD in the WGP's 128 KiB)");
 
 /**
  * Ponteiros do acumulador por token e do seu controle, dentro da área de parcelas.
- * @llmdoc acumulador [M][OCULTO] F32 no começo das parcelas (ou na saída F32, com o lançador que termina na saída,
- *   candidata K12b); contadores [M][BLOCOS_ACUMULADOR] logo depois do acumulador das parcelas; o
+ * @llmdoc acumulador [M][OCULTO] F32 no começo das parcelas (ou na saída F32, com o lançador que termina na saída); contadores [M][BLOCOS_ACUMULADOR] logo depois do acumulador das parcelas; o
  *   bilhete de itens da redução é a palavra seguinte. Contadores e bilhete são zerados pela porta/expansão da mesma
  *   camada; o acumulador não precisa de zero, porque a ordem 0 grava 0.f + parcela sem ler.
  */
@@ -161,7 +141,7 @@ struct ControleAcumulador {
  * @throws Não lança; exige CSR válida (latch de erro desligado).
  * @llmdoc M vem da CSR porque calcular_reducao não recebe a Entrada; é o mesmo e.tokens que a porta usou para
  *   zerar o controle (prefixar_grupos_preparar_faixas liga o latch se forem diferentes, e aí nenhum dos dois kernels roda).
- *   O acumulador é s.acumulador (candidata K12b), que o lançador aponta para as parcelas
+ *   O acumulador é s.acumulador, que o lançador aponta para as parcelas
  *   ou para a saída F32; contadores e bilhete continuam nas parcelas, no mesmo deslocamento.
  */
 __device__ __forceinline__ ControleAcumulador obter_controle_acumulador(const Agrupamento& a, const Saidas& s) {
@@ -199,7 +179,6 @@ struct VezAcumulador {
 
 /**
  * Espera que cada token da faixa tenha somado, neste bloco de canais, todas as parcelas anteriores à desta faixa.
- * @tparam ORDEM_ZERO_DIRETA Omite a leitura do contador da primeira parcela na variante VOPD.
  * @param a CSR (tokens por linha compacta e mapa linhas)
  * @param controle contadores do acumulador
  * @param f faixa do item
@@ -216,11 +195,10 @@ struct VezAcumulador {
  *   são de itens menores (indução no menor item inacabado). Depois da barreira, a cerca de aquisição de agente
  *   invalida o L0 e o L1 de cada onda antes de ler o acumulador gravado por outras CTAs.
  *   A porta anterior zerou o controle; a ordem 0 é a única que pode publicar o primeiro avanço.
- *   A variante dispensa somente sua consulta ao contador e conserva a participação na barreira
+ *   Ela dispensa somente a consulta ao contador e conserva a participação na barreira
  *   e a aquisição da onda, necessárias também pelas demais ordens. O endereço de tokens e ordens na LDS sai
  *   de thread, recalculado no item, e não de um registrador vivo desde a entrada do kernel.
  */
-template <bool ORDEM_ZERO_DIRETA = false>
 __device__ __forceinline__ VezAcumulador esperar_vez_acumulador(const Agrupamento& a, const ControleAcumulador& controle,
     FaixaEspecialista f, uint32_t bloco, uint32_t* tokens_lds, uint32_t* ordens_lds, uint32_t thread) {
     VezAcumulador vez{0u, 0u};
@@ -230,7 +208,7 @@ __device__ __forceinline__ VezAcumulador esperar_vez_acumulador(const Agrupament
         const uint32_t token = extrair_token_csr(entrada_csr);
         const uint32_t ordem = extrair_ordem_csr(entrada_csr);
         vez = {token * BLOCOS_ACUMULADOR + bloco, ordem};
-        if(!ORDEM_ZERO_DIRETA || ordem != 0u) {
+        if(ordem != 0u) {
             while(__hip_atomic_load(&controle.contadores[vez.contador], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != ordem)
                 __builtin_amdgcn_s_sleep(1);
         }
@@ -247,20 +225,17 @@ __device__ __forceinline__ VezAcumulador esperar_vez_acumulador(const Agrupament
  * @param controle ponteiros do acumulador
  * @param token índice do token
  * @param canal canal de saída em [0, OCULTO)
- * @param ordem ordem da parcela (0..PARCELAS-1), não usada no corpo
  * @param anterior valor do acumulador lido antes, na vez da parcela
  * @param valor_parcela produto FP32 já ponderado pelo coeficiente de roteamento
  * @return void
  * @throws Não lança.
- * @llmdoc Soma ordenada sem contração FP32 (δ = 0): grava anterior + valor_parcela na célula do token e canal.
+ * @llmdoc Soma ordenada sem contração FP32 (δ = 0): grava anterior + valor_parcela na célula do token e canal. Com
+ *   anterior = 0.f na ordem 0, a sequência é 0.f + p0 + p1 + ..., da esquerda para a direita.
  */
 __device__ __forceinline__ void acumular_parcela_down(const ControleAcumulador& controle, uint32_t token,
-    uint32_t canal, uint32_t ordem, float anterior, float valor_parcela) {
-    (void)ordem;
-    {
-        #pragma clang fp contract(off)
-        *celula_acumulador(controle, token, canal) = anterior + valor_parcela;
-    }
+    uint32_t canal, float anterior, float valor_parcela) {
+    #pragma clang fp contract(off)
+    *celula_acumulador(controle, token, canal) = anterior + valor_parcela;
 }
 
 /**
@@ -298,22 +273,7 @@ __device__ __forceinline__ float produto_parcela(float coeficiente, float valor)
 }
 
 /**
- * Um passo da soma de somar_parcelas: acumulado += parcela.
- * @param anterior acumulado das parcelas anteriores do token (0.f na primeira)
- * @param parcela parcela desta linha compacta
- * @return anterior + parcela em F32
- * @throws Não lança.
- * @llmdoc Sem contração com o produto; com anterior = 0.f na ordem 0, a sequência é exatamente a de
- *   somar_parcelas (0.f + p0 + p1 + ... + p10, da esquerda para a direita).
- */
-__device__ __forceinline__ float somar_parcela_acumulada(float anterior, float parcela) {
-    #pragma clang fp contract(off)
-    return anterior + parcela;
-}
-
-/**
  * Projeção VALU de uma faixa inteira com até oito tokens.
- * @tparam ORDEM_ZERO_DIRETA Omite a consulta do contador somente na ordem 0.
  * @param a CSR e coeficientes
  * @param b bancos MXFP4
  * @param s intermediário e parcelas
@@ -332,23 +292,21 @@ __device__ __forceinline__ float somar_parcela_acumulada(float anterior, float p
  *   a carga e a gravação); token além da faixa lê o coeficiente da primeira linha
  *   (endereço válido) e não grava. Mesmo produto por parcela: bits iguais. Os produtos
  *   ficam em registrador e, com tokens_lds e ordens_lds em LDS própria, cada um é somado
- *   ao acumulador do token na sua vez (esperar_vez_acumulador, somar_parcela_acumulada,
+ *   ao acumulador do token na sua vez (esperar_vez_acumulador, acumular_parcela_down,
  *   liberar_vez_acumulador), com todas as cargas do acumulador antes das gravações.
  *   Os índices da thread saem de indice_thread_item no item (não ficam vivos desde a entrada do kernel através
  *   dos laços K da redução larga) e produtos/anteriores começam em zero no item: só são lidos onde foram
  *   gravados, então o zero nunca chega a uma soma, e nenhum valor indefinido atravessa o laço de itens.
- *   antecipar é chamada uma vez, logo antes de esperar_vez_acumulador (faixa antecipada do down VOPD); o padrão
- *   SemAntecipacaoFaixa não gera instrução.
+ *   antecipar é chamada uma vez, logo antes de esperar_vez_acumulador (faixa antecipada).
  * @tparam Antecipar functor sem argumentos chamado antes da espera da vez
- * @param antecipar pedido antecipado do item seguinte (padrão vazio)
+ * @param antecipar pedido antecipado do item seguinte
  */
-template <bool ORDEM_ZERO_DIRETA = false, bool DELTA_E8M0 = false, typename Antecipar = SemAntecipacaoFaixa>
+template <typename Antecipar>
 __device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas s, FaixaEspecialista f,
-    uint32_t bloco_linhas, uint4* memoria, uint32_t* tokens_lds, uint32_t* ordens_lds,
-    Antecipar antecipar = Antecipar{}) {
+    uint32_t bloco_linhas, uint4* memoria, uint32_t* tokens_lds, uint32_t* ordens_lds, Antecipar antecipar) {
     using namespace f3moe;
     using GeometriaReducao = Geometria<INTERMEDIARIO, OCULTO, 4>;
-    const uint4* origem = reinterpret_cast<const uint4*>(s.intermediario + size_t(f.primeira)*INTERMEDIARIO);
+    const uint4* origem = reinterpret_cast<const uint4*>(s.intermediario + size_t(f.primeira)*PASSO_INTERMEDIARIO);
     float coeficientes[8];
     #pragma unroll
     for(uint32_t j = 0; j < 8; ++j) coeficientes[j] = a.coeficientes[f.primeira + (j < f.quantidade ? j : 0u)];
@@ -358,7 +316,9 @@ __device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas 
         #pragma unroll
         for(uint32_t j = 0; j < 8; ++j) produtos[ladrilho][j] = 0.f;
     const uint32_t thread = indice_thread_item();
-    for(uint32_t i = thread; i < f.quantidade*(INTERMEDIARIO/8); i += TAMANHO_BLOCO_REDUCAO) memoria[i] = origem[i];
+    // A LDS fica sem folga; na memória, cada linha anterior acrescenta a folga de PASSO_INTERMEDIARIO.
+    for(uint32_t i = thread; i < f.quantidade*(INTERMEDIARIO/8); i += TAMANHO_BLOCO_REDUCAO)
+        memoria[i] = origem[i + i / (INTERMEDIARIO/8) * ((PASSO_INTERMEDIARIO - INTERMEDIARIO)/8)];
     __syncthreads();
     const uint32_t onda = thread/32, lane = thread%32, lado = lane%4;
     const uint8_t* pesos = b.reducao + size_t(f.especialista)*BYTES_PESO;
@@ -370,17 +330,11 @@ __device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas 
         #pragma unroll
         for(uint32_t q = 0; q < GeometriaReducao::T; ++q) {
             const uint32_t grupo = lado+4*q;
-            valores[q] = carregar_peso(pesos+GeometriaReducao::template desl_peso<true>(linha,grupo));
-            if constexpr (!DELTA_E8M0) {
-                expoentes[q] = carregar_escala(
-                    b.escala_reducao + exp_off_s + GeometriaReducao::template desl_escala<true>(linha,grupo));
-            }
+            valores[q] = carregar_peso(pesos+GeometriaReducao::desl_peso(linha,grupo));
         }
-        if constexpr (DELTA_E8M0) {
-            const uint32_t w32_base = (exp_off_s >> 5) + (linha / 8u) * uint32_t(GeometriaReducao::T);
-            mxfp4_delta_e8m0::ler_escalas_onda32_lote_delta_e8m0<NUM_SB_MOE_GRANDE, int(GeometriaReducao::T)>(
-                b.escala_reducao, w32_base, lane, expoentes);
-        }
+        const uint32_t w32_base = (exp_off_s >> 5) + (linha / 8u) * uint32_t(GeometriaReducao::T);
+        mxfp4_delta_e8m0::ler_escalas_onda32_lote_delta_e8m0<NUM_SB_MOE_GRANDE, int(GeometriaReducao::T)>(
+            b.escala_reducao, w32_base, lane, expoentes);
         float acumulados[8];
         #pragma unroll
         for(uint32_t j = 0; j < 8; ++j) acumulados[j] = 0.f;
@@ -404,7 +358,7 @@ __device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas 
     }
     const ControleAcumulador controle = obter_controle_acumulador(a, s);
     antecipar();
-    const VezAcumulador vez = esperar_vez_acumulador<ORDEM_ZERO_DIRETA>(a, controle, f, bloco_linhas, tokens_lds, ordens_lds,
+    const VezAcumulador vez = esperar_vez_acumulador(a, controle, f, bloco_linhas, tokens_lds, ordens_lds,
         thread);
     float anteriores[2][8];
     #pragma unroll
@@ -426,78 +380,58 @@ __device__ __forceinline__ void reducao_pequena(Agrupamento a, Bancos b, Saidas 
         #pragma unroll
         for(uint32_t j = 0; j < 8; ++j)
             if(lado == 0 && j < f.quantidade)
-                acumular_parcela_down(controle, tokens_lds[j], linha, ordens_lds[j],
+                acumular_parcela_down(controle, tokens_lds[j], linha,
                     anteriores[ladrilho][j], produtos[ladrilho][j]);
     }
     liberar_vez_acumulador(controle, f, vez);
 }
 
 /**
- * Peso e código E8M0 de um grupo K32 da redução, para o canal da lane.
+ * Peso e código E8M0 de um grupo K32 da redução em voo entre etapas WMMA, em duas fases.
  * @llmdoc Uma matriz (vetores de 1, a forma que bytes_grupo recebe). Pedidos por par de etapas: a lane guarda
- *   o grupo par (lanes 0..15) ou o ímpar (lanes 16..31) do par. Registradores em voo entre a etapa par que
- *   os pede (a do par anterior) e a etapa par seguinte, que os espera.
+ *   o grupo par (lanes 0..15) ou o ímpar (lanes 16..31) do par. Mantém `hi` (`codigos[0]`) e `b0_pre[0]` em voo
+ *   através do `__builtin_amdgcn_sched_barrier(0)` sem bloquear a antecipação de `carregar_peso<false>`.
  */
-/**
- * Peso e código E8M0 de um grupo K32 da redução em voo entre etapas WMMA (especializado para split-phase em Delta-E8M0).
- * @tparam EscalaT `const uint8_t*` no caminho bruto ou `FatiaEscalaDeltaE8M0MoE` no caminho comprimido
- * @llmdoc Uma matriz (vetores de 1). Em Delta-E8M0 mantém `hi` (`codigos[0]`) e `b0_pre[0]` em voo através do
- *   `__builtin_amdgcn_sched_barrier(0)` sem bloquear o prefetch de `carregar_peso<false>`.
- */
-template <typename EscalaT = const uint8_t*>
-struct PesosEtapaReducaoT {
-    uint4 brutos[1];
-    uint32_t codigos[1];
-};
-
-template <>
-struct PesosEtapaReducaoT<FatiaEscalaDeltaE8M0MoE> {
+struct PesosEtapaReducao {
     uint4 brutos[1];
     uint32_t codigos[1];
     uint32_t b0_pre[1];
     uint32_t desl_s;
 };
 
-using PesosEtapaReducao = PesosEtapaReducaoT<const uint8_t*>;
-
 /**
  * Emite as cargas assíncronas de peso e escala de um grupo K32 da redução.
  * @param pesos banco MXFP4 do especialista
- * @param escalas códigos E8M0 do especialista
+ * @param escalas descritor de escala do especialista
  * @param linha canal de saída da lane
  * @param grupo grupo K32 da lane (2*par + lane/16 na redução larga)
- * @return PesosEtapaReducaoT<EscalaT> cargas emitidas em voo
+ * @return PesosEtapaReducao cargas emitidas em voo
  * @throws Não lança; exige bancos e índices válidos.
- * @llmdoc Em Delta-E8M0 dispara apenas as cargas constantes de 32 bits (`hi` e `b0`) sem ALU dependente antes do
+ * @llmdoc Da escala saem só as cargas constantes de 32 bits (`hi` e `b0`), sem ALU dependente antes do
  *   `sched_barrier(0)`.
  */
-template <typename EscalaT>
-__device__ __forceinline__ PesosEtapaReducaoT<std::remove_cv_t<EscalaT>> pedir_pesos_reducao(const uint8_t* pesos, const EscalaT& escalas,
-    uint32_t linha, uint32_t grupo) {
+__device__ __forceinline__ PesosEtapaReducao pedir_pesos_reducao(const uint8_t* pesos,
+    const FatiaEscalaDeltaE8M0MoE& escalas, uint32_t linha, uint32_t grupo) {
     using namespace f3moe;
     using GeometriaReducao = Geometria<INTERMEDIARIO, OCULTO, 4>;
-    using EscSemCV = std::remove_cv_t<EscalaT>;
-    const uint32_t desl_w = GeometriaReducao::template desl_peso<true>(linha, grupo);
-    const uint32_t desl_s = GeometriaReducao::template desl_escala<true>(linha, grupo);
-    if constexpr (std::is_same_v<EscSemCV, FatiaEscalaDeltaE8M0MoE>) {
-        PesosEtapaReducaoT<EscSemCV> p;
-        p.brutos[0] = carregar_peso<false>(pesos + desl_w);
-        p.desl_s = desl_s;
-        mxfp4_delta_e8m0::emitir_escala_fixo_delta_e8m0<NUM_SB_MOE_GRANDE>(
-            escalas.banco, escalas.exp_off_s + desl_s, p.codigos[0], p.b0_pre[0]);
-        return p;
-    } else {
-        return {{carregar_peso<false>(pesos + desl_w)},
-                {carregar_escala_porta_opt<false>(escalas, desl_s)}};
-    }
+    const uint32_t desl_w = GeometriaReducao::desl_peso(linha, grupo);
+    PesosEtapaReducao p;
+    p.desl_s = GeometriaReducao::desl_escala(linha, grupo);
+    p.brutos[0] = carregar_peso<false>(pesos + desl_w);
+    mxfp4_delta_e8m0::emitir_escala_fixo_delta_e8m0<NUM_SB_MOE_GRANDE>(
+        escalas.banco, escalas.exp_off_s + p.desl_s, p.codigos[0], p.b0_pre[0]);
+    return p;
 }
 
-/** No-op para escalas E8M0 brutas na redução larga. */
-__device__ __forceinline__ void resolver_pesos_reducao(PesosEtapaReducaoT<const uint8_t*>&,
-                                                       const uint8_t*) noexcept {}
-
-/** Conclui a decodificação O(1) da escala Delta-E8M0 pré-carregada na redução larga. */
-__device__ __forceinline__ void resolver_pesos_reducao(PesosEtapaReducaoT<FatiaEscalaDeltaE8M0MoE>& atuais,
+/**
+ * Conclui a decodificação da escala Delta-E8M0 pré-carregada na redução larga.
+ * @param atuais cargas pedidas por pedir_pesos_reducao; codigos sai com o código E8M0
+ * @param escalas descritor de escala do especialista
+ * @return void
+ * @throws Não lança.
+ * @llmdoc O asm volatile vazio é o primeiro uso das cargas: a espera cai aqui.
+ */
+__device__ __forceinline__ void resolver_pesos_reducao(PesosEtapaReducao& atuais,
                                                        const FatiaEscalaDeltaE8M0MoE& escalas) noexcept {
     asm volatile("" : "+v"(atuais.codigos[0]), "+v"(atuais.b0_pre[0]));
     atuais.codigos[0] = mxfp4_delta_e8m0::finalizar_escala_fixo_delta_e8m0<NUM_SB_MOE_GRANDE>(
@@ -515,18 +449,14 @@ __device__ __forceinline__ void resolver_pesos_reducao(PesosEtapaReducaoT<FatiaE
  * @throws Não lança; exige descritores e memória admitidos pelo chamador.
  * @llmdoc O mesmo grupo_wmma_tokens por ladrilho da base, com os pontos de ordem dos acumuladores e o acumulador
  *   zero embutido no primeiro WMMA de cada cadeia.
- * @tparam VOPD usa grupo_wmma_tokens_VOPD
  */
-template <uint32_t LADRILHOS, bool VOPD = false>
+template <uint32_t LADRILHOS>
 __device__ __forceinline__ void somar_grupo_reducao(const uint32_t (&pares)[16], float escala, const uint4* leitura,
     f3moe::real8 (&acumulados)[LADRILHOS]) {
     const uint32_t lane = threadIdx.x % 32;
     #pragma unroll
     for(uint32_t j = 0; j < LADRILHOS; ++j) {
-        if constexpr (VOPD)
-            grupo_wmma_tokens_VOPD<true>(pares,leitura + (j*16+(lane&15))*PASSO_LDS_ETAPA,escala,acumulados[j]);
-        else
-            grupo_wmma_tokens<true>(pares,leitura + (j*16+(lane&15))*PASSO_LDS_ETAPA,escala,acumulados[j]);
+        grupo_wmma_tokens(pares,leitura + (j*16+(lane&15))*PASSO_LDS_ETAPA,escala,acumulados[j]);
         fixar_acumulador(acumulados[j]);
     }
 }
@@ -535,7 +465,6 @@ __device__ __forceinline__ void somar_grupo_reducao(const uint32_t (&pares)[16],
  * Desquantiza os pesos da etapa par da redução, com a troca entre meias ondas por ds_swizzle_b32 e os pesos do
  * par seguinte pedidos na etapa par.
  * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
- * @tparam VOPD usa grupo_wmma_tokens_VOPD
  * @tparam ULTIMO_PAR verdadeiro no último par (não pede pesos futuros)
  * @param pesos banco MXFP4 do especialista
  * @param escalas códigos E8M0 do especialista
@@ -548,11 +477,11 @@ __device__ __forceinline__ void somar_grupo_reducao(const uint32_t (&pares)[16],
  * @param acumulados acumuladores por ladrilho
  * @return void
  * @throws Não lança.
- * @llmdoc Porta as otimizações A3.3.3 de porta_expansao.h para reducao.h preservando bits idênticos (δ = 0).
+ * @llmdoc Mesma troca entre meias ondas e mesma antecipação de pesos da porta larga (porta_expansao.h).
  */
-template <uint32_t LADRILHOS, bool VOPD, bool ULTIMO_PAR, typename EscalaT>
-__device__ __forceinline__ void computar_etapa_par_reducao(const uint8_t* pesos, const EscalaT& escalas,
-    uint32_t linha, uint32_t etapa, const uint4* leitura, PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& atuais, PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& seguintes,
+template <uint32_t LADRILHOS, bool ULTIMO_PAR>
+__device__ __forceinline__ void computar_etapa_par_reducao(const uint8_t* pesos, const FatiaEscalaDeltaE8M0MoE& escalas,
+    uint32_t linha, uint32_t etapa, const uint4* leitura, PesosEtapaReducao& atuais, PesosEtapaReducao& seguintes,
     BytesGrupo<1>& impar, f3moe::real8 (&acumulados)[LADRILHOS]) {
     using namespace f3moe;
     const uint32_t lane = threadIdx.x % 32;
@@ -571,13 +500,12 @@ __device__ __forceinline__ void computar_etapa_par_reducao(const uint8_t* pesos,
     impar = bytes_grupo_impar(proprios, outros);
     impar.codigos[0] = outros.codigos[0];
     fixar_bytes_grupo(impar);
-    somar_grupo_reducao<LADRILHOS, VOPD>(pares, escala, leitura, acumulados);
+    somar_grupo_reducao<LADRILHOS>(pares, escala, leitura, acumulados);
 }
 
 /**
  * Consome os bytes ímpares já preparados na etapa par e executa o WMMA da etapa ímpar da redução.
  * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
- * @tparam VOPD usa grupo_wmma_tokens_VOPD
  * @param leitura buffer da etapa ímpar na LDS
  * @param impar bytes altos e código/escala do grupo ímpar
  * @param acumulados acumuladores por ladrilho
@@ -585,7 +513,7 @@ __device__ __forceinline__ void computar_etapa_par_reducao(const uint8_t* pesos,
  * @throws Não lança.
  * @llmdoc Mesmos pares FP16 e escala da etapa par; impar.codigos[0] já guarda os bits FP32 da escala.
  */
-template <uint32_t LADRILHOS, bool VOPD>
+template <uint32_t LADRILHOS>
 __device__ __forceinline__ void computar_etapa_impar_reducao(const uint4* leitura, const BytesGrupo<1>& impar,
     f3moe::real8 (&acumulados)[LADRILHOS]) {
     using namespace f3moe;
@@ -593,13 +521,12 @@ __device__ __forceinline__ void computar_etapa_impar_reducao(const uint4* leitur
     #pragma unroll
     for(uint32_t d = 0; d < 4; ++d) pares_dos_bytes(impar.pares[0][d], impar.impares[0][d], pares + 4 * d);
     const float escala = __uint_as_float(impar.codigos[0]);
-    somar_grupo_reducao<LADRILHOS, VOPD>(pares, escala, leitura, acumulados);
+    somar_grupo_reducao<LADRILHOS>(pares, escala, leitura, acumulados);
 }
 
 /**
  * Superetapa de dois pares de etapas K32 (128 colunas) na redução larga de 1 ou 2 ladrilhos: 1 barreira LDS a cada 4 etapas.
  * @tparam LADRILHOS ladrilhos de 16 tokens (1 ou 2)
- * @tparam VOPD usa grupo_wmma_tokens_VOPD
  * @tparam ULTIMA verdadeiro na última superetapa (sem carga nem gravação futura)
  * @param intermediario FP16 permutado da porta/expansão
  * @param reuniao endereços fixos da reunião de um par
@@ -619,27 +546,27 @@ __device__ __forceinline__ void computar_etapa_impar_reducao(const uint4* leitur
  * @llmdoc Aproveita os 20.480 B já reservados de LDS (UINT4_LDS_REDUCAO = 1280 uint4) para cortar 2× as barreiras
  *   LDS em LADRILHOS = 1 e 2 mantendo a mesma sequência de grupos K32 e δ = 0.
  */
-template <uint32_t LADRILHOS, bool VOPD, bool ULTIMA = false, typename EscalaT>
+template <uint32_t LADRILHOS, bool ULTIMA>
 __device__ __forceinline__ void superetapa2_reducao_larga(const uint16_t* intermediario,
-    const ReuniaoEtapa<lote_par_reducao<LADRILHOS>()>& reuniao, const uint8_t* pesos, const EscalaT& escalas,
-    uint32_t linha, uint32_t etapa, const uint4* leitura, uint4* escrita, PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& pesos_a,
-    PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& pesos_b, BytesGrupo<1>& impar, f3moe::real8 (&acumulados)[LADRILHOS], uint32_t thread) {
+    const ReuniaoEtapa<lote_par_reducao<LADRILHOS>()>& reuniao, const uint8_t* pesos, const FatiaEscalaDeltaE8M0MoE& escalas,
+    uint32_t linha, uint32_t etapa, const uint4* leitura, uint4* escrita, PesosEtapaReducao& pesos_a,
+    PesosEtapaReducao& pesos_b, BytesGrupo<1>& impar, f3moe::real8 (&acumulados)[LADRILHOS], uint32_t thread) {
     static_assert(LADRILHOS == 1 || LADRILHOS == 2, "2-pair superstep only fits in LDS for 1 or 2 tiles");
     constexpr uint32_t PASSO_BUF = uint4_buffer_superetapa<LADRILHOS>();
     uint4 brutos_par0[lote_par_reducao<LADRILHOS>()];
     uint4 brutos_par1[lote_par_reducao<LADRILHOS>()];
-    computar_etapa_par_reducao<LADRILHOS,VOPD,false>(pesos,escalas,linha,etapa,leitura,pesos_a,pesos_b,impar,acumulados);
+    computar_etapa_par_reducao<LADRILHOS,false>(pesos,escalas,linha,etapa,leitura,pesos_a,pesos_b,impar,acumulados);
     __builtin_amdgcn_sched_barrier(0);
-    computar_etapa_impar_reducao<LADRILHOS,VOPD>(leitura + PASSO_BUF,impar,acumulados);
+    computar_etapa_impar_reducao<LADRILHOS>(leitura + PASSO_BUF,impar,acumulados);
     __builtin_amdgcn_sched_barrier(0);
-    computar_etapa_par_reducao<LADRILHOS,VOPD,ULTIMA>(pesos,escalas,linha,etapa + 2,leitura + 2 * PASSO_BUF,
+    computar_etapa_par_reducao<LADRILHOS,ULTIMA>(pesos,escalas,linha,etapa + 2,leitura + 2 * PASSO_BUF,
         pesos_b,pesos_a,impar,acumulados);
     if constexpr (!ULTIMA) {
         pedir_reuniao(intermediario, reuniao, (etapa + 4) * COLUNAS_ETAPA, brutos_par0);
         pedir_reuniao(intermediario, reuniao, (etapa + 6) * COLUNAS_ETAPA, brutos_par1);
     }
     __builtin_amdgcn_sched_barrier(0);
-    computar_etapa_impar_reducao<LADRILHOS,VOPD>(leitura + 3 * PASSO_BUF,impar,acumulados);
+    computar_etapa_impar_reducao<LADRILHOS>(leitura + 3 * PASSO_BUF,impar,acumulados);
     __builtin_amdgcn_sched_barrier(0);
     if constexpr (!ULTIMA) {
         gravar_reuniao_par_reducao<LADRILHOS>(reuniao, brutos_par0, escrita, thread);
@@ -649,9 +576,8 @@ __device__ __forceinline__ void superetapa2_reducao_larga(const uint16_t* interm
 }
 
 /**
- * Superetapa de um par de etapas K32 (64 colunas) na redução larga de 3 ou 4 ladrilhos: 1 barreira LDS por par (A3.3.3).
+ * Superetapa de um par de etapas K32 (64 colunas) na redução larga de 3 ou 4 ladrilhos: 1 barreira LDS por par .
  * @tparam LADRILHOS ladrilhos de 16 tokens (3 ou 4)
- * @tparam VOPD usa grupo_wmma_tokens_VOPD
  * @tparam ULTIMA verdadeiro no último par (sem carga nem gravação futura)
  * @param intermediario FP16 permutado da porta/expansão
  * @param reuniao endereços fixos da reunião de um par
@@ -671,20 +597,20 @@ __device__ __forceinline__ void superetapa2_reducao_larga(const uint16_t* interm
  * @llmdoc Instanciada para LADRILHOS = 3 e 4 (LADRILHOS = 1 e 2 usam superetapa2_reducao_larga de 2 pares por barreira),
  *   mantendo 4*PASSO_BUF <= UINT4_LDS_REDUCAO (20480 B) e δ = 0.
  */
-template <uint32_t LADRILHOS, bool VOPD, bool ULTIMA = false, typename EscalaT>
+template <uint32_t LADRILHOS, bool ULTIMA>
 __device__ __forceinline__ void superetapa_reducao_larga(const uint16_t* intermediario,
-    const ReuniaoEtapa<lote_par_reducao<LADRILHOS>()>& reuniao, const uint8_t* pesos, const EscalaT& escalas,
-    uint32_t linha, uint32_t etapa, const uint4* leitura, uint4* escrita, PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& pesos_atuais,
-    PesosEtapaReducaoT<std::remove_cv_t<EscalaT>>& pesos_seguintes, BytesGrupo<1>& impar, f3moe::real8 (&acumulados)[LADRILHOS], uint32_t thread) {
+    const ReuniaoEtapa<lote_par_reducao<LADRILHOS>()>& reuniao, const uint8_t* pesos, const FatiaEscalaDeltaE8M0MoE& escalas,
+    uint32_t linha, uint32_t etapa, const uint4* leitura, uint4* escrita, PesosEtapaReducao& pesos_atuais,
+    PesosEtapaReducao& pesos_seguintes, BytesGrupo<1>& impar, f3moe::real8 (&acumulados)[LADRILHOS], uint32_t thread) {
     constexpr uint32_t PASSO_BUF = uint4_buffer_superetapa<LADRILHOS>();
     uint4 brutos_par[lote_par_reducao<LADRILHOS>()];
-    computar_etapa_par_reducao<LADRILHOS,VOPD,ULTIMA>(pesos,escalas,linha,etapa,leitura,pesos_atuais,
+    computar_etapa_par_reducao<LADRILHOS,ULTIMA>(pesos,escalas,linha,etapa,leitura,pesos_atuais,
         pesos_seguintes,impar,acumulados);
     if constexpr (!ULTIMA) {
         pedir_reuniao(intermediario, reuniao, (etapa + 2) * COLUNAS_ETAPA, brutos_par);
     }
     __builtin_amdgcn_sched_barrier(0);
-    computar_etapa_impar_reducao<LADRILHOS,VOPD>(leitura + PASSO_BUF, impar, acumulados);
+    computar_etapa_impar_reducao<LADRILHOS>(leitura + PASSO_BUF, impar, acumulados);
     __builtin_amdgcn_sched_barrier(0);
     if constexpr (!ULTIMA) {
         gravar_reuniao_par_reducao<LADRILHOS>(reuniao, brutos_par, escrita, thread);
@@ -694,7 +620,6 @@ __device__ __forceinline__ void superetapa_reducao_larga(const uint16_t* interme
 
 /**
  * Projeção WMMA dos especialistas grandes, até 64 tokens por faixa.
- * @tparam ORDEM_ZERO_DIRETA Omite a consulta do contador somente na ordem 0.
  * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, (quantidade+15)/16, de 1 a 4
  * @param a CSR e coeficientes
  * @param b bancos MXFP4
@@ -733,7 +658,7 @@ __device__ __forceinline__ void superetapa_reducao_larga(const uint16_t* interme
  *   Com tokens_lds e ordens_lds em LDS dedicada, após o laço K a faixa forma o mesmo produto sem contração
  *   (produto_parcela), espera diretamente a vez de cada token (esperar_vez_acumulador, cuja barreira sincroniza o fim
  *   das leituras de memoria), lê todos os acumulados anteriores antes de qualquer gravação, grava anterior + produto
- *   (somar_parcela_acumulada) na linha do token no acumulador [M][OCULTO] e passa a vez (liberar_vez_acumulador).
+ *   (acumular_parcela_down) na linha do token no acumulador [M][OCULTO] e passa a vez (liberar_vez_acumulador).
  *   Índices da thread: o prólogo os tira de indice_thread_item no começo do item e o epílogo de outra chamada
  *   depois da etapa terminal, de modo que nada que só o epílogo lê fica vivo através do laço K. O teste
  *   j*16+2*c+(lane>>4) < quantidade vira 2*c+j*16 < quantidade-(lane>>4) (quantidade >= 1 e lane>>4 <= 1,
@@ -741,16 +666,13 @@ __device__ __forceinline__ void superetapa_reducao_larga(const uint16_t* interme
  *   coeficiente vira j*16 < quantidade-(lane&15) em inteiro com sinal. Mesmas comparações, mesmos endereços,
  *   mesmas operações de ponto flutuante na mesma ordem.
  *   antecipar é chamada uma vez no epílogo, depois das cargas dos coeficientes e logo antes de
- *   esperar_vez_acumulador (faixa antecipada do down VOPD): fora do laço K, sem registrador vivo através dele; o
- *   padrão SemAntecipacaoFaixa não gera instrução.
+ *   esperar_vez_acumulador (faixa antecipada): fora do laço K, sem registrador vivo através dele.
  * @tparam Antecipar functor sem argumentos chamado antes da espera da vez
- * @param antecipar pedido antecipado do item seguinte (padrão vazio)
+ * @param antecipar pedido antecipado do item seguinte
  */
-template <uint32_t LADRILHOS, bool VOPD = false, bool ORDEM_ZERO_DIRETA = false, bool DELTA_E8M0 = false,
-    typename Antecipar = SemAntecipacaoFaixa>
+template <uint32_t LADRILHOS, typename Antecipar>
 __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s, FaixaEspecialista f,
-    uint32_t bloco_linhas, uint4* memoria, uint32_t* tokens_lds, uint32_t* ordens_lds,
-    Antecipar antecipar = Antecipar{}) {
+    uint32_t bloco_linhas, uint4* memoria, uint32_t* tokens_lds, uint32_t* ordens_lds, Antecipar antecipar) {
     using namespace f3moe;
     static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "wide range has one to four tiles");
     const uint32_t thread = indice_thread_item();
@@ -758,19 +680,13 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
     const uint32_t linha = bloco_linhas*CANAIS_ITEM_REDUCAO + onda*16 + (lane&15);
     const uint8_t* const pesos = b.reducao+size_t(f.especialista)*BYTES_PESO;
     const uint32_t exp_off_s = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_ESCALA));
-    const auto escalas = [&]() {
-        if constexpr (DELTA_E8M0) {
-            return FatiaEscalaDeltaE8M0MoE{b.escala_reducao, exp_off_s};
-        } else {
-            return b.escala_reducao+size_t(f.especialista)*BYTES_ESCALA;
-        }
-    }();
+    const FatiaEscalaDeltaE8M0MoE escalas{b.escala_reducao, exp_off_s};
     real8 acumulados[LADRILHOS];
     #pragma unroll
     for(uint32_t j = 0; j < LADRILHOS; ++j)
         #pragma unroll
         for(uint32_t c = 0; c < 8; ++c) acumulados[j][c] = 0.f;
-    PesosEtapaReducaoT<std::remove_cv_t<decltype(escalas)>> pesos_a, pesos_b;
+    PesosEtapaReducao pesos_a, pesos_b;
     BytesGrupo<1> impar;
     {  // laço K em superetapas; o bloco encerra a vida da reunião e dos buffers antes do epílogo
         constexpr uint32_t PASSO_BUF = uint4_buffer_superetapa<LADRILHOS>();
@@ -795,24 +711,24 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
             if constexpr ((ETAPAS_REDUCAO / 4) % 2 == 1) {
                 #pragma unroll 1
                 for(uint32_t etapa = 0; etapa + 4 < ETAPAS_REDUCAO; etapa += 8) {
-                    superetapa2_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
+                    superetapa2_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
                         etapa, conj_a, conj_b, pesos_a, pesos_b, impar, acumulados, thread);
-                    superetapa2_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
+                    superetapa2_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
                         etapa + 4, conj_b, conj_a, pesos_a, pesos_b, impar, acumulados, thread);
                 }
-                superetapa2_reducao_larga<LADRILHOS,VOPD,true>(s.intermediario, reuniao_par, pesos, escalas, linha,
+                superetapa2_reducao_larga<LADRILHOS,true>(s.intermediario, reuniao_par, pesos, escalas, linha,
                     ETAPAS_REDUCAO - 4, conj_a, conj_b, pesos_a, pesos_b, impar, acumulados, thread);
             } else {
                 #pragma unroll 1
                 for(uint32_t etapa = 0; etapa + 8 < ETAPAS_REDUCAO; etapa += 8) {
-                    superetapa2_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
+                    superetapa2_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
                         etapa, conj_a, conj_b, pesos_a, pesos_b, impar, acumulados, thread);
-                    superetapa2_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
+                    superetapa2_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
                         etapa + 4, conj_b, conj_a, pesos_a, pesos_b, impar, acumulados, thread);
                 }
-                superetapa2_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
+                superetapa2_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha,
                     ETAPAS_REDUCAO - 8, conj_a, conj_b, pesos_a, pesos_b, impar, acumulados, thread);
-                superetapa2_reducao_larga<LADRILHOS,VOPD,true>(s.intermediario, reuniao_par, pesos, escalas, linha,
+                superetapa2_reducao_larga<LADRILHOS,true>(s.intermediario, reuniao_par, pesos, escalas, linha,
                     ETAPAS_REDUCAO - 4, conj_b, conj_a, pesos_a, pesos_b, impar, acumulados, thread);
             }
         } else {
@@ -828,14 +744,14 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
             barreira_lds();
             #pragma unroll 1
             for(uint32_t etapa = 0; etapa + 4 < ETAPAS_REDUCAO; etapa += 4) {
-                superetapa_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha, etapa,
+                superetapa_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha, etapa,
                     par_a, par_b, pesos_a, pesos_b, impar, acumulados, thread);
-                superetapa_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha, etapa + 2,
+                superetapa_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha, etapa + 2,
                     par_b, par_a, pesos_b, pesos_a, impar, acumulados, thread);
             }
-            superetapa_reducao_larga<LADRILHOS,VOPD,false>(s.intermediario, reuniao_par, pesos, escalas, linha, ETAPAS_REDUCAO - 4,
+            superetapa_reducao_larga<LADRILHOS,false>(s.intermediario, reuniao_par, pesos, escalas, linha, ETAPAS_REDUCAO - 4,
                 par_a, par_b, pesos_a, pesos_b, impar, acumulados, thread);
-            superetapa_reducao_larga<LADRILHOS,VOPD,true>(s.intermediario, reuniao_par, pesos, escalas, linha, ETAPAS_REDUCAO - 2,
+            superetapa_reducao_larga<LADRILHOS,true>(s.intermediario, reuniao_par, pesos, escalas, linha, ETAPAS_REDUCAO - 2,
                 par_b, par_a, pesos_b, pesos_a, impar, acumulados, thread);
         }
     }
@@ -861,7 +777,7 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
     }
     const ControleAcumulador controle = obter_controle_acumulador(a, s);
     antecipar();
-    const VezAcumulador vez = esperar_vez_acumulador<ORDEM_ZERO_DIRETA>(a, controle, f, bloco_linhas, tokens_lds, ordens_lds,
+    const VezAcumulador vez = esperar_vez_acumulador(a, controle, f, bloco_linhas, tokens_lds, ordens_lds,
         thread_epilogo);
     float anteriores[LADRILHOS][8];
     #pragma unroll
@@ -880,7 +796,7 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
         for(uint32_t c = 0; c < 8; ++c) {
             const uint32_t componente = j*16 + 2*c, token = componente + meia_epilogo;
             if(componente < limite_componentes)
-                acumular_parcela_down(controle, tokens_lds[token], linha, ordens_lds[token],
+                acumular_parcela_down(controle, tokens_lds[token], linha,
                     anteriores[j][c], acumulados[j][c]);
         }
     }
@@ -888,68 +804,7 @@ __device__ __forceinline__ void reducao_larga(Agrupamento a, Bancos b, Saidas s,
 }
 
 /**
- * Executa uma grade limitada sobre os blocos de saída de todas as faixas.
- * @param a CSR pronta
- * @param b bancos
- * @param s intermediário e parcelas
- * @return void
- * @throws Não lança; exige descritores e memória admitidos pelo chamador.
- * @llmdoc LDS de UINT4_LDS_REDUCAO uint4 para intermediário mais tokens_lds e ordens_lds dedicados;
- *   cada parcela tem exatamente um escritor. A faixa larga
- *   tem de 1 a 64 tokens (prefixar_grupos_preparar_faixas corta em TOKENS_POR_FAIXA), logo de 1 a
- *   4 ladrilhos: o último ramo é exatamente o caso de quatro. As barreiras de esperar_vez_acumulador e
- *   liberar_vez_acumulador cercam todas as leituras de LDS do item antes da volta seguinte. Os itens são tomados em
- *   ordem crescente por um bilhete atômico (thread 0, transmitido pela LDS) em vez do passo gridDim.x: todo item
- *   menor que um item tomado já foi tomado por uma CTA em execução, o que dá progresso à espera da vez no
- *   acumulador mesmo se nem todas as CTAs da grade estiverem residentes. A barreira de cada item separa a leitura
- *   do bilhete da gravação seguinte. A ordem das somas de cada parcela não depende de qual CTA faz o item.
- *   ATRIBUTOS_CALCULAR_REDUCAO pede ao alocador pelo menos 8 ondas por SIMD (no máximo 192 VGPR
- *   no gfx1151, arquivo de 1536 VGPR com grânulo de 24); o bloco tem TAMANHO_BLOCO_REDUCAO threads.
- */
-#define ATRIBUTOS_CALCULAR_REDUCAO __attribute__((amdgpu_waves_per_eu(8)))
-#define ATRIBUTOS_CALCULAR_REDUCAO_DELTA_E8M0 __attribute__((amdgpu_waves_per_eu(8)))
-
-template <bool DELTA_E8M0>
-__device__ __forceinline__ void executar_laco_reducao_base(Agrupamento a, Bancos b, Saidas s) {
-    if(*a.erro) return;
-    __shared__ uint4 memoria[UINT4_LDS_REDUCAO];
-    __shared__ uint32_t tokens_lds[TOKENS_POR_FAIXA];
-    __shared__ uint32_t ordens_lds[TOKENS_POR_FAIXA];
-    const uint32_t itens = *a.numero_faixas * ITENS_POR_FAIXA_REDUCAO;
-    __shared__ uint32_t bilhete_lido;
-    uint32_t* const bilhete = obter_controle_acumulador(a, s).bilhete;
-    for(;;) {
-        if(threadIdx.x == 0)
-            bilhete_lido = __hip_atomic_fetch_add(bilhete, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        __syncthreads();
-        const uint32_t item = bilhete_lido;
-        if(item >= itens) break;
-        const FaixaEspecialista f = a.faixas[item / ITENS_POR_FAIXA_REDUCAO];
-        const uint32_t bloco = item % ITENS_POR_FAIXA_REDUCAO;
-        const uint32_t ladrilhos = (f.quantidade+15)/16;
-        if(f.pequeno) reducao_pequena<false,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds);
-        else if(ladrilhos == 1) reducao_larga<1,false,false,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds);
-        else if(ladrilhos == 2) reducao_larga<2,false,false,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds);
-        else if(ladrilhos == 3) reducao_larga<3,false,false,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds);
-        else reducao_larga<4,false,false,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds);
-    }
-}
-
-static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) ATRIBUTOS_CALCULAR_REDUCAO
-void calcular_reducao(Agrupamento a, Bancos b, Saidas s) {
-    executar_laco_reducao_base<false>(a, b, s);
-}
-
-/** Variante Delta-E8M0 lossless de `calcular_reducao` (8 ondas/SIMD <= 192 VGPR, 0 B/lane spill). */
-static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) ATRIBUTOS_CALCULAR_REDUCAO_DELTA_E8M0
-void calcular_reducao_delta_e8m0(Agrupamento a, Bancos b, Saidas s) {
-    executar_laco_reducao_base<true>(a, b, s);
-}
-
-/**
- * Um item do down VOPD: faixa e bloco de CANAIS_ITEM_REDUCAO canais, no corpo pequeno ou largo.
- * @tparam ORDEM_ZERO_DIRETA verdadeiro para omitir leitura do contador na ordem 0 (A3.3.2)
- * @tparam DELTA_E8M0 verdadeiro para decodificar `b.escala_reducao` em Delta-E8M0
+ * Um item da redução: faixa e bloco de CANAIS_ITEM_REDUCAO canais, no corpo pequeno ou largo.
  * @tparam Antecipar functor sem argumentos chamado antes da espera da vez
  * @param a CSR e coeficientes
  * @param b bancos MXFP4
@@ -959,39 +814,44 @@ void calcular_reducao_delta_e8m0(Agrupamento a, Bancos b, Saidas s) {
  * @param memoria LDS com UINT4_LDS_REDUCAO uint4
  * @param tokens_lds LDS dedicada para os tokens da faixa
  * @param ordens_lds LDS dedicada para as ordens da faixa
- * @param antecipar pedido antecipado do item seguinte (padrão vazio)
+ * @param antecipar pedido antecipado do item seguinte
  * @return void
  * @throws Não lança.
- * @llmdoc Unifica o despacho por item de calcular_reducao_VOPD e calcular_reducao_VOPD_primeira_parcela.
+ * @llmdoc A faixa larga tem de 1 a 64 tokens (prefixar_grupos_preparar_faixas corta em TOKENS_POR_FAIXA), logo de 1 a
+ *   4 ladrilhos: o último ramo é exatamente o caso de quatro.
  */
-template <bool ORDEM_ZERO_DIRETA = false, bool DELTA_E8M0 = false, typename Antecipar = SemAntecipacaoFaixa>
-__device__ __forceinline__ void executar_item_reducao_VOPD(Agrupamento a, Bancos b, Saidas s, FaixaEspecialista f,
-    uint32_t bloco, uint4* memoria, uint32_t* tokens_lds, uint32_t* ordens_lds, Antecipar antecipar = Antecipar{}) {
+template <typename Antecipar>
+__device__ __forceinline__ void executar_item_reducao(Agrupamento a, Bancos b, Saidas s, FaixaEspecialista f,
+    uint32_t bloco, uint4* memoria, uint32_t* tokens_lds, uint32_t* ordens_lds, Antecipar antecipar) {
     const uint32_t ladrilhos = (f.quantidade+15)/16;
-    if(f.pequeno) reducao_pequena<ORDEM_ZERO_DIRETA,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
-    else if(ladrilhos == 1) reducao_larga<1,true,ORDEM_ZERO_DIRETA,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
-    else if(ladrilhos == 2) reducao_larga<2,true,ORDEM_ZERO_DIRETA,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
-    else if(ladrilhos == 3) reducao_larga<3,true,ORDEM_ZERO_DIRETA,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
-    else reducao_larga<4,true,ORDEM_ZERO_DIRETA,DELTA_E8M0>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
+    if(f.pequeno) reducao_pequena(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
+    else if(ladrilhos == 1) reducao_larga<1>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
+    else if(ladrilhos == 2) reducao_larga<2>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
+    else if(ladrilhos == 3) reducao_larga<3>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
+    else reducao_larga<4>(a,b,s,f,bloco,memoria,tokens_lds,ordens_lds,antecipar);
 }
 
 /**
- * Laço unificado de despacho VOPD com bilhete e faixa antecipados (A3.3.2).
- * @tparam ORDEM_ZERO_DIRETA verdadeiro em calcular_reducao_VOPD_primeira_parcela, falso em calcular_reducao_VOPD
- * @tparam DELTA_E8M0 verdadeiro para decodificar `b.escala_reducao` em Delta-E8M0
- * @param a CSR e latch de erro
- * @param b bancos MXFP4
+ * Executa uma grade limitada sobre os blocos de saída de todas as faixas.
+ * @param a CSR pronta
+ * @param b bancos
  * @param s intermediário e acumulador
  * @return void
- * @throws Não lança.
- * @llmdoc Compartilhado pelos dois kernels VOPD para garantir bilhete e faixa antecipados também na variante de
- *   primeira parcela direta, respeitando o limite de 1 item futuro por CTA (prova de indução de progresso).
- *   A atualização de bilhete_lido e faixa_lida na thread 0 ocorre em antecipar_faixa (após a barreira de prólogo do
- *   item corrente e antes das barreiras de esperar_vez_acumulador e liberar_vez_acumulador), eliminando a barreira
- *   redundante ao final da volta.
+ * @throws Não lança; exige descritores e memória admitidos pelo chamador.
+ * @llmdoc LDS de UINT4_LDS_REDUCAO uint4 para o intermediário mais tokens_lds e ordens_lds dedicados;
+ *   cada parcela tem exatamente um escritor. As barreiras de esperar_vez_acumulador e
+ *   liberar_vez_acumulador cercam todas as leituras de LDS do item antes da volta seguinte. Os itens são tomados em
+ *   ordem crescente por um bilhete atômico (thread 0, transmitido pela LDS): todo item
+ *   menor que um item tomado já foi tomado por uma CTA em execução, o que dá progresso à espera da vez no
+ *   acumulador mesmo se nem todas as CTAs da grade estiverem residentes. Cada CTA tem no máximo um item futuro em
+ *   mãos: bilhete_lido e faixa_lida são gravados pela thread 0 em antecipar_faixa (depois da barreira de prólogo do
+ *   item corrente e antes das barreiras de esperar_vez_acumulador e liberar_vez_acumulador), sem barreira extra no fim
+ *   da volta. A ordem das somas de cada parcela não depende de qual CTA faz o item.
+ *   amdgpu_waves_per_eu(8) pede ao alocador pelo menos 8 ondas por SIMD (no máximo 192 VGPR
+ *   no gfx1151, arquivo de 1536 VGPR com grânulo de 24); o bloco tem TAMANHO_BLOCO_REDUCAO threads.
  */
-template <bool ORDEM_ZERO_DIRETA, bool DELTA_E8M0 = false>
-__device__ __forceinline__ void executar_laco_reducao_VOPD(Agrupamento a, Bancos b, Saidas s) {
+static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) __attribute__((amdgpu_waves_per_eu(8)))
+void calcular_reducao(Agrupamento a, Bancos b, Saidas s) {
     if(*a.erro) return;
     __shared__ uint4 memoria[UINT4_LDS_REDUCAO];
     __shared__ uint32_t tokens_lds[TOKENS_POR_FAIXA];
@@ -1019,67 +879,9 @@ __device__ __forceinline__ void executar_laco_reducao_VOPD(Agrupamento a, Bancos
                 if(seguinte < itens) faixa_lida = a.faixas[seguinte / ITENS_POR_FAIXA_REDUCAO];
             }
         };
-        executar_item_reducao_VOPD<ORDEM_ZERO_DIRETA, DELTA_E8M0>(
-            a, b, s, f, item % ITENS_POR_FAIXA_REDUCAO, memoria, tokens_lds, ordens_lds, antecipar_faixa);
+        executar_item_reducao(a, b, s, f, item % ITENS_POR_FAIXA_REDUCAO, memoria, tokens_lds, ordens_lds,
+            antecipar_faixa);
     }
 }
 
-static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) ATRIBUTOS_CALCULAR_REDUCAO
-void calcular_reducao_VOPD(Agrupamento a, Bancos b, Saidas s) {
-    executar_laco_reducao_VOPD<false, false>(a, b, s);
-}
-
-/** Variante Delta-E8M0 lossless de `calcular_reducao_VOPD` (8 ondas/SIMD <= 192 VGPR, 0 B/lane spill). */
-static __global__ __launch_bounds__(TAMANHO_BLOCO_REDUCAO) ATRIBUTOS_CALCULAR_REDUCAO_DELTA_E8M0
-void calcular_reducao_VOPD_delta_e8m0(Agrupamento a, Bancos b, Saidas s) {
-    executar_laco_reducao_VOPD<false, true>(a, b, s);
-}
-
-/**
- * Soma as onze parcelas de um (token, coluna) na ordem de referência.
- * @param linhas mapa token para linha compacta [M][PARCELAS]
- * @param parcelas parcelas F32 [linhas compactas][OCULTO]
- * @param token token do bloco
- * @param coluna coluna da saída, de 0 a OCULTO-1
- * @return soma F32 das parcelas, k = 0..PARCELAS-1 a partir de 0
- * @throws Não lança; exige mapa e parcelas completos no mesmo fluxo.
- * @llmdoc Fonte única da soma: combinar_parcelas e a combinação fundida do prefill
- *   (prefill_grande::combinar_parcelas_normar_HC) chamam esta função, então a
- *   expressão de ponto flutuante é a mesma nos dois kernels. As onze cargas vêm
- *   antes das somas no fonte: na combinação fundida, com dez colunas por thread,
- *   carga e soma intercaladas viravam uma ida à memória em série por parcela; em
- *   combinar_parcelas o código gerado é o mesmo de antes. Acumulação FP32
- *   sequencial, sem reassociação no fonte; exige compilação sem fast-math que
- *   reassocie somas.
- */
-__device__ __forceinline__ float somar_parcelas(const uint32_t* linhas, const float* parcelas, uint32_t token,
-                                                uint32_t coluna) {
-    float parcela[PARCELAS];
-    #pragma unroll
-    for(uint32_t k = 0; k < PARCELAS; ++k)
-        parcela[k] = parcelas[size_t(linhas[size_t(token)*PARCELAS+k])*OCULTO+coluna];
-    float acumulado = 0.f;
-    #pragma unroll
-    for(uint32_t k = 0; k < PARCELAS; ++k)
-        acumulado += parcela[k];
-    return acumulado;
-}
-
-/**
- * Soma as onze parcelas do token na ordem de referência.
- * @param e quantidade de tokens
- * @param a mapa token para linha compacta
- * @param s parcelas e saída
- * @return void
- * @throws Não lança; exige descritores e memória admitidos pelo chamador.
- * @llmdoc A soma é a de somar_parcelas. Com o latch de erro ligado não grava a saída.
- */
-static __global__ __launch_bounds__(TAMANHO_BLOCO) void combinar_parcelas(Entrada e, Agrupamento a, Saidas s) {
-    if(*a.erro) return;
-    const size_t elementos = size_t(e.tokens)*OCULTO;
-    for(size_t i = size_t(blockIdx.x)*TAMANHO_BLOCO+threadIdx.x; i < elementos; i += size_t(gridDim.x)*TAMANHO_BLOCO) {
-        const uint32_t token = uint32_t(i/OCULTO), coluna = uint32_t(i%OCULTO);
-        s.saida[i] = somar_parcelas(a.linhas, s.parcelas, token, coluna);
-    }
-}
 } // namespace moe_grande

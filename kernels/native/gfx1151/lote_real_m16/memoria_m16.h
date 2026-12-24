@@ -2,7 +2,7 @@
  * Leiaute de memória e descritores de vagas do executor dedicado de verify em lote (M = 4·V, V ∈ {1, 2, 3, 4}).
  *
  * Responsabilidades:
- * - definir as dimensões derivadas do contrato do verify MTP fora do persistente.hsaco;
+ * - definir as dimensões derivadas do contrato do verify MTP;
  * - fatiar os bancos temporários do verify M = 4·V inteiramente dentro da ArenaM8B já residente (0 B de VRAM extra);
  * - reunir os ponteiros de entrada, estado persistente e saída de cada vaga ativa do lote.
  *
@@ -17,10 +17,8 @@
 #include <stdexcept>
 #include <string>
 #include "../dimensoes_modelo.h"
-#if !defined(PROVA_VERIFY_M16_CPU_STUBS)
 #include "../f3_moe/moe_w4a16_device.h"
 #include "../f3_qsahc/qsahc_device.h"
-#endif
 
 namespace megakernel::lote_real_m16 {
 
@@ -130,27 +128,19 @@ struct BancoVagasVerifyM16 {
     float mscale_yarn = 1.0f;           ///< fator atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
 };
 
-/**
- * Item compacto de trabalho do MoE híbrido (Frente D), ordenado maiores primeiro (WMMA >=9 -> VALU 5..8 -> VALU 1..4).
- *
- * @llmdoc Elimina blocos ociosos e barreiras entre slots pequenos e grandes dentro de um único lançamento por fase.
- */
-struct ItemTrabalhoMoE {
-    uint16_t slot;   ///< índice na TabelaSlots
-    uint8_t tipo;    ///< 0 = VALU n<=4 (4 faixas em V=1), 1 = VALU 5..8, 2 = WMMA n>=9, 3 = VALU n>=9 (modo δ=0 puro), 4 = VALU n<=4 (2 faixas em V>=2)
-    uint8_t faixa;   ///< sub-faixa de ladrilhos/linhas (ou metade de 8 tokens no tipo 3)
-};
+/** Entradas de CustosMoE usadas com V vagas: uma por slot possível e a do total, em blocos inteiros de 4 (um uint4). */
+template <int V>
+inline constexpr int ENTRADAS_CUSTO_MOE = (TOKENS_POR_VAGA * V * f3moe::TOPK + 1 + 1 + 3) / 4 * 4;
 
 /**
- * Fila compacta de itens do MoE construída no final de moe_roteador_topk_fundido_lote_m16 (9 KiB na ArenaM8B).
+ * Custo acumulado dos slots do MoE, escrito no final de moe_roteador_topk_fundido_lote_m16.
  *
- * @llmdoc Dimensionada acima do pior caso teórico de M = 16 (até 18 slots >= 9 e 161 slots totais).
+ * @llmdoc ate[s] é a soma dos custos dos slots anteriores a s, com o do gate+up nos 16 bits baixos e o do down nos 16
+ *   altos; de n_slots em diante, é o total. O custo é o de um passo de ladrilhos do slot. Cada grupo de trabalho acha
+ *   nela a sua fatia, e todas as fatias têm o mesmo custo (moe_percorrer_fatia).
  */
-struct ListaTrabalhoMoE {
-    uint32_t n_gu;
-    uint32_t n_down;
-    ItemTrabalhoMoE gu[768];
-    ItemTrabalhoMoE down[1536];
+struct alignas(16) CustosMoE {
+    uint32_t ate[ENTRADAS_CUSTO_MOE<VAGAS_MAXIMAS>];
 };
 
 /**
@@ -169,7 +159,6 @@ struct ArenaVerifyM16 {
     float* bloco_saida;         ///< F32 [16][2560]
 
     float* gdn_qkvzba;          ///< F32 [16][16480]
-    float* gdn_qk;              ///< F32 [4][16][4][256]
     float* gdn_parcial;         ///< F32 [4][48][4][4][33]
     uint16_t* gdn_norm_saida;   ///< BF16 [16][6144]
 
@@ -191,17 +180,13 @@ struct ArenaVerifyM16 {
     float* ple_gated;           ///< F32 [16][10240]
 
     float* moe_logits;          ///< F32 [16][513] (512 roteados + 1 shared_gate)
-    int32_t* moe_ids;           ///< I32 [16][10]
-    float* moe_pesos;           ///< F32 [16][10]
     f3moe::TabelaSlots* moe_tabela;  ///< TabelaSlots unificada para os M = 4·V tokens
-    ListaTrabalhoMoE* moe_lista;     ///< Fila compacta ordenada de itens do MoE híbrido (Frente D)
+    CustosMoE* moe_custos;           ///< Custo acumulado dos slots, para dividir o MoE em fatias iguais
     uint4* moe_x_fp16;               ///< FP16 [16][2560/8] permutado (convertido 1× no roteador, 0 LDS em n <= 4)
     _Float16* moe_h;            ///< FP16 [16*11][640] permutado
     float* moe_y_slot;          ///< F32 [16*11][2560]
 
     uint32_t* cabeca_x_f16;     ///< U32 [16][1280] (ativação F16 permutada para f3s::calcular_unidade_int8)
-    float* argmax_val;          ///< F32 [16][320]
-    int64_t* argmax_idx;        ///< I64 [16][320]
 
     uint64_t bytes_usados;      ///< total efetivo reservado dentro da ArenaM8B
 };
@@ -253,7 +238,6 @@ inline ArenaVerifyM16 fatiar_arena_verify_m16(uint64_t base, uint64_t capacidade
     a.bloco_saida = reinterpret_cast<float*>(reservar(M * H, sizeof(float)));
 
     a.gdn_qkvzba = reinterpret_cast<float*>(reservar(M * uint64_t(GDN_LINHAS_ENTRADA), sizeof(float)));
-    a.gdn_qk = reinterpret_cast<float*>(reservar(uint64_t(VAGAS_MAXIMAS) * dimensoes_modelo::GDN_CABECAS_QK * TOKENS_POR_VAGA * 256u, sizeof(float)));
     a.gdn_parcial = reinterpret_cast<float*>(reservar(uint64_t(VAGAS_MAXIMAS) * dimensoes_modelo::GDN_CABECAS_V * 4u * TOKENS_POR_VAGA * GDN_PARCIAL_GRUPO, sizeof(float)));
     a.gdn_norm_saida = reinterpret_cast<uint16_t*>(reservar(M * uint64_t(dimensoes_modelo::GDN_DIM_V), sizeof(uint16_t)));
 
@@ -275,17 +259,13 @@ inline ArenaVerifyM16 fatiar_arena_verify_m16(uint64_t base, uint64_t capacidade
     a.ple_gated = reinterpret_cast<float*>(reservar(M * HC_W, sizeof(float)));
 
     a.moe_logits = reinterpret_cast<float*>(reservar(M * uint64_t(f3moe::LINHAS_ROUTER), sizeof(float)));
-    a.moe_ids = reinterpret_cast<int32_t*>(reservar(M * uint64_t(f3moe::TOPK), sizeof(int32_t)));
-    a.moe_pesos = reinterpret_cast<float*>(reservar(M * uint64_t(f3moe::TOPK), sizeof(float)));
     a.moe_tabela = reinterpret_cast<f3moe::TabelaSlots*>(reservar(1u, sizeof(f3moe::TabelaSlots)));
-    a.moe_lista = reinterpret_cast<ListaTrabalhoMoE*>(reservar(1u, sizeof(ListaTrabalhoMoE)));
+    a.moe_custos = reinterpret_cast<CustosMoE*>(reservar(1u, sizeof(CustosMoE)));
     a.moe_x_fp16 = reinterpret_cast<uint4*>(reservar(M * (H / 8u), sizeof(uint4)));
     a.moe_h = reinterpret_cast<_Float16*>(reservar(M * uint64_t(f3moe::LINHAS_TOKEN) * uint64_t(f3moe::INTER), sizeof(_Float16)));
     a.moe_y_slot = reinterpret_cast<float*>(reservar(M * uint64_t(f3moe::LINHAS_TOKEN) * H, sizeof(float)));
 
     a.cabeca_x_f16 = reinterpret_cast<uint32_t*>(reservar(M * (H / 2u), sizeof(uint32_t)));
-    a.argmax_val = reinterpret_cast<float*>(reservar(M * uint64_t(CABECA_FAIXAS_P4), sizeof(float)));
-    a.argmax_idx = reinterpret_cast<int64_t*>(reservar(M * uint64_t(CABECA_FAIXAS_P4), sizeof(int64_t)));
 
     a.bytes_usados = desl;
     return a;

@@ -40,15 +40,13 @@ class BancoDeltaE8M0SessaoHIP;
 /** Retorno unificado das fábricas de executores que implementam `ExecutorServe`. */
 struct ResultadoFabricaExecutor {
     std::unique_ptr<ExecutorServe> executor;
-    std::function<void()> capturar;
-    std::function<std::pair<uint64_t, double>()> resumo;
+    std::function<void()> capturar;  ///< vazia no executor sem grafo
     std::function<void(uint16_t*)> configurar_taps_dflash2;
     uint64_t bytes_arena = 0;
 };
 
 /** Parâmetros para construir `ExecutorVerifyLoteHIP<V>` na sua TU dedicada. */
 struct ParamVerifyLoteFabrica {
-    void* sessao = nullptr;
     const std::vector<Ligacao>* ls_f4 = nullptr;
     const std::vector<Ligacao>* ls_conj = nullptr;
     const std::vector<uint64_t>* end_conj = nullptr;
@@ -62,23 +60,17 @@ struct ParamVerifyLoteFabrica {
     uint32_t paginas_pool_fp8 = 0;
     uint64_t arena_base = 0;
     uint64_t arena_bytes = 0;
-    bool usar_wmma = false;
     ExecutorServe* fallback_engram = nullptr;
 };
 
 /** Parâmetros para construir `ExecutorDraftLoteHIP<V, R>` na sua TU dedicada. */
 struct ParamDraftLoteFabrica {
-    void* sessao = nullptr;
-    int32_t R = 0;
+    int32_t R = 0;  ///< linhas de re-draft fundido (só com uma vaga)
     const std::vector<Ligacao>* ls_forma = nullptr;
     const std::vector<Ligacao>* ls_conj = nullptr;
     const std::vector<uint64_t>* end_conj = nullptr;
     std::vector<const std::vector<uint64_t>*> ends_vagas;
-    std::vector<bool> dedupar_vagas;
     const PesosModeloDraftM16* pesos = nullptr;
-    const uint8_t* base_comum_peso = nullptr;
-    const float* base_comum_escala = nullptr;
-    const int32_t* base_comum_mapa = nullptr;
     int32_t grupos_max_qsa = 0;
     float mscale_yarn = 1.0f;
     uint32_t paginas_pool_fp8 = 0;
@@ -88,7 +80,6 @@ struct ParamDraftLoteFabrica {
 
 /** Parâmetros para construir `ExecutorRedraftAvulsoHIP<R>` na sua TU dedicada. */
 struct ParamRedraftAvulsoFabrica {
-    void* sessao = nullptr;
     int32_t R = 1;
     const std::vector<Ligacao>* ls_forma = nullptr;
     const std::vector<uint64_t>* end_forma = nullptr;
@@ -102,7 +93,6 @@ struct ParamRedraftAvulsoFabrica {
 
 /** Parâmetros para construir `ExecutorPublicarLoteHIP<V>` na sua TU dedicada. */
 struct ParamPublicarLoteFabrica {
-    void* sessao = nullptr;
     const std::vector<Ligacao>* ls_fp = nullptr;
     const std::vector<Ligacao>* ls_conj = nullptr;
     const std::vector<uint64_t>* end_conj = nullptr;
@@ -124,10 +114,6 @@ struct ParamAdaptativoB1Fabrica {
     const std::vector<uint64_t>* end_f4 = nullptr;
     const std::vector<Ligacao>* ls_fd3 = nullptr;
     const std::vector<uint64_t>* end_fd3 = nullptr;
-    bool dedupar_base = false;
-    const uint8_t* base_comum_peso = nullptr;
-    const float* base_comum_escala = nullptr;
-    const int32_t* base_comum_mapa = nullptr;
     const engram::TabelaPLE* tabela_engram = nullptr;
     engram::NivelQuente* quente_engram = nullptr;
     const uint8_t* nivel_quente_dev = nullptr;
@@ -147,7 +133,6 @@ struct ResultadoFabricaDFlash2 {
     uint16_t* taps_brutos = nullptr;
     uint16_t* taps_prefill = nullptr;
     uint64_t bytes_pesos_gpu = 0;
-    int32_t cab_linhas = 0;
     int32_t mx_linhas = 0;
     int32_t cauda_linhas = 0;
 };
@@ -159,12 +144,7 @@ struct ParamDFlash2Fabrica {
     const PesosModeloDraftM16* pesos_d = nullptr;
     const std::vector<Ligacao>* ls_fd3 = nullptr;
     const std::vector<uint64_t>* end_fd3 = nullptr;
-    bool dedupar_base = false;
-    const uint8_t* base_comum_peso = nullptr;
-    const float* base_comum_escala = nullptr;
-    const int32_t* base_comum_mapa = nullptr;
     uint32_t paginas_pool_fp8 = 0;
-    float al_min = 4.30f;
 };
 
 /**
@@ -191,10 +171,9 @@ std::shared_ptr<PesosModeloVerifyM16> criar_pesos_verify_m16_hip(
  * @param ls ligações da forma Fd3
  * @param end endereços GPU da vaga 0
  * @param plano plano de pesos residentes
- * @param base_peso peso INT8 da base comum da cabeça podada
- * @param base_escala escala FP32 da base comum
- * @param base_mapa mapa de IDs da base comum
- * @param elementos_mapa_podada total de linhas do mapa da cabeça podada
+ * @param cabeca_peso lm_head INT8 completa do alvo
+ * @param cabeca_escala escalas FP32 da lm_head
+ * @param selecao IDs crescentes da base da cabeça podada
  * @param yarn_freq_dev frequências YaRN na GPU (ou nullptr)
  * @return std::shared_ptr<PesosModeloDraftM16> descritor compartilhado de pesos do draft
  * @throws std::runtime_error banco ausente ou erro HIP
@@ -202,29 +181,28 @@ std::shared_ptr<PesosModeloVerifyM16> criar_pesos_verify_m16_hip(
 std::shared_ptr<PesosModeloDraftM16> criar_pesos_draft_m16_hip(
     const std::vector<Ligacao>& ls,
     const std::vector<uint64_t>& end,
-    const Plano* plano,
-    const uint8_t* base_peso,
-    const float* base_escala,
-    const int32_t* base_mapa,
-    uint64_t elementos_mapa_podada,
+    const Plano& plano,
+    const uint8_t* cabeca_peso,
+    const float* cabeca_escala,
+    const std::vector<int32_t>& selecao,
     const float* yarn_freq_dev);
 
-/** Constrói `ExecutorVerifyLoteHIP<1>` em `tu/tu_verify_v1_v2.hip`. */
+/** Constrói `ExecutorVerifyLoteHIP<1>` em `tu/tu_verify_v1.hip`. */
 ResultadoFabricaExecutor criar_verify_lote_v1_hip(const ParamVerifyLoteFabrica& p);
-/** Constrói `ExecutorVerifyLoteHIP<2>` em `tu/tu_verify_v1_v2.hip`. */
+/** Constrói `ExecutorVerifyLoteHIP<2>` em `tu/tu_verify_v2.hip`. */
 ResultadoFabricaExecutor criar_verify_lote_v2_hip(const ParamVerifyLoteFabrica& p);
 /** Constrói `ExecutorVerifyLoteHIP<3>` em `tu/tu_verify_v3_v4.hip`. */
 ResultadoFabricaExecutor criar_verify_lote_v3_hip(const ParamVerifyLoteFabrica& p);
 /** Constrói `ExecutorVerifyLoteHIP<4>` em `tu/tu_verify_v3_v4.hip`. */
 ResultadoFabricaExecutor criar_verify_lote_v4_hip(const ParamVerifyLoteFabrica& p);
 
-/** Constrói `ExecutorDraftLoteHIP<1, R>` em `tu/tu_draft_v1.hip`. */
+/** Constrói `ExecutorDraftLoteHIP<1, R>` (`R ∈ 0..3`) em `tu/tu_draft_v1.hip`. */
 ResultadoFabricaExecutor criar_draft_lote_v1_hip(const ParamDraftLoteFabrica& p);
-/** Constrói `ExecutorDraftLoteHIP<2, R>` em `tu/tu_draft_v2.hip`. */
+/** Constrói `ExecutorDraftLoteHIP<2, 0>` em `tu/tu_draft_v2.hip`. */
 ResultadoFabricaExecutor criar_draft_lote_v2_hip(const ParamDraftLoteFabrica& p);
-/** Constrói `ExecutorDraftLoteHIP<3, R>` em `tu/tu_draft_v3.hip`. */
+/** Constrói `ExecutorDraftLoteHIP<3, 0>` em `tu/tu_draft_v3.hip`. */
 ResultadoFabricaExecutor criar_draft_lote_v3_hip(const ParamDraftLoteFabrica& p);
-/** Constrói `ExecutorDraftLoteHIP<4, R>` em `tu/tu_draft_v4.hip`. */
+/** Constrói `ExecutorDraftLoteHIP<4, 0>` em `tu/tu_draft_v4.hip`. */
 ResultadoFabricaExecutor criar_draft_lote_v4_hip(const ParamDraftLoteFabrica& p);
 
 /** Constrói `ExecutorRedraftAvulsoHIP<R>` (`R ∈ 1..3`) em `tu/tu_draft_v1.hip`. */
@@ -250,13 +228,6 @@ struct ResultadoFabricaTorreVisao {
     std::unique_ptr<TorreVisaoServe> torre;
     std::function<std::string(const std::vector<std::array<uint32_t, 3>>&)> motivo_recusa;
 };
-
-/** Consulta se a base MXFP4 da cabeça podada do draft está ativa (`tu/tu_draft_v1.hip`). */
-bool cabeca_draft_mxfp4_ativa_hip();
-/** Retorna a quantidade alvo de linhas da base MXFP4 da cabeça podada (`tu/tu_draft_v1.hip`). */
-int32_t cabeca_draft_mxfp4_linhas_alvo_hip(int32_t total_base);
-/** Seleciona os índices da base MXFP4 da cabeça podada (`tu/tu_draft_v1.hip`). */
-std::vector<int32_t> selecionar_indices_base_cabeca_mxfp4_hip(const std::vector<int32_t>& ids_base, int32_t n_base);
 
 /** Constrói `TorreVisaoServeHIP` em `tu/tu_visao_qwen.hip`. */
 ResultadoFabricaTorreVisao criar_torre_visao_serve_hip(

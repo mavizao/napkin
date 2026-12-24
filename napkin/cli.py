@@ -1,7 +1,7 @@
 """NAPKIN command line: check the machine, download models, install the engine build, run the resident and serve.
 
 Responsabilidades:
-- `doctor`: conferir Windows, GPU e driver, NPU e driver, memória (a divisão da GPU e a RAM física contra a
+- `doctor`: conferir o sistema, GPU e driver, NPU e driver, memória (a divisão da GPU e a RAM física contra a
   exigência de cada modelo do catálogo, ou do modelo pedido em `--model`), energia, arquivo de paginação, disco,
   Python e ROCm SDK e as ferramentas do `build` (só aviso), dizendo o que ajustar em cada item fora do esperado;
 - `pull`: ler `models/catalog.json`, cruzar a exigência de memória medida de cada modelo com a memória da GPU,
@@ -10,8 +10,8 @@ Responsabilidades:
   instalador); modelos com bloco `converter` (ex.: `qwen4-35b-a3b`) são convertidos em streaming na hora do download
   sem PyTorch (`conversor_qwen4.py`, só NumPy), extraindo também a torre de visão em `weights/<id>/vision` quando o
   molde `models/engines/<id>.json` declara `visao`;
-- `build`: compilar o motor de um modelo no Windows e instalar a saída em `kernels/<id>` (módulo `build`);
-- `package`: instalar em `kernels/<id>` o pacote do motor (programas, NPU, seleção do draft, DFlash2 e torre de visão)
+- `build`: compilar o motor de um modelo e instalar a saída em `kernels/<id>` (módulo `build`);
+- `package`: instalar em `kernels/<id>` o pacote do motor (NPU, seleção do draft, DFlash2 e torre de visão)
   a partir de uma pasta de origem, conferido contra o molde `models/engines/<id>.json` (módulo `pacote`);
 - `resident`: achar sozinho o modelo, a pasta de pesos (`weights/<id>`) e a pasta do build (`kernels/<id>`), conferir
   que estão completas, subir o residente dos pesos (módulo `residente`) com `manter_vivo` e Delta-E8M0, gravar o
@@ -19,12 +19,11 @@ Responsabilidades:
   `--foreground` mantém até o Ctrl+C), com `--weights` e `--kernels` só para sobrescrever;
 - `serve --model`: montar a configuração do motor real a partir do registro do residente vivo, do molde e do
   catálogo (`dados/motor`), com o modo lido do residente e as vagas de `--slots`;
-- `resident` e `serve`: traduzir as opções públicas em inglês para o argv interno do residente dos pesos e do
-  servidor HTTP pelas tabelas `TRADUCOES_RESIDENTE` e `TRADUCOES_SERVIDOR`, e executar o processo (ou só mostrar o
-  argv com `--dry-run`).
+- `resident` e `serve`: montar o argv interno do residente dos pesos (`argv_residente`) e do servidor HTTP (pela
+  tabela `TRADUCOES_SERVIDOR`), e executar o processo (ou só mostrar o argv com `--dry-run`).
 
 @package napkin
-@llmdoc Roda no Python do Windows (3.12). Lê o sistema por PowerShell/CIM, sem alterar nada; as versões de driver
+@llmdoc Roda no Windows e no Linux. Lê o sistema por PowerShell/CIM ou `/proc` e `/sys`, sem alterar nada; as versões de driver
         conferidas são as mínimas testadas num Ryzen AI Max+ 395 com 128 GB. Textos para a pessoa e opções da CLI em
         inglês; identificadores em português. A CLI pública aceita só as opções declaradas: grafia interna,
         abreviação, opção repetida ou desconhecida falham no argparse (código 2). Pasta padrão sem pesos ou sem o
@@ -51,7 +50,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .plataforma import eh_windows, memoria_host_total_gb, nomes_artefatos_build
+from .plataforma import eh_windows, memoria_host_livre, memoria_host_total_gb, nomes_artefatos_build
 
 RAIZ = Path(__file__).resolve().parent.parent
 """Pasta do NAPKIN (onde o repositório foi clonado)."""
@@ -129,7 +128,7 @@ CHAVE_CLASSE_VIDEO = r"HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-1
 
 
 TODOS_MODELOS = "all"
-"""Argumento de `napkin pull` que baixa todos os modelos que cabem e os ainda sem medição."""
+"""Argumento de `napkin pull` que baixa todos os modelos que cabem."""
 
 DISCO_VISAO_GB = 3
 """Espaço livre mínimo (em GB) verificado no `pull` quando só a torre de visão falta baixar (~0,85 GiB do shard +
@@ -200,8 +199,7 @@ class Traducao:
 
     @llmdoc `interna` é o modelo das partes do argv interno; `{}` recebe o valor. `tipo` None indica opção sem
             valor (presente → `interna` inteira; ausente → nada). Opção com valor e sem `padrao` só entra no argv
-            interno quando dada, e o padrão do próprio motor vale. `grupo` reúne opções exclusivas entre si, com
-            uma delas obrigatória.
+            interno quando dada, e o padrão do próprio motor vale. `grupo` reúne opções exclusivas entre si.
     """
 
     publica: str
@@ -209,36 +207,11 @@ class Traducao:
     interna: tuple[str, ...]
     ajuda: str
     tipo: Callable[[str], object] | None = None
-    obrigatoria: bool = False
     padrao: object = None
     escolhas: tuple | None = None
     metavar: str | None = None
     grupo: str | None = None
 
-
-TRADUCOES_RESIDENTE = (
-    Traducao("--control", "controle", ("controle={}",), "control pipe name, \\\\.\\pipe\\<NAME> (default: a random "
-             "napkin-<hex> name, recorded in the registry)", texto_nao_vazio, metavar="NAME"),
-    Traducao("--headers", "cabecalhos", ("cabecalhos={}",), "folder with the safetensors headers (engine default: "
-             "the weights folder)", texto_nao_vazio, metavar="DIR"),
-    Traducao("--model-config", "config", ("config={}",), "model config.json (engine default: <weights>/config.json)",
-             texto_nao_vazio, metavar="FILE"),
-    Traducao("--context", "contexto", ("contexto={}",), "context the weight load is declared for (default: the "
-             "model's maximum context from models/catalog.json); the engine allocates the KV cache, and the server "
-             "refuses an engine config whose context differs from it with one slot or exceeds it in the batch",
-             inteiro_positivo, metavar="N"),
-    Traducao("--batch", "lote", ("lote={}",), "simultaneous requests the weight plan is sized for (engine default "
-             "when omitted)", inteiro_positivo, metavar="N"),
-    Traducao("--tokens-per-step", "m", ("m={}",), "tokens per request per step, the MTP width (engine default when "
-             "omitted)", inteiro_positivo, metavar="N"),
-)
-"""Opções públicas de `napkin resident` → chaves `chave=valor` do residente (`ler_opcoes` de residente_pesos.hip).
-
-`pesos=` não está na tabela: sai de `resolver_pesos` (`--model`, `--weights`), enquanto o executável do residente
-sai de `resolver_kernels` (`--kernels`), sem `hsaco=`. O `contexto=` sem `--context` recebe o `context_max` do modelo e o `controle=` sem `--control` recebe um
-nome aleatório em `argv_residente`, que também liga por padrão `manter_vivo=1` e `mxfp4_delta_e8m0=1` (desligáveis
-por `--no-keep-alive` e `--no-delta-e8m0`). As opções de diagnóstico do residente (`rastrear_hip`, `fio_motor`) não
-têm forma pública."""
 
 TRADUCOES_SERVIDOR = (
     Traducao("--host", "endereco", ("--host", "{}"), "listen address (default: 127.0.0.1)",
@@ -306,7 +279,7 @@ def registrar_traducoes(parser: argparse.ArgumentParser, traducoes: tuple[Traduc
     """Registra no parser as opções públicas de uma tabela de tradução.
 
     @param parser Parser do subcomando.
-    @param traducoes Tabela (`TRADUCOES_RESIDENTE` ou `TRADUCOES_SERVIDOR`).
+    @param traducoes Tabela de tradução (`TRADUCOES_SERVIDOR`).
     @return None.
     @llmdoc Opções do mesmo `grupo` vão para um grupo mutuamente exclusivo, opcional: quem usa a tabela decide o que
             fazer sem nenhuma delas (o `serve` escolhe o modelo, `escolher_modelo_servido`).
@@ -322,9 +295,8 @@ def registrar_traducoes(parser: argparse.ArgumentParser, traducoes: tuple[Traduc
             alvo.add_argument(t.publica, dest=t.destino, action=OpcaoUnica, nargs=0, const=True, default=False,
                               help=t.ajuda)
         else:
-            extras = {} if t.grupo is not None else {"required": t.obrigatoria}
             alvo.add_argument(t.publica, dest=t.destino, action=OpcaoUnica, type=t.tipo, default=t.padrao,
-                              choices=t.escolhas, metavar=t.metavar, help=t.ajuda, **extras)
+                              choices=t.escolhas, metavar=t.metavar, help=t.ajuda)
 
 
 def traduzir_opcoes(traducoes: tuple[Traducao, ...], argumentos: argparse.Namespace) -> list[str]:
@@ -387,7 +359,7 @@ def _shard_safetensors_completo(caminho: Path) -> bool:
     @param caminho Caminho do arquivo `.safetensors`.
     @return bool True se o cabeçalho for legível e o tamanho do arquivo corresponder exatamente ao fim dos dados.
     @llmdoc Lê apenas os 8 bytes de tamanho + JSON do cabeçalho (milissegundos mesmo em 123 GB) para recusar
-            shards truncados ou pastas geradas só com cabeçalhos (`conversor_qwen4.py headers`).
+            shards truncados.
     """
     try:
         tamanho_arquivo = caminho.stat().st_size
@@ -584,9 +556,8 @@ def conferir_pesos(pasta: Path, como_corrigir: str) -> dict:
         raise SystemExit(f"{pasta / 'model.safetensors.index.json'} has no weight_map: {baixar}")
     faltam_tensores = [t for t in TENSORES_FORMATO_MOTOR if t not in mapa]
     if faltam_tensores:
-        motivo = modelo.get("conversion") or baixar
         raise SystemExit(f"{pasta} is not in the engine format (the index lacks {', '.join(faltam_tensores)}): "
-                         f"{motivo}")
+                         f"{baixar}")
     arquivos = sorted(set(mapa.values()))
     faltam = [a for a in arquivos if not (pasta / a).is_file()]
     if faltam:
@@ -699,23 +670,14 @@ def argv_residente(argumentos: argparse.Namespace) -> tuple[list[str], dict, int
     @return tuple[list[str], dict, int] Argv (`napkin-resident` do build do modelo seguido das chaves
             `chave=valor`), a entrada do catálogo do modelo e o modo `gdn_mxfp4` pedido (0 sem `--fast`).
     @throws SystemExit Pelas resoluções de pesos e de build, quando algo falta ou `--fast` não tem `fast_mode` no catálogo.
-    @llmdoc `pesos=` vem primeiro, depois as opções da tabela (sem `hsaco=`, pois o NAPKIN executa 100% na biblioteca
-            nativa do motor). Sem `--context`, o contexto é o `context_max` do modelo no catálogo, e sem `--control` o
-            pipe recebe um nome `napkin-<hex>` aleatório. `manter_vivo=1` e `mxfp4_delta_e8m0=1` entram por padrão,
-            salvo `--no-keep-alive` e `--no-delta-e8m0`. Com `--fast`, adiciona `gdn_mxfp4=<fast_mode>` conforme o modo
-            validado em `models/catalog.json`.
+    @llmdoc O contexto declarado é o `context_max` do modelo no catálogo, e o canal de controle recebe um nome
+            `napkin-<hex>` aleatório, que o registro da carga guarda. Com `--fast`, adiciona `gdn_mxfp4=<fast_mode>`
+            conforme o modo validado em `models/catalog.json`.
     """
     modelo, pesos = resolver_pesos(argumentos.model, argumentos.weights)
     executavel = resolver_kernels(modelo, argumentos.kernels)
-    if argumentos.contexto is None:
-        argumentos.contexto = modelo["context_max"]
-    if argumentos.controle is None:
-        argumentos.controle = f"napkin-{secrets.token_hex(16)}"
-    opcoes = traduzir_opcoes(TRADUCOES_RESIDENTE, argumentos)
-    if not argumentos.no_keep_alive:
-        opcoes.append("manter_vivo=1")
-    if not argumentos.no_delta_e8m0:
-        opcoes.append("mxfp4_delta_e8m0=1")
+    opcoes = [f"controle=napkin-{secrets.token_hex(16)}", f"contexto={modelo['context_max']}", "manter_vivo=1",
+              "mxfp4_delta_e8m0=1"]
     modo_gdn = 0
     if argumentos.fast:
         modo_fast = modelo.get("fast_mode")
@@ -856,8 +818,8 @@ def resident(argumentos: argparse.Namespace) -> int:
         return 0
     motor_dll = os.path.join(os.path.dirname(argv[0]), NOME_DLL_MOTOR)
     return modulo_residente.rodar_residente(argv, modelo=modelo, pasta_dados=PASTA_DADOS_RESIDENTE,
-                                            motor_dll=motor_dll, delta_e8m0=not argumentos.no_delta_e8m0,
-                                            gdn_mxfp4=modo_gdn, primeiro_plano=argumentos.foreground)
+                                            motor_dll=motor_dll, gdn_mxfp4=modo_gdn,
+                                            primeiro_plano=argumentos.foreground)
 
 
 def npu_disponivel(estado_residente: dict | None = None) -> tuple[bool, str]:
@@ -915,13 +877,13 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     @return tuple[Path, int] A configuração gerada em `dados/motor` e as vagas.
     @throws SystemExit Modelo sem molde ou com o pacote incompleto, sem residente vivo, residente de outro modelo, sem
             `manter_vivo` ou Delta-E8M0, com um modo `gdn_mxfp4` que não é o normal nem o `fast_mode` do catálogo, ou
-            combinação (vagas, contexto) sem programas ou que não cabe na memória (`pacote.escolher_combinacao`).
+            combinação (vagas, contexto) fora do molde ou que não cabe na memória (`pacote.escolher_combinacao`).
     @llmdoc O modo sai do `estado` gravado no registro pelo `resident` (`gdn_mxfp4_modo`): 0 = normal, o `fast_mode`
             do catálogo = fast. O residente vivo é conferido pelo PID e pela criação (`residente_registrado_vivo`). A
             memória livre da GPU é a do `estado.pronto.livre_GPU` do registro (o residente logo depois da carga). Sem
-            a conferência, a combinação ainda precisa existir nos programas, e o contexto padrão é o maior delas.
-            Na rota `GPU_declarada` (`no_npu=True` ou fallback), o motor não reserva `extrasE3` nem BOs XRT na GPU
-            (`mk395_host.cpp:3371`), reutilizando os buffers de prefill GPU já existentes; portanto a memória medida no
+            a conferência, a combinação ainda precisa existir no molde, e o contexto padrão é o maior delas.
+            Na rota `GPU_declarada` (`no_npu=True` ou fallback), o motor não reserva `extrasE3` nem BOs XRT na GPU,
+            reutilizando os buffers de prefill GPU já existentes; portanto a memória medida no
             molde para `NPU_entrada` é um teto conservador válido para `GPU_declarada`.
     """
     from . import pacote
@@ -950,8 +912,8 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
                          f"'napkin resident --stop' and load {modelo['id']}")
     estado = dados.get("estado") or {}
     if not estado.get("manter_vivo") or not estado.get("mxfp4_delta_e8m0"):
-        raise SystemExit("the running resident was started with --no-keep-alive or --no-delta-e8m0, which the server "
-                         "cannot use: restart it with 'napkin resident --stop' and 'napkin resident' without them")
+        raise SystemExit("the running resident has no keep-alive or no Delta-E8M0, and the server needs both: restart it "
+                         "with 'napkin resident --stop' and 'napkin resident'")
     if "gdn_mxfp4_modo" not in estado:
         raise SystemExit(f"the registry {registro} has no gdn_mxfp4_modo: restart the resident with this version")
     gdn = estado["gdn_mxfp4_modo"]
@@ -969,7 +931,7 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
             raise SystemExit(f"the registry {registro} has no free GPU memory (estado.pronto.livre_GPU): restart the "
                              "resident with this version")
         vagas, contexto = pacote.escolher_combinacao(molde, vagas_pedidas, contexto_pedido, livre_gpu,
-                                                     pacote.memoria_host_livre(), kv_cache=kv_efetivo,
+                                                     memoria_host_livre(), kv_cache=kv_efetivo,
                                                      kv_pool_tokens=kv_pool, incluir_yarn=usar_yarn)
     else:
         vagas = vagas_pedidas if vagas_pedidas is not None else molde["vagas_padrao"]
@@ -1144,7 +1106,7 @@ def perguntar_vagas(modelo_id: str) -> int:
     if not isinstance(livre_gpu, int):
         raise SystemExit("the resident registry has no free GPU memory (estado.pronto.livre_GPU): restart the "
                          "resident with this version")
-    livre_host = pacote.memoria_host_livre()
+    livre_host = memoria_host_livre()
     cabem = []
     for vagas in sorted({v for v, _ in pacote.combinacoes_medidas(molde)}):
         try:
@@ -1526,45 +1488,24 @@ def memoria_fisica_gb() -> float:
         "Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity"))) / 2**30
 
 
-def exigencia_memoria(modelo: dict) -> dict | None:
-    """Exigência de memória medida de um modelo do catálogo.
-
-    @param modelo Entrada do catálogo.
-    @return dict | None `{"gpu": GB de memória dedicada da GPU, "fisica": GB de RAM física}`, ou None quando a
-            exigência ainda não foi medida (`memory.measured` falso).
-    @throws ValueError Se o modelo não tiver o bloco `memory`, ou se estiver marcado como medido sem os dois valores.
-    @llmdoc Modelo sem medição nunca é tratado como "cabe": quem chama decide recusar ou avisar.
-    """
-    memoria = modelo.get("memory")
-    if not isinstance(memoria, dict):
-        raise ValueError(f"{modelo.get('id')}: catalog entry has no 'memory' block")
-    if not memoria.get("measured"):
-        return None
-    gpu, fisica = memoria.get("gpu_dedicated_gb"), memoria.get("physical_ram_gb")
-    if not isinstance(gpu, (int, float)) or not isinstance(fisica, (int, float)):
-        raise ValueError(f"{modelo['id']}: 'memory' is marked measured but lacks gpu_dedicated_gb/physical_ram_gb")
-    return {"gpu": gpu, "fisica": fisica}
-
-
 def memoria_cabe(exigencia: dict, gpu: float, fisica: float) -> bool:
     """Diz se a máquina atende a exigência de memória de um modelo.
 
-    @param exigencia Retorno de `exigencia_memoria` (não None).
+    @param exigencia Bloco `memory` do modelo no catálogo.
     @param gpu Memória dedicada da GPU, em GB.
     @param fisica RAM física, em GB.
     @return bool Verdadeiro quando a divisão da GPU e a RAM física são pelo menos as exigidas.
     @llmdoc Arredonda as leituras para o GB inteiro: o Windows informa 64 GB como 63,9 em algumas máquinas.
     """
-    return round(gpu) >= exigencia["gpu"] and round(fisica) >= exigencia["fisica"]
+    return round(gpu) >= exigencia["gpu_dedicated_gb"] and round(fisica) >= exigencia["physical_ram_gb"]
 
 
 def conferir_memoria(modelo_pedido: str | None) -> Resultado:
     """Confere a divisão da GPU e a RAM física contra a exigência dos modelos do catálogo.
 
     @param modelo_pedido Id do modelo escolhido em `--model`, ou None para conferir contra todos.
-    @return Resultado Com modelo pedido: ok se cabe, aviso se a exigência dele ainda não foi medida, falha se não cabe.
-            Sem modelo pedido: ok listando os modelos medidos que cabem, falha se nenhum cabe. Aviso no WSL2 quando o
-            Windows não responde.
+    @return Resultado Com modelo pedido: ok se cabe, falha se não cabe. Sem modelo pedido: ok listando os modelos que
+            cabem, falha se nenhum cabe. Aviso no WSL2 quando o Windows não responde.
     @throws SystemExit Se o modelo pedido não existir no catálogo.
     @llmdoc A correção sugerida é a divisão da GPU que o modelo pede (Variable Graphics Memory / UMA frame buffer). No
             WSL2 os números são os do Windows, e a RAM da máquina virtual aparece à parte, com a dica do `.wslconfig`.
@@ -1582,22 +1523,19 @@ def conferir_memoria(modelo_pedido: str | None) -> Resultado:
     modelos = carregar_catalogo()
     if modelo_pedido is not None:
         modelo = modelo_por_id(modelo_pedido)
-        exigencia = exigencia_memoria(modelo)
-        if exigencia is None:
-            return Resultado("Memory", "warn", f"{leitura}; {modelo['name']} requirement not measured yet",
-                             modelo["memory"].get("pending", ""))
+        exigencia = modelo["memory"]
         if not memoria_cabe(exigencia, gpu, fisica):
-            return Resultado("Memory", "fail", f"{leitura}; {modelo['name']} needs GPU {exigencia['gpu']} GB of "
-                             f"{exigencia['fisica']} GB",
-                             f"Assign at least {exigencia['gpu']} GB to the GPU (Variable Graphics Memory / UMA frame "
-                             f"buffer) and reboot; {modelo['name']} needs {exigencia['fisica']} GB of RAM.")
+            return Resultado("Memory", "fail", f"{leitura}; {modelo['name']} needs GPU {exigencia['gpu_dedicated_gb']} "
+                             f"GB of {exigencia['physical_ram_gb']} GB",
+                             f"Assign at least {exigencia['gpu_dedicated_gb']} GB to the GPU (Variable Graphics Memory "
+                             f"/ UMA frame buffer) and reboot; {modelo['name']} needs {exigencia['physical_ram_gb']} GB "
+                             "of RAM.")
         return Resultado("Memory", "ok", f"{leitura}; {modelo['name']} fits", dica_wsl)
-    cabem = [m["name"] for m in modelos
-             if (e := exigencia_memoria(m)) is not None and memoria_cabe(e, gpu, fisica)]
+    cabem = [m["name"] for m in modelos if memoria_cabe(m["memory"], gpu, fisica)]
     if not cabem:
-        menor = min((e for m in modelos if (e := exigencia_memoria(m)) is not None), key=lambda e: e["gpu"])
-        return Resultado("Memory", "fail", f"{leitura}; no measured model fits",
-                         f"The smallest measured model needs GPU {menor['gpu']} GB of {menor['fisica']} GB.")
+        menor = min((m["memory"] for m in modelos), key=lambda e: e["gpu_dedicated_gb"])
+        return Resultado("Memory", "fail", f"{leitura}; no model fits",
+                         f"The smallest model needs GPU {menor['gpu_dedicated_gb']} GB of {menor['physical_ram_gb']} GB.")
     return Resultado("Memory", "ok", f"{leitura}; fits: {', '.join(cabem)}", dica_wsl)
 
 
@@ -1756,15 +1694,14 @@ def conferir_ferramentas_build() -> Resultado:
 def config(argumentos: argparse.Namespace) -> int:
     """Mostra, define ou redefine a configuração local em `dados/config.json` (ex.: `weights_dir`).
 
-    @param argumentos Opções (`--weights-dir`, `--show`, `--reset`).
+    @param argumentos Opções (`--weights-dir`, `--reset`); sem nenhuma, mostra a pasta em vigor e a origem dela.
     @return int 0.
-    @throws SystemExit Combinação conflitante de opções (`--weights-dir`, `--reset`, `--show` são mutuamente exclusivas).
+    @throws SystemExit `--weights-dir` junto com `--reset`.
     @llmdoc `dados/config.json` fica sob `/dados/` (fora do Git) e nunca é sobrescrito por `git pull`. A variável de
             ambiente `NAPKIN_WEIGHTS_DIR`, quando definida, sobrescreve `dados/config.json` para a sessão atual.
     """
-    acoes = int(argumentos.weights_dir is not None) + int(bool(argumentos.reset)) + int(bool(argumentos.show))
-    if acoes > 1:
-        raise SystemExit("use only one of --weights-dir, --reset, or --show at a time")
+    if argumentos.weights_dir is not None and argumentos.reset:
+        raise SystemExit("use only one of --weights-dir and --reset at a time")
     if argumentos.reset:
         dados = ler_config_local()
         dados.pop("weights_dir", None)
@@ -1819,7 +1756,7 @@ def doctor(argumentos: argparse.Namespace) -> int:
     @param argumentos Opções da linha de comando (`--weights-root` e `--model`).
     @return int 0 sem falha; 1 com alguma falha.
     @llmdoc Uma conferência que não consegue ler o sistema vira falha com a mensagem do erro, sem parar as demais.
-            Sem `--model`, a memória é conferida contra todos os modelos medidos do catálogo. Sem `--weights-root`,
+            Sem `--model`, a memória é conferida contra todos os modelos do catálogo. Sem `--weights-root`,
             usa `pasta_pesos_raiz()` (`NAPKIN_WEIGHTS_DIR` > `dados/config.json` > `weights/`), com erro de
             `dados/config.json` reportado na conferência de disco sem abortar as demais.
     """
@@ -1847,14 +1784,12 @@ def pull(argumentos: argparse.Namespace) -> int:
     @param argumentos Opções (`model` opcional: id ou `TODOS_MODELOS`; `--weights-root`, `--yes`, `--recommend-only`).
     @return int 0 com os downloads feitos e conferidos, com a escolha cancelada ou, com `--recommend-only`, com a
             recomendação impressa.
-    @throws SystemExit Modelo desconhecido, nenhum modelo medido que caiba, modelo pedido que não cabe, disco
+    @throws SystemExit Modelo desconhecido, nenhum modelo que caiba, modelo pedido que não cabe, disco
             insuficiente para os escolhidos, escolha inválida no menu, e os erros de `baixar_modelo`.
-    @llmdoc Cruza a exigência de memória medida de cada modelo (divisão da GPU e RAM física) e o disco da pasta de
-            pesos com a máquina. O recomendado é o maior modelo medido que cabe (maior exigência de GPU, depois de RAM);
-            modelo sem medição aparece como "not measured" e nunca é recomendado sozinho. Sem `model`, mostra o menu de
-            `escolher_modelos` (com `--yes`, baixa o recomendado sem perguntar); com um id, baixa esse modelo pedindo
-            [y/N] (aviso quando sem medição); com `all`, baixa os que cabem e os sem medição. O disco livre é conferido
-            uma vez contra a soma dos escolhidos cuja pasta ainda não existe (pasta existente = retomada). Modelo já
+    @llmdoc Cruza a exigência de memória de cada modelo (divisão da GPU e RAM física) e o disco da pasta de pesos com a
+            máquina. O recomendado é o maior modelo que cabe (maior exigência de GPU, depois de RAM). Sem `model`,
+            mostra o menu de `escolher_modelos` (com `--yes`, baixa o recomendado sem perguntar); com um id, baixa esse
+            modelo pedindo [y/N]; com `all`, baixa os que cabem. O disco livre é conferido uma vez contra a soma dos escolhidos cuja pasta ainda não existe (pasta existente = retomada). Modelo já
             baixado e completo (`pesos_prontos`) conta como "downloaded": cabe sem exigir disco e não é baixado de novo.
             Imprime o `api_id` de cada um, o id do modelo nas respostas do servidor HTTP.
     """
@@ -1872,36 +1807,29 @@ def pull(argumentos: argparse.Namespace) -> int:
                        if m["id"] in texto_baixados and _visao_pendente_no_pull(raiz / m["id"], m)}
     baixados = texto_baixados - visao_pendentes
     for m in modelos:
-        exigencia = exigencia_memoria(m)
+        exigencia = m["memory"]
         baixado = m["id"] in baixados
         so_visao = m["id"] in visao_pendentes
         disco_preciso = 0 if baixado else (DISCO_VISAO_GB if so_visao else m["disk_gb"])
-        if exigencia is None:
-            sufixo = ", downloaded" if baixado else (", vision missing" if so_visao else "")
-            situacao = "not measured" + sufixo
-        elif (leituras is None or memoria_cabe(exigencia, *leituras)) and livre >= disco_preciso:
+        if (leituras is None or memoria_cabe(exigencia, *leituras)) and livre >= disco_preciso:
             situacao = "downloaded" if baixado else ("fits (vision missing)" if so_visao else "fits")
-            cabem.append((exigencia["gpu"], exigencia["fisica"], m))
+            cabem.append(m)
         else:
             situacao = "does not fit"
         print(f"  {m['id']:<20} {m['name']:<38} {m['status']:<13} {m['disk_gb']:>4} GB  {situacao}")
-    sem_medicao = [m for m in modelos if exigencia_memoria(m) is None]
-    recomendado = max(cabem, key=lambda c: (c[0], c[1]))[2] if cabem else None
+    cabem.sort(key=lambda m: (m["memory"]["gpu_dedicated_gb"], m["memory"]["physical_ram_gb"]), reverse=True)
     perguntar = not argumentos.yes
-    if argumentos.model == TODOS_MODELOS:
-        if recomendado is None:
-            raise SystemExit("no measured model fits this machine; run 'napkin doctor'")
-        escolhidos = [m for *_, m in sorted(cabem, key=lambda c: (c[0], c[1]), reverse=True)] + sem_medicao
-    elif argumentos.model:
+    if argumentos.model and argumentos.model != TODOS_MODELOS:
         escolhido = modelo_por_id(argumentos.model)
-        if exigencia_memoria(escolhido) is None:
-            print(f"\nWarning: {escolhido['memory'].get('pending', 'memory requirement not measured yet')}")
-        elif all(m["id"] != escolhido["id"] for *_, m in cabem):
+        if all(m["id"] != escolhido["id"] for m in cabem):
             raise SystemExit(f"{escolhido['id']} does not fit this machine; run 'napkin doctor --model {escolhido['id']}'")
         escolhidos = [escolhido]
+    elif not cabem:
+        raise SystemExit("no model fits this machine; run 'napkin doctor'")
+    elif argumentos.model == TODOS_MODELOS:
+        escolhidos = list(cabem)
     else:
-        if recomendado is None:
-            raise SystemExit("no measured model fits this machine; run 'napkin doctor'")
+        recomendado = cabem[0]
         print(f"\nRecommended: {recomendado['id']}")
         print(f"API model id when served: {recomendado['api_id']}")
         if argumentos.recommend_only:
@@ -1909,7 +1837,7 @@ def pull(argumentos: argparse.Namespace) -> int:
         if argumentos.yes:
             escolhidos = [recomendado]
         else:
-            escolhidos = escolher_modelos(recomendado, cabem, sem_medicao, baixados, visao_pendentes)
+            escolhidos = escolher_modelos(cabem, baixados, visao_pendentes)
             perguntar = False
     if argumentos.recommend_only:
         for m in escolhidos:
@@ -1967,44 +1895,37 @@ def avisar_hf_token() -> None:
           f"read token at https://huggingface.co/settings/tokens and set it before 'napkin pull':\n{passos}", flush=True)
 
 
-def escolher_modelos(recomendado: dict, cabem: list, sem_medicao: list[dict], baixados: set[str],
-                     visao_pendentes: set[str] | frozenset[str] = frozenset()) -> list[dict]:
+def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set[str]) -> list[dict]:
     """Pergunta à pessoa quais modelos baixar.
 
-    @param recomendado Modelo recomendado (o maior medido que cabe).
-    @param cabem Tuplas (GB de GPU, GB de RAM, modelo) dos modelos medidos que cabem.
-    @param sem_medicao Modelos ainda sem exigência de memória medida.
+    @param cabem Modelos que cabem, do maior para o menor; o primeiro é o recomendado.
     @param baixados Ids dos modelos já baixados e completos.
     @param visao_pendentes Ids cujo texto já está completo e falta apenas a torre de visão (~1 GB).
     @return list[dict] Modelos escolhidos, na ordem do menu; lista vazia quando a pessoa cancela.
     @throws SystemExit Se a resposta não for uma das opções do menu.
     @llmdoc Enter escolhe o recomendado; um número escolhe aquele modelo; `a` escolhe todos os do menu; `q` cancela.
-            O menu traz o recomendado primeiro, depois os demais que cabem e por fim os sem medição; modelo já baixado
-            aparece marcado e não soma no total de `a`.
+            Modelo já baixado aparece marcado e não soma no total de `a`.
     """
-    opcoes = [recomendado] + [m for *_, m in sorted(cabem, key=lambda c: (c[0], c[1]), reverse=True)
-                              if m is not recomendado] + sem_medicao
     print("\nWhich model do you want to download?")
-    for numero, m in enumerate(opcoes, start=1):
-        notas = [n for n, sim in (("recommended", m is recomendado), ("memory not measured yet", m in sem_medicao),
-                                  ("already downloaded", m["id"] in baixados),
+    for numero, m in enumerate(cabem, start=1):
+        notas = [n for n, sim in (("recommended", numero == 1), ("already downloaded", m["id"] in baixados),
                                   ("vision tower missing", m["id"] in visao_pendentes)) if sim]
         gb_item = TAMANHO_VISAO_GB if m["id"] in visao_pendentes else m["disk_gb"]
         print(f"  {numero}) {m['id']}  {gb_item} GB{' (' + ', '.join(notas) + ')' if notas else ''}")
     total_gb = sum(TAMANHO_VISAO_GB if m["id"] in visao_pendentes else m["disk_gb"]
-                   for m in opcoes if m["id"] not in baixados)
+                   for m in cabem if m["id"] not in baixados)
     print(f"  a) all of the above  {total_gb} GB to download")
     print("  q) cancel")
     resposta = input("Choice [1]: ").strip().lower()
     if resposta == "q":
         return []
     if resposta == "a":
-        return opcoes
+        return list(cabem)
     if resposta == "":
-        return [recomendado]
-    if resposta.isdigit() and 1 <= int(resposta) <= len(opcoes):
-        return [opcoes[int(resposta) - 1]]
-    raise SystemExit(f"invalid choice {resposta!r}: answer a number from 1 to {len(opcoes)}, 'a' or 'q'")
+        return [cabem[0]]
+    if resposta.isdigit() and 1 <= int(resposta) <= len(cabem):
+        return [cabem[int(resposta) - 1]]
+    raise SystemExit(f"invalid choice {resposta!r}: answer a number from 1 to {len(cabem)}, 'a' or 'q'")
 
 
 def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
@@ -2014,7 +1935,7 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
     @param raiz Raiz dos pesos.
     @param perguntar Verdadeiro para pedir confirmação [y/N] antes de baixar.
     @return None
-    @throws SystemExit Modelo com bloqueio `conversion`, conversor desconhecido, falha de conversão/download ou pasta
+    @throws SystemExit Conversor desconhecido, falha de conversão/download ou pasta
             baixada que não passa em `conferir_pesos` (ou torre de visão inválida quando exigida pelo molde).
     @llmdoc Modelos já no formato do motor usam `huggingface_hub.snapshot_download`; modelos com bloco `converter`
             usam `conversor_qwen4.py` (só NumPy), com retomada por shard e extração streaming da torre de visão em
@@ -2025,8 +1946,6 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
     from . import pacote
 
     print(f"\n{escolhido['name']}  (API model id when served: {escolhido['api_id']})")
-    if escolhido.get("conversion"):
-        raise SystemExit(f"{escolhido['id']} cannot be downloaded ready to run yet: {escolhido['conversion']}")
     conversor = escolhido.get("converter")
     destino = raiz / escolhido["id"]
     extrair_visao = _modelo_exige_visao_no_pull(escolhido)
@@ -2132,10 +2051,10 @@ def montar_argumentos() -> argparse.ArgumentParser:
     medico.add_argument("--model", help="check the memory against this model id only")
     medico.set_defaults(funcao=doctor)
     cfg_cmd = sub.add_parser("config", allow_abbrev=False,
-                             help="view or set local NAPKIN preferences in dados/config.json (ignored by git pull)")
+                             help="print the weights folder in use and its source, or set it in dados/config.json "
+                             "(ignored by git pull)")
     cfg_cmd.add_argument("--weights-dir", dest="weights_dir", action=OpcaoUnica, type=texto_nao_vazio, default=None,
                          metavar="DIR", help="set the default weights root folder in dados/config.json")
-    cfg_cmd.add_argument("--show", action="store_true", help="print the effective weights_dir and its source")
     cfg_cmd.add_argument("--reset", action="store_true", help="remove weights_dir from dados/config.json (back to weights/)")
     cfg_cmd.set_defaults(funcao=config)
     puxar = sub.add_parser("pull", allow_abbrev=False, help="choose and download a model")
@@ -2155,7 +2074,7 @@ def montar_argumentos() -> argparse.ArgumentParser:
                           help="install the ROCm files needed for compiling, if missing, without asking")
     compilar.set_defaults(funcao=build)
     residente = sub.add_parser("resident", allow_abbrev=False,
-                               help="load the weights on the GPU and keep them there (napkin-resident.exe)")
+                               help="load the weights on the GPU and keep them there")
     residente.add_argument("--model", dest="model", action=OpcaoUnica, type=texto_nao_vazio, default=None,
                            metavar="ID", help="model id (default: the only model downloaded into "
                            f"{PASTA_PESOS_PADRAO}, a menu when there are several, or the model of --weights)")
@@ -2165,16 +2084,9 @@ def montar_argumentos() -> argparse.ArgumentParser:
     residente.add_argument("--kernels", dest="kernels", action=OpcaoUnica, type=texto_nao_vazio, default=None,
                            metavar="DIR", help=f"engine build folder with {NOME_EXECUTAVEL_RESIDENTE} and "
                            f"{NOME_DLL_MOTOR} (default: {PASTA_KERNELS_PADRAO}\\<model id>)")
-    registrar_traducoes(residente, TRADUCOES_RESIDENTE)
     residente.add_argument("--fast", dest="fast", action=OpcaoUnica, nargs=0, const=True, default=False,
                            help="opt-in fast mode: requantize validated GDN/QSA/MTP dense projections to MXFP4 W4A16 "
                            "at load time (uses fast_mode from models/catalog.json; same weights on disk)")
-    residente.add_argument("--no-keep-alive", dest="no_keep_alive", action=OpcaoUnica, nargs=0, const=True,
-                           default=False, help="diagnostics only: unload the weights after each control session "
-                           "(the HTTP server cannot attach to such a resident)")
-    residente.add_argument("--no-delta-e8m0", dest="no_delta_e8m0", action=OpcaoUnica, nargs=0, const=True,
-                           default=False, help="keep the raw MoE E8M0 scale banks instead of the lossless Delta-E8M0 "
-                           "compression (uses ~2.9 GiB more GPU memory)")
     residente.add_argument("--foreground", action="store_true",
                            help="keep the resident attached to this window until Ctrl+C (default: it stays loaded "
                            "in the background and this command returns)")
@@ -2187,7 +2099,7 @@ def montar_argumentos() -> argparse.ArgumentParser:
                             help=f"install the engine package of a model into {PASTA_KERNELS_PADRAO}\\<model id>")
     pacote.add_argument("model", help="model id from models/catalog.json")
     pacote.add_argument("--source", required=True, metavar="DIR",
-                        help="folder with the package layout (programs, npu, draft-selection, dflash2)")
+                        help="folder with the package layout (npu, draft-selection, dflash2)")
     pacote.add_argument("--weights", dest="weights", action=OpcaoUnica, type=Path, default=None, metavar="DIR",
                         help=f"weights folder for extracting/copying the vision tower (default: {PASTA_PESOS_PADRAO}\\<model id>)")
     pacote.add_argument("--record", action="store_true",
@@ -2201,7 +2113,7 @@ def montar_argumentos() -> argparse.ArgumentParser:
     servir = sub.add_parser("serve", allow_abbrev=False, help="start the HTTP server")
     registrar_traducoes(servir, TRADUCOES_SERVIDOR)
     servir.add_argument("--context", dest="contexto", action=OpcaoUnica, type=inteiro_positivo, default=None,
-                        metavar="N", help="with --model: tokens per slot (default: the largest the engine programs "
+                        metavar="N", help="with --model: tokens per slot (default: the largest the engine "
                         "offer for --slots that fits this machine's free GPU memory and RAM)")
     servir.add_argument("--kv-cache", dest="kv_cache", action=OpcaoUnica, choices=("bf16", "fp8"), default=None,
                         help="with --model: QSA KV cache format: bf16 (default, bit-exact) or fp8 (opt-in OCP FP8 "
@@ -2227,7 +2139,7 @@ def principal() -> int:
     """Executa o subcomando pedido.
 
     @return int Código de saída.
-    @llmdoc Ponto de entrada de `python napkin.py`.
+    @llmdoc Ponto de entrada do comando `napkin` e de `python -m napkin`.
     """
     argumentos = montar_argumentos().parse_args()
     return argumentos.funcao(argumentos)

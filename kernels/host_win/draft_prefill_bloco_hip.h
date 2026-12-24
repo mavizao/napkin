@@ -1,26 +1,21 @@
 /**
- * DRAFT-PREFILL-BLOCO: executor HIP do caminho de bloco do draft-prefill MTP e a sua reserva antes do Engram.
+ * DRAFT-PREFILL-BLOCO: executor HIP do draft-prefill MTP e a sua reserva antes do Engram.
  *
  * Responsabilidades:
- * - normas Gemma e soma do prólogo do draft em M linhas por lançamento, com as primitivas draft_a16 do persistente;
+ * - normas Gemma e soma do prólogo do draft em M linhas por lançamento, com as primitivas draft_a16;
  * - calcular o KV do draft de cada sub-bloco do prompt com os kernels de bloco do prefill (embedding + norma Gemma
  *   fundidos em registradores, GEMM WMMA W8A16/MXFP4 F32, soma do prólogo + norma HC fundidas, mistura HC de bloco e
  *   preparação QSA de M linhas) sobre os pesos da camada MTP do re-draft M1 (ExecutorDraftPrefillBlocoHIP);
- * - reservar a arena e os dois eventos temporizados do caminho antes do Engram (ReservaDraftPrefillBlocoHIP).
+ * - reservar a arena e os dois eventos temporizados antes do Engram (ReservaDraftPrefillBlocoHIP).
  *
  * @package megakernel.host_win
- * @llmdoc Só entra em ação com draft_prefill_caminho=bloco; sem a opção nada aqui é construído nem lançado. Origem:
- *   frente A do decode (decode-draft-prefill-m2048-r1), rebaseada na árvore do 262k (CONTEXTO-262K-r4, cópia DEC26-E01-262K) com a lógica
- *   num header próprio e só ganchos no mk395_host.cpp e no modo_serve.h; portada sem mudança de lógica para a DLL de
- *   lote B4 (E01-PORTE-B4-20261202). No lote, uma reserva (arena e eventos) serve às N vagas, porque o draft-prefill
- *   de uma vaga roda na thread dela, com o lote do decode fechado, e termina (uma espera) antes da linha seguinte de
- *   qualquer vaga; cada vaga tem o seu executor, ligado aos caches do draft M1 dela. Bits: as normas do prólogo, a soma e a
- *   preparação QSA são as mesmas funções de device do persistente (mesmos bits por linha para a mesma entrada); os
- *   GEMMs W8A16 (fc_embedding, fc_hidden, HC baixo e cima, entrada QSA) e a norma HC são os de bloco do prefill, com
- *   outra ordem de soma, então o KV do draft pode mudar de bits. A saída greedy é decidida pelo verify.
+ * @llmdoc Uma reserva (arena e eventos) serve às N vagas, porque o draft-prefill de uma vaga roda na thread dela, com o
+ *   lote do decode fechado, e termina (uma espera) antes da linha seguinte de qualquer vaga; cada vaga tem o seu
+ *   executor, ligado aos caches do draft M1 dela. As normas do prólogo, a soma e a preparação QSA são as mesmas funções
+ *   de device do draft do decode; os GEMMs (fc_embedding, fc_hidden, HC baixo e cima, entrada QSA) e a norma HC são os
+ *   de bloco do prefill, com outra ordem de soma. A saída greedy é decidida pelo verify.
  */
 #pragma once
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -48,9 +43,8 @@ static_assert(::draft_a16::THREADS == 128 && ::draft_a16::OCULTO == uint32_t(dim
  * @param pesoF32 o peso é F32
  * @param saida BF16[M][N] contígua
  * @return void
- * @llmdoc Grade M, 128 threads: uma linha por CTA com a primitiva draft_a16::norma_linha do persistente (CORPO 69 a16),
- *   então cada linha sai com os mesmos bits da microjanela para a mesma entrada. A LDS dos 4 parciais é um __shared__
- *   deste kernel.
+ * @llmdoc Grade M, 128 threads: uma linha por CTA com a primitiva draft_a16::norma_linha. A LDS dos 4 parciais é um
+ *   __shared__ deste kernel.
  */
 template <uint32_t N>
 __global__ void __launch_bounds__(128) normar_linhas_draft_bloco(const float* fonte, uint64_t passoFonte,
@@ -64,7 +58,7 @@ __global__ void __launch_bounds__(128) normar_linhas_draft_bloco(const float* fo
 
 /**
  * Funde desquantização do embedding (texto INT8 ou vetor multimodal BF16) com a norma Gemma pre_fc_norm_embedding e
- * gravação de comprimentos em registradores (Onda 9B P9.2, δ = 0).
+ * gravação de comprimentos em registradores (δ = 0).
  *
  * @param entrada descritor EntradaPrefill (tokens, peso, escala, origemPorSlot/vetores opcionais, comprimentos e posicao)
  * @param pesoNorm peso Gemma [OCULTO] (BF16 ou F32)
@@ -143,17 +137,17 @@ __global__ void __launch_bounds__(128) entrada_normar_embedding_draft_bloco(cons
 
 /**
  * Funde soma do prólogo do draft (fc_hidden + fc_embedding) + norma HC pré-atenção + zeragem dos contadores split-K
- * do HC baixo sem materializar nem reler residuoMTP na VRAM (Onda 9B P9.2, δ = 0).
+ * do HC baixo sem materializar nem reler residuoMTP na VRAM (δ = 0).
  *
  * @param fcHidden F32[M][4][OCULTO]
  * @param fcEmbedding F32[M][OCULTO]
  * @param pesoNorma F32[4][OCULTO] (mtp.hc_attn.norma_hc)
- * @param normado destino BF16[M][4][OCULTO]
+ * @param normado destino BF16 [M] tokens de quatro ramos, a cada dimensoes_modelo::PASSO_NORMADO elementos
  * @param contadores contadores split-K do HC baixo seguinte
  * @param quantidadeContadores quantidade de contadores a zerar no bloco (0, 0)
  * @return void
  * @llmdoc Grade (4, M) × 256 threads. Elimina 167,8 MB/sub-bloco de escrita+leitura de residuoMTP (671 MB em 8k),
- *   preservando a mesma soma FP32 RN e a mesma redução RMS de hc_normar_zerando_contadores<false>.
+ *   preservando a mesma soma FP32 RN e a mesma redução RMS de hc_normar_zerando_contadores.
  */
 __global__ void __launch_bounds__(256) somar_prologo_normar_hc_draft_bloco(const float* __restrict__ fcHidden,
     const float* __restrict__ fcEmbedding, const float* __restrict__ pesoNorma, uint16_t* __restrict__ normado,
@@ -194,7 +188,8 @@ __global__ void __launch_bounds__(256) somar_prologo_normar_hc_draft_bloco(const
 #pragma unroll
     for (int e = 0; e < POR; ++e) {
         const int d = t + 256 * e;
-        normado[baseRamo + d] = f3_qsahc::f32_para_bf16(vals[e] * inv * (1.0f + pesos[e]));
+        normado[size_t(linha) * dimensoes_modelo::PASSO_NORMADO + size_t(ramo) * HID + d] =
+            f3_qsahc::f32_para_bf16(vals[e] * inv * (1.0f + pesos[e]));
     }
 }
 
@@ -247,7 +242,7 @@ inline uint64_t bytes_temporarios_HC_draft_bloco(uint32_t linhas) {
  *   (enfileirar_misturador) → entrada QSA (GEMM F32 ATENCAO_LINHAS_ENTRADA×OCULTO) →
  *   prefill_recorrencias::lancar_preparacao_QSA de M linhas com deslocamento_rope 1 (8 ondas/CTA), que grava K, V, raw
  *   e comprimida nos caches do draft. Atenção, o_proj, MoE e cabeça do MTP não entram (o re-draft também os recorta).
- *   Não aloca: arena e eventos vêm da ReservaDraftPrefillBlocoHIP, feita antes do Engram. Com a entrada multimodal da
+ *   Não aloca: a arena vem da ReservaDraftPrefillBlocoHIP, feita antes do Engram. Com a entrada multimodal da
  *   requisição (definir_multimodal), as linhas de imagem recebem o vetor do slot do token (comprimento + 1) e a
  *   preparação QSA gira pelas posições T, H e W desse slot, como o MTP da referência.
  */
@@ -255,10 +250,8 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
     VinculosDraftPrefillBlocoMTP v_;
     OrcamentoDraftPrefillBlocoMTP orcamento_;
     uint64_t arena_ = 0;
-    hipEvent_t inicio_ = nullptr, fim_ = nullptr;
     int64_t* stagingTokens_ = nullptr;
     float* stagingAnteriores_ = nullptr;
-    double ultimoGPU_ = 0.0;
     const prefill_grande::EntradaMultimodalPrefill* multimodal_ = nullptr;  ///< requisição aberta; nulo = texto puro
 
     /**
@@ -376,7 +369,7 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
         const uint64_t bytesContadoresHC = uint64_t(qtdContadoresHC) * sizeof(uint32_t);
         const uint64_t bytesProjecaoHC = prefill_grande::multiplicar_bytes(linhas, dimensoes_modelo::HC_LARGURA * 4);
         const uint64_t bytesFcEmb = prefill_grande::multiplicar_bytes(linhas, dimensoes_modelo::OCULTO * 4);
-        const uint64_t bytesNormadoHC = prefill_grande::multiplicar_bytes(linhas, dimensoes_modelo::HC_LARGURA * 2);
+        const uint64_t bytesNormadoHC = prefill_grande::multiplicar_bytes(linhas, dimensoes_modelo::PASSO_NORMADO * 2);
         constexpr uint64_t bytesPesoNormaHC = uint64_t(dimensoes_modelo::HC_LARGURA) * 4;
         const float* const pesoNormaHC = ponteiro<const float>(v_.normaHC);
         if (prefill_grande::intervalos_sobrepostos(reservaHC.contadores, bytesContadoresHC, projecao, bytesProjecaoHC) ||
@@ -394,8 +387,7 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
             ponteiro<const float>(v_.escalaBaixoHC), ponteiro<const int8_t>(v_.cimaHC),
             ponteiro<const float>(v_.escalaCimaHC)};
         prefill_grande::enfileirar_misturador(pesosHC, linhas, normado, regiao<uint16_t>(o.baixo),
-            regiao<float>(o.injecao), mistura, temporarios.first, temporarios.second, false, nullptr, {}, nullptr, {},
-            nullptr, nullptr, false, contadores);
+            regiao<float>(o.injecao), mistura, temporarios.first, temporarios.second, false, nullptr, contadores);
         densa(v_.entradaQSA, v_.escalaEntradaQSA, mistura, linhas, dimensoes_modelo::ATENCAO_LINHAS_ENTRADA,
               dimensoes_modelo::OCULTO, projecao, v_.mxfp4);
         f3_qsahc::ParamPreparar preparar{};
@@ -413,7 +405,6 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
         preparar.q = regiao<uint16_t>(o.residuo);
         preparar.iq = regiao<float>(o.residuo +
                                     prefill_grande::alinhar_bytes(uint64_t(o.linhas) * dimensoes_modelo::ATENCAO_DIM * 2));
-        preparar.carimbos = nullptr;
         preparar.deslocamento_rope = 1;
         preparar.rope_por_slot = entrada.origemPorSlot ? multimodal_->ropePorSlot : nullptr;
         prefill_recorrencias::lancar_preparacao_QSA(preparar, linhas, false, nullptr, primeiroComprimento);
@@ -422,71 +413,63 @@ class ExecutorDraftPrefillBlocoHIP final : public ExecutorDraftPrefillBlocoMTP {
 
 public:
     /**
-     * Liga vínculos, arena e eventos já reservados.
+     * Liga vínculos e arena já reservada.
      * @param vinculos vínculos da camada MTP (resolver_draft_prefill_bloco)
      * @param orcamento conta da arena (orcar_draft_prefill_bloco)
      * @param arena endereço GPU da arena, alinhado a 256 B
      * @param bytesArena bytes reservados
-     * @param inicio evento temporizado reservado
-     * @param fim evento temporizado reservado
      * @return executor pronto, sem lançar nada
-     * @throws std::runtime_error arena nula, desalinhada ou curta, ou evento ausente
+     * @throws std::runtime_error arena nula, desalinhada ou curta, ou área fixada ausente
      * @llmdoc Não aloca nem libera; a reserva vive até o fim do processo.
      */
     ExecutorDraftPrefillBlocoHIP(const VinculosDraftPrefillBlocoMTP& vinculos,
                                  const OrcamentoDraftPrefillBlocoMTP& orcamento, uint64_t arena, uint64_t bytesArena,
-                                 hipEvent_t inicio, hipEvent_t fim,
                                  int64_t* stagingTokens, float* stagingAnteriores)
-        : v_(vinculos), orcamento_(orcamento), arena_(arena), inicio_(inicio), fim_(fim),
+        : v_(vinculos), orcamento_(orcamento), arena_(arena),
           stagingTokens_(stagingTokens), stagingAnteriores_(stagingAnteriores) {
-        if (!arena || arena % 256 || bytesArena < orcamento.bytes || !inicio || !fim ||
+        if (!arena || arena % 256 || bytesArena < orcamento.bytes ||
             !stagingTokens || !stagingAnteriores)
-            throw std::runtime_error("block draft-prefill arena, events or pinned staging missing or too short");
+            throw std::runtime_error("block draft-prefill arena or pinned staging missing or too short");
     }
 
     /**
      * @copydoc ExecutorDraftPrefillBlocoMTP::executar
      * @llmdoc Todas as conferências e as cópias HOST→GPU (IDs I64 e hidden de fronteira de cada sub-bloco em memória
      *   fixada) antes do primeiro lançamento; depois os lançamentos de todos os sub-blocos no fluxo nulo seguidos da
-     *   marcação pós-bloco `marcar_paginas_omitidas_qsa_draft_bloco` (quando `paginasOmitidasFim > paginasOmitidasInicio`),
-     *   entre os dois eventos, e uma espera. Executar a marcação **depois** de `enfileirar_bloco` garante que o grupo de
+     *   marcação pós-bloco `marcar_paginas_omitidas_qsa_draft_bloco` (quando `paginasOmitidasFim > paginasOmitidasInicio`)
+     *   e uma espera. Executar a marcação **depois** de `enfileirar_bloco` garante que o grupo de
      *   fronteira `paginasOmitidasFim * 4 - 1` (cujo 4º slot `ini - 1` é escrito pela linha 0 do primeiro sub-bloco
      *   executado sobre 3 raws omitidos) receba a sentinela NaN quieto `0x7fc07fc0u`. Em erro no enfileiramento, o fluxo
      *   é esperado antes de relançar a causa (a falha secundária não a substitui).
      */
-    TemposDraftPrefillMTP executar(const std::vector<BlocoDraftPrefillUnidoMTP>& blocos,
-                                   uint32_t paginasOmitidasInicio = 0,
-                                   uint32_t paginasOmitidasFim = 0) override {
+    void executar(const std::vector<BlocoDraftPrefillMTP>& blocos, uint32_t paginasOmitidasInicio = 0,
+                  uint32_t paginasOmitidasFim = 0) override {
         const auto& o = orcamento_;
         if (blocos.empty() || blocos.size() > o.blocos)
             throw std::runtime_error("block draft-prefill with sub-blocks outside the reservation");
         const uint64_t maxPaginas = v_.capacidadeTokens / uint64_t(f3_qsahc::PAGINA);
         if (paginasOmitidasFim > paginasOmitidasInicio && uint64_t(paginasOmitidasFim) > maxPaginas)
             throw std::runtime_error("omitted block draft-prefill pages above the QSA capacity");
-        std::vector<LinhasDraftPrefillBlocoMTP> linhas;
-        linhas.reserve(blocos.size());
         for (const auto& bloco : blocos) {
-            if (!bloco.plano) throw std::runtime_error("block draft-prefill without a plan");
-            linhas.push_back(linhas_draft_prefill_bloco(*bloco.plano, bloco.anterior));
-            const uint64_t quantidade = linhas.back().tokens.size();
+            if (!bloco.linhas || (bloco.linhas->fronteira && !bloco.anterior))
+                throw std::runtime_error("block draft-prefill without rows or without the boundary hidden");
+            const auto& l = *bloco.linhas;
+            const uint64_t quantidade = l.tokens.size();
+            if (!quantidade) continue;
             if (quantidade > o.linhas) throw std::runtime_error("draft-prefill sub-block above the arena capacity");
-            if (quantidade && uint64_t(linhas.back().primeiro_comprimento) + quantidade > v_.capacidadeTokens)
+            if (uint64_t(l.primeiro_comprimento) + quantidade > v_.capacidadeTokens)
                 throw std::runtime_error("block draft-prefill beyond the draft cache capacity");
-            const uint64_t lidas = quantidade - (linhas.back().fronteira ? 1 : 0);
-            if (quantidade && (!bloco.residuo || bloco.residuo % 16 ||
+            const uint64_t lidas = quantidade - (l.fronteira ? 1 : 0);
+            if (!bloco.residuo || bloco.residuo % 16 ||
                 (lidas && bloco.residuo < arena_ + o.bytes &&
-                 arena_ < bloco.residuo + lidas * dimensoes_modelo::HC_LARGURA * 4)))
+                 arena_ < bloco.residuo + lidas * dimensoes_modelo::HC_LARGURA * 4))
                 throw std::runtime_error("block draft-prefill residual is null, misaligned or over the arena");
-            if (quantidade)
-                (void)prefill_grande::chamada_usa_multimodal(multimodal_,
-                                                             int64_t(linhas.back().primeiro_comprimento) + 1, quantidade);
+            (void)prefill_grande::chamada_usa_multimodal(multimodal_, int64_t(l.primeiro_comprimento) + 1, quantidade);
         }
-        TemposDraftPrefillMTP tempos;
-        const auto inicioEnvio = std::chrono::steady_clock::now();
         try {
             // Staging fixado por sub-bloco + hipMemcpyAsync no stream nulo (zero cópia paginável síncrona).
             for (size_t b = 0; b < blocos.size(); ++b) {
-                const auto& l = linhas[b];
+                const auto& l = *blocos[b].linhas;
                 if (l.tokens.empty()) continue;
                 int64_t* dstTok = stagingTokens_ + b * o.linhas;
                 std::memcpy(dstTok, l.tokens.data(), l.tokens.size() * sizeof(int64_t));
@@ -501,9 +484,8 @@ public:
                            "asynchronous copy of the boundary hidden");
                 }
             }
-            exigir(hipEventRecord(inicio_, nullptr), "start event");
             for (size_t b = 0; b < blocos.size(); ++b) {
-                const auto& l = linhas[b];
+                const auto& l = *blocos[b].linhas;
                 if (l.tokens.empty()) continue;
                 enfileirar_bloco(uint32_t(l.tokens.size()), regiao<int64_t>(o.tokens) + b * o.linhas,
                                  l.fronteira ? regiao<float>(o.anteriores) + b * dimensoes_modelo::HC_LARGURA : nullptr,
@@ -517,24 +499,12 @@ public:
                                    ponteiro<uint16_t>(v_.cacheComp), paginasOmitidasInicio, totalGrupos);
                 exigir(hipGetLastError(), "mark omitted QSA pages");
             }
-            exigir(hipEventRecord(fim_, nullptr), "end event");
         } catch (...) {
             (void)hipStreamSynchronize(nullptr);
             throw;
         }
-        tempos.envio_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inicioEnvio).count();
-        const auto inicioConclusao = std::chrono::steady_clock::now();
         exigir(hipStreamSynchronize(nullptr), "completion");
-        tempos.conclusao_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inicioConclusao).count();
-        float ms = 0.0f;
-        exigir(hipEventElapsedTime(&ms, inicio_, fim_), "GPU interval");
-        ultimoGPU_ = ms;
-        return tempos;
     }
-
-    /** @copydoc ExecutorDraftPrefillBlocoMTP::ultimo_GPU_ms */
-    double ultimo_GPU_ms() const override { return ultimoGPU_; }
 
     /**
      * @copydoc ExecutorDraftPrefillBlocoMTP::definir_multimodal
@@ -546,16 +516,13 @@ public:
 };
 
 /**
- * Reserva do caminho de bloco do draft-prefill: arena e dois eventos temporizados, feita antes do Engram.
- * @llmdoc Objeto próprio do servir_mtp e do servir_mtp_lote (uma reserva para as N vagas, que nunca rodam o
- *   draft-prefill ao mesmo tempo), para não tocar a ReservaPrefillGrandeHIP (outras frentes a alteram). A arena
- *   vem do alocador da sessão (mk_alocar) e vive até o fim do processo, como as demais reservas da rota grande; os
- *   eventos são liberados no destrutor. Vazia (nada reservado) quando a opção está desligada.
+ * Reserva do draft-prefill de bloco: arena e áreas fixadas, feita antes do Engram.
+ * @llmdoc Uma reserva para as N vagas, que nunca rodam o draft-prefill ao mesmo tempo. A arena vem do alocador da sessão
+ *   (mk_alocar) e vive até o fim do processo; as áreas fixadas são liberadas no destrutor.
  */
 struct ReservaDraftPrefillBlocoHIP {
     OrcamentoDraftPrefillBlocoMTP orcamento{};
     uint64_t arena = 0;
-    hipEvent_t inicio = nullptr, fim = nullptr;
     int64_t* stagingTokens = nullptr;
     float* stagingAnteriores = nullptr;
 
@@ -564,28 +531,22 @@ struct ReservaDraftPrefillBlocoHIP {
     ReservaDraftPrefillBlocoHIP& operator=(const ReservaDraftPrefillBlocoHIP&) = delete;
 
     /**
-     * Libera os descritores de evento e stagings fixados reservados, nunca buffers ou sessão.
+     * Libera as áreas fixadas (hipHostFree), nunca a arena ou a sessão.
      * @return void
-     * @llmdoc A1.3c: libera stagingTokens e stagingAnteriores (hipHostFree) após concluir eventos.
      */
     ~ReservaDraftPrefillBlocoHIP() {
         if (stagingTokens) (void)hipHostFree(stagingTokens);
         if (stagingAnteriores) (void)hipHostFree(stagingAnteriores);
-        for (auto evento : {inicio, fim}) if (evento) {
-            const auto erro = hipEventDestroy(evento);
-            if (erro != hipSuccess)
-                std::fprintf(stderr, "block draft-prefill event release failed: %s\n", hipGetErrorString(erro));
-        }
     }
 
     /**
-     * Reserva a arena, os eventos e os buffers fixados de staging do caminho de bloco.
+     * Reserva a arena e os buffers fixados de staging do caminho de bloco.
      * @param sessao sessão do runtime dona da alocação (Host::s)
      * @param capacidadeTokens maior chamada do alvo da rota grande (capacidade_tokens_prefill)
-     * @param blocos maior quantidade de sub-blocos numa chamada (LoteDraftPrefillHIP::segmentos_lote)
+     * @param blocos maior quantidade de sub-blocos numa chamada (segmentos_draft_prefill)
      * @return void
-     * @throws std::runtime_error reserva repetida, orçamento, alocação, staging ou evento recusados
-     * @llmdoc A1.3c: aloca stagingTokens e stagingAnteriores em memória fixada (hipHostMallocDefault), um slice
+     * @throws std::runtime_error reserva repetida, orçamento, alocação ou staging recusados
+     * @llmdoc Aloca stagingTokens e stagingAnteriores em memória fixada (hipHostMallocDefault), um slice
      *   por sub-bloco, eliminando hipMemcpy paginável síncrono no caminho quente.
      */
     void reservar(void* sessao, uint32_t capacidadeTokens, size_t blocos) {
@@ -595,14 +556,12 @@ struct ReservaDraftPrefillBlocoHIP {
         orcamento = orcar_draft_prefill_bloco(linhas, uint32_t(blocos), bytes_temporarios_HC_draft_bloco(linhas));
         arena = mk_alocar(sessao, orcamento.bytes);
         if (!arena) throw std::runtime_error(std::string("block draft-prefill arena: ") + mk_erro(sessao));
-        exigir_evento(hipHostMalloc(reinterpret_cast<void**>(&stagingTokens),
-                                    size_t(orcamento.blocos) * size_t(orcamento.linhas) * sizeof(int64_t),
-                                    hipHostMallocDefault));
-        exigir_evento(hipHostMalloc(reinterpret_cast<void**>(&stagingAnteriores),
-                                    size_t(orcamento.blocos) * size_t(dimensoes_modelo::HC_LARGURA) * sizeof(float),
-                                    hipHostMallocDefault));
-        exigir_evento(hipEventCreate(&inicio));
-        exigir_evento(hipEventCreate(&fim));
+        exigir_reserva(hipHostMalloc(reinterpret_cast<void**>(&stagingTokens),
+                                     size_t(orcamento.blocos) * size_t(orcamento.linhas) * sizeof(int64_t),
+                                     hipHostMallocDefault));
+        exigir_reserva(hipHostMalloc(reinterpret_cast<void**>(&stagingAnteriores),
+                                     size_t(orcamento.blocos) * size_t(dimensoes_modelo::HC_LARGURA) * sizeof(float),
+                                     hipHostMallocDefault));
         std::printf("serve reserve_draft_block_before_engram=%llu rows=%u blocks=%u\n",
             (unsigned long long)orcamento.bytes, orcamento.linhas, orcamento.blocos);
         std::fflush(stdout);
@@ -610,15 +569,15 @@ struct ReservaDraftPrefillBlocoHIP {
 
 private:
     /**
-     * Converte erro HIP da criação de evento em exceção.
+     * Converte erro HIP da reserva das áreas fixadas em exceção.
      * @param erro retorno HIP
      * @return void
      * @throws std::runtime_error erro HIP
      * @llmdoc Só HOST.
      */
-    static void exigir_evento(hipError_t erro) {
+    static void exigir_reserva(hipError_t erro) {
         if (erro != hipSuccess)
-            throw std::runtime_error(std::string("block draft-prefill event: ") + hipGetErrorString(erro));
+            throw std::runtime_error(std::string("block draft-prefill pinned staging: ") + hipGetErrorString(erro));
     }
 };
 

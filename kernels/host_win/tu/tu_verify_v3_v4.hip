@@ -21,7 +21,7 @@ namespace {
  *
  * @tparam V quantidade de vagas (`3` ou `4`)
  * @param p parâmetros de ligação, pesos e arena
- * @return ResultadoFabricaExecutor executor e callbacks de captura/resumo/taps
+ * @return ResultadoFabricaExecutor executor e callbacks de captura e taps
  * @throws std::runtime_error parâmetros inválidos ou erro HIP
  */
 template <int V>
@@ -39,13 +39,12 @@ ResultadoFabricaExecutor fabricar_verify_v(const ParamVerifyLoteFabrica& p) {
     banco.grupos_max_qsa = p.grupos_max_qsa;
     banco.mscale_yarn = p.mscale_yarn;
     auto ptr = std::make_unique<ExecutorVerifyLoteHIP<V>>(
-        p.sessao, *p.ls_conj, *p.end_conj, *p.pesos, banco, p.arena_base, p.arena_bytes,
-        p.usar_wmma, p.fallback_engram);
+        *p.ls_conj, *p.end_conj, *p.pesos, banco, p.arena_base, p.arena_bytes,
+        p.fallback_engram);
     auto* raw = ptr.get();
     ResultadoFabricaExecutor r{};
     r.bytes_arena = raw->bytes_arena_usados();
     r.capturar = [raw] { raw->capturar(); };
-    r.resumo = [raw] { return std::pair<uint64_t, double>{raw->lancamentos, raw->captura_ms}; };
     r.configurar_taps_dflash2 = [raw](uint16_t* taps) { raw->configurar_taps_dflash2(taps); };
     r.executor = std::move(ptr);
     return r;

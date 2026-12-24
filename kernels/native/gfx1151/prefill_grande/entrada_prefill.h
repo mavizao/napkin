@@ -72,26 +72,6 @@ inline EntradaPrefill com_multimodal(EntradaPrefill entrada, const EntradaMultim
 }
 
 /**
- * Confere uma entrada completa antes de reservar ou zerar estado de sequência.
- * @param tokens todos os tokens do bloco
- * @param posicao primeira posição absoluta
- * @param capacidadeTokens contexto físico já reservado
- * @return void
- * @throws std::runtime_error tamanho, vocabulário ou contexto inválido
- * @llmdoc Vocabulário do checkpoint do porte: 248320. Não converte nem trunca IDs.
- */
-inline void conferir_tokens(const std::vector<int64_t>& tokens, int64_t posicao, uint64_t capacidadeTokens) {
-    conferir_quantidade_prefill(tokens.size());
-    if (posicao < 0 || uint64_t(posicao) > capacidadeTokens ||
-        tokens.size() > capacidadeTokens - uint64_t(posicao) ||
-        capacidadeTokens > uint64_t(INT32_MAX))
-        throw std::runtime_error("prefill input beyond the reserved physical context");
-    for (int64_t token : tokens)
-        if (token < 0 || token >= dimensoes_modelo::VOCABULARIO)
-            throw std::runtime_error("prefill token outside the vocabulary");
-}
-
-/**
  * Expande uma linha de embedding INT8 em quatro ramos HC.
  * @param entrada ponteiros e primeira posição
  * @return void
@@ -132,29 +112,6 @@ __global__ void __launch_bounds__(128) expandir_embedding(EntradaPrefill entrada
         }
     }
     if (threadIdx.x == 0) entrada.comprimentos[linha] = entrada.posicao + int32_t(linha);
-}
-
-/**
- * Materializa em BF16 as linhas da tabela de embedding de uma lista de IDs, com a expressão exata do lookup.
- * @param ids IDs I64 [linhas], já conferidos contra o vocabulário
- * @param peso tabela INT8 [VOCABULARIO][OCULTO]
- * @param escala escalas F32 [VOCABULARIO]
- * @param saida BF16 [linhas][OCULTO]
- * @return void
- * @throws Não lança no device; o HOST confere forma e lançamento.
- * @llmdoc Grade (linhas), 128 threads. saida = f32_para_bf16(__fmul_rn(float(q), escala)), o mesmo BF16 que o lookup de
- *   expandir_embedding converte para FP32: a fonte de prova `ids` da entrada multimodal (equivalência entre o caminho
- *   por vetor e o caminho por ID) usa estes vetores.
- */
-__global__ void __launch_bounds__(128) materializar_vetores_de_ids(const int64_t* ids, const int8_t* peso,
-                                                                  const float* escala, uint16_t* saida) {
-    const uint32_t linha = blockIdx.x;
-    const uint64_t token = uint64_t(ids[linha]);
-    const int8_t* origem = peso + token * dimensoes_modelo::OCULTO;
-    const float s = escala[token];
-    uint16_t* destino = saida + uint64_t(linha) * dimensoes_modelo::OCULTO;
-    for (uint32_t d = threadIdx.x; d < uint32_t(dimensoes_modelo::OCULTO); d += blockDim.x)
-        destino[d] = f3_qsahc::f32_para_bf16(__fmul_rn(float(origem[d]), s));
 }
 
 /**
@@ -219,29 +176,6 @@ inline void enfileirar_entrada(const EntradaPrefill& entrada, uint64_t bytesToke
     const hipError_t erro = hipGetLastError();
     if (erro != hipSuccess)
         throw std::runtime_error(std::string("embedding prefill: ") + hipGetErrorString(erro));
-}
-
-/**
- * Enfileira a materialização BF16 das linhas da tabela de embedding de uma lista de IDs (fonte de prova `ids`).
- * @param ids IDs I64 [linhas] no device, já conferidos contra o vocabulário pelo HOST
- * @param linhas linhas a materializar (pelo menos 1)
- * @param peso tabela INT8 [VOCABULARIO][OCULTO]
- * @param escala escalas F32 [VOCABULARIO]
- * @param saida BF16 [linhas][OCULTO], alinhada a 16 bytes
- * @param stream fluxo ordenado antes do prefill que lê os vetores
- * @return void
- * @throws std::runtime_error ponteiro nulo, desalinhado, zero linhas ou lançamento recusado
- * @llmdoc Não sincroniza. Os bits saem iguais aos do BF16 do lookup (materializar_vetores_de_ids).
- */
-inline void enfileirar_vetores_de_ids(const int64_t* ids, uint32_t linhas, const int8_t* peso, const float* escala,
-                                      uint16_t* saida, hipStream_t stream) {
-    if (!ids || !peso || !escala || !saida || !linhas || (reinterpret_cast<uintptr_t>(ids) & 7u) ||
-        (reinterpret_cast<uintptr_t>(saida) & 15u))
-        throw std::runtime_error("proof vectors per ID: pointer null, misaligned or without rows");
-    hipLaunchKernelGGL(materializar_vetores_de_ids, dim3(linhas), dim3(128), 0, stream, ids, peso, escala, saida);
-    const hipError_t erro = hipGetLastError();
-    if (erro != hipSuccess)
-        throw std::runtime_error(std::string("proof vectors per ID: ") + hipGetErrorString(erro));
 }
 
 }  // namespace megakernel::prefill_grande

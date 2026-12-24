@@ -31,16 +31,17 @@ namespace megakernel::prefill_denso {
  * @param contador banco de um uint32_t, exclusivo da execução.
  * @param resultado banco de um f3s::ResultadoCabeca.
  * @param fluxo stream de execução ou captura.
+ * @param sorteio como pontuar os tokens; `SEM_SORTEIO` dá o maior logit.
  * @return Nada; resultado fica pronto após a execução no stream.
  * @throws std::invalid_argument Bancos, alinhamento ou capacidades inválidos.
  * @throws std::runtime_error Falha na preparação ou no lançamento HIP.
- * @llmdoc Chama cabeca_int8_topk<1,1> sem cronômetro, com a mesma aritmética do
- *   caminho completo M1. Não liga os kernels de triagem/refino estatísticos.
+ * @llmdoc Chama cabeca_int8_topk<1,1>, com a mesma aritmética do caminho completo M1.
  */
 inline void lancar_cabeca_prompt(int tokens, uint32_t blocos, const int8_t* peso, const float* escala,
                                  const uint16_t* ativacoes, f3s::ResultadoCabeca* parciais,
                                  uint64_t capacidadeParciais, uint32_t* contador,
-                                 f3s::ResultadoCabeca* resultado, hipStream_t fluxo) {
+                                 f3s::ResultadoCabeca* resultado, hipStream_t fluxo,
+                                 const megakernel::amostragem::SorteioDaLinha& sorteio) {
     const PlanoCabecaPrompt plano = planejar_cabeca_prompt(tokens, blocos);
     static_assert(sizeof(f3s::ResultadoCabeca) == 8, "head result requires a 32-bit key and id");
     if (!peso || !escala || !ativacoes || !parciais || !contador || !resultado ||
@@ -53,7 +54,7 @@ inline void lancar_cabeca_prompt(int tokens, uint32_t blocos, const int8_t* peso
     const uint16_t* ultima = ativacoes + uint64_t(tokens - 1) * dimensoes_modelo::OCULTO;
     f3s::cabeca_int8_topk<1, 1><<<blocos, f3s::CAB_BLOCO, 0, fluxo>>>(
         reinterpret_cast<const uint8_t*>(peso), escala, ultima, dimensoes_modelo::VOCABULARIO, parciais, contador,
-        resultado, nullptr);
+        resultado, sorteio);
     exigir_densa_hip(hipGetLastError(), "launch prompt final head");
 }
 

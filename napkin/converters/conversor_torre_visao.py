@@ -8,11 +8,9 @@ Responsabilidades:
   - gravar ao lado o recibo `torre_visao.json` (origem, quantidade de tensores e bytes, e a lista com nome, forma e
     shard de origem).
 
-Uso: `python -I -m napkin.converters.conversor_torre_visao <pasta do checkpoint> <pasta de saída>`; por exemplo
-`weights\\qwen3.8-flash-next kernels\\qwen3.8-flash-next\\vision`.
-
-@package megakernel.modelo
-@llmdoc O carregador do motor lê este shard por host_win/torre_visao.h (montar_plano_torre_visao), que exige os 333
+@package napkin.converters.conversor_torre_visao
+@llmdoc Chamado pela instalação do pacote (`napkin.pacote`), de `weights\\<id>` para `kernels\\<id>\\vision`.
+  O carregador do motor lê este shard por host_win/torre_visao.h (montar_plano_torre_visao), que exige os 333
   tensores do vision_config em BF16. Os pesos de texto não são tocados: o plano de texto (host_win/leiaute_pesos.h)
   segue descartando `model.visual.*` dos shards do checkpoint, e este shard fica fora da pasta do checkpoint. A cópia
   vai para um arquivo temporário na pasta de saída e só é renomeada no fim, então um shard pela metade nunca fica com
@@ -24,8 +22,6 @@ import json
 import math
 import os
 import struct
-import sys
-from pathlib import Path
 
 PREFIXO_VISUAL = "model.visual."
 PEDACO_COPIA = 64 << 20
@@ -141,21 +137,13 @@ def gravar(pasta, saida, plano):
     return recibo
 
 
-def principal(argumentos):
-    """Ponto de entrada.
+def extrair_torre_visao(pasta, saida):
+    """Extrai a torre de visão de um checkpoint local.
 
-    @param argumentos: [pasta do checkpoint, pasta de saída]
-    @return: 0 em sucesso
-    @raises RuntimeError: uso inválido ou falha de leitura
+    @param pasta: Path da pasta do checkpoint
+    @param saida: Path da pasta de saída
+    @return: None
+    @raises RuntimeError: falha de leitura ou checkpoint fora do contrato
     """
-    if len(argumentos) != 2:
-        raise RuntimeError("usage: conversor_torre_visao.py <checkpoint folder> <output folder>")
-    pasta, saida = Path(argumentos[0]), Path(argumentos[1])
-    plano = planejar(pasta)
-    recibo = gravar(pasta, saida, plano)
+    recibo = gravar(pasta, saida, planejar(pasta))
     print(f"Vision tower: {recibo['tensores']} tensors, {recibo['bytes_tensores']} bytes in {recibo['shard']}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(principal(sys.argv[1:]))

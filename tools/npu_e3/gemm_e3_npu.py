@@ -1,4 +1,4 @@
-"""E3 da NPU: GEMM com DMA que alimenta o microkernel v2 da NPU-PORTOES (pares A16 e variante C BF16 por fatia de K).
+"""E3 da NPU: GEMM com DMA que alimenta o microkernel v2 da NPU-PORTOES (variante C BF16 por fatia de K).
 
 Responsabilidades:
 - `montar`: desenho IRON de 32 unidades (4 linhas × 8 colunas) com o C parado na L1 durante todo o K e buffer
@@ -6,38 +6,26 @@ Responsabilidades:
   difusão para as 8 unidades da linha; o B chega em ladrilhos k × n, em difusão para as 4 unidades da coluna; A e B
   passam pela memtile; o C das 4 unidades da coluna é juntado na memtile e sai para a DDR em ladrilhos 8 × 8 em
   linha maior (a matriz [M][N] em blocos de 8 × 8, cada bloco com 64 valores em linha maior);
-- leiautes do host: A já em bfp16ebs8 (pares alto/resto ou um termo) na ordem exata em que as unidades consomem, B
-  (W INT8 exato em bfp16ebs8) idem, e a leitura do C em ladrilhos 8 × 8 de volta para [M][N];
-- CLI: `compilar` (só gera xclbin e instruções), `tempo` (dados sintéticos: mediana de chamadas start→wait, despacho
-  vazio, TOPS úteis) e `conferir` (pesos e ativações reais, grava o acumulador para `comparar_conferencia.py`).
+- `nome_artefato`: nome do xclbin e das instruções de uma forma.
 
 @package megakernel.npu.e3
-@llmdoc A aritmética de cada chamada é a do E1 (mesmo microkernel, mesmo k): no modo par o C é FP32 do começo ao fim;
-    no modo x1bf16 o C BF16 é relido e regravado uma vez por fatia de k colunas de K (k = 128 é o contrato aprovado na
-    D-MI300-41). Restrições: M múltiplo de 4·mc, N de 8·n, K de k·passos_l2. A rotação de grupos de tarefas segura
-    no máximo 4 grupos pendentes e fecha de 2 em 2 (o esquema do ATB do mlir-aie, generalizado para qualquer número de
-    grupos). Derivado de programming_examples/ml/block_datatypes/gemm_asymmetric_tile_buffering (Apache-2.0 WITH
-    LLVM-exception).
+@llmdoc Quem chama é `gerar_densa_e3.py`, que compila e empacota; este arquivo não tem linha de comando. O leiaute de
+    A e B no host é o de `indice_A` e `indice_B` em `kernels/native/gfx1151/npu_e3/cadeia_e3.hip.h`. A aritmética de
+    cada chamada é a do E1 (mesmo microkernel, mesmo k): no modo x1bf16 o C BF16 é relido e regravado uma vez por fatia
+    de k colunas de K (k = 128 é o contrato aprovado na D-MI300-41). Restrições: M múltiplo de 4·mc, N de 8·n, K de
+    k·passos_l2. A rotação de grupos de tarefas segura no máximo 4 grupos pendentes e fecha de 2 em 2 (o esquema do ATB
+    do mlir-aie, generalizado para qualquer número de grupos). Derivado de
+    programming_examples/ml/block_datatypes/gemm_asymmetric_tile_buffering (Apache-2.0 WITH LLVM-exception).
 """
-import argparse
-import hashlib
-import json
 import os
-import sys
-import time
 from pathlib import Path
 
 import numpy as np
 
-PASTA_E3 = Path(__file__).resolve().parent
-"""Pasta local dos fontes E3 (`tools/npu_e3/`)."""
-
 LINHAS, COLUNAS = 4, 8
 """Arranjo de unidades usado (32)."""
 
-MODOS = {"par": ("MODO_PAR", "matmul_par_f32_e3", 2, 4),
-         "x1bf16": ("MODO_X1_BF16", "matmul_x1_bf16_e3", 1, 2),
-         "x1f32": ("MODO_X1_F32", "matmul_x1_f32_e3", 1, 4)}
+MODOS = {"x1bf16": ("MODO_X1_BF16", "matmul_x1_bf16_e3", 1, 2)}
 """Modo → (macro, símbolo do microkernel, termos de A, bytes do C)."""
 
 L1_TOTAL = 64 * 1024
@@ -62,23 +50,10 @@ def ocupacao_l1(modo, mc, ma, k, n):
     return 2 * (ma * k * termos * 9 // 8) + 2 * (k * n * 9 // 8) + mc * n * bytes_c + PILHA
 
 
-def tipo_c(modo):
-    """Tipo numpy do C do modo.
-
-    @param modo: chave de MODOS
-    @return: dtype (float32 ou bfloat16)
-    @llmdoc bfloat16 do ml_dtypes do ironenv.
-    """
-    if MODOS[modo][3] == 4:
-        return np.float32
-    from ml_dtypes import bfloat16
-    return bfloat16
-
-
 def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     """Desenho especializado.
 
-    @param modo: "par" | "x1bf16" | "x1f32"
+    @param modo: chave de MODOS
     @param m_tok: M
     @param k_tot: K
     @param n_tot: N
@@ -100,6 +75,7 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     from aie.helpers.taplib import TensorAccessPattern as Padrao
     from aie.iron import ExternalFunction, In, ObjectFifo, Out, Program, Runtime, TaskGroup, Worker
     from aie.iron.controlflow import range_
+    from ml_dtypes import bfloat16
 
     macro, simbolo, termos, _ = MODOS[modo]
     rho = mc // ma
@@ -110,7 +86,7 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
         raise ValueError(f"forma {m_tok}x{k_tot}x{n_tot} ou ladrilho {mc}/{ma}x{k}x{n} fora das restrições")
     if ocupacao_l1(modo, mc, ma, k, n) > L1_TOTAL:
         raise ValueError(f"L1 estourada: {ocupacao_l1(modo, mc, ma, k, n)} bytes")
-    dout = tipo_c(modo)
+    dout = bfloat16
     mlir_aie_env = os.environ.get("MLIR_AIE_REPO", "").strip()
     if not mlir_aie_env:
         raise FileNotFoundError(
@@ -142,9 +118,9 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     def gemm_e3(A: In, B: In, C: Out):
         """Programa do GEMM.
 
-        @param A: X em bfp16ebs8 no leiaute de `leiaute_a`
-        @param B: W em bfp16ebs8 no leiaute de `leiaute_b`
-        @param C: Y em ladrilhos 8 × 8 (FP32 ou BF16)
+        @param A: X em bfp16ebs8 na ordem de `indice_A` (cadeia_e3.hip.h)
+        @param B: W em bfp16ebs8 na ordem de `indice_B` (cadeia_e3.hip.h)
+        @param C: Y BF16 em ladrilhos 8 × 8
         @return: Program resolvido
         @llmdoc Fifos: A_L3L2_<linha> → A_L2L1_<linha> (difusão para 8), B_L3L2_<coluna> → B_L2L1_<coluna>
             (difusão para 4), C_L1L2 juntado em C_L2L3_<coluna>.
@@ -246,53 +222,6 @@ def montar(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2=1):
     return gemm_e3.specialize()
 
 
-def leiaute_a(termos_bytes, mc, ma, k):
-    """A em faixas de mc linhas, na ordem de consumo: [faixa mc][passo de K][sub-ladrilho][leiaute do laço plano].
-
-    @param termos_bytes: uint8 [termos, M, K/8, 9]
-    @param mc: linhas do C da L1
-    @param ma: linhas por chamada
-    @param k: k por chamada
-    @return: uint8 contíguo [M · K · termos · 9 / 8]
-    @llmdoc O leiaute do laço plano de cada (sub-ladrilho, passo) é o do `conferir_par_npu.leiaute_a`:
-        [faixa 16][passo de 8][meia faixa][termo][linha 8][9 B].
-    """
-    termos, m_tok, k8, _ = termos_bytes.shape
-    passos = k8 * 8 // k
-    t = termos_bytes.reshape(termos, m_tok // mc, mc // ma, ma // 16, 2, 8, passos, k // 8, 9)
-    # eixos: termo, faixa, sub, f16, meia, linha, passo, p8, byte → faixa, passo, sub, f16, p8, meia, termo, linha, byte
-    return np.ascontiguousarray(t.transpose(1, 6, 2, 3, 7, 4, 0, 5, 8)).reshape(-1)
-
-
-def leiaute_b(w_bytes, n, k):
-    """B^T em faixas de n colunas: [faixa n][passo de K][faixa 16][passo de 8][meia][coluna 8][9 B].
-
-    @param w_bytes: uint8 [N, K/8, 9] (W INT8 codificado por linha de saída)
-    @param n: colunas por unidade
-    @param k: k por chamada
-    @return: uint8 contíguo
-    @llmdoc Igual ao `conferir_par_npu.leiaute_b` por faixa de n colunas, faixas em sequência.
-    """
-    n_tot, k8, _ = w_bytes.shape
-    passos = k8 * 8 // k
-    t = w_bytes.reshape(n_tot // n, n // 16, 2, 8, passos, k // 8, 9)
-    # eixos: faixa, f16, meia, col, passo, p8, byte → faixa, passo, f16, p8, meia, col, byte
-    return np.ascontiguousarray(t.transpose(0, 4, 1, 5, 2, 3, 6)).reshape(-1)
-
-
-def ler_c(bruto, m_tok, n_tot):
-    """C em ladrilhos 8 × 8 ([M/8][N/8][8][8]) → [M][N].
-
-    @param bruto: np.ndarray [M · N]
-    @param m_tok: M
-    @param n_tot: N
-    @return: np.ndarray [M, N]
-    @llmdoc O mesmo leiaute que o consumidor leria direto do bo.
-    """
-    return np.ascontiguousarray(bruto.reshape(m_tok // 8, n_tot // 8, 8, 8).transpose(0, 2, 1, 3)).reshape(m_tok,
-                                                                                                         n_tot)
-
-
 def nome_artefato(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2):
     """Nome do xclbin.
 
@@ -309,230 +238,3 @@ def nome_artefato(modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2):
     @llmdoc Inclui tudo o que muda o binário.
     """
     return f"e3_{modo}_M{m_tok}_K{k_tot}_N{n_tot}_c{mc}a{ma}k{k}n{n}_l{passos_l2}"
-
-
-def _identidade_fontes_locais():
-    """SHA-256 combinado deste gerador e dos microkernels C++ irmãos (para invalidar cache de build).
-
-    @return: str hex SHA-256 de 64 caracteres
-    @llmdoc Garante que edições em `gemm_e3_npu.py`, `mm_e3.cc` ou `mm_bfp_par_f32.cc` sempre recompilam o xclbin.
-    """
-    h = hashlib.sha256()
-    for nome in ("gemm_e3_npu.py", "mm_e3.cc", "mm_bfp_par_f32.cc"):
-        arq = PASTA_E3 / nome
-        h.update(nome.encode("utf-8"))
-        h.update(b"\0")
-        if arq.is_file():
-            h.update(arq.read_bytes())
-        h.update(b"\0")
-    return h.hexdigest()
-
-
-def compilar(args, build):
-    """Compila o xclbin/bin caso não exista ou os fontes locais tenham mudado desde o último build.
-
-    @param args: (modo, M, K, N, mc, ma, k, n, passos_l2)
-    @param build: Path
-    @return: (Path xclbin, Path instruções, segundos de compilação ou 0)
-    @llmdoc Reaproveita o cache apenas quando o SHA-256 dos fontes locais (`.src_sha256`) bate exatamente.
-    """
-    nome = nome_artefato(*args)
-    xclbin, insts = build / f"{nome}.xclbin", build / f"{nome}.bin"
-    selo = build / f"{nome}.src_sha256"
-    sha_atual = _identidade_fontes_locais()
-    if xclbin.is_file() and insts.is_file() and selo.is_file() and selo.read_text(encoding="utf-8").strip() == sha_atual:
-        return xclbin, insts, 0.0
-    selo.unlink(missing_ok=True)
-    inicio = time.time()
-    montar(*args).compile(xclbin_path=xclbin, inst_path=insts)
-    selo.write_text(sha_atual + "\n", encoding="utf-8")
-    return xclbin, insts, time.time() - inicio
-
-
-def bytes_buffers(modo, m_tok, k_tot, n_tot):
-    """Tamanhos dos buffers A, B e C.
-
-    @param modo: chave de MODOS
-    @param m_tok: M
-    @param k_tot: K
-    @param n_tot: N
-    @return: (bytes_a, bytes_b, bytes_c)
-    @llmdoc A em bfp16ebs8 com os termos do modo; C no tipo do modo.
-    """
-    termos, bytes_c = MODOS[modo][2], MODOS[modo][3]
-    return m_tok * k_tot * termos * 9 // 8, k_tot * n_tot * 9 // 8, m_tok * n_tot * bytes_c
-
-
-def sintetico(nbytes, semente):
-    """Bytes bfp16ebs8 válidos e aleatórios (expoente 120..127, mantissas quaisquer).
-
-    @param nbytes: múltiplo de 9
-    @param semente: semente do gerador
-    @return: uint8 [nbytes]
-    @llmdoc Só para tempo: o MAC bfp16 não depende dos valores, mas evita blocos todos nulos.
-    """
-    rng = np.random.default_rng(semente)
-    b = rng.integers(0, 256, size=nbytes, dtype=np.uint8).reshape(-1, 9)
-    b[:, 0] = rng.integers(120, 128, size=b.shape[0], dtype=np.uint8)
-    return b.reshape(-1)
-
-
-def medir_tempo(args, n_real, xclbin, insts, repeticoes):
-    """Cronometra o GEMM com dados sintéticos.
-
-    @param args: (modo, M, K, N, mc, ma, k, n, passos_l2)
-    @param n_real: N útil (sem preenchimento)
-    @param xclbin: Path
-    @param insts: Path
-    @param repeticoes: chamadas medidas (depois de 3 de aquecimento)
-    @return: dict
-    @throws RuntimeError: saída não finita (sentinela intacta: o C não foi escrito)
-    @llmdoc Chamada = start + wait do pyxrt no relógio do host (inclui o despacho do XRT); buffers host_only.
-    """
-    try:
-        import bancada_denso_npu as bd
-    except ImportError as exc:
-        raise RuntimeError(
-            "Action 'tempo' requires the standalone XRT NPU host harness module 'bancada_denso_npu' "
-            "(not bundled in tools/npu_e3). Use 'compilar' or 'gerar_densa_e3.py' to build artifacts "
-            "and validate end-to-end via 'napkin serve'."
-        ) from exc
-    modo, m_tok, k_tot, n_tot = args[:4]
-    ba, bb, bc = bytes_buffers(modo, m_tok, k_tot, n_tot)
-    ctx = bd.Contexto(xclbin, insts, ba, bb, bc)
-    ctx.escrever("A", sintetico(ba, 1))
-    ctx.escrever("B", sintetico(bb, 2))
-    ctx.escrever("C", np.full(bc, 0xFF, dtype=np.uint8))
-    ctx.rodar()
-    saida = np.empty(bc, dtype=np.uint8)
-    ctx.ler("C", saida)
-    vista = saida.view(np.float32) if MODOS[modo][3] == 4 else saida.view(np.uint16)
-    sentinela = int(np.sum(vista.view(np.uint32 if MODOS[modo][3] == 4 else np.uint16) ==
-                           (0xFFFFFFFF if MODOS[modo][3] == 4 else 0xFFFF)))
-    if sentinela:
-        raise RuntimeError(f"{sentinela} palavras do C ficaram com a sentinela (não escritas)")
-    for _ in range(3):
-        ctx.rodar()
-    tempos = sorted(ctx.rodar() for _ in range(repeticoes))
-    vazio = sorted(ctx.rodar_vazio() for _ in range(repeticoes))
-    seg = float(np.median(tempos))
-    del ctx
-    return {"ms_mediana": seg * 1e3, "ms_min": tempos[0] * 1e3, "ms_max": tempos[-1] * 1e3,
-            "ms_vazio": float(np.median(vazio)) * 1e3,
-            "tops_uteis": 2.0 * m_tok * k_tot * n_real / seg / 1e12,
-            "tops_com_preenchimento": 2.0 * m_tok * k_tot * n_tot / seg / 1e12,
-            "mb_a": ba / 1e6, "mb_b": bb / 1e6, "mb_c": bc / 1e6}
-
-
-def conferir(args, xclbin, insts, dados, saida_npz):
-    """Roda o GEMM sobre X e W reais e grava o acumulador (antes da escala) para a comparação com a emulação.
-
-    @param args: (modo, M, K, N, mc, ma, k, n, passos_l2)
-    @param xclbin: Path
-    @param insts: Path
-    @param dados: .npz com x float32 [T, K] (BF16), q int8 [N', K]
-    @param saida_npz: destino
-    @return: dict com o nº de ladrilhos e o tempo
-    @throws RuntimeError: acumulador não finito
-    @llmdoc As linhas de x são repetidas até M (np.resize) e as colunas de q cortadas em N. O npz traz `caso` no
-        formato modo:ma:k:n que o `comparar_conferencia.py` da NPU-PORTOES lê (o k decide a fatia emulada).
-    """
-    try:
-        import bancada_denso_npu as bd
-        import conferir_par_npu as cp
-    except ImportError as exc:
-        raise RuntimeError(
-            "Action 'conferir' requires the standalone XRT NPU host harness modules 'bancada_denso_npu' and "
-            "'conferir_par_npu' (not bundled in tools/npu_e3). Use 'compilar' or 'gerar_densa_e3.py' to build "
-            "artifacts and validate end-to-end via 'napkin serve'."
-        ) from exc
-    modo, m_tok, k_tot, n_tot, mc, ma, k, n, _ = args
-    d = np.load(dados)
-    x = np.resize(d["x"].astype(np.float32), (m_tok, d["x"].shape[1]))
-    q = d["q"][:n_tot]
-    if x.shape[1] != k_tot or q.shape[0] != n_tot:
-        raise ValueError(f"dados com K={x.shape[1]}, N={q.shape[0]}; pedido K={k_tot}, N={n_tot}")
-    tx = cp.termos_x(x, modo)
-    w_bytes, _ = cp.quantizar_codificar(q.astype(np.float32))
-    a = leiaute_a(tx, mc, ma, k)
-    b = leiaute_b(w_bytes, n, k)
-    ba, bb, bc = bytes_buffers(modo, m_tok, k_tot, n_tot)
-    if a.nbytes != ba or b.nbytes != bb:
-        raise RuntimeError(f"leiaute com {a.nbytes}/{b.nbytes} bytes, buffers de {ba}/{bb}")
-    ctx = bd.Contexto(xclbin, insts, ba, bb, bc)
-    ctx.escrever("A", a)
-    ctx.escrever("B", b)
-    ctx.escrever("C", np.full(bc, 0xFF, dtype=np.uint8))
-    inicio = time.time()
-    seg = ctx.rodar()
-    saida = np.empty(bc, dtype=np.uint8)
-    ctx.ler("C", saida)
-    bruto = saida.view(np.float32) if MODOS[modo][3] == 4 else bd.de_bf16(saida.view(np.uint16)).astype(np.float32)
-    acc = ler_c(bruto, m_tok, n_tot)
-    if not np.isfinite(acc).all():
-        raise RuntimeError("acumulador da NPU com valor não finito (sentinela intacta?)")
-    np.savez(saida_npz, acc=acc, modo=modo, caso=f"{modo}:{ma}:{k}:{n}", linhas=m_tok, colunas=n_tot)
-    del ctx
-    return {"ms_chamada": seg * 1e3, "s_total": time.time() - inicio, "saida": str(saida_npz)}
-
-
-def main():
-    """CLI.
-
-    @return: None
-    @llmdoc Uma linha JSON por caso no stdout e anexada a --saida.
-    """
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("acao", choices=["compilar", "tempo", "conferir"])
-    p.add_argument("--casos", nargs="+", required=True,
-                   help="modo:M:K:N:Nreal:mc:ma:k:n[:passos_l2|r], ex.: par:4096:2560:16384:16384:64:32:64:128:r")
-    p.add_argument("--build", default=str(PASTA_E3 / "build"))
-    p.add_argument("--saida", default=str(PASTA_E3 / "e3.jsonl"))
-    p.add_argument("--repeticoes", type=int, default=15)
-    p.add_argument("--dados", help=".npz com x e q (conferir)")
-    p.add_argument("--saida-npz", help="acumulador da conferência")
-    a = p.parse_args()
-    if a.acao in ("tempo", "conferir"):
-        faltando = []
-        for mod in ("bancada_denso_npu",) + (("conferir_par_npu",) if a.acao == "conferir" else ()):
-            try:
-                __import__(mod)
-            except ImportError:
-                faltando.append(mod)
-        if faltando:
-            raise SystemExit(
-                f"Action '{a.acao}' requires standalone XRT NPU host harness module(s) {', '.join(faltando)} "
-                "(not bundled in tools/npu_e3). Use 'compilar' or 'gerar_densa_e3.py' to build artifacts "
-                "and validate end-to-end via 'napkin serve'."
-            )
-    build = Path(a.build)
-    build.mkdir(parents=True, exist_ok=True)
-    teve_falha = False
-    for caso in a.casos:
-        partes = caso.split(":")
-        modo = partes[0]
-        m_tok, k_tot, n_tot, n_real, mc, ma, k, n = (int(v) for v in partes[1:9])
-        passos_l2 = (partes[9] if partes[9] == "r" else int(partes[9])) if len(partes) > 9 else 1
-        args = (modo, m_tok, k_tot, n_tot, mc, ma, k, n, passos_l2)
-        r = {"caso": caso, "acao": a.acao, "modo": modo, "M": m_tok, "K": k_tot, "N": n_tot, "N_real": n_real,
-             "mc": mc, "ma": ma, "k": k, "n": n, "passos_l2": passos_l2, "l1_bytes": ocupacao_l1(modo, mc, ma, k, n)}
-        try:
-            xclbin, insts, seg = compilar(args, build)
-            r["compilacao_s"] = round(seg, 1)
-            if a.acao == "tempo":
-                r.update(medir_tempo(args, n_real, xclbin, insts, a.repeticoes))
-            elif a.acao == "conferir":
-                r.update(conferir(args, xclbin, insts, a.dados, a.saida_npz))
-        except Exception as erro:  # noqa: BLE001 - registra a falha do caso e sinaliza saída não-zero no final
-            teve_falha = True
-            r["falha"] = f"{type(erro).__name__}: {erro}"[:2000]
-        linha = json.dumps(r, ensure_ascii=False)
-        print(linha, flush=True)
-        with open(a.saida, "a", encoding="utf-8") as arquivo:
-            arquivo.write(linha + "\n")
-    if teve_falha:
-        raise SystemExit(1)
-
-
-if __name__ == "__main__":
-    main()

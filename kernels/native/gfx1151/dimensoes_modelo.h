@@ -25,7 +25,7 @@
 // (programas da grade, da NPU e as tabelas de ladrilhos); as derivadas acompanham.
 //
 // @package megakernel.native.gfx1151
-// @llmdoc Só constantes, sem código: entra no persistente, na DLL, no residente e nas provas de CPU. A única inclusão
+// @llmdoc Só constantes, sem código: entra no motor, no residente e nas provas de CPU. A única inclusão
 //     é a da escolha do arquivo de bases do modelo. As derivadas repetem a conta que cada operador fazia com literais (por
 //     exemplo 16480 = 10240 + 6144 + 2 × 48 no in_proj da GDN); os static_assert do fim só conferem as divisões que
 //     precisam ser exatas e as coincidências que o motor usa (a saída comum do misturador e o banco de projeção
@@ -53,6 +53,9 @@ inline constexpr int CAMADA_MTP = CAMADAS;
 
 /** @llmdoc Largura do estado das hyper-connections: HC_RAMOS ramos de OCULTO. */
 inline constexpr int HC_LARGURA = HC_RAMOS * OCULTO;
+/** @llmdoc Elementos BF16 entre tokens do banco normado do prefill: os quatro ramos e 256 bytes de folga. HC_LARGURA dá
+ *  linhas múltiplas de 4 KiB, que começam todas no mesmo canal de memória; a folga espalha as linhas pelos canais. */
+inline constexpr int PASSO_NORMADO = HC_LARGURA + 128;
 /** @llmdoc Linhas da projeção baixa das hyper-connections: o posto mais uma porta por ramo. */
 inline constexpr int HC_LINHAS_BAIXO = HC_POSTO + HC_RAMOS;
 
@@ -118,6 +121,11 @@ inline constexpr int ENGRAM_CABECAS = (ENGRAM_ORDEM - 1) * ENGRAM_CABECAS_POR_OR
 /** @llmdoc Largura de uma linha da tabela Engram (elementos por cabeça; 160 no Qwen3.8 e 128 no Qwen4): as cabeças
  *  juntas formam o embedding de PLE_DIM que entra no PLE. */
 inline constexpr int ENGRAM_LARGURA = PLE_DIM / ENGRAM_CABECAS;
+
+/** @llmdoc Linhas da base da cabeça podada do draft: a seleção fixa do pacote, comum às vagas e quantizada em MXFP4. */
+inline constexpr int DRAFT_PODADA_BASE = 65536;
+/** @llmdoc Linhas da cauda INT8 da cabeça podada, privada da vaga e refeita a cada prompt. */
+inline constexpr int DRAFT_PODADA_CAUDA = 4224;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Coerência

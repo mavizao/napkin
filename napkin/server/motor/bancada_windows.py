@@ -10,12 +10,8 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from contextlib import contextmanager
 import os
 import threading
-import time
-
-from .cessao import ErroSonda, ErroSondaFechada
 
 NOME_GPU = r'Global\MK395.GPU'
 NOME_PEDIDO = r'Global\MK395.PedidoGPU'
@@ -34,6 +30,21 @@ if os.name == 'nt':
     _fechar = _nucleo.CloseHandle
     _fechar.argtypes = [wintypes.HANDLE]
     _fechar.restype = wintypes.BOOL
+
+
+class ErroSonda(RuntimeError):
+    """A sonda não conseguiu dizer se a fila da GPU está pedindo a bancada.
+
+    @llmdoc Sempre explícita: quem chama decide (o MotorReal cede a sessão e recusa troca nova, a favor da fila).
+    """
+
+
+class ErroSondaFechada(ErroSonda):
+    """A sonda já foi fechada por `fechar()` e não consulta mais nada.
+
+    @llmdoc `fechar()` é terminal: toda consulta depois dele levanta este erro. O MotorReal não relê
+            (`_consultar_sonda`) e trata como pedido de cessão.
+    """
 
 
 def _liberar(identificador: int) -> None:
@@ -150,34 +161,6 @@ class SondaWindows:
         @llmdoc Não altera a posse de quem pediu a cessão.
         """
         self._fechada = True
-
-
-@contextmanager
-def reservar_GPU(prazo_s: float = 120.0, *, nome_GPU: str = NOME_GPU, nome_pedido: str = NOME_PEDIDO):
-    """Sinaliza a intenção, espera a sessão ceder e mantém a GPU na bancada.
-    @param prazo_s prazo total, em segundos, para obter os dois recursos
-    @param nome_GPU evento/trava da posse compartilhado com o HTTP
-    @param nome_pedido evento/trava da solicitação de cessão
-    @return gerenciador de contexto que só entra com a posse real da GPU
-    @throws TimeoutError sem vaga no prazo; OSError em falha do sistema operacional
-    @llmdoc A segunda bancada espera a primeira liberar o pedido. O pedido é liberado por último.
-    """
-    fim = time.monotonic() + prazo_s
-    classe = PosseWindows if os.name == 'nt' else PossePOSIX
-    pedido, GPU = classe(nome_pedido), classe(nome_GPU)
-    try:
-        for recurso in (pedido, GPU):
-            while not recurso.tentar():
-                restante = fim - time.monotonic()
-                if restante <= 0:
-                    raise TimeoutError(f'GPU busy: {recurso.nome}')
-                time.sleep(min(restante, 0.25))
-        yield
-    finally:
-        try:
-            GPU.soltar()
-        finally:
-            pedido.soltar()
 
 
 class PossePOSIX:

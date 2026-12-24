@@ -1,24 +1,22 @@
-"""Validador de checkpoint e extrator streaming da torre de visão Pixtral para Mistral 5 Nano, sem PyTorch.
+"""Extrator streaming da torre de visão Pixtral para Mistral 5 Nano, sem PyTorch.
 
 Responsabilidades:
-- Validar `params.json`, `tekken.json` e `consolidated.safetensors.index.json` (4 shards, 60.861 tensores) de
-  `mistralai/NemoChonk-Nano-95B-A7B-Preview` tanto a partir de pasta local quanto por HTTP Range no Hugging Face;
+- Validar `params.json` e `consolidated.safetensors.index.json` (4 shards, 60.861 tensores) de
+  `mistralai/NemoChonk-Nano-95B-A7B-Preview` no Hugging Face;
 - Conferir o contrato exato da torre visual Pixtral (prefixos `vision_encoder.`, `patch_merger.`,
   `pre_mm_projector_norm.` e `vision_language_adapter.`, 30 camadas ViT `dim=2048`, `patch=14`, `hidden=6144`,
   `out=3072`, `3.339.231.232 B` = `3,110 GiB` em BF16);
-- Extrair em streaming (HTTP Range ou leitura local, sem baixar os 55,8 GiB de texto) a torre visual Pixtral para
+- Extrair em streaming (HTTP Range, sem baixar os 55,8 GiB de texto) a torre visual Pixtral para
   `torre_visao.safetensors` + recibo `torre_visao.json` com gravação atômica (`.parcial` + `fsync` + `os.replace`),
   trava exclusiva de pasta e cancelamento limpo em caso de erro.
 
 @package napkin.converters.conversor_mistral5
-@llmdoc Roda em Python 3.12 puro (zero PyTorch e zero NumPy obrigatório). Executável como CLI própria
-        (`python conversor_mistral5.py verify|vision`). Mensagens de CLI em inglês; identificadores e `@llmdoc` em
-        português.
+@llmdoc Roda em Python 3.12 puro (zero PyTorch e zero NumPy). Chamado pela instalação do pacote
+        (`napkin.pacote`). Mensagens para a pessoa em inglês; identificadores e `@llmdoc` em português.
 """
 
 from __future__ import annotations
 
-import argparse
 import collections
 import concurrent.futures
 import hashlib
@@ -38,10 +36,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 REPOSITORIO_MISTRAL5 = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
-"""Repositório oficial no Hugging Face do Mistral 5 Nano."""
+"""Repositório oficial no Hugging Face do Mistral 5 Nano, gravado nos metadados do shard de visão."""
 
-REVISAO_PADRAO = "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
-"""Commit SHA validado do checkpoint oficial no Hugging Face."""
+CONEXOES = 8
+"""Leituras HTTP Range simultâneas."""
 
 VERSAO_EXTRATOR_VISAO = "mistral5-nano-pixtral/v1"
 """Identidade da receita de extração da torre visual Pixtral."""
@@ -150,11 +148,11 @@ def eh_tensor_visao_pixtral(nome: str) -> bool:
     return nome.startswith(PREFIXOS_VISAO_PIXTRAL)
 
 
-def validar_params_mistral5(params: dict) -> dict[str, int]:
+def validar_params_mistral5(params: dict) -> None:
     """Confere `params.json` do Mistral 5 Nano contra as constantes compiladas do motor e da torre Pixtral.
 
     @param params conteúdo decodificado de `params.json`.
-    @return dict[str, int] resumo das dimensões críticas validadas (`dim`, `n_layers`, `vocab_size`, `vision_layers`).
+    @return None
     @throws ValueError se qualquer dimensão obrigatória divergir do contrato compilado.
     @llmdoc Garante falha ruidosa antes de qualquer download ou alocação caso um checkpoint incompatível seja apontado.
     """
@@ -178,43 +176,12 @@ def validar_params_mistral5(params: dict) -> dict[str, int]:
         if int(visao.get(chave, -1)) != valor_esp:
             raise ValueError(f"params.json vision_encoder: expected {chave}={valor_esp}, got {visao.get(chave)!r}")
 
-    return {
-        "dim": int(params["dim"]),
-        "n_layers": int(params["n_layers"]),
-        "vocab_size": int(params["vocab_size"]),
-        "vision_layers": int(visao["num_hidden_layers"]),
-    }
 
-
-def validar_tekken_mistral5(tekken: dict) -> dict[str, object]:
-    """Confere `tekken.json` quanto à versão `v15`, 1.000 tokens especiais e vocabulário total `262.144`.
-
-    @param tekken conteúdo decodificado de `tekken.json`.
-    @return dict[str, object] resumo validado (`version`, `vocab_size`, `special_tokens`).
-    @throws ValueError se a versão ou dimensões do vocabulário divergirem.
-    @llmdoc Usado pelo subcomando `verify` para validar o pacote inteiro sem baixar pesos.
-    """
-    cfg = tekken.get("config")
-    vocab = tekken.get("vocab")
-    especiais = tekken.get("special_tokens")
-    if not isinstance(cfg, dict) or not isinstance(vocab, list) or not isinstance(especiais, list):
-        raise ValueError("tekken.json: invalid structure (missing config/vocab/special_tokens)")
-    versao = str(cfg.get("version", ""))
-    num_esp = int(cfg.get("default_num_special_tokens", -1))
-    tam_vocab = int(cfg.get("default_vocab_size", -1))
-    if versao != "v15" or num_esp != 1000 or tam_vocab != 262144:
-        raise ValueError(
-            f"tekken.json: expected version='v15', default_num_special_tokens=1000, default_vocab_size=262144; "
-            f"got version={versao!r}, special={num_esp}, vocab={tam_vocab}"
-        )
-    return {"version": versao, "vocab_size": tam_vocab, "special_tokens": num_esp}
-
-
-def validar_indice_mistral5(indice: dict) -> dict[str, int]:
-    """Confere `consolidated.safetensors.index.json` quanto ao total de tensores, shards e tensores de visão.
+def validar_indice_mistral5(indice: dict) -> None:
+    """Confere `consolidated.safetensors.index.json` quanto ao total de tensores e aos tensores de visão.
 
     @param indice conteúdo decodificado de `consolidated.safetensors.index.json`.
-    @return dict[str, int] contagens (`total_tensores`, `total_shards`, `tensores_visao`, `tensores_texto`).
+    @return None
     @throws ValueError se `weight_map` faltar ou divergir das contagens canônicas.
     @llmdoc Validação instantânea em CPU (<50 ms) sem precisar baixar nenhum peso.
     """
@@ -227,44 +194,33 @@ def validar_indice_mistral5(indice: dict) -> dict[str, int]:
         raise ValueError(
             f"consolidated.safetensors.index.json: expected {TENSORES_CHECKPOINT_ESPERADOS} tensors, got {total}"
         )
-    shards = sorted(set(mapa.values()))
     visao = sum(1 for nome in mapa if eh_tensor_visao_pixtral(nome))
     if visao != TENSORES_VISAO_PIXTRAL_ESPERADOS:
         raise ValueError(
             f"consolidated.safetensors.index.json: expected {TENSORES_VISAO_PIXTRAL_ESPERADOS} Pixtral vision "
             f"tensors, got {visao}"
         )
-    return {
-        "total_tensores": total,
-        "total_shards": len(shards),
-        "tensores_visao": visao,
-        "tensores_texto": total - visao,
-    }
 
 
 class FonteMistral5:
-    """Abstração de leitura por faixa de bytes (pasta local ou HTTP Range no Hugging Face) com cancelamento seguro.
+    """Leitura por faixa de bytes (HTTP Range) de uma revisão no Hugging Face, com cancelamento seguro.
 
     @llmdoc Permite validar e extrair os 3,11 GiB da torre Pixtral sem baixar os 55,8 GiB restantes do checkpoint.
     """
 
-    def __init__(self, origem: str | Path, conexoes: int = 8) -> None:
-        """Abre uma fonte local ou HTTP(S).
+    def __init__(self, repositorio: str, revisao: str) -> None:
+        """Abre a fonte HTTP.
 
-        @param origem caminho de pasta local ou URL base (`https://huggingface.co/.../resolve/<rev>`).
-        @param conexoes máximo de requisições HTTP simultâneas.
+        @param repositorio repositório do Hugging Face.
+        @param revisao commit do repositório.
         @return None
-        @throws ValueError se a origem for vazia.
-        @llmdoc Lê `HF_TOKEN` do ambiente apenas para requisições ao host original (nunca em redirecionamentos CDN).
+        @llmdoc Lê `HF_TOKEN` do ambiente apenas para requisições ao host original (nunca em redirecionamentos CDN). O
+                semáforo limita a CONEXOES as requisições simultâneas.
         """
-        texto = str(origem).strip()
-        if not texto:
-            raise ValueError("source cannot be empty")
-        self.eh_http = texto.startswith(("http://", "https://"))
-        self.base = texto.rstrip("/") if self.eh_http else str(Path(texto))
-        self._sem_http = threading.Semaphore(max(1, int(conexoes)))
+        self.base = f"https://huggingface.co/{repositorio}/resolve/{revisao}"
+        self._sem_http = threading.Semaphore(CONEXOES)
         self._token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
-        self._opener = urllib.request.build_opener(_RedirecionadorSemAuth()) if self.eh_http else None
+        self._opener = urllib.request.build_opener(_RedirecionadorSemAuth())
 
     def ler_tudo(self, arquivo: str, cancelar: threading.Event | None = None) -> bytes:
         """Lê integralmente um arquivo pequeno (`params.json`, índice, etc.).
@@ -275,8 +231,6 @@ class FonteMistral5:
         @throws RuntimeError em erro de leitura ou cancelamento.
         @llmdoc Para arquivos grandes (shards), use sempre `ler_faixa`.
         """
-        if not self.eh_http:
-            return (Path(self.base) / arquivo).read_bytes()
         return self._requisitar_http(f"{self.base}/{arquivo}", None, None, cancelar)
 
     def ler_faixa(self, arquivo: str, inicio: int, tamanho: int,
@@ -289,17 +243,10 @@ class FonteMistral5:
         @param cancelar evento opcional de cancelamento imediato.
         @return bytes bloco lido com comprimento exato `tamanho`.
         @throws RuntimeError se o arquivo for curto demais, se o HTTP falhar após retentativas ou se cancelado.
-        @llmdoc Em HTTP usa cabeçalho `Range: bytes=inicio-(inicio+tamanho-1)` e valida status 206 + tamanho exato.
+        @llmdoc Usa o cabeçalho `Range: bytes=inicio-(inicio+tamanho-1)` e valida status 206 + tamanho exato.
         """
         if inicio < 0 or tamanho <= 0:
             raise ValueError(f"invalid byte range: inicio={inicio}, tamanho={tamanho}")
-        if not self.eh_http:
-            with open(Path(self.base) / arquivo, "rb") as f:
-                f.seek(inicio)
-                dados = f.read(tamanho)
-            if len(dados) != tamanho:
-                raise RuntimeError(f"{arquivo}: expected {tamanho} bytes at {inicio}, got {len(dados)}")
-            return dados
         return self._requisitar_http(f"{self.base}/{arquivo}", inicio, tamanho, cancelar)
 
     def _requisitar_http(self, url: str, inicio: int | None, tamanho: int | None,
@@ -327,7 +274,6 @@ class FonteMistral5:
                 with self._sem_http:
                     if cancelar is not None and cancelar.is_set():
                         raise RuntimeError("cancelled")
-                    assert self._opener is not None
                     with self._opener.open(req, timeout=60) as resp:
                         if inicio is not None and resp.status != 206:
                             raise RuntimeError(f"HTTP {resp.status} for Range request on {url}")
@@ -363,7 +309,7 @@ class FonteMistral5:
 def ler_cabecalho_safetensors(fonte: FonteMistral5, shard: str) -> tuple[int, dict]:
     """Lê apenas o cabeçalho JSON de um shard `.safetensors` (8 bytes + JSON).
 
-    @param fonte fonte local ou HTTP Range.
+    @param fonte fonte HTTP Range.
     @param shard nome do arquivo shard.
     @return tuple[int, dict] `(offset_inicio_dados, dicionario_cabecalho)`.
     @throws ValueError se o tamanho do cabeçalho for inválido ou o JSON não for um objeto.
@@ -381,7 +327,7 @@ def ler_cabecalho_safetensors(fonte: FonteMistral5, shard: str) -> tuple[int, di
 def planejar_torre_visao_pixtral(fonte: FonteMistral5) -> PlanoVisaoPixtral:
     """Valida `params.json` + índice + cabeçalhos dos shards e monta o plano exato de `torre_visao.safetensors`.
 
-    @param fonte fonte local ou HTTP Range do checkpoint Mistral 5 Nano.
+    @param fonte fonte HTTP Range do checkpoint Mistral 5 Nano.
     @return PlanoVisaoPixtral plano validado com os 276 tensores BF16 (`3.339.231.232 B`).
     @throws ValueError se dimensões, contagem de tensores, dtype BF16 ou soma de bytes divergirem.
     @llmdoc Lê somente os cabeçalhos dos shards que efetivamente contêm tensores da torre visual Pixtral.
@@ -517,27 +463,23 @@ def _trava_pasta(pasta: Path):
 
 
 def extrair_torre_visao_mistral5(
-    destino: str | Path,
-    origem: str | Path | None = None,
-    repositorio: str = REPOSITORIO_MISTRAL5,
-    revisao: str = REVISAO_PADRAO,
-    conexoes: int = 8,
+    destino: Path,
+    *,
+    repositorio: str,
+    revisao: str,
 ) -> Path:
     """Extrai em streaming os 276 tensores BF16 (`3,110 GiB`) da torre Pixtral para `destino/torre_visao.safetensors`.
 
     @param destino pasta de saída onde `torre_visao.safetensors` e `torre_visao.json` serão gravados.
-    @param origem pasta local ou URL base opcional; omitida usa Hugging Face `repositorio/resolve/revisao`.
     @param repositorio id do repositório no Hugging Face.
-    @param revisao branch/commit do repositório.
-    @param conexoes máximo de leituras HTTP Range paralelas.
+    @param revisao commit do repositório.
     @return Path caminho final de `torre_visao.safetensors`.
     @throws RuntimeError em falta de disco, erro de leitura ou verificação final inconsistente.
     @llmdoc Grava atomicamente em `.parcial`, chama `flush` + `os.fsync`, verifica tamanho exato e promove com
             `os.replace`, limpando `.parcial` e cancelando todos os workers em qualquer exceção.
     """
     pasta = Path(destino)
-    url_ou_pasta = origem if origem is not None else f"https://huggingface.co/{repositorio}/resolve/{revisao}"
-    fonte = FonteMistral5(url_ou_pasta, conexoes=conexoes)
+    fonte = FonteMistral5(repositorio, revisao)
     plano = planejar_torre_visao_pixtral(fonte)
 
     with _trava_pasta(pasta):
@@ -553,8 +495,7 @@ def extrair_torre_visao_mistral5(
             )
 
         cancelar = threading.Event()
-        max_em_voo = max(1, int(conexoes))
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_em_voo)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=CONEXOES)
         sucesso = False
         try:
             fila: collections.deque[concurrent.futures.Future[bytes]] = collections.deque()
@@ -563,7 +504,7 @@ def extrair_torre_visao_mistral5(
 
             def encher_janela() -> None:
                 nonlocal prox_idx
-                while prox_idx < total_t and len(fila) < max_em_voo:
+                while prox_idx < total_t and len(fila) < CONEXOES:
                     t = plano.tensores[prox_idx]
                     fila.append(executor.submit(fonte.ler_faixa, t.shard, t.inicio_arquivo, t.tamanho_bytes, cancelar))
                     prox_idx += 1
@@ -593,8 +534,8 @@ def extrair_torre_visao_mistral5(
 
             recibo = {
                 "version": VERSAO_EXTRATOR_VISAO,
-                "source": str(url_ou_pasta),
-                "revision": revisao if origem is None else "local",
+                "source": fonte.base,
+                "revision": revisao,
                 "tensors": len(plano.tensores),
                 "data_bytes": plano.bytes_dados,
                 "file_bytes": plano.tamanho_arquivo_final,
@@ -611,64 +552,3 @@ def extrair_torre_visao_mistral5(
             raise
         finally:
             executor.shutdown(wait=sucesso, cancel_futures=not sucesso)
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Ponto de entrada CLI de `conversor_mistral5.py` (`verify` e `vision`).
-
-    @param argv argumentos da linha de comando (padrão `sys.argv[1:]`).
-    @return int código de saída (`0` em sucesso).
-    @llmdoc Permite inspecionar o checkpoint oficial ou extrair apenas a torre Pixtral de 3,11 GiB sem PyTorch.
-    """
-    parser = argparse.ArgumentParser(
-        prog="conversor_mistral5.py",
-        description="Mistral 5 Nano checkpoint validator and streaming Pixtral vision tower extractor (no PyTorch).",
-    )
-    sub = parser.add_subparsers(dest="comando", required=True)
-
-    p_ver = sub.add_parser("verify", help="Validate params.json and consolidated.safetensors.index.json.")
-    p_ver.add_argument("--source", default=f"https://huggingface.co/{REPOSITORIO_MISTRAL5}/resolve/{REVISAO_PADRAO}",
-                       help="Local weights folder or Hugging Face resolve base URL.")
-
-    p_vis = sub.add_parser("vision", help="Stream the 276 BF16 Pixtral vision tensors (3.11 GiB) to torre_visao.safetensors.")
-    p_vis.add_argument("--output", required=True, type=Path, help="Output folder for torre_visao.safetensors.")
-    p_vis.add_argument("--source", default=None, help="Optional local weights folder or Hugging Face resolve base URL.")
-    p_vis.add_argument("--connections", type=int, default=8, help="Concurrent HTTP Range connections (default: 8).")
-
-    args = parser.parse_args(argv)
-    if args.comando == "verify":
-        fonte = FonteMistral5(args.source)
-        params = json.loads(fonte.ler_tudo("params.json").decode("utf-8"))
-        dims = validar_params_mistral5(params)
-        indice = json.loads(fonte.ler_tudo("consolidated.safetensors.index.json").decode("utf-8"))
-        cont = validar_indice_mistral5(indice)
-        tekken = json.loads(fonte.ler_tudo("tekken.json").decode("utf-8"))
-        tok_info = validar_tekken_mistral5(tekken)
-        plano_vis = planejar_torre_visao_pixtral(fonte)
-        print(
-            json.dumps(
-                {
-                    "params": dims,
-                    "index": cont,
-                    "tekken": tok_info,
-                    "vision_plan": {
-                        "tensors": len(plano_vis.tensores),
-                        "data_bytes": plano_vis.bytes_dados,
-                        "file_bytes": plano_vis.tamanho_arquivo_final,
-                    },
-                },
-                indent=2,
-            )
-        )
-        return 0
-
-    if args.comando == "vision":
-        saida = extrair_torre_visao_mistral5(args.output, origem=args.source, conexoes=args.connections)
-        print(f"OK: {saida}")
-        return 0
-
-    return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -20,8 +20,8 @@
  *   última imagem fica com posição = slot, o que o decode (persistente e verify) já faz. Custo: o KV do prompt depende
  *   do deslocamento da requisição inteira, então ele entra na assinatura do prefixo; dois prompts com as mesmas
  *   imagens antes de G mas deslocamentos diferentes não reaproveitam. O hash e a assinatura são o contrato com o
- *   servidor HTTP (fnv1a64_prefixo e, na fonte de prova `ids`, hash_fonte_ids; na fonte `pixels`, o CRC-32 dos pixels
- *   nos 32 bits baixos do hash, crc32_bytes), junto com a linha `imagem` do protocolo do lote (lote_justaposto.h).
+ *   servidor HTTP (fnv1a64_prefixo e o CRC-32 dos pixels nos 32 bits baixos do hash, crc32_bytes), junto com a linha
+ *   `imagem` do protocolo do lote (lote_justaposto.h).
  */
 #pragma once
 #include <algorithm>
@@ -149,34 +149,6 @@ inline bool assinatura_prefixa(const AssinaturaMultimodal& pai,uint32_t posicaoP
         ++k;
     }
     return k==pai.imagens.size();
-}
-
-/**
- * Hash efetivo de uma imagem da fonte de prova `ids`: o hash declarado misturado aos IDs da fonte.
- * @param hashDeclarado hash da linha `imagem`
- * @param ids IDs da fonte, um por token de imagem, em ordem
- * @return uint64_t FNV-1a de 64 bits do hash declarado (uint64 little-endian) seguido dos IDs (int32 little-endian)
- * @throws Não lança.
- * @llmdoc Na fonte `ids` os vetores dependem só dos IDs, que o hash declarado não cobre: sem esta mistura, duas
- *   requisições com o mesmo hash e IDs de fonte diferentes compartilhariam o KV do prefixo. É este o hash que entra na
- *   assinatura e no fnv1a64_prefixo; o servidor que usa a fonte `ids` calcula o mesmo. A fonte da torre usará o hash
- *   do conteúdo da imagem, que o HTTP calcula.
- */
-inline uint64_t hash_fonte_ids(uint64_t hashDeclarado,const std::vector<int64_t>& ids) {
-    uint64_t h=0xcbf29ce484222325ull;
-    /**
-     * Acrescenta os n bytes little-endian de um valor ao hash.
-     * @param valor valor sem sinal
-     * @param bytes quantos bytes (4 ou 8)
-     * @return void
-     * @llmdoc FNV-1a byte a byte, o mesmo do fnv1a64_prefixo.
-     */
-    const auto somar=[&h](uint64_t valor,int bytes) {
-        for(int b=0;b<bytes;++b) { h^=(valor>>(8*b))&0xFFu; h*=0x100000001b3ull; }
-    };
-    somar(hashDeclarado,8);
-    for(const int64_t id:ids) somar(uint32_t(id),4);
-    return h;
 }
 
 /**
@@ -356,7 +328,7 @@ private:
  * @param guardada assinatura do prefixo guardado (da vaga ou do nó Radix), nula se ele não existe
  * @return std::string vazio quando confere; senão o motivo da recusa
  * @throws Não lança.
- * @llmdoc Ponto único da conferência da primeira linha (ServeLoteJustapostoT::conferir_multimodal_primeira_linha),
+ * @llmdoc Ponto único da conferência da primeira linha (ServeLoteJustaposto::conferir_multimodal_primeira_linha),
  *   provado na CPU. É ela que garante que uma imagem `prefixo` (sem pixels) é a mesma que entrou no KV guardado: o hash
  *   declarado tem de ser o da assinatura guardada, que veio de uma imagem conferida quando o prefixo foi guardado.
  */

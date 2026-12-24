@@ -14,22 +14,20 @@ Responsabilidades:
 Contrato proposto à frente D15 (lote 2 justaposto, dona do protocolo do residente). `<s>` é a vaga da sequência no
 lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas justapostos:
 
-- Troca: argv de serve da rota 2048 com MTP, sem `prefill_prompt_tokens`, mais `serve_lote=<N>` e, quando
-  configurado, `lote_programas=<pasta J2>`. Com a rota GPU declarada (`lote_rota=GPU_declarada` na configuração), as
-  opções da rota NPU saem do argv (`OPCOES_ROTA_NPU`); com a rota NPU (`lote_rota=NPU_entrada`, NPU-LOTE-B4) elas
-  ficam, e o HOST abre uma requisição da sessão E3 única por prompt de vaga, uma por vez; sem a declaração, o argv com
-  elas é recusado. O pedaço do M8B
+- Troca: argv de serve da rota 2048 com MTP, mais `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`. Com a rota GPU
+  declarada (`lote_rota=GPU_declarada` na configuração), as opções da rota NPU saem do argv (`OPCOES_ROTA_NPU`); com a
+  rota NPU (`lote_rota=NPU_entrada`, NPU-LOTE-B4) elas ficam, e o HOST abre uma requisição da sessão E3 única por prompt
+  de vaga, uma por vez. O pedaço do M8B
   pode vir do argv ou da configuração (`lote_pedaco_M8B`), na faixa que o HOST aceita (4096 a 32768). O motor escreve
   no stderr a linha de prontidão de hoje com `lote=<N>` acrescentado (`serve MTP pronto k=3 ... lote=<N>`). A troca
   vive enquanto houver uso; cada sequência entra e sai por linhas, sem trocar de motor.
 - `entrar <s> <total> <maximo>` -> `entrou <s>`: abre a sequência na vaga livre `<s>` para um prompt de `<total>`
-  tokens e até `<maximo>` tokens de saída (o motor dimensiona a partição do prefill por `<total>`, como faz hoje com
-  `prefill_prompt_tokens`). Recusa limpa: `recusado_seq <s> <motivo>`, sem nenhuma mudança de estado; a vaga continua
+  tokens e até `<maximo>` tokens de saída (o motor dimensiona a partição do prefill por `<total>`). Recusa limpa: `recusado_seq <s> <motivo>`, sem nenhuma mudança de estado; a vaga continua
   livre e as outras sequências não são afetadas. A D15 recusa assim: `entrar` malformado, vaga ocupada, `<total>` ou
   `<maximo>` menor que 1, `<total> + <maximo>` acima do contexto da vaga (o `contexto=` do argv da troca: 131072 no
   perfil de 2 vagas, 65536 no de 4) e as conferências de admissão do HOST.
 - `bloco <s> <posicao> <id0> ... <idM-1>` -> `argmax <s> <id|omitido>`: prefill da sequência `<s>`, no plano de
-  `real.plano_prefill(total, 2048, True, P)`: com `prefill_M8B=sim` a troca em lote exige `prefill_pedaco_M8B=<P>`
+  `prefixo_kv.plano_prefill_reaproveitado(total, base, P)`: com `prefill_M8B=sim` a troca em lote exige `prefill_pedaco_M8B=<P>`
   no argv (arena fixa de P tokens; a D15 não tem os totais no argv para dimensioná-la) e o prefixo do prefill grande
   vai em linhas de até P tokens (`argmax <s> omitido` nos blocos intermediários sem `lm_head`); a cauda menor que 16 vai em `passo`. `recusado_seq` em `bloco` ou `passo` só vem de
   vaga livre, de erro de plano na PRIMEIRA linha do prompt ou, na rota NPU (`lote_rota=NPU_entrada`), da PRIMEIRA
@@ -50,23 +48,23 @@ lote, de 0 a N-1; cada vaga corresponde ao prefixo `lote<s>.` dos programas just
 - `recusado <motivo>`: linha sem vaga legível, vaga fora do lote, comando desconhecido ou `mtp_lote` recusado inteiro
   (vaga livre, repetida, fora do lote ou com prompt incompleto). Nada é executado e a troca segue, em qualquer linha.
   Fora das recusas, toda falha do motor continua fatal para a troca.
-- Stderr: as linhas `mtp verificado`, `mtp tempos` e `engram_leitura_linhas` de uma vaga terminam com ` seq=<s>`
+- Stderr: as linhas `mtp verificado`, `mtp adaptativo_t8` e `engram_leitura_linhas` de uma vaga terminam com ` seq=<s>`
   (fora do lote o sufixo é vazio); a recusa por vaga sai como `recusa_protocolo estado=sem_mudanca seq=<s>`.
 - Resposta da D15 (26/11/2026 03:38) em `FRENTES-DECODE-20261126/D16-FILA-MULTI/RESPOSTA-D15.md`.
 
-Prefixo reaproveitado por vaga (frente VAGAS-ADAPTATIVO, opção `lote_prefixo_reaproveitado=vaga` no argv, aceita pelo
-HOST só com `serve_lote`; sem a opção, tudo acima vale como está):
-- A prontidão termina em `... cap=<c> lote=<N> prefixo=vaga`.
+Prefixo reaproveitado por vaga (`lote_prefixo_reaproveitado=vaga`, em toda troca):
+- A prontidão termina em `... cap=<c> kv_pool_paginas=<P> radix_lugares=<n> lote=<N> prefixo=vaga` nos Qwen; o
+  Mistral 5 não tem árvore Radix e não declara `radix_lugares`.
 - `entrar <s> <total> <maximo>` continua com base 0: o prefixo guardado da vaga vale até o HOST aceitar a primeira
   linha do prompt dessa requisição, e então é descartado.
-- `entrar <s> <total> <maximo> reaproveitar=<G> fnv=<16 hexadecimais minúsculos>`: G > 0, múltiplo de 2048, menor que
-  `total`, igual à posição guardada na vaga, e o fnv igual ao `fnv1a64_ids` dos G ids guardados; senão
-  `recusado_seq <s> <motivo>` sem tocar estado. As linhas do prompt começam na posição G.
+- `entrar <s> <total> <maximo> reaproveitar=<G> fnv=<16 hexadecimais minúsculos>`: G > 0, menor que `total`, igual a uma
+  posição guardada (múltiplo de 2048 nos Qwen; no Mistral 5, também a guarda fina), e o fnv igual ao `fnv1a64_ids` dos G
+  ids guardados; senão `recusado_seq <s> <motivo>` sem tocar estado. As linhas do prompt começam na posição G.
 - O plano de linhas do prompt de toda requisição (base 0 ou G) é `plano_prefill_reaproveitado(total, base, P)` de
   `prefixo_kv.py`, com P o `prefill_pedaco_M8B` da troca; tamanho 1 é `passo`, os outros são `bloco`.
 - Depois da resposta à linha `bloco` que termina exatamente na guarda G = `guarda_prefixo(total)`, com G acima da
-  base, o HOST guarda o prefixo [0, G) da vaga antes de atender a linha seguinte. Recusa no `entrar` ou na primeira
-  linha não muda o prefixo guardado; falha fatal mata a troca e todos os prefixos.
+  base, o HOST guarda o prefixo [0, G) da vaga antes de atender a linha seguinte. No Mistral 5 as guardas são as de
+  `guardas_no_bloco(total)` e ficam no meio da linha que passa por elas. Recusa no `entrar` ou na primeira linha não muda o prefixo guardado; falha fatal mata a troca e todos os prefixos.
 
 Imagem (contrato do residente da V3, `/tmp/visao/CONTRATO-RESIDENTE-PREFILL-V3.md`, e o lado HTTP em
 `/tmp/visao/CONTRATO-HTTP-RESIDENTE.md`):
@@ -100,27 +98,16 @@ from typing import Iterable
 
 OPCAO_LOTE = "serve_lote"
 """Opção do argv que liga o lote justaposto no motor (`serve_lote=<N>`)."""
-OPCAO_PROGRAMAS_LOTE = "lote_programas"
-"""Opção do argv com a pasta dos programas justapostos `<stem B1>-j<N>` (sem ela o motor roda tudo pelos B1 alias)."""
 ROTA_LOTE_GPU = "GPU_declarada"
 """Rota declarada da troca em lote sem a NPU: as opções da rota NPU saem do argv (divergência 1 da RESPOSTA-D15)."""
 ROTA_LOTE_NPU = "NPU_entrada"
 """Rota da troca em lote com a NPU no prefill de todas as vagas (NPU-LOTE-B4): a sessão E3 única do HOST, com a projeção
-de entrada da GDN da camada 0 na NPU; as opções da rota NPU ficam no argv e as de CHAVES_ROTA_NPU_EXIGIDAS são
-obrigatórias."""
+de entrada da GDN da camada 0 na NPU; as opções da rota NPU ficam no argv e são obrigatórias."""
 ROTAS_LOTE = (ROTA_LOTE_GPU, ROTA_LOTE_NPU)
 """Rotas aceitas na configuração do lote (`lote_rota`)."""
-OPCOES_ROTA_NPU = ("prefill_NPU", "prefill_NPU_camadas", "prefill_NPU_camadas_entrada", "prefill_NPU_camadas_saida",
-                   "prefill_NPU_diretorio", "prefill_NPU_fontes", "prefill_preparo_B", "prefill_NPU_politica_lote")
-"""Opções da rota NPU do prefill (plano E3 e preparo de B das densas E3) que a rota GPU declarada retira do argv.
-
-A mesma lista do `OPCOES_FORA_DO_LOTE` da prova de bits da D15 (`D15-LOTE-HOST/ferramentas/prova_bits_lote.py`), fora o
-despejo e o plano textual, que aqui são recusados (`argv_troca_lote`).
-"""
-CHAVES_ROTA_NPU_EXIGIDAS = ("prefill_NPU", "prefill_NPU_camadas", "prefill_NPU_diretorio")
-"""As três opções que a rota NPU_entrada exige no argv base (`prefill_preparo_B` é opcional, e `prefill_NPU_fontes`,
-quando vier, é só registro do HOST); os valores são conferidos pelo HOST (só `prefill_NPU=entrada` com
-`prefill_NPU_camadas=0`)."""
+OPCOES_ROTA_NPU = ("prefill_NPU", "prefill_NPU_camadas", "prefill_NPU_diretorio")
+"""Opções da rota NPU do prefill: a rota GPU declarada as retira do argv, e a rota NPU_entrada exige as três. Os valores
+são conferidos pelo HOST (só `prefill_NPU=entrada` com `prefill_NPU_camadas=0`)."""
 PEDACO_M8B_MINIMO = 4096
 """Menor `prefill_pedaco_M8B` que o HOST aceita (`mk395_host.cpp`, leitura da opção: múltiplo de 2048 de 4096 a 32768)."""
 PEDACO_M8B_MAXIMO = 32768
@@ -130,11 +117,11 @@ MARCA_PRONTO_LOTE = "serve MTP pronto k=3 "
 LIMITE_MTP_LOTE = 4
 """Maior `limite` de uma entrada do `mtp_lote` (o mesmo do `mtp` de lote 1)."""
 OPCAO_PREFIXO_LOTE = "lote_prefixo_reaproveitado"
-"""Opção do argv que liga o prefixo reaproveitado por vaga no HOST em lote (`lote_prefixo_reaproveitado=vaga`)."""
+"""Opção do argv com que o HOST guarda o prefixo por vaga (`lote_prefixo_reaproveitado=vaga`)."""
 PREFIXO_POR_VAGA = "vaga"
 """Único valor aceito de OPCAO_PREFIXO_LOTE (no argv e na chave homônima do perfil de vagas)."""
 MARCA_PRONTO_PREFIXO = "prefixo=vaga"
-"""Último campo da linha de prontidão quando a troca em lote guarda o prefixo por vaga."""
+"""Último campo da linha de prontidão da troca."""
 
 
 class ErroProtocoloLote(RuntimeError):
@@ -183,63 +170,37 @@ class RecusaSequencia(Exception):
         self.motivo = motivo
 
 
-def argv_troca_lote(argv: list[str], capacidade: int, lote_programas: str | None = None, rota: str | None = None,
-                    pedaco: int | None = None, prefixo: str | None = None, *,
+def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | None = None, *,
                     dflash2_pesos: str | None = None,
-                    dflash2_al_min: float | int | None = None,
-                    lote_radix_slots: int | None = None,
-                    lote_quente_linhas: int | None = None,
                     lote_kv_paginas: int | None = None,
                     kv_cache: str | None = None,
                     yarn_fator: float | None = None) -> list[str]:
     """Argv da troca em lote: o argv base, sem as opções da rota NPU quando a rota GPU é declarada (com elas na rota
-    NPU), mais o pedaço do M8B (se vier da configuração), `serve_lote=<N>`, `lote_programas=<pasta>` e
-    `lote_prefixo_reaproveitado=vaga`.
+    NPU), mais o pedaço do M8B (se vier da configuração), `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`.
 
-    @param argv argv base de serve (lido por `opcoes_argv_serve`, sem comparação com a carga), sem
-           `prefill_prompt_tokens`.
-    @param capacidade número de vagas do lote (1 ou mais; 1 é o lote de uma vaga do modo `-fast`, sem programa
-           justaposto).
-    @param lote_programas pasta (no formato do residente) dos programas `<stem B1>-j<N>`, ou None para não passar a
-           opção (o motor roda então cada lançamento pelo B1 alias da vaga: mesmos bits, sem lançamento conjunto).
-    @param rota None (argv com opção da rota NPU é recusado), `ROTA_LOTE_GPU` (as `OPCOES_ROTA_NPU` presentes saem do
-           argv, na ordem em que estavam; as demais ficam na ordem original) ou `ROTA_LOTE_NPU` (as `OPCOES_ROTA_NPU`
-           ficam onde estavam e as três de CHAVES_ROTA_NPU_EXIGIDAS são obrigatórias).
+    @param argv argv base de serve (lido por `opcoes_argv_serve`, sem comparação com a carga).
+    @param capacidade número de vagas do lote (1 ou mais).
+    @param rota `ROTA_LOTE_GPU` (as `OPCOES_ROTA_NPU` presentes saem do argv, na ordem em que estavam; as demais ficam na
+           ordem original) ou `ROTA_LOTE_NPU` (as `OPCOES_ROTA_NPU` ficam onde estavam e são obrigatórias).
     @param pedaco `prefill_pedaco_M8B` vindo da configuração quando o argv base não o traz (o manifesto de produção
            de lote 1 não traz), ou None.
-    @param prefixo None (HOST sem prefixo guardado, argv de hoje) ou PREFIXO_POR_VAGA (acrescenta
-           `lote_prefixo_reaproveitado=vaga`).
     @param dflash2_pesos pasta opcional do checkpoint DFlash2 (`dflash2_pesos=<dir>`).
-    @param dflash2_al_min corte opcional `AL_MIN` da histerese DFlash2 (`1.0..8.0`).
-    @param lote_radix_slots quantidade opcional de slots pré-alocados (`0..32`) na `ArvorePrefixoRadixHIP`.
-    @param lote_quente_linhas sobreposição opcional de `quente_linhas=<S>` (`1..100000000`) para o perfil de lote.
-    @param lote_kv_paginas quantidade opcional de páginas do pool compartilhado KV (`0` legado ou `256..262144`).
+    @param lote_kv_paginas quantidade opcional de páginas do pool compartilhado KV (`256..262143`).
     @param kv_cache formato opcional do KV cache da QSA (`"bf16"` padrão δ=0 ou `"fp8"` opt-in OCP FP8 E4M3FN).
     @return list[str] argv da troca: opções base mantidas, `prefill_pedaco_M8B=<P>` (se veio de `pedaco`),
-            `serve_lote=<N>`, `lote_programas=<pasta>` (se veio) e `lote_prefixo_reaproveitado=vaga` (se pedido),
-            nessa ordem.
-    @throws ValueError capacidade menor que 1, opção do lote já presente, `prefill_prompt_tokens` ou
-            `despejo_residuo_prefill` no argv, opção da rota NPU sem rota declarada, opção `prefill_NPU*` fora da
-            lista conhecida, rota desconhecida, rota NPU sem uma das CHAVES_ROTA_NPU_EXIGIDAS, pedaço no argv e na
-            configuração ao mesmo tempo, `prefill_M8B=sim` sem pedaço, pedaço fora do contrato do HOST ou `prefixo`
-            diferente de None e de PREFIXO_POR_VAGA.
+            `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`, nessa ordem.
+    @throws ValueError capacidade menor que 1, opção do lote já presente, opção `prefill_NPU*` fora da lista conhecida,
+            rota desconhecida, rota NPU sem uma das OPCOES_ROTA_NPU, pedaço no argv e na configuração ao mesmo tempo,
+            `prefill_M8B=sim` sem pedaço ou pedaço fora do contrato do HOST.
     @llmdoc O tamanho de cada prompt vai na linha `entrar`, não no argv: a troca serve muitas sequências. Com o M8B, a
-            D15 dimensiona a arena por `prefill_pedaco_M8B` (divergência 2 da RESPOSTA-D15). A rota tem de ser
-            declarada (`lote_rota`); sem a declaração o argv com a rota NPU é recusado, nunca alterado em silêncio. Na
+            D15 dimensiona a arena por `prefill_pedaco_M8B` (divergência 2 da RESPOSTA-D15). Na
             rota NPU (NPU-LOTE-B4) o HOST abre uma requisição da sessão E3 única por prompt de vaga, então o plano NPU
-            não vem do argv; a decisão NPU ou GPU de cada linha é do próprio prompt e não depende da carga. Com a rota
-            GPU declarada, o argv sai igual ao `argv_do_lote` da prova de bits da D15
-            aplicado à captura PED-PROVA-4096 R1b (produção mais `prefill_pedaco_M8B=4096`), conferido pela
-            ferramenta `conferir_argv_lote.py` do pacote E08: é o mesmo argv que a prova de bits do host exercita.
-            O despejo do resíduo é diagnóstico e o HOST o recusa no lote: aqui ele é recusado, não retirado. Sem
-            `prefixo`, o argv sai byte a byte igual ao de antes da opção existir.
+            não vem do argv; a decisão NPU ou GPU de cada linha é do próprio prompt e não depende da carga.
     """
     if not isinstance(capacidade, int) or isinstance(capacidade, bool) or capacidade < 1:
         raise ValueError("juxtaposed batch requires an integer capacity >= 1: %r" % (capacidade,))
-    if rota is not None and rota not in ROTAS_LOTE:
+    if rota not in ROTAS_LOTE:
         raise ValueError("unknown batch session route: %r (only %s)" % (rota, ", ".join(ROTAS_LOTE)))
-    if prefixo not in (None, PREFIXO_POR_VAGA):
-        raise ValueError("%s accepts only %s: %r" % (OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, prefixo))
     if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("batch session argv requires an executable and key=value options")
     opcoes, mantidas = {}, []
@@ -247,24 +208,9 @@ def argv_troca_lote(argv: list[str], capacidade: int, lote_programas: str | None
         chave, separador, valor = argumento.partition("=")
         if not separador or not chave:
             raise ValueError("batch argument without key=value (positional HSACO is not accepted): %r" % argumento)
-        if chave in (OPCAO_LOTE, OPCAO_PROGRAMAS_LOTE, OPCAO_PREFIXO_LOTE, "lote_radix_slots", "lote_kv_paginas",
-                     "kv_cache", "yarn_fator"):
+        if chave in (OPCAO_LOTE, OPCAO_PREFIXO_LOTE, "lote_kv_paginas", "kv_cache", "yarn_fator"):
             raise ValueError("base argv already has %s; the option comes from the batch configuration" % chave)
-        if chave == "quente_linhas" and lote_quente_linhas is not None:
-            if isinstance(lote_quente_linhas, bool) or not isinstance(lote_quente_linhas, int) or not (1 <= lote_quente_linhas <= 100000000):
-                raise ValueError("lote_quente_linhas must be an integer from 1 to 100000000: %r" % (lote_quente_linhas,))
-            valor = str(lote_quente_linhas)
-            argumento = "quente_linhas=%d" % lote_quente_linhas
-        if chave == "prefill_prompt_tokens":
-            raise ValueError("batch session argv does not take prefill_prompt_tokens (it goes in `entrar`)")
-        if chave == "despejo_residuo_prefill":
-            raise ValueError("batch session argv does not take despejo_residuo_prefill (diagnostic refused by the HOST "
-                             "in batch)")
-        if chave in OPCOES_ROTA_NPU or chave.startswith("prefill_NPU"):
-            if rota is None:
-                raise ValueError("batch session without a declared route with %s in the argv: declare lote_rota=%s (removes the "
-                                 "NPU options) or %s (NPU in the prefill of all slots) in the configuration"
-                                 % (chave, ROTA_LOTE_GPU, ROTA_LOTE_NPU))
+        if chave.startswith("prefill_NPU"):
             if chave not in OPCOES_ROTA_NPU:
                 raise ValueError("NPU route option outside the known list: %s" % chave)
             if rota == ROTA_LOTE_GPU:
@@ -272,7 +218,7 @@ def argv_troca_lote(argv: list[str], capacidade: int, lote_programas: str | None
         opcoes[chave] = valor
         mantidas.append(argumento)
     if rota == ROTA_LOTE_NPU:
-        faltantes = [chave for chave in CHAVES_ROTA_NPU_EXIGIDAS if chave not in opcoes]
+        faltantes = [chave for chave in OPCOES_ROTA_NPU if chave not in opcoes]
         if faltantes:
             raise ValueError("route %s requires %s in the base argv" % (ROTA_LOTE_NPU, ", ".join(faltantes)))
     extras = []
@@ -288,44 +234,21 @@ def argv_troca_lote(argv: list[str], capacidade: int, lote_programas: str | None
     elif "prefill_pedaco_M8B" in opcoes:
         raise ValueError("prefill_pedaco_M8B requires prefill_M8B=sim (HOST rule)")
     extras.append("%s=%d" % (OPCAO_LOTE, capacidade))
-    if lote_programas is not None:
-        if not isinstance(lote_programas, str) or not lote_programas:
-            raise ValueError("lote_programas requires a non-empty folder: %r" % (lote_programas,))
-        extras.append("%s=%s" % (OPCAO_PROGRAMAS_LOTE, lote_programas))
-    if prefixo is not None:
-        extras.append("%s=%s" % (OPCAO_PREFIXO_LOTE, prefixo))
+    extras.append("%s=%s" % (OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA))
     if dflash2_pesos is not None:
         if "dflash2_pesos" in opcoes:
             raise ValueError("dflash2_pesos in the argv and in the batch configuration at the same time")
         if not isinstance(dflash2_pesos, str) or not dflash2_pesos:
             raise ValueError("dflash2_pesos requires a non-empty folder: %r" % (dflash2_pesos,))
         extras.append("dflash2_pesos=%s" % dflash2_pesos)
-    if dflash2_al_min is not None:
-        if "dflash2_al_min" in opcoes:
-            raise ValueError("dflash2_al_min in the argv and in the batch configuration at the same time")
-        if isinstance(dflash2_al_min, bool) or not isinstance(dflash2_al_min, (int, float)) or not (1.0 <= float(dflash2_al_min) <= 8.0):
-            raise ValueError("dflash2_al_min must be between 1.0 and 8.0: %r" % (dflash2_al_min,))
-        extras.append("dflash2_al_min=%.2f" % float(dflash2_al_min))
-    if lote_quente_linhas is not None and "quente_linhas" not in opcoes:
-        if isinstance(lote_quente_linhas, bool) or not isinstance(lote_quente_linhas, int) or not (1 <= lote_quente_linhas <= 100000000):
-            raise ValueError("lote_quente_linhas must be an integer from 1 to 100000000: %r" % (lote_quente_linhas,))
-        extras.append("quente_linhas=%d" % lote_quente_linhas)
-    if lote_radix_slots is not None:
-        if prefixo != PREFIXO_POR_VAGA:
-            raise ValueError("lote_radix_slots requires lote_prefixo_reaproveitado=%r" % (PREFIXO_POR_VAGA,))
-        if isinstance(lote_radix_slots, bool) or not isinstance(lote_radix_slots, int) or not (0 <= lote_radix_slots <= 32):
-            raise ValueError("lote_radix_slots must be an integer from 0 to 32: %r" % (lote_radix_slots,))
-        extras.append("lote_radix_slots=%d" % lote_radix_slots)
     if lote_kv_paginas is not None:
-        if (isinstance(lote_kv_paginas, bool) or not isinstance(lote_kv_paginas, int) or
-                (lote_kv_paginas != 0 and not (256 <= lote_kv_paginas <= 262143))):
-            raise ValueError("lote_kv_paginas must be 0 or an integer from 256 to 262143: %r" % (lote_kv_paginas,))
+        if (isinstance(lote_kv_paginas, bool) or not isinstance(lote_kv_paginas, int)
+                or not 256 <= lote_kv_paginas <= 262143):
+            raise ValueError("lote_kv_paginas must be an integer from 256 to 262143: %r" % (lote_kv_paginas,))
         extras.append("lote_kv_paginas=%d" % lote_kv_paginas)
     if kv_cache is not None:
         if kv_cache not in ("bf16", "fp8"):
             raise ValueError("kv_cache accepts only 'bf16' or 'fp8': %r" % (kv_cache,))
-        if kv_cache == "fp8" and lote_kv_paginas == 0:
-            raise ValueError("kv_cache='fp8' requires a shared KV page pool (incompatible with lote_kv_paginas=0)")
         extras.append("kv_cache=%s" % kv_cache)
     if yarn_fator is not None:
         if isinstance(yarn_fator, bool) or not isinstance(yarn_fator, (int, float)) or not (1.0 <= float(yarn_fator) <= 16.0):
@@ -359,19 +282,16 @@ def pedaco_M8B(opcoes: dict) -> int:
     return int(texto)
 
 
-def conferir_prontidao_lote(linha: str, capacidade: int, prefixo_por_vaga: bool = False) -> None:
-    """Confere que a linha de prontidão é do motor em lote com a capacidade e o modo de prefixo pedidos.
+def conferir_prontidao_lote(linha: str, capacidade: int) -> None:
+    """Confere que a linha de prontidão é do motor em lote com a capacidade pedida e o prefixo guardado por vaga.
 
     @param linha linha de prontidão lida do stderr (sem a quebra).
     @param capacidade capacidade configurada no servidor.
-    @param prefixo_por_vaga True quando o argv da troca leva `lote_prefixo_reaproveitado=vaga`.
     @return None
-    @throws ErroProtocoloLote linha sem `lote=<N>` ou com outro N; com `prefixo_por_vaga`, linha que não termina em
-            ` lote=<N> prefixo=vaga`; sem ele, linha com algum campo `prefixo=`.
+    @throws ErroProtocoloLote linha que não termina em ` lote=<N> prefixo=vaga` com o N pedido.
     @llmdoc Chamada antes da primeira linha do protocolo: um motor fora do lote (sem `serve_lote`) não entende
-            `entrar` e morreria com a troca aberta, contaminando o residente. Pela mesma razão, um HOST que não guarda o prefixo não pode receber
-            `entrar ... reaproveitar=`, e um HOST que guarda não pode ser conduzido com o plano antigo (ele corta a
-            linha na guarda): o modo declarado tem de ser o pedido, nos dois sentidos.
+            `entrar` e morreria com a troca aberta, contaminando o residente. Pela mesma razão, um HOST que não guarda
+            o prefixo não pode receber `entrar ... reaproveitar=` nem o plano cortado na guarda.
     """
     if not linha.startswith(MARCA_PRONTO_LOTE):
         raise ErroProtocoloLote("readiness line outside serve MTP: %r" % linha)
@@ -381,13 +301,25 @@ def conferir_prontidao_lote(linha: str, capacidade: int, prefixo_por_vaga: bool 
         raise ErroProtocoloLote("session engine did not declare lote=%d at readiness (the DLL is not the juxtaposed "
                                 "batch one or was linked with another capacity): %r" % (capacidade, linha))
     prefixos = [campo for campo in campos if campo.startswith("prefixo=")]
-    if prefixo_por_vaga and (prefixos != [MARCA_PRONTO_PREFIXO]
-                             or campos[-2:] != ["lote=%d" % capacidade, MARCA_PRONTO_PREFIXO]):
+    if prefixos != [MARCA_PRONTO_PREFIXO] or campos[-2:] != ["lote=%d" % capacidade, MARCA_PRONTO_PREFIXO]:
         raise ErroProtocoloLote("session engine did not declare `lote=%d %s` at the end of readiness (the batch DLL does not "
                                 "keep the per-slot prefix): %r" % (capacidade, MARCA_PRONTO_PREFIXO, linha))
-    if not prefixo_por_vaga and prefixos:
-        raise ErroProtocoloLote("session engine declared %s at readiness without %s=%s in the argv: %r"
-                                % (" ".join(prefixos), OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, linha))
+
+
+def ler_lugares_radix(linha: str) -> int:
+    """Lugares da árvore Radix que o motor dos Qwen alocou, publicados na linha de prontidão (`radix_lugares=<n>`).
+
+    @param linha linha de prontidão lida do stderr (sem a quebra).
+    @return int nós que a árvore consegue guardar; 0 quando não sobrou memória para ela.
+    @throws ErroProtocoloLote campo ausente, repetido ou malformado.
+    @llmdoc O motor pode alocar menos lugares do que pede, por falta de memória; só ele sabe o número. Um espelho maior
+            promete prefixos já descartados, e um menor recalcula prefixos que ainda existem.
+    """
+    valores = [campo.partition("=")[2] for campo in linha.split() if campo.startswith("radix_lugares=")]
+    if len(valores) != 1 or not valores[0].isdecimal():
+        raise ErroProtocoloLote("session engine did not declare radix_lugares=<n> at readiness (the engine library is "
+                                "older than this server; run napkin pull or napkin build): %r" % linha)
+    return int(valores[0])
 
 
 def ler_kv_pool_paginas(linha: str) -> int | None:
@@ -403,57 +335,6 @@ def ler_kv_pool_paginas(linha: str) -> int | None:
     if len(valores) > 1 or not valores[0].isdecimal() or int(valores[0]) < 256:
         raise ErroProtocoloLote("invalid kv_pool_paginas field at readiness: %r" % linha)
     return int(valores[0])
-
-
-MARCA_DECODE_LOTE = "serve decode_mtp modo=lote "
-"""Início da linha que o motor em lote escreve antes da prontidão, com `programas_justapostos=<K>`."""
-
-
-def ler_programas_justapostos(texto_stderr: str, capacidade: int) -> int | None:
-    """Quantos programas justapostos o motor em lote carregou, pela linha `serve decode_mtp modo=lote`.
-
-    @param texto_stderr stderr da troca até a prontidão (linhas completas).
-    @param capacidade capacidade configurada (confere `lote_justaposto=<N>` da mesma linha).
-    @return int K de `programas_justapostos=<K>`, ou None sem a linha (motor sem ela: só telemetria ausente).
-    @throws ErroProtocoloLote linha presente com `lote_justaposto` diferente da capacidade, sem o campo ou repetida.
-    @llmdoc Só telemetria: o HOST da D15 (`servir_lote_justaposto.h`) carrega `<stem>-j<N>` de `lote_programas` só
-            quando o arquivo existe; um programa ausente vai pelo B1 alias da vaga (mesmos bits, sem lançamento
-            conjunto). O número vai ao estado do motor (`programas_justapostos`) para a prova de vazão conferir que os
-            20 programas do argv de produção foram carregados; não é condição de abertura da troca.
-    """
-    achadas = [linha for linha in texto_stderr.splitlines() if linha.startswith(MARCA_DECODE_LOTE)]
-    if not achadas:
-        return None
-    if len(achadas) > 1:
-        raise ErroProtocoloLote("line `%s` repeated in the session stderr" % MARCA_DECODE_LOTE.strip())
-    campos = dict(campo.partition("=")[::2] for campo in achadas[0].split() if "=" in campo)
-    if campos.get("lote_justaposto") != str(capacidade) or not campos.get("programas_justapostos", "").isdecimal():
-        raise ErroProtocoloLote("batch decode line outside the contract for lote=%d: %r" % (capacidade, achadas[0]))
-    return int(campos["programas_justapostos"])
-
-
-def ler_suporte_subbloco_prefill(texto_stderr: str) -> bool:
-    """Confere se a DLL do lote declarou suporte a sub-blocos adaptativos múltiplos de 2048 (`subbloco_prefill=2048`).
-
-    @param texto_stderr stderr da troca até a prontidão (linhas completas).
-    @return bool True somente quando `serve decode_mtp modo=lote` declara `subbloco_prefill=2048`; False em DLLs
-            anteriores ao M5 (sem o campo ou sem a linha).
-    @throws ErroProtocoloLote linha `serve decode_mtp modo=lote` repetida ou com `subbloco_prefill` inválido.
-    @llmdoc Impede que o `CondutorLote` envie sub-blocos de 2048 a uma DLL anterior ao M5 (que recusaria a segunda
-            linha do prompt com erro fatal e contaminaria o residente).
-    """
-    achadas = [linha for linha in texto_stderr.splitlines() if linha.startswith(MARCA_DECODE_LOTE)]
-    if not achadas:
-        return False
-    if len(achadas) > 1:
-        raise ErroProtocoloLote("line `%s` repeated in the session stderr" % MARCA_DECODE_LOTE.strip())
-    campos = dict(campo.partition("=")[::2] for campo in achadas[0].split() if "=" in campo)
-    valor = campos.get("subbloco_prefill")
-    if valor is None:
-        return False
-    if valor != "2048":
-        raise ErroProtocoloLote("subbloco_prefill outside the contract when opening the batch: %r" % (achadas[0],))
-    return True
 
 
 OPCAO_IMAGEM = "imagem_linhas_max"
@@ -504,7 +385,6 @@ def recusa_imagem_do_pedido(motivo: str) -> bool:
     return any(trecho in motivo for trecho in RECUSAS_IMAGEM_DO_PEDIDO)
 
 
-
 @dataclass(frozen=True)
 class ImagemLinha:
     """Uma linha `imagem` da sequência (contrato do residente da V3, seção 2).
@@ -513,7 +393,7 @@ class ImagemLinha:
             fusão 2×2 (a imagem ocupa h·w slots em ordem de linha); `hash`: hash de conteúdo em uint64; `fonte`: o
             texto da fonte dos vetores depois do hash (o servidor manda `pixels <seção> <deslocamento> <bytes>`, com
             os `pixel_values` BF16 numa seção de memória compartilhada do Windows, ou FONTE_IMAGEM_PREFIXO para a
-            imagem inteira antes da base reaproveitada; o residente aceita também a fonte de prova `ids ...`).
+            imagem inteira antes da base reaproveitada).
     """
 
     inicio: int
@@ -613,7 +493,7 @@ def linha_entrar(vaga: int, total: int, maximo: int, base: int = 0, fnv: int | N
             raise ValueError("entrar with base 0 does not take fnv")
         partes = ["entrar %d %d %d" % (vaga, total, maximo)]
     else:
-        if base < 0 or base % 2048 or base >= total or fnv is None or not 0 <= fnv < 1 << 64:
+        if base < 0 or base >= total or fnv is None or not 0 <= fnv < 1 << 64:
             raise ValueError("entrar with reuse outside the contract: base=%r total=%r fnv=%r" % (base, total, fnv))
         partes = ["entrar %d %d %d reaproveitar=%d fnv=%016x" % (vaga, total, maximo, base, fnv)]
     temp_f = float(temperatura)

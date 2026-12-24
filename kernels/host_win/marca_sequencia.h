@@ -1,9 +1,9 @@
 /**
- * PORTE-395 LOTE JUSTAPOSTO: marca da vaga nas linhas de métrica do stderr.
+ * Marca da vaga nas linhas de métrica do stderr.
  *
  * Responsabilidades:
  * - guardar, por thread, a vaga (sequência) que a thread atende no lote justaposto;
- * - devolver o sufixo ` seq=<s>` para as linhas `mtp verificado`, `mtp tempos` e `engram_leitura_linhas`.
+ * - devolver o sufixo ` seq=<s>` para as linhas `mtp verificado`, `mtp adaptativo_t8` e `engram_leitura_linhas`.
  *
  * @package megakernel.host_win
  * @llmdoc Cada sequência do lote roda numa thread própria do CoordenadorLote (lote_justaposto.h), que grava a vaga

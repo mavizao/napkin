@@ -23,9 +23,6 @@
 
 namespace megakernel::prefill_grande {
 
-/** @llmdoc Eixos do M-RoPE por slot, na ordem T, H e W do `get_rope_index` da referência. */
-inline constexpr int EIXOS_MROPE = 3;
-
 /**
  * Eixo do M-RoPE intercalado que gira a frequência i.
  * @param frequencia índice da frequência, de 0 a ROPE_DIM/2 − 1

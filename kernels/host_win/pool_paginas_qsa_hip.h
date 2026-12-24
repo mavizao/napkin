@@ -7,7 +7,7 @@
  *   `page_id` entre alvo e draft;
  * - gerenciar lista livre de páginas físicas e contagem de referências (`refcount`) por página física;
  * - atribuir e liberar páginas por vaga (`alocar_vaga`, `liberar_vaga`), suportando compartilhamento zero-copy
- *   (CoW sem divisão de página, pois fronteiras Radix são múltiplas de 2048 = 128 páginas) tanto para o prefixo
+ *   (CoW sem divisão de página, pois toda fronteira Radix é fim de página) tanto para o prefixo
  *   local da própria vaga quanto para nós da árvore Radix compartilhada entre vagas;
  * - atualizar dinamicamente os buffers device `global.qsa.tabela` da vaga via `hipMemcpyAsync` sem recaptura de
  *   HIP Graph;
@@ -19,7 +19,7 @@
  *   ExecutorRedraftAvulsoHIP, ExecutorAdaptativoB1HIP e persistente CORPO 37) já resolvem `tabela[pos / 16]`
  *   dinamicamente em tempo de execução, portanto compartilhar os ponteiros base dos bancos KV entre todas as vagas
  *   preserva 100% δ = 0 bit-exato e exige zero recapturas de HIP Graph. Páginas compartilhadas (refcount >= 2)
- *   estão estritamente abaixo da fronteira de retomada G (múltiplo de 2048) e nunca são gravadas; páginas acima
+ *   estão estritamente abaixo da fronteira de retomada G (fim de página) e nunca são gravadas; páginas acima
  *   de G recebem páginas físicas privadas exclusivas (refcount == 1).
  */
 #pragma once
@@ -269,18 +269,6 @@ public:
         paginasReservadas_[vaga] = uint32_t(novasNecessarias);
         prefixoLocalFixado_[vaga] = preservarLocalVaga;
     }
-
-    /**
-     * Quantidade total de páginas físicas do pool compartilhado.
-     * @return uint32_t total de páginas físicas
-     */
-    uint32_t total_paginas() const noexcept { return totalPaginas_; }
-
-    /**
-     * Quantidade de páginas lógicas por vaga (`contexto / 16`).
-     * @return uint32_t páginas lógicas por vaga
-     */
-    uint32_t paginas_por_vaga() const noexcept { return paginasPorVaga_; }
 
     /**
      * Quantidade atual de páginas físicas livres (prontas para atribuição imediata sem despejo).

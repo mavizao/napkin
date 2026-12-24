@@ -2,16 +2,14 @@
  * Kernels nativos `gfx1151` para o mixer DSA Sparse-MQA do Mistral 5 Nano (`16:1`, `d=256`, `NoPE`, `topk=2048`, FP8).
  *
  * Responsabilidades:
- * - preparar e gravar `K` e `V` diretamente em OCP FP8 E4M3FN (+ escalas FP32) nas páginas físicas do pool
- *   compartilhado (`ROPE_DIM = 0`, zero cálculo trigonométrico) e `indexer_k` em FP8 pós-`k_norm` (LayerNorm);
- * - pontuar posições do contexto pelo Lightning Indexer (`4` cabeças × `128` dims FP8 + `weights_proj[4]` + `ReLU`).
+ * - preparar e gravar `K` e `V` diretamente em OCP FP8 E4M3FN (+ escalas FP32) nas páginas físicas da vaga
+ *   (`ROPE_DIM = 0`, zero cálculo trigonométrico) e `indexer_k` em FP8 pós-`k_norm` (LayerNorm).
  *
- * A atenção e a seleção em lote ficam em `prefill_wmma_m5.h`.
+ * O indexador, a seleção e a atenção ficam em `prefill_wmma_m5.h`.
  *
  * @package megakernel.native.gfx1151.mistral5
- * @llmdoc Reutiliza integralmente `f32_para_fp8_e4m3fn` e `fp8_e4m3fn_para_f32` de `f3_qsahc/kv_fp8_e4m3fn.h`.
- *   Cada página física armazena `16` tokens (`256 B` K FP8 + `256 B` V FP8 + `128 B` idx_k FP8 + 3 escalas FP32),
- *   encaixando diretamente no `GerenciadorPoolPaginasQSA` e no `ArvorePrefixoRadixHIP` com compartilhamento zero-copy.
+ * @llmdoc Reutiliza `f32_para_fp8_e4m3fn` de `f3_qsahc/kv_fp8_e4m3fn.h`. Cada página física armazena `16` tokens
+ *   (`256 B` K FP8 + `256 B` V FP8 + `128 B` idx_k FP8 + 3 escalas FP32).
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -171,61 +169,6 @@ void dsa_preparar_fp8_m16(
         if (tid == 0u) idx_k_esc_pool[tok_off] = esc_i;
         idx_k_fp8_pool[tok_off * 128ull + tid] = megakernel::f3_qsahc::f32_para_fp8_e4m3fn(norm_k / esc_i);
     }
-}
-
-/**
- * Pontua as posições `[0 .. comprimento)` pelo Lightning Indexer DSA (`4` cabeças × `128` dims FP8 + `weights_proj`).
- *
- * @param idx_q [4, 128] BF16 consultas do indexador para o token atual
- * @param idx_pesos [4] BF16 pesos aprendidos por cabeça (`indexer.weights_proj`)
- * @param tabela_paginas mapa de páginas físicas da vaga
- * @param idx_k_fp8_pool [num_paginas, 16, 128] U8 chaves FP8
- * @param idx_k_esc_pool [num_paginas, 16] FP32 escalas
- * @param pontuacoes [comprimento] FP32 saída `sum_j w_j * ReLU(q_j . k_s)`
- * @param comprimento número de tokens válidos no contexto
- * @return void
- * @llmdoc Grid: `((comprimento + 7) / 8)`, Block: `(256)` (`8` waves32; 1 wave32 por posição `s`, cada lane lê
- *   4 elementos de `k_s` FP8 e acumula as 4 cabeças `q` em registradores — 0 B/lane spill).
- */
-__global__ __launch_bounds__(256, 8)
-void dsa_indexador_pontuar_m16(
-    const uint16_t* __restrict__ idx_q,
-    const uint16_t* __restrict__ idx_pesos,
-    const int32_t* __restrict__ tabela_paginas,
-    const uint8_t* __restrict__ idx_k_fp8_pool,
-    const float* __restrict__ idx_k_esc_pool,
-    float* __restrict__ pontuacoes,
-    uint32_t comprimento
-) {
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t onda = threadIdx.x >> 5;
-    const uint32_t pos = blockIdx.x * 8u + onda;
-    if (pos >= comprimento) return;
-
-    const uint32_t pag_fis = uint32_t(tabela_paginas[pos >> 4]);
-    const uint32_t slot = pos & 15u;
-    const uint64_t tok_off = uint64_t(pag_fis) * 16ull + uint64_t(slot);
-    const uint8_t* kp = idx_k_fp8_pool + tok_off * 128ull + lane * 4u;
-    const float k_esc = idx_k_esc_pool[tok_off];
-
-    float k0 = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(kp[0]) * k_esc;
-    float k1 = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(kp[1]) * k_esc;
-    float k2 = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(kp[2]) * k_esc;
-    float k3 = megakernel::f3_qsahc::fp8_e4m3fn_para_f32(kp[3]) * k_esc;
-
-    float total = 0.0f;
-    #pragma unroll
-    for (uint32_t j = 0; j < 4u; ++j) {
-        const uint16_t* qj = idx_q + j * 128u + lane * 4u;
-        float dot = fmaf(bf16_para_f32(qj[0]), k0,
-                    fmaf(bf16_para_f32(qj[1]), k1,
-                    fmaf(bf16_para_f32(qj[2]), k2, bf16_para_f32(qj[3]) * k3)));
-        #pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        const float relu = (dot > 0.0f || isnan(dot)) ? dot : 0.0f;
-        total = fmaf(bf16_para_f32(idx_pesos[j]), relu, total);
-    }
-    if (lane == 0u) pontuacoes[pos] = total;
 }
 
 }  // namespace megakernel::mistral5

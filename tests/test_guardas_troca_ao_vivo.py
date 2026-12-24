@@ -92,7 +92,7 @@ class TestesSaudeNaReconciliacao(unittest.TestCase):
         self.trocas: list[str] = []
         self.controlador = ControladorTrocaModelo(
             caminho_catalogo=tpv.montar_catalogo(self.pasta), caminho_estado=self.pasta / "troca.json",
-            executor=lambda entrada, rotulo, pasta, estado: self.trocas.append(entrada["production"]),
+            executor=lambda entrada, rotulo: self.trocas.append(entrada["production"]),
             habilitar_troca=True)
         self.servidor = montar_servidor(self.motor, self.registro, self.controlador)
         self.fio = threading.Thread(target=self.servidor.serve_forever, daemon=True)

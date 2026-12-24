@@ -1,6 +1,5 @@
-// Primitivas do prólogo do draft do MTP no regime a16 (PORTE-395 DRAFT-MTP): as contas do MTP.passo da F5
-// (modelo/mtp.py sob a ReferenciaA16) que não são GEMV, para o kernel persistente e a prova isolada chamarem a mesma
-// função de device.
+// Primitivas do prólogo do draft do MTP no regime a16: as contas do MTP.passo da referência (modelo/mtp.py sob a
+// ReferenciaA16) que não são GEMV.
 //
 // Responsabilidades:
 // - norma Gemma de uma linha de N = 2560 (pre_fc_norm_embedding sobre a linha do embedding) ou N = 10240
@@ -15,7 +14,7 @@
 // `somar`/`multiplicar` com `#pragma clang fp contract(off)` (a instrução fica sem o flag `contract`, como o
 // mul_f32_isolado/somar_f32_isolado do core) e os corpos levam o mesmo pragma. Divisão por `/` e raiz por `sqrtf`, as
 // duas corretamente arredondadas pelo padrão do HIP (-fhip-fp32-correctly-rounded-divide-sqrt: v_div_scale/fmas/fixup
-// e v_sqrt com a correção de ±1 ulp, a mesma raiz da norma PLE a16 do operacoes_ple.h); o `__fsqrt_rn` do SDK vira
+// e v_sqrt com a correção de ±1 ulp, a mesma raiz da norma da PLE); o `__fsqrt_rn` do SDK vira
 // o __ocml_native_sqrt_f32 (v_sqrt sozinho, ~1 ulp) e não é usado. Ordem da norma: a thread j (blockDim 128) soma, em sequência a partir de 0,
 // os quadrados dos elementos 4·(j + 128·i) + e (i = 0..N/512 − 1, e = 0..3); árvore s += shfl_down(s, d) com
 // d = 16, 8, 4, 2, 1 em cada wave de 32; total = (s0 + s1) + (s2 + s3) das 4 waves; média = total / N; inversa =
@@ -23,9 +22,7 @@
 //
 // @package megakernel.native.gfx1151.draft_mtp
 // @llmdoc Device só, sem __shared__ e sem dependência do core (namespace ::draft_a16): a LDS dos 4 parciais vem por
-//   argumento (a FOLHA no core, um __shared__ do kernel na prova). Incluído no topo do persistente.hip, fora de
-//   namespace, como as primitivas da F3; os corpos do core estão em saida_composta.h (CORPOS 66 e 69) e o FC
-//   (CORPO 68) em saida_w8a16.h. Contrato em docs/PORTE-GFX1151-STUBS.md §9.draft.
+//   argumento.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -142,28 +139,6 @@ __device__ __forceinline__ void norma_linha(const float* __restrict__ x, const v
             return uint32_t(rne_bf16(multiplicar(multiplicar(xi, inversa), somar(1.0f, wi))));
         };
         y4[g] = make_uint2(um(v.x, p.x) | (um(v.y, p.y) << 16), um(v.z, p.z) | (um(v.w, p.w) << 16));
-    }
-}
-
-/**
- * Soma do prólogo do draft numa linha: X0[k][d] = fc_hidden[k][d] + fc_embedding[d] em FP32, k = 0..3.
- *
- * @param hc fc_hidden F32 [4][2560] da linha, alinhado a 16 B
- * @param emb fc_embedding F32 [2560] da linha, alinhado a 16 B
- * @param x0 saída F32 [4][2560], alinhada a 16 B
- * @return void
- * @llmdoc Uma soma FP32 RN por elemento, sem arredondamento para BF16 (o hc + emb[:, None] do MTP.passo); 20 grupos
- *   de 4 por thread com blockDim 128.
- */
-__device__ __forceinline__ void somar_linha(const float* __restrict__ hc, const float* __restrict__ emb,
-                                            float* __restrict__ x0) {
-#pragma clang fp contract(off)
-    const float4* h4 = reinterpret_cast<const float4*>(hc);
-    const float4* e4 = reinterpret_cast<const float4*>(emb);
-    float4* y4 = reinterpret_cast<float4*>(x0);
-    for (uint32_t g = threadIdx.x; g < LARGURA_HIDDEN / 4; g += THREADS) {
-        const float4 h = h4[g], e = e4[g % (OCULTO / 4)];
-        y4[g] = make_float4(somar(h.x, e.x), somar(h.y, e.y), somar(h.z, e.z), somar(h.w, e.w));
     }
 }
 

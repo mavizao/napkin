@@ -29,7 +29,6 @@ inline constexpr int CAMADAS_GDP = 32;              ///< blocos com mixer Gated 
 inline constexpr int CAMADAS_DSA = 8;               ///< blocos com mixer DSA Sparse-MQA (8 *+E)
 inline constexpr int CAMADAS_MOE = 28;              ///< blocos com Shortcut Latent-MoE (20 M+E + 8 *+E)
 inline constexpr int CAMADAS_DENSA = 4;             ///< blocos Dense FFN puros (índices 1, 3, 69, 71)
-inline constexpr int CAMADA_MTP = 72;               ///< índice lógico do bloco mtp_layers.0
 inline constexpr int MTP_PROFUNDIDADE = 3;          ///< mtp.depth
 
 inline constexpr int TOKEN_FIM = 2;                 ///< `</s>`, que encerra a resposta
@@ -55,8 +54,6 @@ inline constexpr int GDP_DIM_V = GDP_HOUSEHOLDER * GDP_CABECAS_V * GDP_DIM_V_CAB
 inline constexpr int GDP_DIM_SAIDA = GDP_CABECAS_V * GDP_DIM_V_CABECA;                   ///< 1536 (o_norm / wo_gate / K de wo)
 inline constexpr int GDP_LINHAS_BETA = GDP_HOUSEHOLDER * GDP_CABECAS_V;                  ///< 72
 inline constexpr int GDP_LINHAS_DECAY = GDP_CABECAS_V;                                   ///< 24
-inline constexpr int GDP_LINHAS_ENTRADA_FUNDIDA =
-    GDP_DIM_Q + GDP_DIM_K + GDP_DIM_V + GDP_DIM_SAIDA + GDP_LINHAS_BETA + GDP_LINHAS_DECAY; ///< 18528
 
 // DSA Sparse-MQA (16:1, head_dim = 256, NoPE, topk = 2048, Lightning Indexer 4x128 FP8)
 inline constexpr int DSA_CABECAS_Q = 16;            ///< n_heads
@@ -70,8 +67,6 @@ inline constexpr int DSA_IDX_CABECAS = 4;           ///< dsa.n_heads
 inline constexpr int DSA_IDX_DIM = 128;             ///< dsa.head_dim
 inline constexpr int DSA_IDX_DIM_Q = DSA_IDX_CABECAS * DSA_IDX_DIM;  ///< 512
 inline constexpr float DSA_IDX_NORM_EPS = 1e-6f;    ///< dsa.norm_eps
-inline constexpr int DSA_LINHAS_ENTRADA_FUNDIDA =
-    DSA_DIM_Q + 2 * DSA_DIM_KV + DSA_IDX_DIM_Q + DSA_IDX_DIM + DSA_IDX_CABECAS; ///< 5252
 
 // Shortcut Latent-MoE (512 experts MXFP4, top-10, 768 -> 4096 -> 768, squared_relu clamp 16) + Shared + Dense FFN
 inline constexpr int EXPERTS = 512;                 ///< moe.num_experts
@@ -90,21 +85,6 @@ inline constexpr int MOE_W2_GRUPOS_K = MOE_INTERMEDIARIO / MXFP4_GRUPO;    ///< 
 inline constexpr uint32_t MOE_W1_SB_POR_BANCO = uint32_t((uint64_t(EXPERTS) * MOE_INTERMEDIARIO * MOE_W1_GRUPOS_K) / 256ull);  ///< 196608
 inline constexpr uint32_t MOE_W2_BYTES_COLUNA = uint32_t(MOE_LATENTE) / 2u;      ///< 384 B: uma coluna de `w2`, 4 bits por linha
 inline constexpr uint32_t MOE_W2_BYTES_ESC_EXPERT = uint32_t(MOE_W2_GRUPOS_K) * MOE_W2_BYTES_COLUNA;  ///< 49.152 B de expoentes por expert
-
-// Torre de Visão Pixtral (30 camadas, patch=14, merge=2x2, SwiGLU)
-inline constexpr int VISAO_CAMADAS = 30;
-inline constexpr int VISAO_OCULTO = 2048;
-inline constexpr int VISAO_INTERMEDIARIO = 6144;
-inline constexpr int VISAO_CABECAS = 16;
-inline constexpr int VISAO_DIM_CABECA = VISAO_OCULTO / VISAO_CABECAS;      ///< 128 (múltiplo exato WMMA, 0 padding!)
-inline constexpr int VISAO_CANAIS = 3;
-inline constexpr int VISAO_PATCH = 14;
-inline constexpr int VISAO_MERGE = 2;
-inline constexpr int VISAO_IMAGEM_MAX = 1540;
-inline constexpr float VISAO_ROPE_THETA = 10000.0f;
-inline constexpr int TOKEN_IMG = 10;
-inline constexpr int TOKEN_IMG_BREAK = 12;
-inline constexpr int TOKEN_IMG_END = 13;
 
 /** Tipo estrutural de cada um dos 44 blocos físicos não-vazios do tronco do Mistral 5 Nano. */
 enum class TipoBlocoMistral5 : uint8_t {
@@ -195,6 +175,5 @@ inline constexpr uint16_t CABECA_COLUNAS_EXATAS[CABECA_EXATAS] = {
     1750, 1866, 1883, 2046, 2131, 2186, 2189, 2194, 2224, 2245, 2285, 2287, 2308, 2323, 2349, 2389,
     2504, 2550, 2611, 2643, 2671, 2697, 2703, 2721, 2726, 2733, 2817, 2835, 2953, 2967, 2983, 3011
 };
-static_assert(VISAO_DIM_CABECA == 128, "Pixtral head_dim=128 without WMMA padding");
 
 }  // namespace dimensoes_mistral5

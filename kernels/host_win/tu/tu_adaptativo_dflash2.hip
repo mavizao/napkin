@@ -24,18 +24,9 @@ ResultadoFabricaAdaptativoB1 criar_adaptativo_b1_hip(const ParamAdaptativoB1Fabr
     }
     const auto vagaV = resolver_vaga_verify_m16(*p.ls_f4, *p.end_f4, p.paginas_pool_fp8);
     megakernel::lote_real_m16::BancoVagasDraftM16<1> banco1{};
-    uint64_t nPod = 0;
-    banco1.vagas[0] = resolver_vaga_draft_m16<0>(*p.ls_fd3, *p.end_fd3, nPod, p.dedupar_base, p.paginas_pool_fp8);
-    banco1.base_comum_peso = p.base_comum_peso;
-    banco1.base_comum_escala = p.base_comum_escala;
-    banco1.base_comum_mapa = p.base_comum_mapa;
+    banco1.vagas[0] = resolver_vaga_draft_m16<0>(*p.ls_fd3, *p.end_fd3, p.paginas_pool_fp8);
     banco1.grupos_max_qsa = p.grupos_max_qsa;
     banco1.mscale_yarn = p.mscale_yarn;
-    banco1.vocab_podado = int32_t(nPod);
-    if (!parametros_cabeca_podada_draft(nPod, banco1.partes_podadas, banco1.partes_comuns,
-                                        banco1.largas_podadas, banco1.corte_comum)) {
-        throw std::runtime_error("adaptive B1 factory: pruned head N outside the closed table");
-    }
     auto ptr = std::make_unique<ExecutorAdaptativoB1HIP>(
         *p.pesos_v, *p.pesos_d, vagaV, banco1, *p.tabela_engram, *p.quente_engram,
         p.nivel_quente_dev, p.escala_engram, p.eos, p.cap_gdn, p.grupos_max_qsa,
@@ -52,47 +43,24 @@ ResultadoFabricaDFlash2 criar_dflash2_hip(const ParamDFlash2Fabrica& p) {
     if (!p.pesos_v || !p.pesos_d || !p.ls_fd3 || !p.end_fd3) {
         throw std::runtime_error("DFlash2 factory: invalid parameters");
     }
-    megakernel::lote_real_m16::BancoVagasDraftM16<1> banco1{};
-    uint64_t nPod = 0;
-    banco1.vagas[0] = resolver_vaga_draft_m16<0>(*p.ls_fd3, *p.end_fd3, nPod, p.dedupar_base, p.paginas_pool_fp8);
-    banco1.base_comum_peso = p.base_comum_peso;
-    banco1.base_comum_escala = p.base_comum_escala;
-    banco1.base_comum_mapa = p.base_comum_mapa;
-    banco1.vocab_podado = int32_t(nPod);
-    if (!parametros_cabeca_podada_draft(nPod, banco1.partes_podadas, banco1.partes_comuns,
-                                        banco1.largas_podadas, banco1.corte_comum)) {
-        throw std::runtime_error("DFlash2 factory: pruned head N outside the closed table");
-    }
-    megakernel::dflash2::ConfigHistereseDFlash2 cfgDf2{};
-    cfgDf2.al_min = p.al_min;
-    const int8_t* cabPeso = reinterpret_cast<const int8_t*>(banco1.base_comum_peso);
-    const float* cabEsc = banco1.base_comum_escala;
-    const int32_t* cabMapa = banco1.base_comum_mapa;
-    const int32_t cabLinhas = banco1.corte_comum > 0 ? banco1.corte_comum : banco1.vocab_podado;
-    VinculosCabecaMXFP4DFlash2 cabMx{};
-    if (p.pesos_d->cabeca_base_mxfp4) {
-        const auto& bm = *p.pesos_d->cabeca_base_mxfp4;
-        cabMx.peso_mx = bm.peso_mx;
-        cabMx.escala_e8m0 = bm.escala_mx;
-        cabMx.mapa_mx = bm.mapa_mx;
-        cabMx.linhas_mx = bm.n_base;
-        if (!bm.sem_cauda && banco1.corte_comum > 0 && banco1.vocab_podado > banco1.corte_comum) {
-            cabMx.cauda_peso = reinterpret_cast<const int8_t*>(banco1.vagas[0].cabeca_cauda_peso);
-            cabMx.cauda_escala = banco1.vagas[0].cabeca_cauda_escala;
-            cabMx.cauda_mapa = banco1.vagas[0].cabeca_cauda_mapa;
-            cabMx.cauda_linhas = banco1.vocab_podado - banco1.corte_comum;
-        }
-    }
-    auto ptr = std::make_unique<ExecutorDFlash2HIP>(
-        p.dir_checkpoint, p.pesos_v->embed_peso, p.pesos_v->embed_escala,
-        cabPeso, cabEsc, cabMapa, cabLinhas, cfgDf2, cabMx);
+    const auto vaga = resolver_vaga_draft_m16<0>(*p.ls_fd3, *p.end_fd3, p.paginas_pool_fp8);
+    const auto& bm = *p.pesos_d->cabeca_base_mxfp4;
+    VinculosCabecaMXFP4DFlash2 cab{};
+    cab.peso_mx = bm.peso_mx;
+    cab.escala_e8m0 = bm.escala_mx;
+    cab.mapa_mx = bm.mapa_mx;
+    cab.linhas_mx = bm.n_base;
+    cab.cauda_peso = reinterpret_cast<const int8_t*>(vaga.cabeca_cauda_peso);
+    cab.cauda_escala = vaga.cabeca_cauda_escala;
+    cab.cauda_mapa = vaga.cabeca_cauda_mapa;
+    cab.cauda_linhas = megakernel::lote_real_m16::DRAFT_PODADA_CAUDA;
+    auto ptr = std::make_unique<ExecutorDFlash2HIP>(p.dir_checkpoint, p.pesos_v->embed_peso, p.pesos_v->embed_escala, cab);
     ResultadoFabricaDFlash2 r{};
     r.taps_brutos = ptr->buffer_taps_brutos();
     r.taps_prefill = ptr->buffer_taps_prefill();
     r.bytes_pesos_gpu = ptr->bytes_pesos_gpu();
-    r.cab_linhas = cabLinhas;
-    r.mx_linhas = cabMx.linhas_mx;
-    r.cauda_linhas = cabMx.cauda_linhas;
+    r.mx_linhas = cab.linhas_mx;
+    r.cauda_linhas = cab.cauda_linhas;
     r.executor = std::move(ptr);
     return r;
 }

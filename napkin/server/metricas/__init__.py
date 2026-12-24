@@ -1,7 +1,7 @@
 """Métricas de sistema próprias do NAPKIN para o servidor HTTP.
 
 Responsabilidades:
-- Agrupar o leitor do Windows (`sistema.py`: typeperf, ADL e memória) e o registrador de relógio que ele usa.
+- Guardar o leitor do Windows (`sistema.py`: typeperf, ADL e memória).
 
 O registro, o histórico, o coletor e a vazão ao vivo são do pacote `llm_http_server`.
 

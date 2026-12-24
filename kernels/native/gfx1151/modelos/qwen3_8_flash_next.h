@@ -4,8 +4,7 @@
 //   - guardar só as bases do `text_config` do checkpoint (valores literais, sem expressão), na mesma ordem e com os
 //     mesmos nomes do arquivo de bases de todo outro modelo suportado;
 //   - ser incluído (por `modelo_escolhido.h`, dentro de `dimensoes_modelo.h`) quando nenhuma macro de modelo está
-//     definida: a receita de hoje do HSACO, da DLL e do residente não passa macro nenhuma e continua compilando este
-//     modelo.
+//     definida.
 //
 // Fonte dos valores: o `config.json` do checkpoint Quark MXFP4-PLEFP8 da pasta de pesos da produção (o mesmo
 // arquivo, byte a byte, de SUPORTE-DOIS-MODELOS-20261205/fontes/config-Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8.json).
@@ -16,12 +15,9 @@
 // Python recusa expressão aqui, porque as derivadas ficam todas no cabeçalho comum.
 //
 // @package megakernel.native.gfx1151.modelos
-// @llmdoc Só constantes, sem código: entra no persistente, na DLL, no residente e nas provas de CPU pelo
+// @llmdoc Só constantes, sem código: entra no motor, no residente e nas provas de CPU pelo
 //     `dimensoes_modelo.h`; o leitor Python lê este arquivo direto quando o modelo pedido é o qwen3.8-flash-next ou
-//     nenhum (o padrão). Os valores das 17 bases que já existiam são os de antes da separação por modelo (prova de
-//     bits iguais da F0 em SUPORTE-DOIS-MODELOS-20261205/F0); as bases novas (MODELO_ID, GDN_CONV, ROPE_DIM, as do
-//     indexador, do PLE e do Engram, CONTEXTO_NATIVO e MTP_CAMADAS) ainda não são usadas por código C++ e não mudam
-//     binário nenhum.
+//     nenhum (o padrão).
 #pragma once
 
 namespace dimensoes_modelo {
@@ -85,24 +81,14 @@ inline constexpr int HC_POSTO = 320;
 
 /** @llmdoc ple_embed_dim: largura do embedding Engram que entra no PLE (K do key_proj e do value_proj). */
 inline constexpr int PLE_DIM = 2560;
-/** @llmdoc ple_conv_kernel_size: largura do kernel da conv do PLE. */
-inline constexpr int PLE_CONV = 4;
 /** @llmdoc ngram_size: maior ordem dos n-gramas da tabela Engram (as ordens vão de 2 até esta). */
 inline constexpr int ENGRAM_ORDEM = 3;
 /** @llmdoc heads_per_ngram: cabeças da tabela Engram por ordem de n-grama. */
 inline constexpr int ENGRAM_CABECAS_POR_ORDEM = 8;
-/** @llmdoc ngram_vocab_size_base: base do vocabulário de n-gramas de cada cabeça da tabela Engram. */
-inline constexpr int ENGRAM_BASE = 20000000;
-/** @llmdoc make_ngram_vocab_size_divisible_by: múltiplo a que o vocabulário de cada cabeça é arredondado. */
-inline constexpr int ENGRAM_DIVISOR_VOCABULARIO = 128;
-/** @llmdoc split_ngram_parts: partes em que a tabela Engram é guardada no checkpoint. */
-inline constexpr int ENGRAM_PARTES = 128;
 
 /** @llmdoc vocab_size: linhas do embedding e do lm_head. */
 inline constexpr int VOCABULARIO = 248320;
 /** @llmdoc max_position_embeddings: contexto nativo do modelo (o motor parte com o contexto da receita, até este). */
 inline constexpr int CONTEXTO_NATIVO = 262144;
-/** @llmdoc mtp_num_hidden_layers: camadas do MTP (o motor tem uma, no índice CAMADA_MTP). */
-inline constexpr int MTP_CAMADAS = 1;
 
 }  // namespace dimensoes_modelo

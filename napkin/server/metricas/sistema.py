@@ -7,12 +7,10 @@ Responsabilidades:
   leitura e escrita de disco e uso do motor de computação da NPU, quando existir. Os nomes dos contadores são
   traduzidos para o idioma do Windows na subida (o typeperf ignora em silêncio `\\Processor` no Windows em pt-BR).
   O processo fica num Job Object e termina junto com o servidor, mesmo quando o servidor é morto à força;
-- ler temperatura e potência da GPU pela `FonteADL` do registrador instalado em
-  `C:\\mk395\\build\\REGISTRADOR-RELOGIO-r1\\registrador_relogio.py` (o mesmo que o `termica_prefill.py` do T762 usa;
-  ADL legado `atiadlxx.dll`, `ADL2_New_QueryPMLogData_Get`): sensor PMLog 28 (temperatura GFX, °C) e sensor 23
-  (potência do ASIC, W). O painel mostra as duas só como leitura;
+- ler temperatura e potência da GPU pelo ADL (`atiadlxx.dll`, `ADL2_New_QueryPMLogData_Get`): sensor PMLog 28
+  (temperatura GFX, °C) e sensor 23 (potência do ASIC, W). O painel mostra as duas só como leitura;
 - entregar ao coletor do `llm_http_server`, uma vez por intervalo, só os valores medidos naquela amostra, e expor
-  `fontes()` com a origem e a disponibilidade de cada métrica. Origem e motivo saem em inglês, porque o painel os
+  `sources()` com a origem e a disponibilidade de cada métrica. Origem e motivo saem em inglês, porque o painel os
   mostra nas dicas dos cartões de hardware.
 
 No Linux o servidor usa os leitores do próprio pacote (`llm_http_server.metrics.linux_readers`).
@@ -20,7 +18,7 @@ No Linux o servidor usa os leitores do próprio pacote (`llm_http_server.metrics
 Os adaptadores aparecem no PDH só por LUID (que muda a cada boot). A classificação vem da topologia de motores
 vista no cabeçalho do `typeperf`: a GPU AMD é o adaptador com motores `3D`, `Copy` e `Compute N` (no 395, 12 tipos);
 a NPU XDNA é o adaptador cujo único tipo de motor é `Compute` (MCDM sem 3D); o adaptador que só tem motores `3D`
-(sem `Copy`) é o adaptador virtual de exibição e fica de fora. Ambos os LUIDs podem ser forçados por parâmetro.
+(sem `Copy`) é o adaptador virtual de exibição e fica de fora.
 
 O `typeperf` expande o curinga `GPU Engine(*)` uma vez, na subida: processo que começa a usar a GPU depois disso não
 entra nas colunas. Por isso o processo é renovado a cada `reexpandir_s` segundos (padrão 60), com uma lacuna curta
@@ -38,27 +36,23 @@ Unidades: memória em GiB (2^30 bytes), disco em MB/s decimais (10^6 bytes), uso
 from __future__ import annotations
 
 import csv
-import importlib.util
-import os
+import ctypes
 import re
 import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
+
+from napkin.plataforma import memoria_host_total_gb
 
 NO_WINDOWS = sys.platform == "win32"
 
 CAMINHO_TYPEPERF = r"C:\Windows\System32\typeperf.exe"
-REGISTRADOR_ADL = Path(
-    os.environ.get(
-        "NAPKIN_REGISTRADOR_ADL",
-        str(Path(__file__).resolve().parent / "registrador_relogio.py"),
-    )
-)
 SENSOR_TEMPERATURA_ADL = 28
 SENSOR_POTENCIA_ADL = 23
+SENSOR_RELOGIO_GFX_ADL = 1
+ADL_MAX_SENSORES = 256
 
 CONTADORES_TYPEPERF = [
     r"\GPU Engine(*)\Utilization Percentage",
@@ -91,8 +85,6 @@ def traduzir_contadores(caminhos: list[str]) -> tuple[list[str], dict]:
             contadores da GPU não são traduzidos e passam iguais). Usa PdhAddEnglishCounterW + PdhGetCounterInfoW,
             que devolve os elementos do caminho já localizados.
     """
-    import ctypes
-
     class Informacao(ctypes.Structure):
         _fields_ = [("dwLength", ctypes.c_uint32), ("dwType", ctypes.c_uint32), ("CVersion", ctypes.c_uint32),
                     ("CStatus", ctypes.c_uint32), ("lScale", ctypes.c_int32), ("lDefaultScale", ctypes.c_int32),
@@ -169,13 +161,10 @@ def interpretar_cabecalho(campos: list[str], traducao: Optional[dict] = None) ->
     return descritores
 
 
-def classificar_adaptadores(descritores: list[Optional[dict]], luid_gpu: Optional[str] = None,
-                            luid_npu: Optional[str] = None) -> dict:
+def classificar_adaptadores(descritores: list[Optional[dict]]) -> dict:
     """Escolhe o LUID da GPU AMD e o da NPU pela topologia de motores do cabeçalho.
 
     @param descritores saída de `interpretar_cabecalho`.
-    @param luid_gpu LUID forçado da GPU (formato `0x00000000_0x00015145`) ou None para detectar.
-    @param luid_npu LUID forçado da NPU ou None para detectar.
     @return dict com `gpu` e `npu` (LUID ou None) e `motivo_gpu`/`motivo_npu` (texto quando None).
     @llmdoc GPU = adaptador com famílias 3D, Copy e Compute (o de mais tipos de motor, se houver mais de um);
             NPU = adaptador cujo único tipo de motor é exatamente `Compute`. Ambiguidade vira None com motivo,
@@ -186,27 +175,20 @@ def classificar_adaptadores(descritores: list[Optional[dict]], luid_gpu: Optiona
         if d and d.get("tipo_motor") and d["contador"] == "Utilization Percentage":
             tipos.setdefault(d["luid"], set()).add(d["tipo_motor"])
     resultado = {"gpu": None, "npu": None, "motivo_gpu": "", "motivo_npu": ""}
-    if luid_gpu:
-        resultado["gpu"] = luid_gpu.lower()
+    candidatas = [l for l, t in tipos.items() if {"3D", "Copy"} <= t and any(x.startswith("Compute") for x in t)]
+    candidatas.sort(key=lambda l: len(tipos[l]), reverse=True)
+    if not candidatas:
+        resultado["motivo_gpu"] = "no adapter with 3D, Copy and Compute engines in PDH"
+    elif len(candidatas) > 1 and len(tipos[candidatas[0]]) == len(tipos[candidatas[1]]):
+        resultado["motivo_gpu"] = f"adapters tied as the GPU: {candidatas}"
     else:
-        candidatas = [l for l, t in tipos.items()
-                      if {"3D", "Copy"} <= t and any(x.startswith("Compute") for x in t)]
-        candidatas.sort(key=lambda l: len(tipos[l]), reverse=True)
-        if not candidatas:
-            resultado["motivo_gpu"] = "no adapter with 3D, Copy and Compute engines in PDH"
-        elif len(candidatas) > 1 and len(tipos[candidatas[0]]) == len(tipos[candidatas[1]]):
-            resultado["motivo_gpu"] = f"adapters tied as the GPU: {candidatas}"
-        else:
-            resultado["gpu"] = candidatas[0]
-    if luid_npu:
-        resultado["npu"] = luid_npu.lower()
+        resultado["gpu"] = candidatas[0]
+    candidatas = [l for l, t in tipos.items() if t == {"Compute"}]
+    if len(candidatas) == 1:
+        resultado["npu"] = candidatas[0]
     else:
-        candidatas = [l for l, t in tipos.items() if t == {"Compute"}]
-        if len(candidatas) == 1:
-            resultado["npu"] = candidatas[0]
-        else:
-            resultado["motivo_npu"] = ("no adapter with only a Compute engine (NPU) in PDH" if not candidatas
-                                       else f"more than one adapter with only Compute: {candidatas}")
+        resultado["motivo_npu"] = ("no adapter with only a Compute engine (NPU) in PDH" if not candidatas
+                                   else f"more than one adapter with only Compute: {candidatas}")
     return resultado
 
 
@@ -235,18 +217,15 @@ def interpretar_linha(descritores: list[Optional[dict]], adaptadores: dict, camp
     @return dict nome → valor só com as métricas medidas nesta linha (as ausentes não aparecem).
     @throws ValueError linha com número de colunas diferente do cabeçalho.
     @llmdoc Uso da GPU pela regra do Gerenciador de Tarefas: soma cada motor físico (`eng_N`) entre os processos e
-            toma o maior motor do LUID da GPU, limitado a 100. A regra "só engtype_3D" do pedido inicial não serve:
-            o mk395_host usa só os motores Compute (600 linhas `nome=mk395_host motor=compute` e nenhuma `3d` nos
-            logs do monitor_motores_tf.ps1 do PORTE-395), e o 3D sozinho mostraria GPU ociosa com o motor rodando.
-            O 3D somado sai à parte em `gpu_uso_3d_pct` e o Compute somado em `gpu_uso_compute_pct` (fora do
-            contrato, para conferência). npu_uso_pct é o maior motor do LUID da NPU. Métrica só sai se ao menos uma
-            coluna dela trouxe valor. `ram_usada_gb` exige o total vindo de fora (sai daqui `ram_disponivel_gb`).
+            toma o maior motor do LUID da GPU, limitado a 100. O motor do NAPKIN usa só os motores Compute, e o 3D
+            sozinho mostraria GPU ociosa com ele rodando. `npu_usage_pct` é o maior motor do LUID da NPU. Métrica só
+            sai se ao menos uma coluna dela trouxe valor. `ram_used_gb` exige o total vindo de fora (sai daqui
+            `ram_disponivel_gb`).
     """
     if len(campos) != len(descritores) + 1:
         raise ValueError(f"row with {len(campos)} fields for a header of {len(descritores) + 1}")
     gpu, npu = adaptadores.get("gpu"), adaptadores.get("npu")
     motores: dict[tuple[str, int], float] = {}
-    familias: dict[str, float] = {}
     metricas: dict[str, float] = {}
     for descritor, texto in zip(descritores, campos[1:]):
         if descritor is None:
@@ -261,10 +240,6 @@ def interpretar_linha(descritores: list[Optional[dict]], adaptadores: dict, camp
                 continue
             chave = (luid, descritor["motor"])
             motores[chave] = motores.get(chave, 0.0) + valor
-            if luid == gpu and descritor["tipo_motor"] == "3D":
-                familias["gpu_uso_3d_pct"] = familias.get("gpu_uso_3d_pct", 0.0) + valor
-            elif luid == gpu and re.fullmatch(r"Compute \d+", descritor["tipo_motor"]):
-                familias["gpu_uso_compute_pct"] = familias.get("gpu_uso_compute_pct", 0.0) + valor
         elif objeto == "GPU Adapter Memory" and gpu and descritor.get("luid") == gpu:
             if contador == "Dedicated Usage":
                 metricas["gpu_mem_dedicated_gb"] = valor / GIB
@@ -282,8 +257,6 @@ def interpretar_linha(descritores: list[Optional[dict]], adaptadores: dict, camp
         valores = [v for (l, _), v in motores.items() if luid and l == luid]
         if valores:
             metricas[nome] = min(max(valores), 100.0)
-    for nome, valor in familias.items():
-        metricas[nome] = min(valor, 100.0)
     return metricas
 
 
@@ -304,7 +277,6 @@ class GrupoEncerradoComServidor:
         @return None
         @throws OSError chamada do Windows sem sucesso.
         """
-        import ctypes
         from ctypes import wintypes
 
         class LimitesBasicos(ctypes.Structure):
@@ -346,8 +318,6 @@ class GrupoEncerradoComServidor:
         @return None
         @throws OSError o Windows recusou o vínculo.
         """
-        import ctypes
-
         if not self._nucleo.AssignProcessToJobObject(self._job, int(processo._handle)):
             raise ctypes.WinError(ctypes.get_last_error())
 
@@ -362,25 +332,18 @@ class LeitorTypeperf:
             falta de amostra.
     """
 
-    def __init__(self, intervalo_s: float = 1.0, reexpandir_s: float = 60.0, luid_gpu: Optional[str] = None,
-                 luid_npu: Optional[str] = None, executavel: str = CAMINHO_TYPEPERF,
-                 prioridade: int = BELOW_NORMAL_PRIORITY_CLASS):
+    def __init__(self, intervalo_s: float = 1.0, reexpandir_s: float = 60.0, executavel: str = CAMINHO_TYPEPERF):
         """Prepara o leitor sem iniciar processo.
 
         @param intervalo_s intervalo de amostra (o typeperf aceita segundos inteiros; mínimo 1).
         @param reexpandir_s período de renovação do processo, em segundos.
-        @param luid_gpu LUID forçado da GPU ou None.
-        @param luid_npu LUID forçado da NPU ou None.
-        @param executavel caminho do typeperf.exe.
-        @param prioridade classe de prioridade do processo no Windows (padrão abaixo do normal).
+        @param executavel caminho do typeperf.exe (parâmetro para teste).
         @return None
         @llmdoc Nada é executado aqui.
         """
         self.intervalo = max(1, int(round(intervalo_s)))
         self.reexpandir_s = reexpandir_s
-        self.luid_gpu, self.luid_npu = luid_gpu, luid_npu
         self.executavel = executavel
-        self.prioridade = prioridade
         self._trava = threading.Lock()
         self._ultima: Optional[tuple[float, dict]] = None
         self.adaptadores: dict = {"gpu": None, "npu": None, "motivo_gpu": "typeperf has no header yet",
@@ -462,7 +425,7 @@ class LeitorTypeperf:
 
         @return Popen com stdout binário.
         @throws OSError typeperf ausente, ou job do Windows não criado ou recusado (o processo aberto é encerrado).
-        @llmdoc Sem janela e com a prioridade configurada; amostras infinitas (`-si` sem `-sc`). No Windows, o processo
+        @llmdoc Sem janela e com prioridade abaixo do normal; amostras infinitas (`-si` sem `-sc`). No Windows, o processo
                 entra no `GrupoEncerradoComServidor`, criado na primeira abertura e mantido até o servidor terminar.
         """
         argumentos = [self.executavel, *self.contadores, "-si", str(self.intervalo)]
@@ -472,7 +435,8 @@ class LeitorTypeperf:
         if self._grupo is None:
             self._grupo = GrupoEncerradoComServidor()
         processo = subprocess.Popen(argumentos, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    stdin=subprocess.DEVNULL, creationflags=self.prioridade | CREATE_NO_WINDOW)
+                                    stdin=subprocess.DEVNULL,
+                                    creationflags=BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW)
         try:
             self._grupo.vincular(processo)
         except OSError:
@@ -523,7 +487,7 @@ class LeitorTypeperf:
                 campos = next(csv.reader([linha]))
                 if campos and campos[0].startswith("(PDH-CSV"):
                     descritores = interpretar_cabecalho(campos, self.traducao)
-                    adaptadores = classificar_adaptadores(descritores, self.luid_gpu, self.luid_npu)
+                    adaptadores = classificar_adaptadores(descritores)
                     with self._trava:
                         self.adaptadores = adaptadores
                     continue
@@ -554,80 +518,86 @@ class LeitorTypeperf:
             self._parar.wait(max(0.0, 2 - (time.monotonic() - inicio)) if descasou else 5)
 
 
-class TermometroADL:
-    """Temperatura e potência da GPU pelo registrador ADL instalado.
+class SensorADL(ctypes.Structure):
+    """`ADLSingleSensorData` do `adl_structures.h`: par (suportado, valor) de um sensor PMLog."""
 
-    @llmdoc Importa o registrador instalado (o mesmo arquivo que o `termica_prefill.py` usa) e
-            abre a `FonteADL` dele; lê o sensor 28 (temperatura GFX, °C) e o 23 (potência do ASIC, W). Não copia
-            o código do registrador nem muda perfil.
+    _fields_ = [("suportado", ctypes.c_int), ("valor", ctypes.c_int)]
+
+
+class SaidaPMLogADL(ctypes.Structure):
+    """`ADLPMLogDataOutput` do `adl_structures.h`.
+
+    @llmdoc `tamanho` é preenchido com sizeof antes de cada consulta.
     """
 
-    def __init__(self, registrador: Path = REGISTRADOR_ADL):
-        """Carrega o registrador e abre o ADL.
+    _fields_ = [("tamanho", ctypes.c_int), ("sensores", SensorADL * ADL_MAX_SENSORES)]
 
-        @param registrador caminho do registrador_relogio.py instalado no Windows.
+
+class TermometroADL:
+    """Temperatura e potência da GPU pelos sensores PMLog do ADL (`atiadlxx.dll`).
+
+    @llmdoc Fica com o primeiro adaptador cuja consulta PMLog dá o relógio da GPU; lê o sensor 28 (temperatura GFX, °C)
+            e o 23 (potência do ASIC, W). Só leitura.
+    """
+
+    def __init__(self):
+        """Cria o contexto ADL2 e acha o adaptador com PMLog.
+
         @return None
-        @throws OSError registrador ou DLL ausentes; RuntimeError ADL sem PMLog ou sem os sensores 23 e 28.
-        @llmdoc Mesma carga por importlib do `termica_prefill.py` (`registrador_termico_original`).
+        @throws OSError DLL ausente; RuntimeError ADL sem PMLog ou sem os sensores 23 e 28.
+        @llmdoc A memória pedida pelo ADL vem do malloc do msvcrt (o ADL não devolve; poucas chamadas na subida).
         """
-        caminho = Path(registrador).resolve(strict=True)
-        especificacao = importlib.util.spec_from_file_location("registrador_termico_original", caminho)
-        if especificacao is None or especificacao.loader is None:
-            raise RuntimeError("ADL recorder without a loader")
-        modulo = importlib.util.module_from_spec(especificacao)
-        especificacao.loader.exec_module(modulo)
-        self.fonte = modulo.FonteADL()
-        if not {SENSOR_TEMPERATURA_ADL, SENSOR_POTENCIA_ADL}.issubset(self.fonte.indices):
-            self.fonte.encerrar()
+        self._dll = ctypes.CDLL("atiadlxx.dll")
+        malloc = ctypes.CDLL("msvcrt").malloc
+        malloc.restype = ctypes.c_void_p
+        malloc.argtypes = [ctypes.c_size_t]
+        self._alocador = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_int)(lambda tamanho: malloc(tamanho))
+        self._contexto = ctypes.c_void_p()
+        rc = self._dll.ADL2_Main_Control_Create(self._alocador, 1, ctypes.byref(self._contexto))
+        if rc != 0:
+            raise RuntimeError(f"ADL2_Main_Control_Create returned {rc}")
+        quantos = ctypes.c_int(0)
+        self._dll.ADL2_Adapter_NumberOfAdapters_Get(self._contexto, ctypes.byref(quantos))
+        self._saida = SaidaPMLogADL()
+        self._adaptador = 0
+        sensores = self._saida.sensores
+        while self._adaptador < quantos.value and not (self._consultar() and sensores[SENSOR_RELOGIO_GFX_ADL].suportado):
+            self._adaptador += 1
+        if self._adaptador == quantos.value:
+            self.encerrar()
+            raise RuntimeError(f"no adapter with PMLog ({quantos.value} adapters)")
+        if not (sensores[SENSOR_TEMPERATURA_ADL].suportado and sensores[SENSOR_POTENCIA_ADL].suportado):
+            self.encerrar()
             raise RuntimeError("ADL without sensors 23 (power) and 28 (GFX temperature)")
-        self.descricao = (f"ADL PMLog (atiadlxx.dll) through FonteADL from {caminho}, adapter {self.fonte.adaptador}, "
-                          f"sensor {{}}")
+        self.descricao = f"ADL PMLog (atiadlxx.dll), adapter {self._adaptador}, sensor {{}}"
+
+    def _consultar(self) -> bool:
+        """Lê os sensores PMLog do adaptador corrente em `_saida`.
+
+        @return bool True quando a consulta teve sucesso.
+        """
+        self._saida.tamanho = ctypes.sizeof(self._saida)
+        return self._dll.ADL2_New_QueryPMLogData_Get(self._contexto, self._adaptador, ctypes.byref(self._saida)) == 0
 
     def amostrar(self) -> dict:
         """Lê temperatura e potência.
 
-        @return dict com `gpu_temp_c` e `potencia_w`, só os que vieram nesta leitura.
-        @llmdoc Sensor vazio na leitura (não suportado ou código de erro) fica fora, sem zero inventado.
+        @return dict com `gpu_temp_c` e `power_w`, só os que vieram nesta leitura.
+        @llmdoc Consulta recusada ou sensor não suportado na leitura fica fora, sem zero inventado.
         """
-        valores = self.fonte.amostrar()
-        sensores = dict(zip(self.fonte.indices, valores))
-        resultado = {}
-        if sensores.get(SENSOR_TEMPERATURA_ADL, "") != "":
-            resultado["gpu_temp_c"] = float(sensores[SENSOR_TEMPERATURA_ADL])
-        if sensores.get(SENSOR_POTENCIA_ADL, "") != "":
-            resultado["power_w"] = float(sensores[SENSOR_POTENCIA_ADL])
-        return resultado
+        if not self._consultar():
+            return {}
+        return {nome: float(self._saida.sensores[indice].valor)
+                for nome, indice in (("gpu_temp_c", SENSOR_TEMPERATURA_ADL), ("power_w", SENSOR_POTENCIA_ADL))
+                if self._saida.sensores[indice].suportado}
 
     def encerrar(self) -> None:
-        """Fecha o contexto ADL.
+        """Destrói o contexto ADL2.
 
         @return None
-        @llmdoc Chamado uma vez no `parar()` do coletor.
+        @llmdoc Chamado uma vez no `stop()` do leitor.
         """
-        self.fonte.encerrar()
-
-
-def ram_total_windows_gb() -> float:
-    """Memória física total pelo GlobalMemoryStatusEx.
-
-    @return GiB.
-    @throws OSError chamada sem sucesso.
-    @llmdoc Lida uma vez na subida; no 395 a memória é unificada (a GPU usa parte dela como compartilhada).
-    """
-    import ctypes
-
-    class Estado(ctypes.Structure):
-        _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
-                    ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
-                    ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
-                    ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
-                    ("ullAvailExtendedVirtual", ctypes.c_uint64)]
-
-    estado = Estado()
-    estado.dwLength = ctypes.sizeof(Estado)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(estado)):
-        raise OSError("GlobalMemoryStatusEx failed")
-    return estado.ullTotalPhys / GIB
+        self._dll.ADL2_Main_Control_Destroy(self._contexto)
 
 
 class LeitorWindows:
@@ -635,25 +605,16 @@ class LeitorWindows:
 
     @llmdoc O coletor do pacote o consulta uma vez por intervalo e publica o que ele mediu. Amostra do typeperf mais
             velha que 3 intervalos não é devolvida (o valor some do painel em vez de congelar). Fonte que falha na
-            subida fica em `fontes()` como ausente, com o motivo, e as demais seguem.
+            subida fica em `sources()` como ausente, com o motivo, e as demais seguem.
     """
 
-    def __init__(self, intervalo_s: float = 1.0, reexpandir_s: float = 60.0, luid_gpu: Optional[str] = None,
-                 luid_npu: Optional[str] = None, registrador_adl: Path = REGISTRADOR_ADL,
-                 relogio: Callable[[], float] = time.time):
+    def __init__(self, intervalo_s: float = 1.0):
         """Configura o leitor sem abrir nada.
 
         @param intervalo_s intervalo das amostras do typeperf, em segundos.
-        @param reexpandir_s período de renovação do typeperf.
-        @param luid_gpu LUID forçado da GPU ou None para detectar.
-        @param luid_npu LUID forçado da NPU ou None para detectar.
-        @param registrador_adl caminho do registrador ADL (temperatura e potência da GPU).
-        @param relogio função de tempo unix (parâmetro para teste).
         """
         self.intervalo_s = intervalo_s
-        self.registrador_adl = registrador_adl
-        self.relogio = relogio
-        self._typeperf = LeitorTypeperf(intervalo_s, reexpandir_s, luid_gpu, luid_npu)
+        self._typeperf = LeitorTypeperf(intervalo_s)
         self._termometro: Optional[TermometroADL] = None
         self._erro_adl = ""
         self._descricao_adl = ""
@@ -665,12 +626,12 @@ class LeitorWindows:
         """Abre o typeperf, o ADL e lê a memória total."""
         self._typeperf.iniciar()
         try:
-            self._termometro = TermometroADL(self.registrador_adl)
+            self._termometro = TermometroADL()
             self._descricao_adl = self._termometro.descricao
         except (OSError, RuntimeError, AttributeError) as erro:
             self._erro_adl = f"ADL unavailable: {erro}"
         try:
-            self._ram_total = ram_total_windows_gb()
+            self._ram_total = memoria_host_total_gb()
         except OSError as erro:
             self._erro_ram_total = str(erro)
 
@@ -685,11 +646,11 @@ class LeitorWindows:
         """Junta a última amostra do typeperf, a memória e os sensores do ADL.
 
         @return dict nome → valor só com as métricas medidas agora.
-        @llmdoc `ram_usada_gb` = total − disponível do PDH.
+        @llmdoc `ram_used_gb` = total − disponível do PDH.
         """
         metricas: dict[str, float] = {}
         ultima = self._typeperf.ultima()
-        if ultima and self.relogio() - ultima[0] <= 3 * max(1.0, self.intervalo_s):
+        if ultima and time.time() - ultima[0] <= 3 * max(1.0, self.intervalo_s):
             metricas.update(ultima[1])
         disponivel = metricas.pop("ram_disponivel_gb", None)
         if self._ram_total is not None:
@@ -714,7 +675,7 @@ class LeitorWindows:
         """
         ultimos = self._ultimos
         adaptadores = self._typeperf.adaptadores
-        erro_tp = self._typeperf.diagnostico(self.relogio())
+        erro_tp = self._typeperf.diagnostico(time.time())
         gpu, npu = adaptadores.get("gpu"), adaptadores.get("npu")
         tp = "persistent typeperf (PDH)"
         origem = {

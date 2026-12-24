@@ -1,13 +1,12 @@
 """Pacote do motor de um modelo: molde versionado, instalação conferida em `kernels\\<id>` e configuração do `serve`.
 
 Responsabilidades:
-- ler o molde versionado `models/engines/<id>.json`: o argv do motor sem caminhos (com marcadores), os conjuntos de
-  programas por contexto (B1 e, quando existe, o de lote), as opções por número de vagas, a memória medida de cada
-  combinação, as opções do lote, a torre de visão, os metadados da NPU a reescrever e a lista dos artefatos com
-  tamanho e SHA-256;
-- montar as combinações (vagas, contexto) que os programas instalados permitem e escolher a pedida (ou a de maior
-  contexto) recusando, com o motivo, a que não tem programa, não foi medida ou não cabe na memória livre da GPU e da
-  RAM desta máquina;
+- ler o molde versionado `models/engines/<id>.json`: o argv do motor sem caminhos (com marcadores), os contextos
+  oferecidos (`programas`, com as linhas quentes do Engram e o fator YaRN de cada um), as opções por número de vagas,
+  a memória medida de cada combinação, as opções do lote, a torre de visão, os metadados da NPU a reescrever e a
+  lista dos artefatos com tamanho e SHA-256;
+- montar as combinações (vagas, contexto) do molde e escolher a pedida (ou a de maior contexto) recusando, com o
+  motivo, a que não existe, não foi medida ou não cabe na memória livre da GPU e da RAM desta máquina;
 - instalar o pacote (`napkin package`): copiar os artefatos de uma pasta de origem para `kernels\\<id>`, conferindo o
   SHA-256 de cada um contra o molde, reescrever nos `.e3` da NPU os caminhos absolutos do `.xclbin` e das instruções
   para a pasta instalada e instalar a torre de visão (extraindo dos pesos locais em checkpoints completos como o
@@ -18,16 +17,16 @@ Responsabilidades:
   real que o `napkin serve --model` passa ao servidor.
 
 @package napkin.pacote
-@llmdoc Marcadores do argv do molde: `{pacote}` (pasta `kernels\\<id>`), `{programas}` (pasta dos programas B1 do
-        contexto), `{contexto}`, `{quente_linhas}` (as linhas do Engram com que os programas daquele contexto foram
-        gerados), `{gdn_mxfp4}` (o modo do residente vivo) e `{visao}` (a torre de visão); marcador desconhecido ou
-        que sobra falha. Uma vaga usa só os programas B1 do contexto; 2 e 4 vagas exigem também os de lote (que trazem
-        os subconjuntos j2, j3 e j4). A memória de cada combinação (`memoria["<N>x<T>"]`, em GiB) é o quanto o motor
-        tomou da GPU (memória livre no início do motor menos a mínima durante a troca) e da RAM do processo do
-        residente, medida na GPU; a escolha exige essa memória livre mais MARGEM_MEMORIA_GIB, com a livre da GPU lida
+@llmdoc Marcadores do argv do molde: `{pacote}` (pasta `kernels\\<id>`), `{contexto}`, `{quente_linhas}` (o máximo de
+        linhas do Engram na memória da GPU naquele contexto; o motor usa menos quando a memória livre não chega),
+        `{gdn_mxfp4}` (o modo do residente vivo) e `{visao}` (a torre de visão); marcador desconhecido ou que sobra
+        falha. A memória de cada combinação
+        (`memoria["<N>x<T>"]`, em GiB) é o quanto o motor tomou da GPU (memória livre no início do motor menos a
+        mínima durante a troca) e da RAM do processo do residente, medida na GPU; a escolha exige essa memória livre mais MARGEM_MEMORIA_GIB, com a livre da GPU lida
         do registro (o residente logo depois de pronto) e a da RAM lida do Windows na hora. Só as combinações medidas
         são oferecidas (`combinacoes_medidas`): a que não coube na máquina de medição fica fora de `memoria`. Uma
-        troca que falha por falta de memória contamina o residente, que só sai pelo `napkin resident --stop`. O argv
+        abertura que falha por falta de memória e sai limpa (`CODIGO_ERRO_HOST_LIMPO`) não contamina o residente, e o
+        pedido seguinte tenta de novo; sem a saída limpa, ele só sai pelo `napkin resident --stop`. O argv
         final começa pela biblioteca do motor (o residente troca o argv[0] pela DLL/SO) seguida de `pesos=` com o
         texto exato do `contrato_carga` do registro (sem HSACO externo). Os `.e3` são conferidos pelo SHA-256 da forma
         distribuída e só
@@ -47,7 +46,6 @@ import struct
 import urllib.error
 from pathlib import Path
 
-from .plataforma import memoria_host_livre as _memoria_host_livre
 from .plataforma import nomes_artefatos_build, normalizar_caminho_molde
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -70,7 +68,6 @@ TENSORES_TORRE_VISAO_PIXTRAL = 276
 PEDACO_COPIA = 16 << 20
 OCIOSO_PADRAO_S = 900.0
 INTERVALO_CESSAO_PADRAO_S = 5.0
-MARCADORES = ("pacote", "programas", "contexto", "quente_linhas", "gdn_mxfp4", "visao")
 MARGEM_MEMORIA_GIB = 1.0
 GIB = 1 << 30
 LINHA_CAMINHO_E3 = re.compile(r'^(xclbin|instrucoes|IR_HOST) "((?:[^"\\]|\\.)*)"(.*)$')
@@ -235,7 +232,7 @@ def _garantir_torre_visao(modelo_id: str, visao: Path, pasta_pesos: Path, modelo
             if not ok:
                 raise SystemExit(
                     f"pre-extracted Pixtral vision tower {origem_local} is invalid ({motivo}); "
-                    f"remove it and re-extract with 'python -m napkin.converters.conversor_mistral5 vision'"
+                    f"remove it and run 'napkin pull {modelo_id}' or 'napkin package {modelo_id}' again"
                 )
             print(f"Copying Pixtral vision tower from {origem_local} ...", flush=True)
             recibo_destino = visao.with_name(NOME_RECIBO_VISAO)
@@ -347,7 +344,7 @@ def _garantir_torre_visao(modelo_id: str, visao: Path, pasta_pesos: Path, modelo
                          f"from them (download with 'napkin pull {modelo_id}', or pass --weights <folder>)")
     print(f"Extracting the vision tower from {pasta_pesos} ...", flush=True)
     try:
-        conversor_torre_visao.principal([str(pasta_pesos), str(visao.parent)])
+        conversor_torre_visao.extrair_torre_visao(pasta_pesos, visao.parent)
     except (RuntimeError, ValueError, OSError) as erro:
         raise SystemExit(f"vision tower extraction failed from {pasta_pesos}: {erro}") from None
     ok, motivo = validar_shard_visao(visao)
@@ -382,22 +379,16 @@ def carregar_molde(modelo_id: str) -> dict:
 
 
 def combinacoes(molde: dict, *, incluir_yarn: bool = False) -> list[tuple[int, int]]:
-    """Combinações (vagas, contexto) que os programas/perfis do molde permitem.
+    """Combinações (vagas, contexto) que o molde permite.
 
     @param molde Molde do modelo.
     @param incluir_yarn Verdadeiro para incluir contextos que exigem YaRN opt-in (`yarn_fator > 1`).
     @return list[tuple[int, int]] Pares em ordem de vagas e, dentro delas, de contexto decrescente.
     @llmdoc Contextos com `yarn_fator` só entram com `incluir_yarn=True` (`--yarn`), preservando o modo nativo `δ = 0`.
     """
-    pares = []
-    for vagas in sorted(int(v) for v in molde["opcoes_por_vagas"]):
-        for contexto in sorted((int(c) for c in molde["programas"]), reverse=True):
-            prog = molde["programas"][str(contexto)]
-            if prog.get("yarn_fator") and not incluir_yarn:
-                continue
-            if vagas == 1 or prog.get("lote") or prog.get("nativo"):
-                pares.append((vagas, contexto))
-    return pares
+    contextos = sorted((int(c) for c, prog in molde["programas"].items() if incluir_yarn or not prog.get("yarn_fator")),
+                       reverse=True)
+    return [(vagas, contexto) for vagas in sorted(int(v) for v in molde["opcoes_por_vagas"]) for contexto in contextos]
 
 
 def memoria_combinacao(molde: dict, vagas: int, contexto: int, *, kv_cache: str = "bf16",
@@ -430,11 +421,11 @@ def memoria_combinacao(molde: dict, vagas: int, contexto: int, *, kv_cache: str 
         else:
             tokens_kv = vagas * contexto
         base_gpu = float(kv_mod["base_gpu_gib"])
-        por_vaga_gpu = float(kv_mod.get("por_vaga_gpu_gib", 0.0))
-        fator_gpu_kv = float(kv_mod.get("fator_gpu_kv", 1.0))
-        base_host = float(kv_mod.get("base_host_gib", kv_mod.get("host_gib", 0.0)))
-        por_vaga_host = float(kv_mod.get("por_vaga_host_gib", 0.0))
-        fator_host_kv = float(kv_mod.get("fator_host_kv", 0.0))
+        por_vaga_gpu = float(kv_mod["por_vaga_gpu_gib"])
+        fator_gpu_kv = float(kv_mod["fator_gpu_kv"])
+        base_host = float(kv_mod["base_host_gib"])
+        por_vaga_host = float(kv_mod["por_vaga_host_gib"])
+        fator_host_kv = float(kv_mod["fator_host_kv"])
         kv_gib = (tokens_kv * bpt) / GIB
         gpu_gib = round(base_gpu + vagas * por_vaga_gpu + kv_gib * fator_gpu_kv, 2)
         host_gib = round(base_host + vagas * por_vaga_host + kv_gib * fator_host_kv, 2)
@@ -465,16 +456,6 @@ def chave_combinacao(vagas: int, contexto: int) -> str:
     @return str Chave.
     """
     return f"{vagas}x{contexto}"
-
-
-def memoria_host_livre() -> int:
-    """RAM física disponível agora (Windows `GlobalMemoryStatusEx`, Linux `/proc/meminfo` `MemAvailable`).
-
-    @return int Bytes livres.
-    @throws OSError Se a consulta falhar.
-    @llmdoc Delega para `napkin.plataforma.memoria_host_livre`.
-    """
-    return _memoria_host_livre()
 
 
 def escolher_combinacao(molde: dict, vagas_pedidas: int | None, contexto_pedido: int | None, livre_gpu: int,
@@ -596,7 +577,7 @@ def registrar_artefatos(modelo_id: str, origem: Path) -> int:
     """Regrava a lista de artefatos do molde a partir de uma pasta de origem.
 
     @param modelo_id Id do catálogo.
-    @param origem Pasta com o leiaute do pacote (`programs\\`, `npu\\`, `draft-selection\\`, `dflash2\\`).
+    @param origem Pasta com o leiaute do pacote (`npu\\`, `draft-selection\\`, `dflash2\\`).
     @return int 0.
     @throws SystemExit Pasta vazia ou ausente, ou molde inválido.
     @llmdoc Para quem gera o pacote: todo arquivo da origem entra na lista, com tamanho e SHA-256.
@@ -802,7 +783,6 @@ def argv_combinacao(molde: dict, vagas: int, contexto: int, pasta_pacote: Path, 
             )
         visao_resolvida = str(caminho_visao)
     valores = {"pacote": str(pasta_pacote),
-               "programas": str(_caminho_relativo(pasta_pacote, programas["b1"])) if programas.get("b1") else "",
                "contexto": str(contexto),
                "quente_linhas": str(programas["quente_linhas"]) if "quente_linhas" in programas else "",
                "gdn_mxfp4": str(gdn_mxfp4),
@@ -810,7 +790,7 @@ def argv_combinacao(molde: dict, vagas: int, contexto: int, pasta_pacote: Path, 
 
     def trocar(texto: str) -> str:
         def valor(achado: re.Match) -> str:
-            if achado.group(1) not in MARCADORES or not valores[achado.group(1)]:
+            if not valores.get(achado.group(1)):
                 raise SystemExit(f"unknown placeholder {achado.group(0)} in the template of {molde['modelo']}")
             return valores[achado.group(1)]
         trocado = re.sub(r"\{([a-z0-9_]+)\}", valor, texto)
@@ -959,9 +939,7 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
         entrada["lote_kv_paginas"] = lote_kv_paginas
     if yarn_fator is not None:
         entrada["yarn_fator"] = yarn_fator
-    if vagas > 1 and prog.get("lote"):
-        entrada["lote_programas"] = str(_caminho_relativo(pasta_pacote, prog["lote"]))
-    elif vagas == 1 and molde.get("dflash2"):
+    if vagas == 1 and molde.get("dflash2"):
         entrada["dflash2_pesos"] = str(_caminho_relativo(pasta_pacote, molde["dflash2"]))
     perfis = {str(vagas): entrada}
     conferir_perfis_vagas(perfis)

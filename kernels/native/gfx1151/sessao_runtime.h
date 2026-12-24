@@ -1,63 +1,62 @@
-// ABI C da sessão HIP nativa (NAPKIN / gfx1151): gestão de arenas/faixas, cópias e janelas de lote.
+// ABI C da sessão HIP nativa (NAPKIN / gfx1151): faixas de memória, cópias e janelas de lote.
 // Responsabilidades: declarar os exports mk_* da sessão usados pelos executores nativos da biblioteca compartilhada
-// (criação/destruição, alocação na arena e em memória mapeada, leitura/escrita H2D/D2H/D2D, abertura/fechamento/
-// conclusão de lotes no stream HIP e diagnóstico de erro).
+// (criação/destruição, alocação, leitura/escrita H2D/D2H, abertura/fechamento/conclusão de lotes no stream HIP e
+// diagnóstico de erro) e os pacotes de entradas que os kernels de preparação dos lotes recebem.
 // @package megakernel.native.gfx1151
 // @llmdoc Implementação em sessao_runtime.cpp. Toda a execução de kernels reside diretamente nos executores nativos
 //   compilados na biblioteca compartilhada (`napkin-engine.dll` / `libnapkin-engine.so`).
 #pragma once
-#include "runtime_hip.h"
-#include "leitura_lote.h"
-#include <cstddef>
+#include <cstdint>
 
-namespace megakernel {
-struct ResultadoSessao {
-    uint32_t erro_runtime, grid, blocos_por_mp, multiprocessadores;
-    uint32_t registros, shared_bytes, concluidas;
-    float tempo_ms;
+/** Pacotes de entradas por valor dos kernels de preparação dos lotes. Endereços de GPU em uint64_t; 0 = parte ausente. */
+namespace megakernel::lote {
+/** Escrita imediata de até 8 palavras vindas nos próprios argumentos. */
+struct EscritaLoteGPU {
+    uint64_t destino;        // endereço device alinhado a 4; 0 = escrita ausente
+    uint32_t palavras;       // 1..8
+    uint32_t reservado;
+    uint32_t dados[8];
 };
-struct EstatisticasArena {
-    uint64_t bytes_logicos, bytes_reservados, tentativas_malloc, reservas_logicas, bloco_bytes, limite_bytes;
+static_assert(sizeof(EscritaLoteGPU)==48,"EscritaLoteGPU ABI48");
+/** Cópia device→device. */
+struct CopiaLoteGPU {
+    uint64_t destino, origem;  // endereços device alinhados a 4 (a 16 com vetores); destino 0 = cópia ausente
+    uint64_t palavras;         // palavras de 4 bytes
+    uint32_t vetores;          // 1 = destino, origem e palavras alinhados a 16 bytes: cópia em vetores de 16 bytes
+    uint32_t reservado;
 };
-static_assert(sizeof(EstatisticasArena) == 48);
-static_assert(sizeof(ResultadoSessao) == 32);
-static_assert(offsetof(ResultadoSessao, tempo_ms) == 28);
-struct FalhaLoteTF {
-    uint32_t recuperavel;
-    uint32_t lancamento;
-    uint32_t erro;
-    uint32_t lancamentos;
+static_assert(sizeof(CopiaLoteGPU)==32,"CopiaLoteGPU ABI32");
+inline constexpr uint32_t MAX_ESCRITAS_LOTE = 8u;
+inline constexpr uint32_t MAX_COPIAS_LOTE = 4u;
+
+/** Até MAX_ESCRITAS_LOTE escritas imediatas e MAX_COPIAS_LOTE cópias de um lançamento. */
+struct EntradasLoteGPU {
+    EscritaLoteGPU escritas[MAX_ESCRITAS_LOTE];
+    CopiaLoteGPU copias[MAX_COPIAS_LOTE];
 };
-static_assert(sizeof(FalhaLoteTF) == 16);
+static_assert(sizeof(EntradasLoteGPU) == MAX_ESCRITAS_LOTE * 48u + MAX_COPIAS_LOTE * 32u, "EntradasLoteGPU ABI");
+static_assert(sizeof(EntradasLoteGPU) <= 1024u, "EntradasLoteGPU fits within the kernarg limit without spill");
+
+/**
+ * Entrada de dispersão para consolidar escritas pequenas do verify num único kernel.
+ * @llmdoc Cada entrada grava `palavras` u32 lidos de `pacote + offset_palavras` em `destino`.
+ */
+struct EntradaDispersaoVerifyGPU {
+    uint64_t destino;         ///< endereço device alinhado a 4 B
+    uint32_t offset_palavras; ///< deslocamento em u32 no pacote contíguo
+    uint32_t palavras;        ///< quantidade de u32 a copiar
+};
+static_assert(sizeof(EntradaDispersaoVerifyGPU) == 16u, "EntradaDispersaoVerifyGPU ABI16");
 }
 
 #define MK_API __attribute__((visibility("default")))
 extern "C" {
-MK_API uint32_t mk_limite_tarefas();
 MK_API void* mk_criar();
-MK_API void mk_destruir(void* sessao);
 MK_API int mk_destruir_verificado(void* sessao);
 MK_API uint64_t mk_alocar(void* sessao, uint64_t nbytes);
-MK_API int mk_configurar_mapeadas(void* sessao, uint64_t limite_bytes);
-MK_API uint64_t mk_alocar_mapeado(void* sessao, uint64_t nbytes);
-MK_API int mk_estatisticas_mapeadas(void* sessao, uint64_t* quatro_campos);
-MK_API int mk_configurar_arena(void* sessao, uint64_t bloco_bytes, uint64_t limite_bytes);
-MK_API int mk_estatisticas_arena(void* sessao, megakernel::EstatisticasArena* resultado);
 MK_API int mk_escrever(void* sessao, uint64_t endereco, const void* dados, uint64_t nbytes);
-MK_API int mk_ler(void* sessao, uint64_t endereco, void* dados, uint64_t nbytes);
-MK_API int mk_copiar_cuda(void* sessao, uint64_t destino, uint64_t origem,
-                          uint64_t nbytes, uint64_t stream_produtor);
-MK_API int mk_ler_cuda(void* sessao, uint64_t destino, uint64_t origem,
-                       uint64_t nbytes, uint64_t stream_destino);
-MK_API int mk_ler_cuda_lote(void* sessao, uint64_t destino,
-                            const megakernel::leitura::LeituraGPU* leituras, uint32_t quantidade,
-                            uint64_t destino_bytes, uint64_t stream_destino);
-MK_API int mk_ler_varios(void* sessao, const megakernel::leitura::LeituraGPU* leituras,
-                         uint32_t quantidade, void* destino, uint64_t destino_bytes);
 MK_API int mk_lote_iniciar(void* sessao, uint64_t stream);
 MK_API int mk_lote_fechar(void* sessao, uint64_t stream);
-MK_API int mk_lote_concluir(void* sessao, uint64_t stream, megakernel::ResultadoSessao* resultado);
-MK_API int mk_lote_concluir_recuperavel(void* sessao, uint64_t stream, megakernel::ResultadoSessao* resultado,
-                                        megakernel::FalhaLoteTF* falha);
+MK_API int mk_lote_concluir(void* sessao, uint64_t stream);
 MK_API const char* mk_erro(void* sessao);
 }

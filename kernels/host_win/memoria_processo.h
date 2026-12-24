@@ -7,16 +7,13 @@
 //      (D3DKMTQueryStatistics, soma de todos os processos);
 //   3. memória privada, conjunto de trabalho, HANDLE e fios do processo;
 //   4. a linha de registro e o trecho JSON de uma medida.
-// Fonte única (F-01, FONTE-UNICA-B4-20261202): o arquivo entra na DLL de lote e no residente_pesos.exe. Os trechos
-// que diferem ficam em #if defined(MK395_MOTOR_DLL) (definida só pelo host_win/mk395_motor_hip.hip): o ramo da DLL é
-// o texto da DLL ff9781e7 e o #else é o do residente 838-r1 (exe 9a843696), de modo que cada binário compila
-// exatamente o que compilava.
+// O arquivo entra no motor e no residente. Os trechos que diferem ficam em #if defined(MK395_MOTOR_DLL), definida só
+// pelas unidades do motor.
 // @package megakernel.host_win
 // @llmdoc Só Windows e só na passada de host (a DLL o inclui sob !__HIP_DEVICE_COMPILE__). Sem initguid.h: os IID vêm
 //   de __uuidof pelas sobrecargas-modelo do dxcore_interface.h, então nenhuma constante GUID é definida na unidade (com
 //   initguid.h elas apareciam como dados no objeto de código da GPU). Exige dxcore.lib e Gdi32.Lib no link
-//   (compilar.py os acrescenta à DLL e ao residente; o exe de produção não inclui este arquivo). As consultas DXCore/D3DKMT são as da sonda motor-residente-r2 (memoria_SO.h),
-//   validadas neste Windows. Por que o DXCore: o hipMemGetInfo do CLR/PAL desconta o cache de recursos do que o
+//   (napkin/build.py os acrescenta à DLL e ao residente). Por que o DXCore: o hipMemGetInfo do CLR/PAL desconta o cache de recursos do que o
 //   runtime conta como alocado, mas usa o uso do SO quando ele é maior; o uso DXCore separa "memória ainda alocada no
 //   driver" (cache ou vazamento) de "conta do runtime".
 #pragma once
@@ -133,7 +130,7 @@ inline MemoriaProcesso medir_memoria_processo(const LUID& luid) {
  * @param etapa nome da fronteira
  * @param m medida
  * @return std::string objeto JSON
- * @llmdoc Inteiros em bytes; o juiz (julgar.py) faz as diferenças.
+ * @llmdoc Inteiros em bytes.
  */
 inline std::string memoria_JSON(const char* etapa,const MemoriaProcesso& m) {
     char b[600];

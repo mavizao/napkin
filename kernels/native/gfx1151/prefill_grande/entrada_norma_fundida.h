@@ -5,20 +5,18 @@
  * - expandir o embedding INT8 aos quatro ramos HC em FP32, como expandir_embedding (inclusive o vetor BF16 nas linhas
  *   de imagem da entrada multimodal);
  * - calcular, dos mesmos valores ainda em registrador, a norma HC da atenção da camada 0, como
- *   hc_normar_zerando_contadores<false>, sem reler da memória o resíduo recém-gravado;
+ *   hc_normar_zerando_contadores, sem reler da memória o resíduo recém-gravado;
  * - zerar os contadores split-K do HC baixo seguinte e publicar os comprimentos absolutos;
  * - conferir no HOST o contrato e a disjunção de todos os spans antes do lançamento;
- * - gravar o resíduo só no ramo 0 quando o executor pede (candidata K13b).
+ * - gravar o resíduo só no ramo 0 quando o executor pede.
  *
  * @package megakernel.prefill_grande
- * @llmdoc O executor usa esta expansão em todo bloco ou sub-bloco com M >= 16 (blocoFusoes) sem perfil nem
- *   diagnóstico MoE/HC. Troca dois lançamentos (expandir_embedding,
- *   hc_normar_zerando_contadores<false>) por um e retira a releitura do resíduo F32 [M][4][2560] pela norma.
+ * @llmdoc O executor usa esta expansão em todo bloco do plano por fases e em todo sub-bloco. Troca dois lançamentos (expandir_embedding,
+ *   hc_normar_zerando_contadores) por um e retira a releitura do resíduo F32 [M][4][2560] pela norma.
  *   Bits iguais por construção: o valor expandido é a mesma expressão de expandir_embedding; a norma segue a ordem
  *   de hc_normar_ramo<false, 256> (d = t + 256e com e crescente, soma_wave32, oito parciais somadas 0..7 a partir
  *   de 0, rsqrtf(s/2560 + EPS) e f32_para_bf16((v·rr)·(1 + w))). Como os quatro ramos recebem o mesmo valor
  *   expandido, a soma dos quadrados de cada ramo é a mesma sequência de operações, calculada uma vez por token.
- *   A paridade física fica a cargo do focal (comparação palavra a palavra com a rota original no mesmo bloco).
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -53,10 +51,10 @@ constexpr uint32_t THREADS_ENTRADA_NORMADA = 256;
  *   fronteira de kernel no mesmo stream os publica ao HC baixo. A thread 0 publica o comprimento da linha.
  *   A thread lê os seus dez bytes do embedding (ou BF16 multimodais) para registradores antes da gravação
  *   do resíduo, e após __syncthreads() carrega pesoNorma (__restrict__) fatiado por ramo em peso_r[POR] antes das
- *   gravações em normado (__restrict__), reduzindo a pressão de ~98 para ~92 VGPRs (16 ondas/SIMD, Onda 9B P9.3). O HOST
+ *   gravações em normado (__restrict__), reduzindo a pressão de ~98 para ~92 VGPRs (16 ondas/SIMD). O HOST
  *   já exige todos os spans gravados disjuntos de todos os lidos (enfileirar_entrada_normada); os mesmos bytes e os
  *   mesmos F32 entram nas mesmas expressões, na mesma ordem: bits iguais por construção.
- *   Candidata K13b: o kernel é template de RESIDUO_RAMO_UNICO; a instância verdadeira grava o
+ *   O kernel é template de RESIDUO_RAMO_UNICO; a instância verdadeira grava o
  *   resíduo só no ramo 0 (o executor só a pede quando o único leitor é a norma aos pares da camada 0, que lê o ramo 0
  *   para os quatro); a soma dos quadrados e o normado dos quatro ramos não mudam, porque já vinham de v[e].
  *   Linha de imagem (origem por slot não negativa, uniforme no CTA): a thread lê os seus dez BF16 do vetor no lugar dos
@@ -131,7 +129,8 @@ expandir_embedding_normar_HC(
 #pragma unroll
         for (int e = 0; e < POR; ++e) {
             const int d = t + 256 * e;
-            normado[base + size_t(r) * HIDDEN + d] = f3_qsahc::f32_para_bf16(v[e] * rr * (1.0f + peso_r[e]));
+            normado[size_t(linha) * dimensoes_modelo::PASSO_NORMADO + size_t(r) * HIDDEN + d] =
+                f3_qsahc::f32_para_bf16(v[e] * rr * (1.0f + peso_r[e]));
         }
     }
     if (t == 0) entrada.comprimentos[linha] = entrada.posicao + int32_t(linha);
@@ -151,7 +150,7 @@ expandir_embedding_normar_HC(
  * @param contadoresHCBaixo contadores split-K do HC baixo que o chamador enfileira logo depois
  * @param quantidadeContadores quantidade de contadores (pelo menos 1)
  * @param stream stream único da cadeia de prefill
- * @param residuoRamoUnico grava o resíduo só no ramo 0 (candidata K13b); o chamador tem de
+ * @param residuoRamoUnico grava o resíduo só no ramo 0; o chamador tem de
  *   passar o mesmo valor à norma combinada da camada 0 (enfileirar_norma), a única leitora desse resíduo
  * @return void
  * @throws std::runtime_error contrato da entrada ou da norma inválido, span gravado sobreposto a outro span ou erro
@@ -171,7 +170,7 @@ inline void enfileirar_entrada_normada(const EntradaPrefill& entrada, uint64_t b
     conferir_entrada(entrada, bytesTokens, bytesPeso, bytesEscala, bytesResiduo, bytesComprimentos);
     const uint32_t m = entrada.quantidade;
     conferir_norma<false>(norma, m, capacidades);
-    if (norma.x != entrada.residuo || norma.y_bloco || norma.inject || norma.x_saida || norma.carimbos ||
+    if (norma.x != entrada.residuo || norma.y_bloco || norma.inject || norma.x_saida ||
         !contadoresHCBaixo || !quantidadeContadores)
         throw std::runtime_error("normed input: norm without the input residual, with combination fields or without counters");
     const uint64_t residuo = multiplicar_bytes(m, dimensoes_modelo::HC_LARGURA * 4);
@@ -181,7 +180,7 @@ inline void enfileirar_entrada_normada(const EntradaPrefill& entrada, uint64_t b
         {entrada.escala, uint64_t(dimensoes_modelo::VOCABULARIO) * 4}, {norma.w_norma, dimensoes_modelo::HC_LARGURA * 4},
         {entrada.origemPorSlot ? entrada.origemPorSlot + entrada.slotPrimeiraLinha : nullptr, multiplicar_bytes(m, 4)},
         {entrada.vetores, multiplicar_bytes(entrada.linhasVetores, dimensoes_modelo::OCULTO * 2)},
-        {entrada.residuo, residuo}, {norma.normado, multiplicar_bytes(m, dimensoes_modelo::HC_LARGURA * 2)},
+        {entrada.residuo, residuo}, {norma.normado, multiplicar_bytes(m, dimensoes_modelo::PASSO_NORMADO * 2)},
         {entrada.comprimentos, multiplicar_bytes(m, 4)},
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
     constexpr size_t PRIMEIRO_GRAVADO = 6;

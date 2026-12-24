@@ -8,8 +8,7 @@
  *   inclui.
  *
  * @package megakernel.host_win
- * @llmdoc Compilada pela receita versionada (scripts/receita_build_395.sh) com a receita HOST de produção mais -shared,
- *   do mesmo commit e com o mesmo SDK do residente_pesos.exe. A CRT estática da DLL nasce e morre a cada LoadLibrary/FreeLibrary,
+ * @llmdoc Compilada por `napkin build`, do mesmo commit e com o mesmo SDK do residente_pesos.exe. A CRT estática da DLL nasce e morre a cada LoadLibrary/FreeLibrary,
  *   então todo estado estático do motor recomeça a cada troca, como num processo novo.
  */
 #define MK395_MOTOR_DLL 1

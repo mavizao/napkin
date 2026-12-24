@@ -2,8 +2,8 @@
 
 Responsabilidades:
 - resolver nomes públicos dos artefatos de build por SO (`napkin-engine.dll`/`libnapkin-engine.so` e
-  `napkin-resident.exe`/`napkin-resident`, sem módulo HSACO externo);
-- gerenciar o diretório de runtime POSIX (`$XDG_RUNTIME_DIR/napkin` ou `/tmp/napkin-<uid>`, modo `0700`) e traduzir
+  `napkin-resident.exe`/`napkin-resident`);
+- gerenciar o diretório de runtime POSIX (`NAPKIN_RUNTIME_DIR` ou `~/.napkin-run`, modo `0700`) e traduzir
   nomes lógicos de canal de controle para `\\\\.\\pipe\\<nome>` (Windows) ou `<runtime>/<nome>.sock` (POSIX);
 - consultar e encerrar processos POSIX com verificação estrita de identidade `(PID, starttime)` via `/proc/<pid>/stat`
   (equivalente ao par `(PID, criacao_FILETIME)` do Windows, evitando atingir PID reciclado);
@@ -43,7 +43,6 @@ def nomes_artefatos_build() -> tuple[str, str]:
     @return tuple[str, str] Nomes públicos em `kernels/<id>`.
     @llmdoc Windows: `napkin-engine.dll`, `napkin-resident.exe`.
             Linux/POSIX: `libnapkin-engine.so`, `napkin-resident`.
-            NAPKIN executa 100% pelos executores nativos na biblioteca compartilhada (sem `napkin.hsaco`).
     """
     if eh_windows():
         return ("napkin-engine.dll", "napkin-resident.exe")
@@ -345,7 +344,7 @@ def memoria_host_total_gb() -> float:
 def normalizar_caminho_molde(argumento: str) -> str:
     """Normaliza separadores de caminho `\\` em argumentos de moldes (`models/engines/*.json`) quando fora do Windows.
 
-    @param argumento Elemento do `argv` do molde (ex.: `programa=/k/programs\\b1\\decode.mkg1`).
+    @param argumento Elemento do `argv` do molde (ex.: `torre_visao=/k/vision\\torre_visao.safetensors`).
     @return str No Windows, devolve intocado; no POSIX, converte `\\` para `/` no valor de chaves de caminho.
     @llmdoc Mantém os moldes JSON 100% compatíveis com Windows sem precisar duplicá-los por SO.
     """

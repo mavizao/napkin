@@ -1,8 +1,9 @@
 """Teste do chat template real com ferramentas.
 
 Responsabilidades:
-- Com `jinja2` neste Python e o checkpoint em `/mnt/c/mk395/pesos`, renderizar o chat template real com ferramentas,
-  histórico estruturado e prefixo forçado e conferir o trecho gerado (senão o teste é pulado com aviso).
+- Com `jinja2` neste Python e o checkpoint `qwen3.8-flash-next` na pasta dos pesos (`NAPKIN_WEIGHTS_DIR`,
+  `dados/config.json` ou `weights/`), renderizar o chat template real com ferramentas, histórico estruturado e prefixo
+  forçado e conferir o trecho gerado (senão o teste é pulado com aviso).
 
 @package testes
 @llmdoc O interpretador de chamadas e as validações são do pacote `llm_http_server`, que tem os próprios testes. Nada
@@ -14,18 +15,17 @@ from __future__ import annotations
 import importlib.util
 import json
 import unittest
-from pathlib import Path
 
 from llm_http_server.tools import parse_call, prepare_tools
+from napkin.cli import pasta_pesos_raiz
 from napkin.server.motor.real import mensagens_chatml
 
-PASTA_PESOS = Path("/mnt/c/mk395/pesos")
+PASTA_PESOS = pasta_pesos_raiz() / "qwen3.8-flash-next"
 ESQUEMA = {"type": "object", "properties": {
     "caminho": {"type": "string"}, "linhas": {"type": "integer"}, "opcional": {"type": ["integer", "null"]},
     "misto": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}}
 FERRAMENTAS = [{"type": "function", "function": {"name": "ler", "description": "Lê", "parameters": ESQUEMA}}]
 ESQUEMAS = {"ler": ESQUEMA}
-CHAMADA = "<tool_call>\n<function=ler>\n<parameter=caminho>\n/a b\n</parameter>\n<parameter=linhas>\n3\n</parameter>\n</function>\n</tool_call>"
 
 
 class TesteTemplateReal(unittest.TestCase):
@@ -81,7 +81,7 @@ class TesteTemplateReal(unittest.TestCase):
         sem = self.serve.montar_prompt(str(PASTA_PESOS), mensagens_chatml(pedido), enable_thinking=False)
         self.assertNotIn("<tools>", sem)
         prefixo = prepare_tools({"tools": FERRAMENTAS, "tool_choice": {
-            "type": "specific", "name": "ler"}}).prefixo
+            "type": "specific", "name": "ler"}}).prefix
         com_chamada = {"messages": pedido["messages"] + [
             {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "name": "ler", "arguments": {}}]},
             {"role": "tool", "content": "r", "tool_call_id": "c"}]}

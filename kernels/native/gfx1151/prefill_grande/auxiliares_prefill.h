@@ -13,7 +13,7 @@
  *   resíduo novo no lugar de x;
  * - antecipar as cargas de peso das duas normas HC de um despacho por bloco (esta norma sem combinação e a entrada
  *   normada de entrada_norma_fundida.h);
- * - oferecer a instância da norma aos pares que lê o resíduo da entrada só do ramo 0 (candidata K13b).
+ * - oferecer a instância da norma aos pares que lê o resíduo da entrada só do ramo 0.
  *
  * @package megakernel.prefill_grande
  * @llmdoc O eixo M do kernel HC é o eixo y da grade e independe do limite das
@@ -21,7 +21,7 @@
  *   A extensão a M grande ainda exige validação GPU; este adaptador não a aprova.
  *   A zeragem dos contadores dentro da norma só vale com os contadores disjuntos de todo span que a norma lê ou
  *   grava; enfileirar_norma confere isso no HOST e lança se não for. A combinação fundida
- *   (combinar_parcelas_normar_HC) tem a mesma aritmética da sequência que substitui e a mesma exigência de disjunção.
+ *   (combinar_residuo_adiado_normar_HC) tem a mesma exigência de disjunção.
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -63,13 +63,11 @@ inline void conferir_norma(const f3_qsahc::ParamHCNorma& parametros, uint32_t to
                           const CapacidadesHC& capacidades) {
     conferir_quantidade_prefill(tokens);
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
-    const uint64_t normado = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2);
+    const uint64_t normado = multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2);
     if (!parametros.x || !parametros.w_norma || !parametros.normado ||
         capacidades.residuo < residuo || capacidades.norma < dimensoes_modelo::HC_LARGURA * 4 ||
         capacidades.normado < normado)
         throw std::runtime_error("HC norm buffers missing or short");
-    if (parametros.carimbos)
-        throw std::runtime_error("prefill production norm does not accept stamps without explicit capacity");
     if constexpr (COMBINAR) {
         if (!parametros.y_bloco || !parametros.inject || !parametros.x_saida ||
             capacidades.saidaBloco < multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4) ||
@@ -80,34 +78,29 @@ inline void conferir_norma(const f3_qsahc::ParamHCNorma& parametros, uint32_t to
 }
 
 /**
- * Norma HC do prefill (f3_qsahc::hc_normar_ramo<COMBINAR, 256>) que também zera os contadores do HC baixo seguinte.
- * @tparam COMBINAR aplica a combinação residual antes da norma
+ * Norma HC do prefill sem combinação (f3_qsahc::hc_normar_ramo<false, 256>) que também zera os contadores do HC baixo
+ * seguinte.
  * @param p parâmetros da primitiva (ver f3_qsahc::ParamHCNorma)
  * @param contadores contadores de chegada split-K do HC baixo que o stream lança logo depois desta norma
  * @param quantidadeContadores quantos contadores zerar (um por ladrilho do HC baixo)
  * @return void
  * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
- * @llmdoc Mesmo corpo do f3_qsahc::hc_normar<COMBINAR> (carimbos, LDS de 8 parciais, hc_normar_ramo<·,256>), com
+ * @llmdoc LDS de 8 parciais e hc_normar_ramo<false, 256>, com
  *   uma gravação atômica relaxada de 0 por contador feita pelas threads do bloco (0,0), de 256 em 256. A fronteira de
  *   kernel no mesmo stream publica os zeros para o HC baixo, como fazia o hipMemsetAsync que esta norma substitui.
  *   A aritmética da norma e a ordem das somas não mudam; os contadores não são lidos aqui. Motivo: no runtime HIP
  *   do Windows o hipMemsetAsync fecha a submissão e a fila só envia a seguinte depois de a GPU terminar a norma
  *   (~0,44 ms de GPU parada por HC baixo nas filas das capturas 760/763).
- *   A instância sem combinação (a única desta norma na rota M2048, um despacho por bloco) chama hc_normar_ramo com
- *   PESOS_ANTECIPADOS: os dez w_norma da thread saem antes da barreira, em vez de um depois de cada gravação BF16 do
+ *   hc_normar_ramo vai com PESOS_ANTECIPADOS: os dez w_norma da thread saem antes da barreira, em vez de um depois de cada gravação BF16 do
  *   normado. enfileirar_norma exige w_norma disjunto de normado.
  */
-template <bool COMBINAR>
-__global__ void __launch_bounds__(256, 1) hc_normar_zerando_contadores(const f3_qsahc::ParamHCNorma p,
+static __global__ void __launch_bounds__(256, 1) hc_normar_zerando_contadores(const f3_qsahc::ParamHCNorma p,
     uint32_t* contadores, uint32_t quantidadeContadores) {
-    f3_qsahc::carimbar_inicio(p.carimbos);
     if (blockIdx.x == 0 && blockIdx.y == 0)
         for (uint32_t i = threadIdx.x; i < quantidadeContadores; i += 256)
             __hip_atomic_store(&contadores[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __shared__ float parciais[8];
-    constexpr bool PESOS_ANTECIPADOS = !COMBINAR;
-    f3_qsahc::hc_normar_ramo<COMBINAR, 256, PESOS_ANTECIPADOS>(p, parciais, blockIdx.x, blockIdx.y);
-    f3_qsahc::carimbar_fim(p.carimbos);
+    f3_qsahc::hc_normar_ramo<false, 256, true, dimensoes_modelo::PASSO_NORMADO>(p, parciais, blockIdx.x, blockIdx.y);
 }
 
 /**
@@ -131,8 +124,7 @@ inline bool intervalos_sobrepostos(const void* a, uint64_t bytesA, const void* b
  * @param logit logit da injeção do ramo
  * @return 2*sigmoid(logit/4) em F32
  * @throws Não lança.
- * @llmdoc Fonte única do fator de combinar_HC_prefill e de combinar_parcelas_normar_HC: a mesma expressão nos dois
- *   kernels. Mesma expansão de expf e da divisão que o hc_normar_ramo<true> do f3_qsahc (ISA conferido na r45).
+ * @llmdoc Fonte única do fator de combinar_HC_prefill, das normas aos pares e de combinar_residuo_adiado_normar_HC. Mesma expansão de expf e da divisão que o hc_normar_ramo<true> do f3_qsahc (ISA conferido na r45).
  */
 __device__ __forceinline__ float fator_injecao_HC(float logit) {
     return 2.0f / (1.0f + expf(-logit * 0.25f));
@@ -157,7 +149,7 @@ __device__ __forceinline__ float fator_injecao_HC(float logit) {
  *   banco de pesos só de leitura, e cada posição de x e x_saida é lida e gravada só pela sua thread: com x_saida
  *   igual a x a ordem também não muda o resultado. Os mesmos F32 entram na mesma fmaf(projecao, fator, x), nas mesmas
  *   somas na mesma ordem e na mesma expressão valor · inversoRMS · (1 + w): bits iguais por construção.
- *   Candidata K13b: o kernel é template de RESIDUO_RAMO_UNICO; a instância verdadeira (só a
+ *   O kernel é template de RESIDUO_RAMO_UNICO; a instância verdadeira (só a
  *   chamada da camada 0 depois da expansão normada em ramo único) lê x do ramo 0 do token para os dois ramos da CTA
  *   (início do token e passo de ramo zero); a falsa é o corpo de sempre. x' continua gravado nos quatro ramos. A
  *   instância verdadeira exige x_saida disjunto de x (enfileirar_norma confere), porque a CTA dos ramos 2 e 3 lê o
@@ -172,7 +164,6 @@ __global__ void __launch_bounds__(256, 1) hc_normar_reusando_projecao_pares(
     constexpr int POR = LARGURA / VIAS;
     static_assert(f3_qsahc::HC == 4 && LARGURA == dimensoes_modelo::OCULTO);
     const int via = int(threadIdx.x), token = int(blockIdx.y), primeiroRamo = int(blockIdx.x) * RAMOS;
-    f3_qsahc::carimbar_inicio(p.carimbos);
     if (blockIdx.x == 0 && blockIdx.y == 0)
         for (uint32_t i = threadIdx.x; i < quantidadeContadores; i += VIAS)
             __hip_atomic_store(&contadores[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -223,18 +214,17 @@ __global__ void __launch_bounds__(256, 1) hc_normar_reusando_projecao_pares(
 #pragma unroll
         for (int e = 0; e < POR; ++e) {
             const int d = via + VIAS * e;
-            const size_t indice = inicio + ramo * LARGURA + d;
+            const size_t indice = size_t(token) * dimensoes_modelo::PASSO_NORMADO + (primeiroRamo + ramo) * LARGURA + d;
             p.normado[indice] = f3_qsahc::f32_para_bf16(valores[ramo][e] * inversoRMS * (1.0f + pesos[ramo][e]));
         }
     }
-    f3_qsahc::carimbar_fim(p.carimbos);
 }
 
 
 /**
  * Norma HC da combinação da atenção, aos pares de ramos, sem gravar o resíduo novo: adia o resíduo da atenção.
  * @param p x (resíduo antes da atenção), y_bloco (saída F32 da atenção), inject (logits da injeção da atenção),
- *   w_norma e normado; x_saida e carimbos não são usados
+ *   w_norma e normado; x_saida não é usado
  * @param fatoresAtencao saída F32 [M][4] com o fator da injeção da atenção de cada ramo
  * @param contadores contadores split-K do HC baixo consumidor
  * @param quantidadeContadores quantidade de contadores reservados
@@ -304,7 +294,7 @@ __global__ void __launch_bounds__(256, 1) hc_normar_adiando_residuo_pares(
 #pragma unroll
         for (int e = 0; e < POR; ++e) {
             const int d = via + VIAS * e;
-            const size_t indice = inicio + ramo * LARGURA + d;
+            const size_t indice = size_t(token) * dimensoes_modelo::PASSO_NORMADO + (primeiroRamo + ramo) * LARGURA + d;
             p.normado[indice] = f3_qsahc::f32_para_bf16(valores[ramo][e] * inversoRMS * (1.0f + pesos[ramo][e]));
         }
     }
@@ -319,27 +309,24 @@ __global__ void __launch_bounds__(256, 1) hc_normar_adiando_residuo_pares(
  * @param contadoresHCBaixo contadores split-K do HC baixo que o chamador enfileira logo depois desta norma
  * @param quantidadeContadores quantidade de contadores (pelo menos 1)
  * @param stream stream único da cadeia de prefill
- * @param reusarProjecaoAosPares verdadeiro nos blocos/sub-blocos do recorte combinado (tokens >= 16 sem perfil nem
- *   diagnóstico MoE/HC)
  * @param residuoRamoUnico verdadeiro na norma combinada da camada 0 depois da expansão normada que gravou só o ramo 0
- *   do resíduo (candidata K13b)
+ *   do resíduo
  * @return void
  * @throws std::runtime_error contrato inválido, contadores ausentes ou sobrepostos a um span da norma, w_norma
  *   sobreposto ao normado sem combinação, ou erro imediato de lançamento HIP
- * @throws std::logic_error residuoRamoUnico fora da norma combinada aos pares, ou com x_saida sobreposto a x
- * @llmdoc Grade (4,M), 256 threads, o mesmo corpo de f3_qsahc::hc_normar. Os contadores precisam ser disjuntos de
- *   x, y_bloco, inject, x_saida e normado (a norma os lê/grava enquanto o bloco (0,0) zera os contadores); a prova
- *   do plano por fases está em hc-baixo-prefill-r3/testes/prova_disjuncao.cpp. Não sincroniza nem aloca; verificar
+ * @throws std::logic_error residuoRamoUnico na norma sem combinação, ou com x_saida sobreposto a x
+ * @llmdoc Com combinação, grade (2,M) e dois ramos por CTA; sem, grade (4,M). Os contadores precisam ser disjuntos de
+ *   x, y_bloco, inject, x_saida e normado (a norma os lê/grava enquanto o bloco (0,0) zera os contadores). Não sincroniza nem aloca; verificar
  *   erros assíncronos na fronteira do bloco antes de publicar tokens ou estado de host.
  *   residuoRamoUnico escolhe a instância de
- *   hc_normar_reusando_projecao_pares que lê o ramo 0; ele só vale onde essa norma aos pares é a que roda (os ramos
- *   1 a 3 do resíduo não foram gravados) e com x_saida disjunto de x.
+ *   hc_normar_reusando_projecao_pares que lê o ramo 0 (os ramos 1 a 3 do resíduo não foram gravados) e exige
+ *   x_saida disjunto de x.
  */
 template <bool COMBINAR>
 inline void enfileirar_norma(const f3_qsahc::ParamHCNorma& parametros, uint32_t tokens,
                             const CapacidadesHC& capacidades, uint32_t* contadoresHCBaixo,
                             uint32_t quantidadeContadores, hipStream_t stream,
-                            [[maybe_unused]] bool reusarProjecaoAosPares = false, bool residuoRamoUnico = false) {
+                            bool residuoRamoUnico = false) {
     conferir_norma<COMBINAR>(parametros, tokens, capacidades);
     if (!contadoresHCBaixo || !quantidadeContadores)
         throw std::runtime_error("low HC counters missing in the norm");
@@ -347,7 +334,7 @@ inline void enfileirar_norma(const f3_qsahc::ParamHCNorma& parametros, uint32_t 
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
     if (intervalos_sobrepostos(contadoresHCBaixo, bytesContadores, parametros.x, residuo) ||
         intervalos_sobrepostos(contadoresHCBaixo, bytesContadores, parametros.normado,
-                               multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2)) ||
+                               multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)) ||
         intervalos_sobrepostos(contadoresHCBaixo, bytesContadores, parametros.y_bloco,
                                multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4)) ||
         intervalos_sobrepostos(contadoresHCBaixo, bytesContadores, parametros.inject,
@@ -358,23 +345,21 @@ inline void enfileirar_norma(const f3_qsahc::ParamHCNorma& parametros, uint32_t 
         throw std::runtime_error("low HC counters overlap an HC norm span");
     if (!COMBINAR &&
         intervalos_sobrepostos(parametros.w_norma, dimensoes_modelo::HC_LARGURA * 4, parametros.normado,
-                               multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2)))
+                               multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)))
         throw std::runtime_error("HC norm with early weights: w_norma overlaps the normed");
-    if (residuoRamoUnico && !(COMBINAR && tokens >= 16 && reusarProjecaoAosPares))
-        throw std::logic_error("input residual in single branch without the pairwise combined norm that reads it (K13b)");
+    if (residuoRamoUnico && !COMBINAR)
+        throw std::logic_error("input residual in single branch without the combined norm that reads it");
     if (residuoRamoUnico && intervalos_sobrepostos(parametros.x, residuo, parametros.x_saida, residuo))
-        throw std::logic_error("input residual in single branch with x_saida overlapping x (K13b)");
-    if (COMBINAR && tokens >= 16 && reusarProjecaoAosPares) {
+        throw std::logic_error("input residual in single branch with x_saida overlapping x");
+    if constexpr (COMBINAR) {
         if (residuoRamoUnico)
             hipLaunchKernelGGL((hc_normar_reusando_projecao_pares<true>), dim3(2, tokens), dim3(256), 0, stream,
                                parametros, contadoresHCBaixo, quantidadeContadores);
         else
             hipLaunchKernelGGL((hc_normar_reusando_projecao_pares<false>), dim3(2, tokens), dim3(256), 0, stream,
                                parametros, contadoresHCBaixo, quantidadeContadores);
-    } else
-    {
-        hipLaunchKernelGGL((hc_normar_zerando_contadores<COMBINAR>), dim3(dimensoes_modelo::HC_RAMOS, tokens), dim3(256),
-                           0, stream,
+    } else {
+        hipLaunchKernelGGL(hc_normar_zerando_contadores, dim3(dimensoes_modelo::HC_RAMOS, tokens), dim3(256), 0, stream,
                            parametros, contadoresHCBaixo, quantidadeContadores);
     }
     const hipError_t erro = hipGetLastError();
@@ -410,7 +395,7 @@ inline void exigir_intervalos_disjuntos(const IntervaloFusaoHC* intervalos, size
 
 /**
  * Enfileira a norma HC da combinação da atenção que adia o resíduo da atenção, zerando os contadores do HC baixo.
- * @param parametros x, y_bloco, inject, w_norma e normado; x_saida e carimbos têm de ser nulos
+ * @param parametros x, y_bloco, inject, w_norma e normado; x_saida tem de ser nulo
  * @param fatoresAtencao destino F32 [M][4] dos fatores da injeção da atenção
  * @param tokens linhas do bloco externo
  * @param capacidades capacidades reais dos spans HC
@@ -430,17 +415,17 @@ inline void enfileirar_norma_adiando_residuo(const f3_qsahc::ParamHCNorma& param
     conferir_quantidade_prefill(tokens);
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
     const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
-    if (parametros.x_saida || parametros.carimbos || !quantidadeContadores)
+    if (parametros.x_saida || !quantidadeContadores)
         throw std::runtime_error("deferred prefill norm: x_saida or stamps not null or counters empty");
     if (capacidades.residuo < residuo ||
         capacidades.saidaBloco < multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4) ||
         capacidades.injecao < injecao || capacidades.norma < dimensoes_modelo::HC_LARGURA * 4 ||
-        capacidades.normado < multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2))
+        capacidades.normado < multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2))
         throw std::runtime_error("deferred prefill norm: short HC buffers");
     const IntervaloFusaoHC intervalos[] = {
         {parametros.x, residuo}, {parametros.y_bloco, multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4)},
         {parametros.inject, injecao}, {parametros.w_norma, dimensoes_modelo::HC_LARGURA * 4},
-        {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2)}, {fatoresAtencao, injecao},
+        {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)}, {fatoresAtencao, injecao},
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
     exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "deferred prefill norm");
     hipLaunchKernelGGL(hc_normar_adiando_residuo_pares, dim3(2, tokens), dim3(256), 0, stream,
@@ -468,166 +453,16 @@ static __global__ void combinar_HC_prefill(f3_qsahc::ParamHCNorma parametros, ui
                                  fator, parametros.x[i]);
 }
 
-/** @llmdoc Threads da CTA de combinar_parcelas_normar_HC: as 256 threads virtuais do hc_normar_ramo<·,256>. */
+/** @llmdoc Threads da CTA de combinar_residuo_adiado_normar_HC: as 256 threads virtuais do hc_normar_ramo<·,256>. */
 constexpr uint32_t THREADS_COMBINACAO_FUNDIDA = 256;
 /**
- * @llmdoc Ondas por SIMD de combinar_parcelas_normar_HC e combinar_residuo_adiado_normar_HC, mínimo e máximo do
+ * @llmdoc Ondas por SIMD de combinar_residuo_adiado_normar_HC, mínimo e máximo do
  *   amdgpu_waves_per_eu: 16 ondas/SIMD impõem o teto físico de 96 VGPRs no gfx1151. Com o carregamento de w_norma
  *   fatiado por ramo (peso_r[POR], 10 VGPRs no Flash-Next e 8 no Qwen4, em vez de 40 simultâneos sobrepostos a
- *   v[4][POR]), os dois kernels compilam com folga abaixo de 96 VGPRs (71/77 VGPRs no Flash-Next, 58/63 VGPRs no Qwen4,
- *   0 B/lane de spill), e usam acessos não temporais em RESIDUO_A para preservar p.normado no MALL de 32 MB.
+ *   v[4][POR]), o kernel compila com folga abaixo de 96 VGPRs (77 VGPRs no Flash-Next, 63 VGPRs no Qwen4,
+ *   0 B/lane de spill), e usa acessos não temporais em RESIDUO_A para preservar p.normado no MALL de 32 MB.
  */
 constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = 16;
-
-/**
- * Soma das parcelas MoE + combinação HC + norma HC seguinte de um token, num kernel só.
- * @param p x (resíduo atual), inject, x_saida (resíduo novo), w_norma (peso da norma seguinte) e normado; y_bloco e
- *   carimbos não são lidos
- * @param linhas mapa token para linha compacta [M][11] do agrupamento MoE
- * @param parcelas parcelas F32 [11M][2560] da redução MoE
- * @param erro latch de erro de dado do MoE
- * @param contadores contadores split-K do HC baixo do misturador seguinte, zerados pelo bloco 0
- * @param quantidadeContadores quantos contadores zerar
- * @return void
- * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
- * @llmdoc Grade (M), 256 threads; a thread t trata as colunas d = t + 256e (e = 0..9) dos 4 ramos do token
- *   blockIdx.x. Bits iguais à sequência combinar_parcelas → combinar_HC_prefill → hc_normar_ramo<false,256> da
- *   norma seguinte: y = moe_grande::somar_parcelas (a mesma função de combinar_parcelas), resíduo novo =
- *   fmaf(y, fator_injecao_HC(inject), x) (o mesmo de combinar_HC_prefill), e por ramo a norma com a ordem do
- *   hc_normar_ramo: quadrados em e crescente a partir de 0, soma_wave32, parciais das 8 waves somadas 0..7 a partir
- *   de 0, rsqrtf(s/2560 + EPS) e f32_para_bf16((v·rr)·(1 + w)). O valor do resíduo novo é o mesmo F32 que a norma
- *   antiga relia da DRAM. As cargas de parcelas, x (não temporal) e inject vêm antes da primeira gravação não temporal
- *   em x_saida (__restrict__), e após __syncthreads() os pesos w_norma (__restrict__) são carregados por ramo em
- *   peso_r[POR] antes das gravações em normado (__restrict__) daquele ramo; a disjunção entre todos os spans gravados
- *   e lidos é exigida no HOST por enfileirar_combinacao_parcelas_normar_HC. O mapa
- *   e as parcelas são __restrict__: o mapa é uniforme no bloco e vira carga escalar. Com o latch de erro ligado não
- *   grava resíduo nem normado, como combinar_parcelas não grava a saída; os contadores são zerados antes do teste do latch, como na norma que este kernel substitui. Parcelas,
- *   mapa, x, inject, w_norma, x_saida, normado e contadores têm de ser disjuntos (o HOST confere). y é lido do
- *   acumulador [M][2560] no começo de parcelas, onde calcular_reducao já deixou o valor de somar_parcelas de cada
- *   coluna; o mapa não é lido.
- */
-static __global__ void __launch_bounds__(THREADS_COMBINACAO_FUNDIDA)
-__attribute__((amdgpu_waves_per_eu(ONDAS_SIMD_COMBINACAO_FUNDIDA, ONDAS_SIMD_COMBINACAO_FUNDIDA)))
-combinar_parcelas_normar_HC(
-    const f3_qsahc::ParamHCNorma p, const uint32_t* __restrict__ linhas, const float* __restrict__ parcelas,
-    const uint32_t* erro, uint32_t* contadores, uint32_t quantidadeContadores) {
-    using f3_qsahc::HIDDEN;
-    using f3_qsahc::HC;
-    constexpr int POR = HIDDEN / int(THREADS_COMBINACAO_FUNDIDA);
-    static_assert(POR * int(THREADS_COMBINACAO_FUNDIDA) == HIDDEN && THREADS_COMBINACAO_FUNDIDA == 256,
-                  "the virtual threads of hc_normar_ramo<·,256>");
-    if (blockIdx.x == 0)
-        for (uint32_t i = threadIdx.x; i < quantidadeContadores; i += THREADS_COMBINACAO_FUNDIDA)
-            __hip_atomic_store(&contadores[i], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    if (*erro) return;
-    __shared__ float parciais[HC][8];
-    const uint32_t m = blockIdx.x;
-    const int t = int(threadIdx.x);
-    float y[POR];
-    (void)linhas;
-#pragma unroll
-    for (int e = 0; e < POR; ++e) y[e] = parcelas[size_t(m) * moe_grande::OCULTO + t + 256 * e];
-    float v[HC][POR];
-#pragma unroll
-    for (int r = 0; r < HC; ++r)
-#pragma unroll
-        for (int e = 0; e < POR; ++e)
-            v[r][e] = __builtin_nontemporal_load(&p.x[(size_t(m) * HC + r) * HIDDEN + t + 256 * e]);
-    float fator[HC];
-#pragma unroll
-    for (int r = 0; r < HC; ++r) {
-        float logit = p.inject[m * HC + r];
-        // O logit é uniforme no bloco: sem isto o compilador faz a expansão do expf na SALU (s_mul_f32, s_fmamk_f32,
-        // s_rndne_f32...), e combinar_HC_prefill, que esta fusão substitui, a faz na VALU. Em VGPR a cadeia é a
-        // mesma, instrução a instrução.
-        asm volatile("" : "+v"(logit));
-        fator[r] = fator_injecao_HC(logit);
-    }
-    float* __restrict__ const x_saida = p.x_saida;
-#pragma unroll
-    for (int r = 0; r < HC; ++r) {
-        const size_t base = (size_t(m) * HC + r) * HIDDEN;
-        float s = 0.0f;
-#pragma unroll
-        for (int e = 0; e < POR; ++e) {
-            v[r][e] = fmaf(y[e], fator[r], v[r][e]);
-            __builtin_nontemporal_store(v[r][e], &x_saida[base + t + 256 * e]);
-            s += v[r][e] * v[r][e];
-        }
-        s = f3_qsahc::soma_wave32(s);
-        if ((t & 31) == 0) parciais[r][t >> 5] = s;
-    }
-    __syncthreads();
-    const float* __restrict__ const w_norma = p.w_norma;
-    uint16_t* __restrict__ const normado = p.normado;
-#pragma unroll
-    for (int r = 0; r < HC; ++r) {
-        float peso_r[POR];
-#pragma unroll
-        for (int e = 0; e < POR; ++e) peso_r[e] = w_norma[r * HIDDEN + t + 256 * e];
-        const size_t base = (size_t(m) * HC + r) * HIDDEN;
-        float s = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) s += parciais[r][w];
-        const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
-#pragma unroll
-        for (int e = 0; e < POR; ++e)
-            normado[base + t + 256 * e] = f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + peso_r[e]));
-    }
-}
-
-/**
- * Enfileira a combinação fundida (parcelas MoE + combinação HC + norma seguinte), zerando os contadores do HC baixo.
- * @param parametros x, inject, x_saida, w_norma (norma seguinte) e normado; y_bloco e carimbos têm de ser nulos
- * @param tokens linhas do bloco externo
- * @param capacidades capacidades reais dos spans HC
- * @param linhas mapa token para linha compacta do agrupamento MoE [M][11]
- * @param parcelas parcelas F32 da redução MoE [11M][2560]
- * @param erro latch de erro de dado do MoE
- * @param contadoresHCBaixo contadores split-K do HC baixo que o chamador enfileira logo depois
- * @param quantidadeContadores quantidade de contadores (pelo menos 1)
- * @param stream stream único da cadeia de prefill
- * @return void
- * @throws std::runtime_error ponteiro ausente, capacidade curta, spans sobrepostos ou erro imediato de lançamento
- * @llmdoc Substitui combinar_parcelas + combinar_HC_prefill + hc_normar_zerando_contadores<false> da norma seguinte:
- *   a saída F32 [M][2560] do MoE não existe mais e o resíduo novo não é relido. As parcelas e o mapa têm de estar
- *   vivos até aqui no plano por fases (TEMP_MOE vivo em COMBINAR_MOE), e o normado e os contadores também (NORMADO e
- *   TEMP_HC em COMBINAR_MOE). Confere a disjunção de todo span lido ou gravado entre si (o x é lido inteiro por
- *   token antes de x_saida ser gravado, mas os bancos são distintos por contrato). Não sincroniza nem aloca.
- */
-inline void enfileirar_combinacao_parcelas_normar_HC(const f3_qsahc::ParamHCNorma& parametros, uint32_t tokens,
-    const CapacidadesHC& capacidades, const uint32_t* linhas, const float* parcelas, const uint32_t* erro,
-    uint32_t* contadoresHCBaixo, uint32_t quantidadeContadores, hipStream_t stream) {
-    conferir_quantidade_prefill(tokens);
-    const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
-    const uint64_t normado = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2);
-    const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
-    const uint64_t bytesLinhas = multiplicar_bytes(tokens, uint64_t(moe_grande::PARCELAS) * 4);
-    const uint64_t bytesParcelas = multiplicar_bytes(multiplicar_bytes(tokens, moe_grande::PARCELAS),
-                                                     uint64_t(moe_grande::OCULTO) * 4);
-    const uint64_t bytesContadores = uint64_t(quantidadeContadores) * sizeof(uint32_t);
-    if (!parametros.x || !parametros.inject || !parametros.x_saida || !parametros.w_norma || !parametros.normado ||
-        parametros.y_bloco || parametros.carimbos || !linhas || !parcelas || !erro || !contadoresHCBaixo ||
-        !quantidadeContadores)
-        throw std::runtime_error("fused prefill combination: missing pointer or non-null y_bloco/stamps");
-    if (capacidades.residuo < residuo || capacidades.novoResiduo < residuo || capacidades.injecao < injecao ||
-        capacidades.norma < dimensoes_modelo::HC_LARGURA * 4 || capacidades.normado < normado)
-        throw std::runtime_error("fused prefill combination: short HC buffers");
-    const struct { const void* inicio; uint64_t bytes; } spans[] = {
-        {parametros.x, residuo}, {parametros.inject, injecao}, {parametros.w_norma, dimensoes_modelo::HC_LARGURA * 4},
-        {linhas, bytesLinhas}, {parcelas, bytesParcelas}, {erro, sizeof(uint32_t)},
-        {parametros.x_saida, residuo}, {parametros.normado, normado}, {contadoresHCBaixo, bytesContadores}};
-    constexpr size_t PRIMEIRO_GRAVADO = 6;
-    for (size_t i = PRIMEIRO_GRAVADO; i < std::size(spans); ++i)
-        for (size_t j = 0; j < i; ++j)
-            if (intervalos_sobrepostos(spans[i].inicio, spans[i].bytes, spans[j].inicio, spans[j].bytes))
-                throw std::runtime_error("fused prefill combination: written span overlaps another span");
-    hipLaunchKernelGGL(combinar_parcelas_normar_HC, dim3(tokens), dim3(THREADS_COMBINACAO_FUNDIDA), 0, stream,
-                       parametros, linhas, parcelas, erro, contadoresHCBaixo, quantidadeContadores);
-    const hipError_t erroHIP = hipGetLastError();
-    if (erroHIP != hipSuccess)
-        throw std::runtime_error(std::string("fused prefill combination: ") + hipGetErrorString(erroHIP));
-}
 
 /**
  * Resíduo da atenção adiado + acumulador MoE + combinação HC + norma HC seguinte de um token, num kernel só.
@@ -640,10 +475,10 @@ inline void enfileirar_combinacao_parcelas_normar_HC(const f3_qsahc::ParamHCNorm
  * @param quantidadeContadores quantos contadores zerar
  * @return void
  * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
- * @llmdoc Grade (M), 256 threads e o mesmo amdgpu_waves_per_eu de combinar_parcelas_normar_HC; a thread t trata as
+ * @llmdoc Grade (M), 256 threads; a thread t trata as
  *   colunas d = t + 256e (e = 0..9) dos 4 ramos do token. Primeiro refaz x' = fmaf(yAtencao, fatorAtencao, x), a
  *   mesma FMA com os mesmos três F32 da norma adiada (logo os bits do x' que o controle gravava em RESIDUO_B), e
- *   depois segue o corpo de combinar_parcelas_normar_HC com x' no lugar do resíduo relido: fmaf(yMoE, fator, x'),
+ *   depois combina o MoE e normaliza com x' no lugar do resíduo relido: fmaf(yMoE, fator, x'),
  *   gravação não temporal do resíduo novo, quadrados em e crescente, soma_wave32, parciais 0..7, rsqrtf e
  *   f32_para_bf16 com w_norma (__restrict__) fatiado por ramo peso_r[POR] sobre normado (__restrict__). Todas as
  *   cargas não temporais de x de uma thread são cercadas por __builtin_amdgcn_sched_barrier(0) antes da primeira
@@ -673,7 +508,7 @@ combinar_residuo_adiado_normar_HC(
     if (t < HC) {
         lds_fat_at[t] = fatoresAtencao[m * HC + t];
         float logit = p.inject[m * HC + t];
-        // Mesmo motivo de combinar_parcelas_normar_HC: a expansão do expf fica na VALU, como no controle.
+        // O logit é uniforme no bloco: sem isto o compilador faz a expansão do expf na SALU, com outros arredondamentos.
         asm volatile("" : "+v"(logit));
         lds_fat_moe[t] = fator_injecao_HC(logit);
     }
@@ -713,7 +548,7 @@ combinar_residuo_adiado_normar_HC(
     uint16_t* __restrict__ const normado = p.normado;
 #pragma unroll
     for (int r = 0; r < HC; ++r) {
-        const size_t base = (size_t(m) * HC + r) * HIDDEN;
+        const size_t base = size_t(m) * dimensoes_modelo::PASSO_NORMADO + r * HIDDEN;
         float s = 0.0f;
 #pragma unroll
         for (int w = 0; w < 8; ++w) s += parciais[r][w];
@@ -741,7 +576,7 @@ combinar_residuo_adiado_normar_HC(
  * @return void
  * @throws std::runtime_error x_saida diferente de x, ponteiro ausente, capacidade curta, bancos sobrepostos ou erro
  *   imediato de lançamento
- * @llmdoc Ocupa o lugar de enfileirar_combinacao_parcelas_normar_HC na camada em que a norma adiada rodou. O resíduo
+ * @llmdoc Só na camada em que a norma adiada rodou. O resíduo
  *   novo é gravado exatamente sobre x (único alias aceito); os demais bancos, inclusive a área inteira de parcelas
  *   que o controle confere, são dois a dois disjuntos.
  */
@@ -751,19 +586,19 @@ inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::Param
     conferir_quantidade_prefill(tokens);
     const uint64_t residuo = multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4);
     const uint64_t injecao = multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4);
-    if (parametros.x_saida != parametros.x || parametros.carimbos || !quantidadeContadores)
+    if (parametros.x_saida != parametros.x || !quantidadeContadores)
         throw std::runtime_error("deferred prefill combination: x_saida different from x, empty stamps or counters");
     if (capacidades.residuo < residuo || capacidades.novoResiduo < residuo ||
         capacidades.saidaBloco < multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4) ||
         capacidades.injecao < injecao || capacidades.norma < dimensoes_modelo::HC_LARGURA * 4 ||
-        capacidades.normado < multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2))
+        capacidades.normado < multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2))
         throw std::runtime_error("deferred prefill combination: short HC buffers");
     const IntervaloFusaoHC intervalos[] = {
         {parametros.x, residuo}, {parametros.y_bloco, multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 4)},
         {fatoresAtencao, injecao}, {parametros.inject, injecao},
         {parametros.w_norma, dimensoes_modelo::HC_LARGURA * 4},
         {parcelas, multiplicar_bytes(multiplicar_bytes(tokens, moe_grande::PARCELAS), uint64_t(moe_grande::OCULTO) * 4)},
-        {erro, sizeof(uint32_t)}, {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2)},
+        {erro, sizeof(uint32_t)}, {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)},
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
     exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "deferred prefill combination");
     hipLaunchKernelGGL(combinar_residuo_adiado_normar_HC, dim3(tokens), dim3(THREADS_COMBINACAO_FUNDIDA), 0, stream,

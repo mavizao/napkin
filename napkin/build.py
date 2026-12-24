@@ -11,7 +11,7 @@ Responsabilidades:
 
 @package napkin
 @llmdoc Todos os kernels gfx1151 do NAPKIN residem diretamente na biblioteca compartilhada do motor e no residente
-        (nenhum `persistente.hsaco` é compilado ou exigido; `.hsaco` permanece exclusivo da frente MI300X/REDLINE).
+        (nenhum `.hsaco` é compilado ou exigido).
         O build é reproduzível em qualquer pasta, com o mesmo ROCm e as mesmas ferramentas: `/Brepro` no Windows e fontes
         relativas com `-cuid` fixo nos dois sistemas (`argv_fonte`). Só com as duas saídas prontas os arquivos vão para `kernels/<id>` com os nomes públicos, substituindo os anteriores, e a
         pasta de preparo é apagada. Textos para a pessoa em inglês; identificadores em português.
@@ -114,8 +114,6 @@ SAIDAS = (
 )
 """(nome interno no preparo, nome público em `kernels/<id>`) de cada saída."""
 
-CADEIAS = (("dll",), ("resident",))
-"""Passos do build agrupados em cadeias independentes, que rodam em paralelo."""
 
 TUS_DLL_QWEN = (
     ("dll-host", FONTES / "host_win" / "mk395_motor_hip.hip"),
@@ -473,20 +471,19 @@ def argv_ligar_dll(f: Ferramentas, objetos: list[Path], saida: Path,
                 *argv_ligacao(f), "-shared", *(str(obj) for obj in objetos),
                 "-Wl,/DELAYLOAD:xrt_coreutil.dll",
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
-                str(f.xrt / "lib" / "xrt_coreutil.lib"), str(f.msvc / "delayimp.lib"),
-                str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
+                str(f.xrt / "lib" / "xrt_coreutil.lib"), str(f.msvc / "delayimp.lib"), "-o", str(saida)]
     raiz_hip = sdk_hip or f.sdk
     return [str(f.sdk / "lib" / "llvm" / "bin" / "clang++"), f"--offload-arch={ALVO_GPU}",
             f"--hip-path={raiz_hip}", f"--rocm-path={raiz_hip}",
             *argv_ligacao(f, sdk_hip), "-shared", "-fPIC", "-fvisibility=hidden",
-            *(str(obj) for obj in objetos), "-lcrypto", "-lrt", "-ldl", "-pthread", "-o", str(saida)]
+            *(str(obj) for obj in objetos), "-lrt", "-ldl", "-pthread", "-o", str(saida)]
 
 
 def usa_build_paralelo_tu(macros: list[str]) -> bool:
     """Indica se o modelo compila a biblioteca do motor fatiada em TUs `.hip` paralelas.
 
     @param macros Macros de compilação do modelo (`build_macros` do catálogo).
-    @return bool Verdadeiro para modelos Qwen (9 TUs paralelas); falso para Mistral 5 Nano (TU única leve).
+    @return bool Verdadeiro para modelos Qwen (`TUS_DLL_QWEN`); falso para Mistral 5 Nano (TU única leve).
     """
     return not any("MK395_MODELO_MISTRAL5_NANO" in m for m in macros)
 
@@ -500,7 +497,7 @@ def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | Non
     @param sdk_hip Raiz opcional de shim para ligação Linux (padrão `f.sdk`).
     @return list[str] Argv completo.
     @llmdoc Windows liga `xrt_coreutil.lib` com `/DELAYLOAD:xrt_coreutil.dll` e `delayimp.lib`. Linux compila com
-            `-shared -fPIC -fvisibility=hidden` sem XRT (Fase 1 GPU pura), `-lcrypto` e `-lrt` (Clang não emite
+            `-shared -fPIC -fvisibility=hidden` sem XRT (Fase 1 GPU pura) e com `-lrt` (Clang não emite
             `STB_GNU_UNIQUE`, dispensando a flag GCC-only `-fno-gnu-unique`).
     """
     if eh_windows():
@@ -508,10 +505,10 @@ def argv_dll(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | Non
                 "-Wl,/DELAYLOAD:xrt_coreutil.dll",
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
                 *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"), str(f.xrt / "lib" / "xrt_coreutil.lib"),
-                str(f.msvc / "delayimp.lib"), str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
+                str(f.msvc / "delayimp.lib"), "-o", str(saida)]
     return [*argv_comum_host(f, sdk_hip), *argv_ligacao(f, sdk_hip), "-shared", "-fPIC", "-fvisibility=hidden",
             *macros, *argv_fonte(FONTES / "host_win" / "mk395_motor_hip.hip"),
-            "-lcrypto", "-lrt", "-ldl", "-pthread", "-o", str(saida)]
+            "-lrt", "-ldl", "-pthread", "-o", str(saida)]
 
 
 def argv_residente(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path | None = None) -> list[str]:
@@ -527,8 +524,7 @@ def argv_residente(f: Ferramentas, macros: list[str], saida: Path, sdk_hip: Path
     if eh_windows():
         return [*argv_comum_host(f), *(f"-D{m}" for m in MACROS_FIXAS), *macros, *argv_ligacao(f),
                 str(f.kit_um / "dxcore.lib"), str(f.kit_um / "Gdi32.Lib"),
-                *argv_fonte(FONTES / "host_win" / "residente_pesos.hip"),
-                str(f.kit_um / "bcrypt.lib"), "-o", str(saida)]
+                *argv_fonte(FONTES / "host_win" / "residente_pesos.hip"), "-o", str(saida)]
     return [*argv_comum_host(f, sdk_hip), *macros, *argv_ligacao(f, sdk_hip),
             *argv_fonte(FONTES / "host_win" / "residente_pesos.hip"),
             "-ldl", "-pthread", "-o", str(saida)]
@@ -542,7 +538,7 @@ def compilar(nome: str, argv: list[str], preparo: Path) -> None:
     @param preparo Pasta de preparo (diretório de trabalho e destino do log).
     @return None
     @throws SystemExit Se o processo sair com erro, apontando o log.
-    @llmdoc Sem entrada padrão; saída padrão e de erro juntas no log. Chamado em paralelo pelas cadeias de `build`.
+    @llmdoc Sem entrada padrão; saída padrão e de erro juntas no log. Chamado em paralelo por `build`.
     """
     log = preparo / f"compilar-{nome}.log"
     print(f"Compiling {nome} (log: {log})", flush=True)
@@ -727,18 +723,6 @@ def exigir_sem_residente_em_uso(modelo_id: str, destino: Path, *, acao: str = "b
         )
 
 
-def _exigir_sem_residente_em_uso(modelo_id: str, destino: Path) -> None:
-    """Atalho interno para `exigir_sem_residente_em_uso(..., acao="build")`.
-
-    @param modelo_id Identificador do modelo em `models/catalog.json`.
-    @param destino Pasta pública de saída (`kernels/<id>`).
-    @return None
-    @throws SystemExit Se o residente deste modelo estiver em execução.
-    @llmdoc Mantido para compatibilidade com chamadas internas do módulo `build`.
-    """
-    exigir_sem_residente_em_uso(modelo_id, destino, acao="build")
-
-
 def _instalar_saidas_com_rollback(modelo_id: str, preparo: Path, destino: Path, linhas_recibo: list[str]) -> None:
     """Instala todas as saídas compiladas, o recibo e os logs em `destino` com rollback em caso de falha.
 
@@ -757,7 +741,7 @@ def _instalar_saidas_com_rollback(modelo_id: str, preparo: Path, destino: Path, 
             arquivo, `preparo/anterior` é preservado e relatado na mensagem de erro. Só depois atualiza `build-logs`
             e remove `preparo` (tolerando `OSError` nos logs com aviso em `stderr`).
     """
-    _exigir_sem_residente_em_uso(modelo_id, destino)
+    exigir_sem_residente_em_uso(modelo_id, destino)
     hashes = [(interno, publico, sha256(preparo / interno)) for interno, publico in SAIDAS]
     linhas_finais = list(linhas_recibo)
     for _, publico, digest in hashes:
@@ -848,8 +832,8 @@ def build(modelo_id: str, ensaio: bool, sem_perguntar: bool = False) -> int:
     @param sem_perguntar Verdadeiro com `--yes`: instala o que falta do ROCm sem perguntar.
     @return int 0 com o build instalado (ou os argv impressos).
     @throws SystemExit Modelo desconhecido, ferramenta ausente ou falha de compilação.
-    @llmdoc As duas saídas (`dll` e `resident`) são independentes e compilam em paralelo (`CADEIAS`): nenhum
-            `persistente.hsaco` é gerado. Falha em qualquer cadeia espera a outra terminar e lista todas as falhas.
+    @llmdoc As unidades da biblioteca e o residente são independentes e compilam em paralelo; a ligação da biblioteca
+            vem depois. Falha em qualquer passo espera os outros terminarem e lista todas as falhas.
             O recibo lista data, modelo, commit, origem anônima (`origem_build`), versão do ROCm SDK e do clang,
             pastas das ferramentas, os argv anonimizados (`anonimizar`) e o SHA-256 de cada saída pública.
     """
@@ -890,7 +874,7 @@ def build(modelo_id: str, ensaio: bool, sem_perguntar: bool = False) -> int:
         for nome, argv in todos_passos:
             print(f"{nome}\t{formatar(argv)}")
         return 0
-    _exigir_sem_residente_em_uso(modelo["id"], destino)
+    exigir_sem_residente_em_uso(modelo["id"], destino)
     backup_pendente = preparo / "anterior"
     if troca_incompleta_pendente(backup_pendente):
         raise SystemExit(

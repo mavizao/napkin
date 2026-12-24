@@ -1,6 +1,5 @@
-// Chave/desempate do argmax Original (topk_select k=1), fatorados de saida_composta.h (CORPOS 62/63 e cabeças
-// fundidas) para o harness native/prova_gemm_hc_mi300.hip (modo 8, porte-bf16-resto C2) provar a mesma função na GPU.
-// Sem includes próprios: o includer já trouxe hip_runtime/stdint. Texto idêntico ao bloco original.
+// Chave e desempate do argmax da referência (topk_select com k=1), comuns ao alvo e ao rascunho.
+// Sem includes próprios: o includer já trouxe hip_runtime/stdint.
 #pragma once
 // Ordem do argmax Original (D-R32-1): topk_select(logits,1,tie="low") do AITER
 // c99c361 despacha k=1 para topk_per_row_argmax, que compara a chave

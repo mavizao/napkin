@@ -9,7 +9,7 @@ Responsabilidades:
 - Tokens determinísticos POR SEQUÊNCIA: o texto e a aceitação de cada passo dependem só do prompt da sequência e da
   posição, nunca da vaga nem das outras sequências do lote. É a propriedade de bits iguais por construção do lote
   justaposto, que os testes conferem comparando lote e lote 1.
-- Com `prefixo_vaga` (o HOST com `lote_prefixo_reaproveitado=vaga`): prontidão com ` prefixo=vaga` no fim
+- Prefixo por vaga (o HOST com `lote_prefixo_reaproveitado=vaga`): prontidão com ` prefixo=vaga` no fim
   (`linha_prontidao`), `entrar ... reaproveitar=<G> fnv=<hex>` conferido contra o prefixo guardado na vaga (recusa limpa
   com G ou fnv divergentes), plano de toda requisição pelo `plano_prefill_reaproveitado` (linha cortada na guarda),
   prefixo guardado depois da linha `bloco` que termina na guarda e descartado quando a primeira linha de uma
@@ -53,12 +53,12 @@ from llm_http_server.tools import PreparedTools, parse_events, prepare_tools
 
 from .base import MODELO_PADRAO
 from .condutor_lote import CondutorLote, ErroLote, conduzir_sequencia, estado_de_lote
-from .prefixo_kv import (SUBBLOCO_PREFIXO, deve_guardar_fronteira_prefixo, fnv1a64_prefixo, guarda_prefixo,
+from .prefixo_kv import (CAUDA_MINIMA, LINHA_COM_GUARDA, PAGINA_PREFIXO, SUBBLOCO_MINIMO, SUBBLOCO_PREFIXO,
+                         deve_guardar_fronteira_prefixo, fnv1a64_prefixo, guarda_do_prompt, guarda_prefixo,
                          plano_prefill_reaproveitado)
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, LOGPROBS_MAXIMO, MARCA_PRONTO_LOTE, MARCA_PRONTO_PREFIXO,
                              TOKENS_TEXTO_DEPOIS_DA_IMAGEM, ErroProtocoloLote, ImagemLinha, RecusaLinha, RecusaSequencia)
 from .visao import PIXELS_MAXIMOS, TAMANHO_PATCH, chave_de_marcas, ids_da_chave
-from .real import BLOCO_EXTERNO, plano_prefill
 
 EOS_SIMULADO = 0
 BASE_PROMPT = 1_000_000
@@ -69,6 +69,8 @@ CONTEXTO_VAGA = 32768
 """Contexto de cada vaga do motor em lote: `total + maximo` acima disso é recusado (RESPOSTA-D15.md item 4)."""
 PEDACO_PADRAO = 8192
 """`prefill_pedaco_M8B` do motor falso quando o teste não escolhe outro."""
+LUGARES_RADIX_SIMULADO = 6
+"""`radix_lugares` da prontidão do motor falso, o mesmo número de lugares que o HOST pede."""
 PATCHES_MAXIMOS_IMAGEM = PIXELS_MAXIMOS // (TAMANHO_PATCH * TAMANHO_PATCH)
 """Teto de patches por imagem da torre (65.536), o PATCHES_MAXIMOS_IMAGEM do HOST, conferido antes de tudo na fonte
 `pixels`."""
@@ -212,14 +214,14 @@ class ResidenteLoteSimulado:
             item 5 e a divergência 3; fora do contrato o motor "sai" (como o HOST com código 1): a falha é fatal e
             toda linha seguinte também falha. Guarda as linhas recebidas e o tamanho de cada `mtp_lote` para os
             testes; com `stderr`, publica `mtp verificado`, `engram_leitura_linhas` e `recusa_protocolo` com
-            ` seq=<s>` no fim, como a D15. Com `prefixo_vaga`, `prefixos[s]` são os ids guardados na vaga s (lista
-            vazia = nada guardado), lidos pelos testes.
+            ` seq=<s>` no fim, como a D15. `prefixos[s]` são os ids guardados na vaga s (lista vazia = nada guardado),
+            lidos pelos testes.
     """
 
     def __init__(self, capacidade: int, tokens_resposta: tuple[int, int] = (40, 220), escala_tempo: float = 0.0,
                  taxa_prefill: float = 1500.0, passos_por_segundo: float = 16.0, recusar_acima: int | None = None,
                  falhar_em: str | None = None, contexto: int = CONTEXTO_VAGA, pedaco: int = PEDACO_PADRAO,
-                 stderr: Callable[[str], None] | None = None, prefixo_vaga: bool = False,
+                 stderr: Callable[[str], None] | None = None,
                  respostas: Callable[[list[int]], list[int] | None] | None = None,
                  imagem_linhas_max: int | None = None):
         """Configura o motor falso com todas as vagas livres.
@@ -233,9 +235,8 @@ class ResidenteLoteSimulado:
                total acima deste valor; None = nunca.
         @param falhar_em prefixo de linha que derruba o motor (falha injetada); None = nunca.
         @param contexto contexto de cada vaga (`total + maximo` acima disso é recusado).
-        @param pedaco `prefill_pedaco_M8B` do argv: o plano por vaga conferido é o `plano_prefill` em pedaços.
+        @param pedaco `prefill_pedaco_M8B` do argv, a maior linha do plano por vaga.
         @param stderr função que recebe cada linha de stderr (sem quebra); None = não publica.
-        @param prefixo_vaga liga o prefixo reaproveitado por vaga (`lote_prefixo_reaproveitado=vaga` no argv).
         @param respostas função dos IDs do prompt que devolve os IDs fixos da resposta (sem EOS) ou None para a
                resposta sorteada (`resposta_da_sequencia`); None = sempre a sorteada.
         @param imagem_linhas_max N de `imagem_linhas_max=<N>` (tokens de imagem por requisição), ou None: sem ele,
@@ -249,7 +250,6 @@ class ResidenteLoteSimulado:
         self.taxa_prefill, self.passos_por_segundo = taxa_prefill, passos_por_segundo
         self.recusar_acima, self.falhar_em = recusar_acima, falhar_em
         self.contexto, self.pedaco, self._stderr = contexto, pedaco, stderr
-        self.prefixo_vaga = prefixo_vaga
         self.imagem_linhas_max = imagem_linhas_max
         self.imagens_recebidas: list[tuple[int, ImagemLinha]] = []
         self._respostas = respostas
@@ -264,12 +264,11 @@ class ResidenteLoteSimulado:
     def linha_prontidao(self) -> str:
         """Linha de prontidão que este motor escreveria no stderr.
 
-        @return str `serve MTP pronto k=3 prefill_formas=0 cap=16 lote=<N>`, com ` prefixo=vaga` no fim quando o
-                prefixo por vaga está ligado.
+        @return str `serve MTP pronto k=3 prefill_formas=0 cap=16 radix_lugares=<n> lote=<N> prefixo=vaga`.
         @llmdoc Mesma forma da prontidão do HOST em lote; o residente falso dos testes a publica.
         """
-        linha = "%sprefill_formas=0 cap=16 lote=%d" % (MARCA_PRONTO_LOTE, self.capacidade)
-        return linha + " " + MARCA_PRONTO_PREFIXO if self.prefixo_vaga else linha
+        return "%sprefill_formas=0 cap=16 radix_lugares=%d lote=%d %s" % (
+            MARCA_PRONTO_LOTE, LUGARES_RADIX_SIMULADO, self.capacidade, MARCA_PRONTO_PREFIXO)
 
     def comando(self, linha: str) -> str:
         """Recebe uma linha do protocolo e devolve a resposta.
@@ -376,16 +375,16 @@ class ResidenteLoteSimulado:
         return vaga, self._vagas[vaga]
 
     def _entrar(self, partes: list[str]) -> str:
-        """Linha `entrar <s> <total> <maximo>`, com `reaproveitar=<G> fnv=<hex>` no prefixo por vaga.
+        """Linha `entrar <s> <total> <maximo>`, com `reaproveitar=<G> fnv=<hex>` opcional.
 
         @param partes campos da linha.
         @return str `entrou <s>`.
-        @throws _RecusaLinhaInteira vaga ilegível; _RecusaVaga malformada (inclusive `reaproveitar` sem o prefixo por
-                vaga), vaga ocupada, total ou máximo menor que 1, total + máximo acima do contexto, recusa de admissão
-                (`recusar_acima`) ou G e fnv fora do prefixo guardado (G nulo, fora de múltiplo de 2048, não menor que
+        @throws _RecusaLinhaInteira vaga ilegível; _RecusaVaga malformada, vaga ocupada,
+                total ou máximo menor que 1, total + máximo acima do contexto, recusa de admissão
+                (`recusar_acima`) ou G e fnv fora do prefixo guardado (G nulo, fora de múltiplo de 16, não menor que
                 total, diferente da posição guardada ou fnv diferente do dos ids guardados).
-        @llmdoc Lista do item 5 da RESPOSTA-D15.md; nada muda no motor quando recusa (nem o prefixo guardado). Com o
-                prefixo por vaga, o prompt da vaga já começa com os G ids guardados e o plano é o do
+        @llmdoc Lista do item 5 da RESPOSTA-D15.md; nada muda no motor quando recusa (nem o prefixo guardado). O
+                prompt da vaga já começa com os G ids guardados e o plano é o do
                 `plano_prefill_reaproveitado` a partir de G (ou de 0). As imagens vêm depois, em linhas `imagem`
                 (`_imagem`). O fnv do `reaproveitar` é o `fnv1a64_prefixo` da chave guardada.
         """
@@ -426,7 +425,7 @@ class ResidenteLoteSimulado:
             else:
                 extras_reap.append(campo)
         reaproveitar = bool(extras_reap)
-        if reaproveitar and (not self.prefixo_vaga or len(extras_reap) != 2):
+        if reaproveitar and len(extras_reap) != 2:
             raise _RecusaVaga(vaga, "malformed entrar")
         base, fnv = 0, None
         if reaproveitar:
@@ -443,17 +442,14 @@ class ResidenteLoteSimulado:
         if self.recusar_acima is not None and total > self.recusar_acima:
             raise _RecusaVaga(vaga, "prompt of %d tokens above the simulated limit of %d" % (total, self.recusar_acima))
         guardados = self.prefixos[vaga]
-        if reaproveitar and (base <= 0 or base % SUBBLOCO_PREFIXO or base >= total or base != len(guardados)):
+        if reaproveitar and (base <= 0 or base % PAGINA_PREFIXO or base >= total or base != len(guardados)):
             raise _RecusaVaga(vaga, "reaproveitar=%d outside the saved prefix (position %d)" % (base, len(guardados)))
         if reaproveitar and fnv != "%016x" % fnv1a64_prefixo(guardados):
             raise _RecusaVaga(vaga, "reuse fnv differs from the saved prefix")
-        if self.prefixo_vaga:
-            plano = [n for _posicao, n in plano_prefill_reaproveitado(total, base, self.pedaco)]
-        else:
-            plano = plano_prefill(total, BLOCO_EXTERNO, True, self.pedaco)
+        plano = [n for _posicao, n in plano_prefill_reaproveitado(total, base, self.pedaco)]
         self._vagas[vaga] = {"total": total, "maximo": maximo, "prompt": ids_da_chave(guardados[:base]),
                              "resposta": None, "linha": 0, "consumidos_linha": 0, "plano": plano, "base": base,
-                             "guarda": guarda_prefixo(total) if self.prefixo_vaga else 0, "imagens": [],
+                             "guarda": guarda_do_prompt(total, base), "imagens": [],
                              "logprobs": logprobs}
         return "entrou %d" % vaga
 
@@ -465,13 +461,11 @@ class ResidenteLoteSimulado:
         @throws _RecusaLinhaInteira vaga ilegível; _RecusaVaga (a vaga volta a livre) sem `imagem_linhas_max`, fora da
                 janela entre o `entrar` e o prompt, malformada, `t` diferente de 1, grade nula, fora de ordem ou
                 sobreposta, que passa do prompt ou deixa menos de 4 tokens de texto depois, acima de N tokens de imagem
-                ou com a fonte fora do contrato (`ids` com h·w IDs, `pixels <seção> <deslocamento> <bytes>` com
-                h·w·4·1536·2 bytes, ou `prefixo` sem dado, só para a imagem inteira antes da base do `entrar` e antes
-                de qualquer imagem com vetores), ou com fontes misturadas como o HOST recusa (`ids` com `pixels` em
-                qualquer ordem, `ids` depois de `prefixo`, `prefixo` depois de imagem com vetores). Precedência do
-                HOST: campos; por fonte, a forma (na `pixels`, antes o teto de patches da torre) e a mistura, e na
-                `prefixo` a base; depois t, lados, ordem e texto depois; por fim a contagem de IDs ou de bytes e o teto
-                de linhas.
+                ou com a fonte fora do contrato (`pixels <seção> <deslocamento> <bytes>` com h·w·4·1536·2 bytes, ou
+                `prefixo` sem dado, só para a imagem inteira antes da base do `entrar` e antes de qualquer imagem com
+                pixels). Precedência do HOST: campos; por fonte, a forma (na `pixels`, antes o teto de patches da
+                torre) e, na `prefixo`, a mistura e a base; depois t, lados, ordem e texto depois; por fim a contagem de
+                bytes e o teto de linhas.
         @llmdoc Os pixels da fonte `pixels` não são lidos: a seção de memória é do Windows. Os motivos dos tetos (tokens
                 de imagem e patches) têm o texto do HOST, porque o condutor separa por eles a recusa do pedido (400) do
                 defeito do servidor (`protocolo_lote.recusa_imagem_do_pedido`).
@@ -483,15 +477,14 @@ class ResidenteLoteSimulado:
             if estado["linha"] or estado["consumidos_linha"]:
                 raise ValueError("imagem outside the window between entrar and the prompt")
             # Mesma ordem do HOST (lote_justaposto.h::atender_imagem e atender_imagem_pixels): campos; por fonte, a forma
-            # dela e a mistura; depois a grade (acrescentar_imagem: t, lados, ordem, texto depois); por fim a conta da
-            # fonte (IDs ou bytes) e o teto de linhas.
+            # dela; depois a grade (acrescentar_imagem: t, lados, ordem, texto depois); por fim a conta dos bytes e o
+            # teto de linhas.
             valor = int(partes[6], 16) if len(partes) >= 8 and 1 <= len(partes[6]) <= 16 else None
             if valor is None or not all(p.isdecimal() for p in partes[2:6]):
                 raise ValueError("malformed imagem")
             inicio, t, h, w = (int(p) for p in partes[2:6])
             fonte = partes[7:]
             anteriores = estado["imagens"]
-            tipos = {i.fonte.split()[0] for i in anteriores}
             linhas = sum(i.t * i.h * i.w for i in anteriores) + t * h * w
             if fonte[0] == "pixels":
                 if 4 * t * h * w > PATCHES_MAXIMOS_IMAGEM:
@@ -499,20 +492,13 @@ class ResidenteLoteSimulado:
                                      % (4 * t * h * w, PATCHES_MAXIMOS_IMAGEM))
                 if len(fonte) != 4 or not fonte[2].isdecimal() or not fonte[3].isdecimal() or not int(fonte[3]):
                     raise ValueError("imagem pixels requires <secao> <deslocamento> <bytes>")
-                if "ids" in tipos:
-                    raise ValueError("image sources mixed in the same request")
             elif fonte[0] == FONTE_IMAGEM_PREFIXO:
                 if len(fonte) != 1:
                     raise ValueError("imagem prefixo without fields after the source")
-                if tipos - {FONTE_IMAGEM_PREFIXO}:
+                if any(i.fonte != FONTE_IMAGEM_PREFIXO for i in anteriores):
                     raise ValueError("image sources mixed in the same request")
                 if inicio + t * h * w > estado["base"]:
                     raise ValueError("imagem prefixo outside the reused base")
-            elif fonte[0] == "ids":
-                if not all(p.isdecimal() for p in fonte[1:]):
-                    raise ValueError("image with an unreadable ID in the ids source")
-                if tipos - {"ids"}:
-                    raise ValueError("image sources mixed in the same request")
             else:
                 raise ValueError("unknown image vector source: %s" % fonte[0])
             if t != 1 or not h or not w:
@@ -521,8 +507,7 @@ class ResidenteLoteSimulado:
                 raise ValueError("image out of order or overlapping")
             if inicio + h * w + TOKENS_TEXTO_DEPOIS_DA_IMAGEM > estado["total"]:
                 raise ValueError("image goes past the prompt or leaves fewer than 4 text tokens after it")
-            if ((fonte[0] == "ids" and len(fonte) != 1 + h * w)
-                    or (fonte[0] == "pixels" and fonte[3] != str(h * w * 4 * 1536 * 2))):
+            if fonte[0] == "pixels" and fonte[3] != str(h * w * 4 * 1536 * 2):
                 raise ValueError("image source outside the contract")
             if linhas > self.imagem_linhas_max:
                 raise ValueError("image tokens above imagem_linhas_max (%d)" % self.imagem_linhas_max)
@@ -600,12 +585,11 @@ class ResidenteLoteSimulado:
         @return str `argmax <s> <id>`; no último comando, o primeiro token da resposta.
         @throws _RecusaLinhaInteira vaga ilegível; _RecusaVaga vaga livre ou erro de plano/forma na primeira linha do
                 prompt (a vaga volta a livre); ValueError erro de plano da segunda linha em diante (fatal).
-        @llmdoc Plano conferido contra `plano_prefill(total, 2048, True, pedaco)`, a regra do `PlanoTextoLote` da D15
-                (com o prefixo por vaga, contra o `plano_prefill_reaproveitado` montado no `entrar`). Comando
+        @llmdoc Plano conferido contra o `plano_prefill_reaproveitado` montado no `entrar`. Comando
                 intermediário responde um argmax qualquer (o condutor o descarta, como o do HOST). Cada `bloco`
-                publica `engram_leitura_linhas ... faltas=N ... seq=<s>`. Prefixo por vaga: a primeira linha aceita
+                publica `engram_leitura_linhas ... faltas=N ... seq=<s>`. A primeira linha aceita
                 de uma requisição de base 0 descarta o prefixo guardado; depois da linha `bloco` que termina na guarda
-                (acima da base), o prefixo [0, G) da vaga passa a ser o desta requisição, guardado como chave de
+                (acima da base) ou que a tem no meio, o prefixo [0, G) da vaga passa a ser o desta requisição, guardado como chave de
                 identidade (`_chave_da_vaga`). Na primeira linha de uma requisição de base G, a assinatura das imagens
                 antes de G e do d tem de ser a do prefixo guardado (recusa limpa se divergir), como no contrato da V3.
         """
@@ -625,12 +609,10 @@ class ResidenteLoteSimulado:
             restante_linha = (estado["plano"][indice] - estado["consumidos_linha"]) if indice < len(estado["plano"]) else -1
             subbloco_ok = (
                 partes[0] == "bloco"
-                and self.pedaco is not None
-                and self.pedaco > BLOCO_EXTERNO
-                and len(tokens) >= BLOCO_EXTERNO
-                and len(tokens) < restante_linha
-                and (len(tokens) % BLOCO_EXTERNO) == 0
-                and ((restante_linha - len(tokens)) == 0 or (restante_linha - len(tokens)) >= 16)
+                and len(tokens) >= SUBBLOCO_PREFIXO
+                and len(tokens) % SUBBLOCO_PREFIXO == 0
+                and restante_linha - len(tokens) >= (
+                    CAUDA_MINIMA if posicao + restante_linha < estado["total"] else LINHA_COM_GUARDA)
             )
             if (indice >= len(estado["plano"]) or posicao != len(estado["prompt"])
                     or (len(tokens) != restante_linha and not subbloco_ok)):
@@ -644,16 +626,18 @@ class ResidenteLoteSimulado:
                 self._vagas[vaga] = None
                 raise _RecusaVaga(vaga, str(erro)) from erro
             raise
-        if self.prefixo_vaga and estado["linha"] == 0 and estado["consumidos_linha"] == 0 and estado["base"] == 0:
+        if estado["linha"] == 0 and estado["consumidos_linha"] == 0 and estado["base"] == 0:
             self.prefixos[vaga] = []
         estado["consumidos_linha"] += len(tokens)
         if estado["consumidos_linha"] >= estado["plano"][indice]:
             estado["linha"] += 1
             estado["consumidos_linha"] = 0
         estado["prompt"].extend(tokens)
-        if (self.prefixo_vaga and len(tokens) > 1
-                and deve_guardar_fronteira_prefixo(len(estado["prompt"]), estado["base"], estado["guarda"])):
-            self.prefixos[vaga] = self._chave_da_vaga(estado, len(estado["prompt"]))
+        lidos, guarda = len(estado["prompt"]), estado["guarda"]
+        if len(tokens) > 1 and lidos == estado["total"] and posicao + SUBBLOCO_MINIMO <= guarda < lidos:
+            self.prefixos[vaga] = self._chave_da_vaga(estado, guarda)
+        elif len(tokens) > 1 and deve_guardar_fronteira_prefixo(lidos, estado["base"], guarda_prefixo(estado["total"])):
+            self.prefixos[vaga] = self._chave_da_vaga(estado, lidos)
         self._dormir(len(tokens) / self.taxa_prefill)
         completo = len(estado["prompt"]) == estado["total"]
         if completo:
@@ -742,8 +726,7 @@ class MotorLoteSimulado(Engine):
     """Motor simulado com N vagas sobre o condutor em lote.
 
     @llmdoc O servidor lê `capacidades.vagas` e admite até N gerações ao mesmo tempo. As recusas antes do `start` são as do
-            motor real em lote: contexto (`output_budget`); o plano é o de pedaços do M8B (`plano_prefill` com
-            pedaço).
+            motor real em lote: contexto (`output_budget`).
     """
 
     def __init__(self, capacidade: int = 2, contexto_max: int = CONTEXTO_VAGA, modelo: str = MODELO_PADRAO,
@@ -771,7 +754,6 @@ class MotorLoteSimulado(Engine):
         self.capacidade = capacidade
         self.contexto_max = int(contexto_max)
         self.modelo = modelo
-        self.pedaco = pedaco
         self.capabilities = Capabilities(slots=capacidade, max_context=self.contexto_max,
                                        default_thinking=raciocinio_padrao,
                                        parameters=frozenset({"ignore_eos", "cache_prompt"}), raw_prompt=True,
@@ -782,6 +764,7 @@ class MotorLoteSimulado(Engine):
                                                             pedaco=pedaco)
         self.tokenizador = TokenizadorSimuladoLote()
         self.condutor = CondutorLote(self.residente.comando, capacidade, self.tokenizador.eos,
+                                     capacidade_linha=pedaco, lugares_radix=LUGARES_RADIX_SIMULADO,
                                      vocabulario=len(PEDACOS) + 1)
 
     def _ids_prompt(self, pedido: dict) -> tuple[list[int], PreparedTools]:
@@ -797,11 +780,11 @@ class MotorLoteSimulado(Engine):
         return self.tokenizador.ids_prompt(serialize_prompt(pedido["messages"], pedido.get("system") or "",
                                                              preparo.tools, preparo.prefix)), preparo
 
-    def _preparar(self, pedido: dict) -> tuple[list[int], int, list[int], list[str], PreparedTools]:
+    def _preparar(self, pedido: dict) -> tuple[list[int], int, list[str], PreparedTools]:
         """Valida, tokeniza e confere o pedido.
 
         @param pedido dict do contrato.
-        @return tuple (ids, maximo, plano, paradas, ferramentas validadas do pedido).
+        @return tuple (ids, maximo, paradas, ferramentas validadas do pedido).
         @throws ValueError pedido malformado, ferramentas, escolha ou histórico inválidos; InvalidRequest contexto
                 excedido.
         @llmdoc Ponto único de `check_request` e `generate`. A validação e o texto do prompt são os do `SimulatedEngine`
@@ -810,8 +793,7 @@ class MotorLoteSimulado(Engine):
         self._regras.check_request(pedido)
         ids, preparo = self._ids_prompt(pedido)
         maximo = output_budget(len(ids), pedido.get("max_tokens"), self.capabilities)
-        return (ids, maximo, plano_prefill(len(ids), BLOCO_EXTERNO, True, self.pedaco),
-                list(pedido.get("stop") or []), preparo)
+        return ids, maximo, list(pedido.get("stop") or []), preparo
 
     def check_request(self, request: dict) -> None:
         """Confere o pedido sem ocupar vaga.
@@ -845,7 +827,7 @@ class MotorLoteSimulado(Engine):
                 `parse_events` com o `preparo` desta requisição (sem estado compartilhado entre vagas).
         """
         try:
-            ids, maximo, plano, paradas, preparo = self._preparar(request)
+            ids, maximo, paradas, preparo = self._preparar(request)
         except InvalidRequest as recusa:
             yield recusa.event()
             return
@@ -853,15 +835,17 @@ class MotorLoteSimulado(Engine):
             yield {"type": "error", "message": str(erro)}
             return
         id_requisicao = str(request.get("id") or "req_lote")
-        yield {"type": "start", "id": id_requisicao, "prompt_tokens": len(ids), "reused_tokens": 0}
+        usar_prefixo = request.get("cache_prompt") is not False
+        yield {"type": "start", "id": id_requisicao, "prompt_tokens": len(ids),
+               "reused_tokens": self.condutor.prever_base(ids) if usar_prefixo else 0}
         yield {"type": "phase", "phase": "reading", "progress": 0.0}
         sequencia = None
         try:
             logprobs = request.get("logprobs")
-            sequencia = self.condutor.admitir(id_requisicao, ids, plano, maximo,
+            sequencia = self.condutor.admitir(id_requisicao, ids, maximo,
                                               ignorar_eos=request.get("ignore_eos") is True,
                                               logprobs=0 if logprobs is None else max(1, logprobs),
-                                              usar_prefixo=request.get("cache_prompt") is not False)
+                                              usar_prefixo=usar_prefixo)
             eventos = conduzir_sequencia(self.condutor, sequencia, self.tokenizador, paradas, logprobs=logprobs)
             yield from (eventos if request.get("prompt") is not None else
                         parse_events(eventos, preparo, thinking_active(request, self.capabilities)))

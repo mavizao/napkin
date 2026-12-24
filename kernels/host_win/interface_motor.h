@@ -6,8 +6,7 @@
 //   2. do lado do motor (Windows): conferir que os descritores 0, 1 e 2 da CRT da DLL são os HANDLE da troca e, no
 //      fim, descarregar e fechar os fluxos e os descritores dessa CRT (as cópias que o residente lhe deu).
 // @package megakernel.host_win
-// @llmdoc Incluído pelo pesos_residentes.h (motor e residente) e pelo troca_win32.h (residente e lancador_motor).
-//   Nenhum teste desta árvore o exercita (não há pasta testes/troca_crt).
+// @llmdoc Incluído pelo pesos_residentes.h (motor e residente) e pelo troca_win32.h (residente).
 #pragma once
 #include <cstdint>
 #include <cstdio>

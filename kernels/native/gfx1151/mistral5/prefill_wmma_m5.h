@@ -886,7 +886,9 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
     ler_w(KB, wi0, wi1);
     carregar_escalas();
 
-    auto passo = [&](uint32_t k0, uint4& a0, uint4& a1, const uint4& pk, auto pedir) __attribute__((always_inline)) {
+    // Coluna da próxima leitura: depois da última, relê a última, já em cache, em vez de repetir o laço numa cauda sem leituras.
+    auto adiante = [](uint32_t k, uint32_t ultima) __attribute__((always_inline)) { return (k < ultima) ? k : ultima; };
+    auto passo = [&](uint32_t k0, uint4& a0, uint4& a1, const uint4& pk) __attribute__((always_inline)) {
         {
             uint4* dst_a = reinterpret_cast<uint4*>(lds_a + row_a * uint32_t(PASSO) + col_a);
             dst_a[0] = a0;
@@ -898,7 +900,7 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
             #pragma unroll
             for (int d = 0; d < 4; ++d) dst_w[d] = w_bf16[d];
         }
-        if constexpr (decltype(pedir)::value) ler_a(k0 + 2u * KT, a0, a1);
+        ler_a(adiante(k0 + 2u * KT, K - KT), a0, a1);
         barreira_lds_m5();
 
         #pragma unroll
@@ -914,20 +916,18 @@ __device__ __forceinline__ void corpo_moe_w1_passa_m5(
         }
         barreira_lds_m5();
     };
-    // `restam`: rajadas depois desta (2 = duas ou mais).
-    auto bloco = [&](uint32_t k0, uint4& w0, uint4& w1, auto restam) __attribute__((always_inline)) {
-        constexpr int R = decltype(restam)::value;
-        using Pedir = std::bool_constant<(R > 0)>;
-        passo(k0, a0p, a1p, w0, Pedir{});
-        passo(k0 + KT, a0i, a1i, w1, Pedir{});
-        if constexpr (R == 2) ler_w(k0 + 2u * KB, w0, w1);
+    auto bloco = [&](uint32_t k0, uint4& w0, uint4& w1) __attribute__((always_inline)) {
+        passo(k0, a0p, a1p, w0);
+        passo(k0 + KT, a0i, a1i, w1);
+        ler_w(adiante(k0 + 2u * KB, K - KB), w0, w1);
     };
-    for (uint32_t k0 = 0u; k0 < K - 2u * KB; k0 += 2u * KB) {
-        bloco(k0, wp0, wp1, std::integral_constant<int, 2>{});
-        bloco(k0 + KB, wi0, wi1, std::integral_constant<int, 2>{});
+    // O corpo aparece uma vez só no código. Repetido para as últimas rajadas, ele quase enche o cache de instruções (32 KiB), e o
+    // tempo passa a depender do endereço em que o kernel cai no binário.
+    #pragma unroll 1
+    for (uint32_t k0 = 0u; k0 < K; k0 += 2u * KB) {
+        bloco(k0, wp0, wp1);
+        bloco(k0 + KB, wi0, wi1);
     }
-    bloco(K - 2u * KB, wp0, wp1, std::integral_constant<int, 1>{});
-    bloco(K - KB, wi0, wi1, std::integral_constant<int, 0>{});
 
     // Os tokens da via ficam a 128 BF16 um do outro no ladrilho: um endereço só serve a todos.
     uint16_t* h_via = h_out + pos_moe_h_m5(base_par + p0, nt, metade, linha0 + onda * 16u + l16);
@@ -1249,6 +1249,7 @@ struct ArgsGdpM5 {
     uint32_t snap_ini = 0u;             ///< primeiro token guardado
     uint32_t snap_qtd = 1u;             ///< tokens guardados em sequência
     uint32_t snap_desl = 0u;            ///< posição do primeiro deles no anel de 4 versões
+    uint32_t snap_outro = SNAP_NENHUM;  ///< mais um token guardado, no banco seguinte ao do primeiro
 };
 
 /**
@@ -1268,7 +1269,7 @@ void gdp_com_roteador_m5(ArgsGdpM5 g, const float* __restrict__ logits, const fl
         __shared__ uint4 lds[GDP_BYTES_LDS / 16u];
         corpo_gdp_recorrencia_m5(blockIdx.x, lds, g.entrada_in, g.peso_conv, g.estado_conv, g.estado_conv_saida, g.beta_decay_bruto, g.a_log, g.dt_bias,
                                  g.o_norm_peso, g.estado_s, g.estado_s_saida, g.saida_o, g.tokens, 1.0f, g.eps_norm,
-                                 g.snap_s, g.stride_snap_s, g.snap_conv, g.stride_snap_conv, g.snap_ini, g.snap_qtd, g.snap_desl);
+                                 g.snap_s, g.stride_snap_s, g.snap_conv, g.stride_snap_conv, g.snap_ini, g.snap_qtd, g.snap_desl, g.snap_outro);
     } else if (threadIdx.x < 32u) {
         corpo_moe_roteador_m5(blockIdx.x - CABECAS, logits, biases, ids_out, pesos_out, escala_roteado);
     }
@@ -1299,7 +1300,7 @@ void gdp_vagas_m5(GrupoGdpM5 grupo, const float* __restrict__ logits, const floa
         const ArgsGdpM5& g = grupo.g[blockIdx.x / CABECAS];
         corpo_gdp_recorrencia_m5(blockIdx.x % CABECAS, lds, g.entrada_in, g.peso_conv, g.estado_conv, g.estado_conv_saida, g.beta_decay_bruto,
                                  g.a_log, g.dt_bias, g.o_norm_peso, g.estado_s, g.estado_s_saida, g.saida_o, g.tokens, 1.0f, g.eps_norm,
-                                 g.snap_s, g.stride_snap_s, g.snap_conv, g.stride_snap_conv, g.snap_ini, g.snap_qtd, g.snap_desl);
+                                 g.snap_s, g.stride_snap_s, g.snap_conv, g.stride_snap_conv, g.snap_ini, g.snap_qtd, g.snap_desl, g.snap_outro);
     } else if (threadIdx.x < 32u) {
         corpo_moe_roteador_m5(blockIdx.x - gdp, logits, biases, ids_out, pesos_out, escala_roteado);
     }
@@ -1341,7 +1342,7 @@ void gdp_com_moe_w1_m5(
         corpo_gdp_recorrencia_m5(blockIdx.x, lds, g.entrada_in, g.peso_conv, g.estado_conv, g.estado_conv_saida, g.beta_decay_bruto, g.a_log,
                                  g.dt_bias, g.o_norm_peso, g.estado_s, g.estado_s_saida, g.saida_o, g.tokens, 1.0f, g.eps_norm,
                                  GUARDA ? g.snap_s : nullptr, g.stride_snap_s, GUARDA ? g.snap_conv : nullptr,
-                                 g.stride_snap_conv, g.snap_ini, g.snap_qtd, g.snap_desl);
+                                 g.stride_snap_conv, g.snap_ini, g.snap_qtd, g.snap_desl, g.snap_outro);
     } else {
         const uint32_t b = blockIdx.x - CABECAS;
         const uint32_t passa_idx = b / BLOCOS_N;
@@ -1435,7 +1436,7 @@ void moe_latente_reduzir_norma_m5(
     reinterpret_cast<uint2*>(saida + uint64_t(tok) * D)[tid] = make_uint2(o0 | (o1 << 16), o2 | (o3 << 16));
 }
 
-/** Converte float IEEE-754 em chave uint32 ordenável (NaN mapeia para 0u; idêntico a `float_para_ordenavel_u32`). */
+/** Converte float IEEE-754 em chave uint32 ordenável (NaN mapeia para 0u). */
 __device__ __forceinline__ uint32_t float_para_ordenavel_u32_m5(float v) {
     if (isnan(v)) return 0u;
     const uint32_t u = __float_as_uint(v);
@@ -1588,21 +1589,42 @@ void dsa_indexador_pontuar_lote_m5(
 }
 
 /**
+ * Soma prefixa inclusiva das 32 vias da onda, da via 0 para a 31.
+ *
+ * @param v parcela da via
+ * @return uint32_t soma das vias 0 até a própria
+ * @llmdoc DPP `row_shr` 1, 2, 4 e 8 dentro de cada fileira de 16 (via sem fonte recebe 0) e a via 15 somada à segunda
+ *   fileira. Exige a onda inteira ativa. Não usa LDS.
+ */
+__device__ __forceinline__ uint32_t prefixo_onda_m5(uint32_t v) {
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x111, 0xf, 0xf, false));
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x112, 0xf, 0xf, false));
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x114, 0xf, 0xf, false));
+    v += uint32_t(__builtin_amdgcn_update_dpp(0, int(v), 0x118, 0xf, 0xf, false));
+    const uint32_t fileira0 = __builtin_amdgcn_readlane(v, 15);
+    return (threadIdx.x & 16u) ? v + fileira0 : v;
+}
+
+/**
  * Seleciona em paralelo (1 CTA por token do sub-lote) os `2048` maiores escores do Lightning Indexer DSA via Radix
  * Select determinístico `O(comprimento)`, gravando as posições em ordem crescente.
  *
+ * @tparam ONDAS ondas do grupo: `32` no decode, com no máximo 4 tokens e a GPU vazia, e `8` no prefill, com centenas de tokens
  * @param pontuacoes [sub_m, stride_scores] FP32 escores por token
  * @param indices_out [sub_m, 2048] int32 posições selecionadas por token (`-1` na primeira se houver escore não finito)
  * @param pos_base posição absoluta do token `ti = 0`
  * @param sub_m quantidade de tokens no sub-lote
  * @param stride_scores largura de linha em `pontuacoes`
  * @return void
- * @llmdoc Grid: `(sub_m)`, Block: `(256)`, `0 B/lane` spill. Tokens com `comp <= 2048` retornam imediatamente. Cada volta
- *   lê `2048` escores com `8` leituras em voo por thread, e nenhuma etapa roda numa thread só: a escolha do balde soma o
- *   histograma por prefixo e os empates no valor de corte entram na mesma varredura que os maiores (menores posições
- *   primeiro). O conjunto e a ordem dependem só dos escores do token, o que sustenta `δ = 0` entre `M=1` e verify.
+ * @llmdoc Grid: `(sub_m)`, Block: `(ONDAS * 32)`, `0 B/lane` spill. Tokens com `comp <= 2048` retornam imediatamente. São
+ *   quatro varreduras dos escores: três dígitos (11, 11 e 10 bits) e a gravação. O primeiro dígito pega sinal, expoente e
+ *   dois bits de mantissa: com só o expoente, quase todas as vias somariam no mesmo balde, uma por ciclo. Cada volta pede a
+ *   janela seguinte antes de tratar a atual, e nenhuma etapa roda numa thread só: a escolha do balde soma o histograma por
+ *   prefixo e os empates no valor de corte entram na mesma varredura que os maiores (menores posições primeiro). O conjunto
+ *   e a ordem dependem só dos escores do token, o que sustenta `δ = 0` entre `M=1` e verify e entre os dois tamanhos.
  */
-__global__ __launch_bounds__(256, 4)
+template <uint32_t ONDAS>
+__global__ __launch_bounds__(ONDAS * 32u, 4)
 void mistral5_dsa_topk_selecionar_lote_m5(
     const float* __restrict__ pontuacoes,
     int32_t* __restrict__ indices_out,
@@ -1613,8 +1635,12 @@ void mistral5_dsa_topk_selecionar_lote_m5(
     const uint32_t ti = blockIdx.x;
     if (ti >= sub_m) return;
     constexpr uint32_t K_SEL = uint32_t(dimensoes_mistral5::DSA_TOPK);
+    constexpr uint32_t THREADS = ONDAS * 32u;
     constexpr uint32_t FAIXAS = 8u;                  // leituras simultâneas por thread
-    constexpr uint32_t JANELA = FAIXAS * 256u;       // posições por volta
+    constexpr uint32_t JANELA = FAIXAS * THREADS;    // posições por volta
+    constexpr uint32_t BALDES = 2048u;
+    constexpr uint32_t BALDES_THREAD = BALDES / THREADS;
+    static_assert(ONDAS <= 32u && BALDES % THREADS == 0u, "one wave sums the waves; buckets split evenly");
     const uint32_t comprimento = pos_base + ti + 1u;
     if (comprimento <= K_SEL) return;
 
@@ -1624,8 +1650,8 @@ void mistral5_dsa_topk_selecionar_lote_m5(
     const uint32_t lane = tid & 31u;
     const uint32_t onda = tid >> 5;
 
-    __shared__ uint32_t lds_hist[256];
-    __shared__ uint32_t lds_ondas[FAIXAS][8];
+    __shared__ uint32_t lds_hist[BALDES];
+    __shared__ uint32_t lds_ondas[FAIXAS][32];       // só as ONDAS primeiras posições de cada faixa são gravadas
     __shared__ uint32_t lds_prefixo;
     __shared__ uint32_t lds_faltam;
     __shared__ uint32_t lds_nao_finito;
@@ -1635,37 +1661,44 @@ void mistral5_dsa_topk_selecionar_lote_m5(
         lds_faltam = K_SEL;
         lds_nao_finito = 0u;
     }
-    __syncthreads();
 
     // Posições além do fim releem a posição 0 e são descartadas por `idx < comprimento`.
-    auto ler_janela = [&](uint32_t base, float (&v)[FAIXAS]) {
+    auto ler_janela = [&](uint32_t base, float (&v)[FAIXAS]) __attribute__((always_inline)) {
         #pragma unroll
         for (uint32_t s = 0u; s < FAIXAS; ++s) {
-            const uint32_t idx = base + s * 256u + tid;
+            const uint32_t idx = base + s * THREADS + tid;
             v[s] = sc[(idx < comprimento) ? idx : 0u];
         }
     };
 
     uint32_t mascara_acima = 0u;
-    for (int passo = 0; passo < 4; ++passo) {
-        const uint32_t shift = uint32_t(24 - passo * 8);
+    #pragma unroll 1
+    for (int passo = 0; passo < 3; ++passo) {
+        const uint32_t shift = (passo == 0) ? 21u : (passo == 1) ? 10u : 0u;
+        const uint32_t mascara_digito = (passo == 2) ? 0x3FFu : 0x7FFu;
+        #pragma unroll
+        for (uint32_t j = 0u; j < BALDES_THREAD; ++j) lds_hist[tid * BALDES_THREAD + j] = 0u;
+        barreira_lds_m5();
         const uint32_t pref = lds_prefixo;
         const uint32_t alvo = lds_faltam;
-        lds_hist[tid] = 0u;
-        __syncthreads();
 
+        float prox[FAIXAS];
+        ler_janela(0u, prox);
+        #pragma unroll 1
         for (uint32_t base = 0u; base < comprimento; base += JANELA) {
             float v[FAIXAS];
-            ler_janela(base, v);
+            #pragma unroll
+            for (uint32_t s = 0u; s < FAIXAS; ++s) v[s] = prox[s];
+            ler_janela(base + JANELA, prox);
             #pragma unroll
             for (uint32_t s = 0u; s < FAIXAS; ++s) {
-                if (base + s * 256u + tid >= comprimento) continue;
+                if (base + s * THREADS + tid >= comprimento) continue;
                 if (passo == 0 && !isfinite(v[s])) atomicOr(&lds_nao_finito, 1u);
                 const uint32_t chave = float_para_ordenavel_u32_m5(v[s]);
-                if ((chave & mascara_acima) == pref) atomicAdd(&lds_hist[(chave >> shift) & 0xFFu], 1u);
+                if ((chave & mascara_acima) == pref) atomicAdd(&lds_hist[(chave >> shift) & mascara_digito], 1u);
             }
         }
-        __syncthreads();
+        barreira_lds_m5();
 
         if (passo == 0 && lds_nao_finito != 0u) {
             if (tid == 0u) out[0] = -1;
@@ -1673,27 +1706,28 @@ void mistral5_dsa_topk_selecionar_lote_m5(
         }
 
         // Soma acumulada do maior balde para o menor; só a thread do balde de corte satisfaz a condição.
-        const uint32_t balde = 255u - tid;
-        const uint32_t cnt = lds_hist[balde];
-        uint32_t incl = cnt;
+        uint32_t cnt[BALDES_THREAD];
+        uint32_t meus = 0u;
         #pragma unroll
-        for (uint32_t off = 1u; off <= 16u; off <<= 1) {
-            const uint32_t viz = uint32_t(__shfl(int(incl), int((lane - off) & 31u), 32));
-            if (lane >= off) incl += viz;
+        for (uint32_t j = 0u; j < BALDES_THREAD; ++j) {
+            cnt[j] = lds_hist[BALDES - 1u - (tid * BALDES_THREAD + j)];
+            meus += cnt[j];
         }
+        uint32_t incl = prefixo_onda_m5(meus);
         if (lane == 31u) lds_ondas[0][onda] = incl;
-        __syncthreads();
+        barreira_lds_m5();
+        const uint32_t anteriores = prefixo_onda_m5((lane < onda) ? lds_ondas[0][lane] : 0u);
+        uint32_t antes = incl - meus + __builtin_amdgcn_readlane(anteriores, 31);
         #pragma unroll
-        for (uint32_t w = 0u; w < 8u; ++w) {
-            if (w < onda) incl += lds_ondas[0][w];
+        for (uint32_t j = 0u; j < BALDES_THREAD; ++j) {
+            if (cnt[j] != 0u && antes < alvo && antes + cnt[j] >= alvo) {
+                lds_prefixo = pref | ((BALDES - 1u - (tid * BALDES_THREAD + j)) << shift);
+                lds_faltam = alvo - antes;
+            }
+            antes += cnt[j];
         }
-        const uint32_t antes = incl - cnt;
-        if (cnt != 0u && antes < alvo && incl >= alvo) {
-            lds_prefixo = pref | (balde << shift);
-            lds_faltam = alvo - antes;
-        }
-        mascara_acima |= (0xFFu << shift);
-        __syncthreads();
+        mascara_acima |= mascara_digito << shift;
+        barreira_lds_m5();
     }
 
     const uint32_t chave_corte = lds_prefixo;
@@ -1701,14 +1735,19 @@ void mistral5_dsa_topk_selecionar_lote_m5(
     const uint32_t bit = 1u << lane;
     uint32_t base_maior = 0u;
     uint32_t base_igual = 0u;
+    float prox[FAIXAS];
+    ler_janela(0u, prox);
+    #pragma unroll 1
     for (uint32_t base = 0u; base < comprimento; base += JANELA) {
         float v[FAIXAS];
-        ler_janela(base, v);
+        #pragma unroll
+        for (uint32_t s = 0u; s < FAIXAS; ++s) v[s] = prox[s];
+        ler_janela(base + JANELA, prox);
         uint32_t masc_maior[FAIXAS];
         uint32_t masc_igual[FAIXAS];
         #pragma unroll
         for (uint32_t s = 0u; s < FAIXAS; ++s) {
-            const bool dentro = (base + s * 256u + tid) < comprimento;
+            const bool dentro = (base + s * THREADS + tid) < comprimento;
             const uint32_t chave = float_para_ordenavel_u32_m5(v[s]);
             masc_maior[s] = uint32_t(__ballot(dentro && chave > chave_corte));
             masc_igual[s] = uint32_t(__ballot(dentro && chave == chave_corte));
@@ -1716,28 +1755,27 @@ void mistral5_dsa_topk_selecionar_lote_m5(
                 lds_ondas[s][onda] = uint32_t(__popc(masc_maior[s])) | (uint32_t(__popc(masc_igual[s])) << 16);
             }
         }
-        __syncthreads();
+        barreira_lds_m5();
+        // Cada via lê a contagem de uma onda: a soma prefixa dá o que vem antes desta onda e o total da faixa.
+        uint32_t contagem[FAIXAS];
+        #pragma unroll
+        for (uint32_t s = 0u; s < FAIXAS; ++s) contagem[s] = (lane < ONDAS) ? lds_ondas[s][lane] : 0u;
         #pragma unroll
         for (uint32_t s = 0u; s < FAIXAS; ++s) {
-            uint32_t antes = 0u;
-            uint32_t total = 0u;
-            #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) {
-                const uint32_t c = lds_ondas[s][w];
-                if (w < onda) antes += c;
-                total += c;
-            }
+            const uint32_t acumulado = prefixo_onda_m5(contagem[s]);
+            const uint32_t total = __builtin_amdgcn_readlane(acumulado, 31);
+            const uint32_t antes = __builtin_amdgcn_readlane(acumulado - contagem[s], onda);
             const uint32_t r_maior = base_maior + (antes & 0xFFFFu) + uint32_t(__popc(masc_maior[s] & (bit - 1u)));
             const uint32_t r_igual = base_igual + (antes >> 16) + uint32_t(__popc(masc_igual[s] & (bit - 1u)));
             const bool entra = (masc_maior[s] & bit) != 0u || ((masc_igual[s] & bit) != 0u && r_igual < empates);
             if (entra) {
                 const uint32_t pos = r_maior + ((r_igual < empates) ? r_igual : empates);
-                if (pos < K_SEL) out[pos] = int32_t(base + s * 256u + tid);
+                if (pos < K_SEL) out[pos] = int32_t(base + s * THREADS + tid);
             }
             base_maior += total & 0xFFFFu;
             base_igual += total >> 16;
         }
-        __syncthreads();
+        barreira_lds_m5();
     }
 }
 
@@ -1913,7 +1951,7 @@ static_assert(DSA_PEDACOS_DECODE * DSA_POSICOES_PEDACO == uint32_t(dimensoes_mis
  * @param tokens quantidade M de tokens
  * @return void
  * @llmdoc Grid: `(32, M)`, Block: `(64)`, `29 KiB` LDS, `0 B/lane` spill. A divisão depende só do índice da posição,
- *   nunca de `M` nem do caminho (denso, esparso ou grafo), o que sustenta `δ = 0`. Grupo além do fim grava parcial nula.
+ *   nunca de `M` nem do caminho (denso ou esparso), o que sustenta `δ = 0`. Grupo além do fim grava parcial nula.
  */
 __global__ __launch_bounds__(64, 4)
 void dsa_atender_parcial_m16(

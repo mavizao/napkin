@@ -1,5 +1,5 @@
 /**
- * PORTE-395 NPU-LOTE-B4: sessão E3 única do lote justaposto e fachada do plug E3 por vaga, sem XRT.
+ * Sessão E3 única do lote justaposto e fachada do plug E3 por vaga, sem XRT.
  *
  * Responsabilidades:
  * - guardar a vaga dona da requisição NPU aberta na sessão E3 única do lote e abrir, cancelar e concluir essa
@@ -49,13 +49,13 @@ public:
     /**
      * Abre a requisição NPU do prompt de uma vaga.
      * @param vaga vaga do prompt
-     * @param total tokens do prompt
-     * @param base prefixo reaproveitado da vaga (múltiplo de 2048) ou 0
+     * @param total fim dos sub-blocos cheios do prompt, os que a NPU recebe
+     * @param base prefixo reaproveitado da vaga (múltiplo de 16) ou 0
      * @return void
      * @throws ErroIntegracao outra requisição aberta
      * @throws std::logic_error do coordenador (requisição já aberta, ordinal divergente, plano pendente)
      * @throws std::invalid_argument do coordenador (prefixo fora de 1 a 128 blocos M2048)
-     * @llmdoc abrir_requisicao_sessao com o ordinal global: o prefixo NPU vai da base ao último múltiplo de 2048.
+     * @llmdoc abrir_requisicao_sessao com o ordinal global: o prefixo NPU vai da base ao fim dado, em blocos de 2048.
      */
     void abrir(uint32_t vaga,uint32_t total,uint32_t base) {
         if(dono_) throw ErroIntegracao("NPU opening of slot "+std::to_string(vaga)+" with the request of slot "+
@@ -130,7 +130,7 @@ private:
 /**
  * Fachada do plug E3 registrada no executor de prefill de uma vaga.
  * @tparam Coordenador o mesmo da SessaoNPULoteT
- * @llmdoc usa_NPU, executar_MoE e capacidades_retidas repassam ao coordenador; validar_forma, validar_sequencia_M8B,
+ * @llmdoc usa_NPU e capacidades_retidas repassam ao coordenador; validar_forma, validar_sequencia_M8B,
  *   iniciar_bloco e executar_densa exigem que a vaga seja a dona da requisição NPU aberta e repassam (iniciar_bloco com
  *   o ordinal global no lugar do contador de requisições do laço da vaga). Fora da dona, ErroIntegracao: o bloco nunca
  *   cai na GPU em silêncio nem vira recusa. Nenhuma mudança de forma, aritmética ou ordem.
@@ -146,13 +146,12 @@ public:
 
     /**
      * @copydoc PlugPrefillE3::usa_NPU
-     * @param operador operador do prefill
      * @param camada índice da camada
      * @return bool decisão estática da receita
      * @llmdoc Repassa: não depende da vaga nem da carga.
      */
-    bool usa_NPU(prefill_grande::npu::OperadorPrefillE3 operador,uint32_t camada) const noexcept override {
-        return sessao_.coordenador().usa_NPU(operador,camada);
+    bool usa_NPU(uint32_t camada) const noexcept override {
+        return sessao_.coordenador().usa_NPU(camada);
     }
 
     /**
@@ -212,27 +211,7 @@ public:
     size_t capacidades_retidas() const noexcept override { return sessao_.coordenador().capacidades_retidas(); }
 
     /**
-     * @copydoc PlugPrefillE3::executar_MoE
-     * @param camada índice da camada
-     * @param entrada top-k e X
-     * @param agrupamento áreas CSR F4
-     * @param bancos bancos F3 da camada
-     * @param saidas saídas F4
-     * @param fluxo stream do executor
-     * @param blocos grade da combinação
-     * @return void
-     * @throws std::exception do coordenador (o lote não cede o MoE: recusado lá)
-     * @llmdoc Repassa sem conferir a dona.
-     */
-    void executar_MoE(uint32_t camada,const moe_grande::Entrada& entrada,const moe_grande::Agrupamento& agrupamento,
-                      const moe_grande::Bancos& bancos,const moe_grande::Saidas& saidas,hipStream_t fluxo,
-                      uint32_t blocos) override {
-        sessao_.coordenador().executar_MoE(camada,entrada,agrupamento,bancos,saidas,fluxo,blocos);
-    }
-
-    /**
      * @copydoc PlugPrefillE3::executar_densa
-     * @param operador DENSA_ENTRADA ou DENSA_SAIDA
      * @param camada índice da camada
      * @param dados descritor F3
      * @param fluxo stream do executor
@@ -240,11 +219,10 @@ public:
      * @return void
      * @throws ErroIntegracao vaga sem a requisição NPU aberta; std::exception do coordenador
      */
-    void executar_densa(prefill_grande::npu::OperadorPrefillE3 operador,uint32_t camada,
-                        const prefill_denso::ParametrosDensos& dados,hipStream_t fluxo,
+    void executar_densa(uint32_t camada,const prefill_denso::ParametrosDensos& dados,hipStream_t fluxo,
                         std::function<void()>* aposSubmissao) override {
         sessao_.exigir_dono(vaga_,"executar_densa");
-        sessao_.coordenador().executar_densa(operador,camada,dados,fluxo,aposSubmissao);
+        sessao_.coordenador().executar_densa(camada,dados,fluxo,aposSubmissao);
     }
 
 private:

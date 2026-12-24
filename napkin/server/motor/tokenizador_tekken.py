@@ -3,9 +3,7 @@
 Responsabilidades:
 - Carregar `tekken.json` (`version: v15`, 1.000 tokens especiais de controle `0..999` + 261.144 tokens BPE em base64
   deslocados em `+1000`, vocabulário total `262.144`) em Python puro;
-- Pré-tokenizar exatamente conforme o `pattern` do `tekken.json`: usa o pacote `regex` quando instalado, ou o scanner
-  Unicode exato (`unicodedata.category`) para o `PADRAO_TEKKEN_V15_CANONICO` quando `regex` não está instalado, e falha
-  alto (`RuntimeError`) se o `tekken.json` declarar um padrão não canônico sem `regex`;
+- Pré-tokenizar exatamente conforme o `pattern` do `tekken.json`, pelo pacote `regex`;
 - Codificar (`encode`) e decodificar (`decode`) texto UTF-8 com BPE exato por ranking de fusão;
 - Codificar conversas com segurança contra injeção de tokens de controle (`codificar_conversa` -> `list[int]`): emite
   IDs de controle diretamente na lista e codifica todo conteúdo de usuário, sistema, assistente e ferramenta com
@@ -24,30 +22,15 @@ import base64
 import heapq
 import json
 import re
-import unicodedata
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-try:
-    import regex as _regex_mod
-except ImportError:
-    _regex_mod = None
+import regex
 
-PADRAO_TEKKEN_V15_CANONICO = (
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
-    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
-    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
-    r"|\p{N}{1,2}"
-    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
-    r"|\s*[\r\n]+"
-    r"|\s+(?!\S)"
-    r"|\s+"
-)
-"""Expressão regular canônica do `tekken.json` v15 oficial do Mistral 5 Nano."""
+from .cache_trechos import CacheTrechos
 
 # IDs especiais canônicos auditados diretamente no tekken.json v15 oficial.
-ID_UNK = 0
 ID_BOS = 1
 ID_EOS = 2
 ID_INST = 3
@@ -58,7 +41,6 @@ ID_RESULTADOS_FERRAMENTA = 7
 ID_FIM_RESULTADOS_FERRAMENTA = 8
 ID_CHAMADAS_FERRAMENTA = 9
 ID_IMG = 10
-ID_PAD = 11
 ID_IMG_QUEBRA = 12
 ID_IMG_FIM = 13
 ID_SISTEMA = 17
@@ -70,163 +52,6 @@ ID_PENSAR = 34
 ID_FIM_PENSAR = 35
 ID_CONFIG_MODELO = 36
 ID_FIM_CONFIG_MODELO = 37
-
-
-def _eh_letra(cat: str) -> bool:
-    """Verdadeiro para categorias Unicode `\\p{L}`.
-
-    @param cat categoria retornada por `unicodedata.category`.
-    @return bool
-    @llmdoc Equivalente exato a `\\p{L}` no motor `regex`.
-    """
-    return cat[0] == "L"
-
-
-def _eh_numero(cat: str) -> bool:
-    """Verdadeiro para categorias Unicode `\\p{N}`.
-
-    @param cat categoria retornada por `unicodedata.category`.
-    @return bool
-    @llmdoc Equivalente exato a `\\p{N}` no motor `regex`.
-    """
-    return cat[0] == "N"
-
-
-def _eh_maiuscula_ou_comum(cat: str) -> bool:
-    """Verdadeiro para `[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]`.
-
-    @param cat categoria retornada por `unicodedata.category`.
-    @return bool
-    @llmdoc Equivalente exato à classe de letras maiúsculas/título/modificador/outras/marcas do Tekken v15.
-    """
-    return cat in ("Lu", "Lt", "Lm", "Lo") or cat[0] == "M"
-
-
-def _eh_minuscula_ou_comum(cat: str) -> bool:
-    """Verdadeiro para `[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]`.
-
-    @param cat categoria retornada por `unicodedata.category`.
-    @return bool
-    @llmdoc Equivalente exato à classe de letras minúsculas/modificador/outras/marcas do Tekken v15.
-    """
-    return cat in ("Ll", "Lm", "Lo") or cat[0] == "M"
-
-
-def segmentar_tekken_v15_exato(texto: str) -> list[str]:
-    """Pré-tokenizador determinístico em Python puro 100% equivalente aos 8 ramos de `PADRAO_TEKKEN_V15_CANONICO`.
-
-    @param texto texto UTF-8 de entrada.
-    @return list[str] lista exata de peças na ordem de ocorrência.
-    @llmdoc Implementa os 8 ramos do padrão Tekken v15 na ordem exata de precedência usando `unicodedata.category`,
-            evitando qualquer divergência silenciosa quando o pacote opcional `regex` não está instalado.
-    """
-    pecas: list[str] = []
-    n = len(texto)
-    cats = [unicodedata.category(ch) for ch in texto]
-    i = 0
-
-    while i < n:
-        ch = texto[i]
-        cat = cats[i]
-        nao_rn_ln = ch not in ("\r", "\n") and not _eh_letra(cat) and not _eh_numero(cat)
-
-        # Ramo 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-        melhor_r1 = -1
-        for passo_pref in ((1, 0) if nao_rn_ln else (0,)):
-            p = i + passo_pref
-            if p >= n:
-                continue
-            q = p
-            while q < n and _eh_maiuscula_ou_comum(cats[q]):
-                q += 1
-            # Recua enquanto necessário para encontrar o sufixo [\p{Ll}\p{Lm}\p{Lo}\p{M}]+ mais longo após prefixo greedy.
-            while q >= p:
-                if q < n and _eh_minuscula_ou_comum(cats[q]):
-                    fim = q + 1
-                    while fim < n and _eh_minuscula_ou_comum(cats[fim]):
-                        fim += 1
-                    melhor_r1 = fim
-                    break
-                q -= 1
-            if melhor_r1 > i:
-                break
-        if melhor_r1 > i:
-            pecas.append(texto[i:melhor_r1])
-            i = melhor_r1
-            continue
-
-        # Ramo 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
-        melhor_r2 = -1
-        for passo_pref in ((1, 0) if nao_rn_ln else (0,)):
-            p = i + passo_pref
-            if p < n and _eh_maiuscula_ou_comum(cats[p]):
-                q = p + 1
-                while q < n and _eh_maiuscula_ou_comum(cats[q]):
-                    q += 1
-                while q < n and _eh_minuscula_ou_comum(cats[q]):
-                    q += 1
-                melhor_r2 = q
-                break
-        if melhor_r2 > i:
-            pecas.append(texto[i:melhor_r2])
-            i = melhor_r2
-            continue
-
-        # Ramos 3 e 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
-        if _eh_numero(cat):
-            q = i + 1
-            while q < n and _eh_numero(cats[q]):
-                q += 1
-            resto_dig = q - i
-            tam = resto_dig % 3
-            if tam == 0:
-                tam = 3
-            pecas.append(texto[i:i + tam])
-            i += tam
-            continue
-
-        # Ramo 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
-        p = i + 1 if ch == " " else i
-        if p < n and not texto[p].isspace() and not _eh_letra(cats[p]) and not _eh_numero(cats[p]):
-            q = p + 1
-            while q < n and not texto[q].isspace() and not _eh_letra(cats[q]) and not _eh_numero(cats[q]):
-                q += 1
-            while q < n and texto[q] in ("\r", "\n", "/"):
-                q += 1
-            pecas.append(texto[i:q])
-            i = q
-            continue
-
-        # Ramos 6, 7 e 8: \s*[\r\n]+ | \s+(?!\S) | \s+
-        if ch.isspace():
-            q = i + 1
-            while q < n and texto[q].isspace():
-                q += 1
-            # Ramo 6: até o último \r ou \n dentro do bloco de espaços
-            ult_nl = -1
-            for k in range(q - 1, i - 1, -1):
-                if texto[k] in ("\r", "\n"):
-                    ult_nl = k
-                    break
-            if ult_nl >= i:
-                pecas.append(texto[i:ult_nl + 1])
-                i = ult_nl + 1
-                continue
-            # Ramo 7: \s+(?!\S) — se há caractere não-espaço logo após q e há >=2 espaços, deixa 1 espaço para o próximo token
-            if q < n and (q - i) > 1:
-                pecas.append(texto[i:q - 1])
-                i = q - 1
-                continue
-            # Ramo 8: \s+
-            pecas.append(texto[i:q])
-            i = q
-            continue
-
-        # Salvaguarda defensiva (inalcançável pois todas as categorias Unicode foram cobertas acima)
-        pecas.append(ch)
-        i += 1
-
-    return pecas
 
 
 def _extrair_campo_mensagem(msg: dict[str, Any], chave_pt: str, chave_en: str) -> Any:
@@ -293,8 +118,7 @@ class TokenizadorTekken:
         @param caminho_tekken caminho do arquivo `tekken.json` (ou da pasta de pesos contendo `tekken.json`).
         @return None
         @throws FileNotFoundError se `tekken.json` não existir.
-        @throws ValueError se a estrutura de `config`/`vocab`/`special_tokens` estiver inválida.
-        @throws RuntimeError se `regex` não estiver instalado e `config.pattern` diferir de `PADRAO_TEKKEN_V15_CANONICO`.
+        @throws ValueError se a estrutura de `config`/`vocab`/`special_tokens` estiver inválida ou sem `config.pattern`.
         @llmdoc Constrói as tabelas `bytes -> rank` (O(1)) e `id -> bytes` na abertura, com cache LRU de peças BPE.
         """
         caminho = Path(caminho_tekken)
@@ -310,24 +134,12 @@ class TokenizadorTekken:
         if not isinstance(cfg, dict) or not isinstance(vocab, list) or not isinstance(especiais, list):
             raise ValueError(f"{caminho}: invalid Tekken structure (missing config/vocab/special_tokens)")
 
-        self.versao: str = str(cfg.get("version", ""))
         self.num_especiais: int = int(cfg.get("default_num_special_tokens", 1000))
         self.tamanho_vocabulario: int = int(cfg.get("default_vocab_size", self.num_especiais + len(vocab)))
-        self.padrao_str: str = str(cfg.get("pattern", ""))
-        self.eos_ids: frozenset[int] = frozenset({ID_EOS})
+        if not cfg.get("pattern"):
+            raise ValueError(f"{caminho}: invalid Tekken structure (missing config.pattern)")
+        self._padrao_regex: Any = regex.compile(str(cfg["pattern"]))
         self.bos_id: int = ID_BOS
-        self.pad_id: int = ID_PAD
-
-        if _regex_mod is not None and self.padrao_str:
-            self._padrao_regex: Any = _regex_mod.compile(self.padrao_str)
-            self.usando_regex_nativo: bool = True
-        elif self.padrao_str == PADRAO_TEKKEN_V15_CANONICO:
-            self._padrao_regex = None
-            self.usando_regex_nativo = False
-        else:
-            raise RuntimeError(
-                f"{caminho}: a Tekken pattern other than the canonical v15 one requires the 'regex' package (pip install regex)"
-            )
 
         self.especial_para_id: dict[str, int] = {}
         self.id_para_especial: dict[int, str] = {}
@@ -364,17 +176,15 @@ class TokenizadorTekken:
                 raise ValueError(f"{caminho}: base byte 0x{b:02x} missing from the Tekken BPE vocabulary")
 
         self._codificar_peca_cached = lru_cache(maxsize=65536)(self._codificar_peca_bpe)
+        self._trechos = CacheTrechos(self._codificar_trecho)
 
     def _pre_tokenizar(self, texto: str) -> list[str]:
         """Divide `texto` em peças de acordo com o padrão exato do Tekken v15.
 
         @param texto trecho livre sem tokens especiais.
         @return list[str] peças na ordem de ocorrência.
-        @llmdoc Usa `regex.findall` quando disponível ou `segmentar_tekken_v15_exato` (100% equivalente no padrão v15).
         """
-        if self._padrao_regex is not None:
-            return self._padrao_regex.findall(texto)
-        return segmentar_tekken_v15_exato(texto)
+        return self._padrao_regex.findall(texto)
 
     def _codificar_peca_bpe(self, peca: bytes) -> tuple[int, ...]:
         """Executa a fusão BPE exata por menor rank sobre uma peça de bytes em `O(n log n)`.
@@ -451,6 +261,18 @@ class TokenizadorTekken:
             return self._codificar_peca_cached(peca)
         return self._codificar_peca_bpe(peca)
 
+    def _codificar_trecho(self, trecho: str) -> list[int]:
+        """Codifica um texto livre, sem procurar tokens especiais.
+
+        @param trecho texto; vazio não gera IDs.
+        @return list[int] IDs Tekken v15.
+        """
+        ids: list[int] = []
+        for pedaco in self._pre_tokenizar(trecho):
+            if pedaco:
+                ids.extend(self._codificar_peca(pedaco.encode("utf-8")))
+        return ids
+
     def encode(self, texto: str, adicionar_bos: bool = False, reconhecer_especiais: bool = False) -> list[int]:
         """Codifica uma string UTF-8 em IDs Tekken v15.
 
@@ -459,31 +281,23 @@ class TokenizadorTekken:
         @param reconhecer_especiais padrão `False` (seguro contra injeção de controle); quando `True`, converte
                marcas literais como `[INST]` ou `[THINK]` para seus IDs `0..999`.
         @return list[int] sequência de token IDs.
-        @llmdoc Padrão seguro (`reconhecer_especiais=False`): conteúdo não confiável nunca vira token de controle.
+        @llmdoc Padrão seguro (`reconhecer_especiais=False`): conteúdo não confiável nunca vira token de controle. Nesse
+                modo o texto é uma mensagem da conversa, que volta igual no pedido seguinte: os IDs dela ficam guardados.
         """
         ids: list[int] = [self.bos_id] if adicionar_bos else []
         if not texto:
             return ids
 
         if not reconhecer_especiais or self._re_especiais is None:
-            for pedaco in self._pre_tokenizar(texto):
-                if pedaco:
-                    ids.extend(self._codificar_peca(pedaco.encode("utf-8")))
+            ids.extend(self._trechos.ids(texto))
             return ids
 
         pos = 0
         for m in self._re_especiais.finditer(texto):
-            if m.start() > pos:
-                for pedaco in self._pre_tokenizar(texto[pos:m.start()]):
-                    if pedaco:
-                        ids.extend(self._codificar_peca(pedaco.encode("utf-8")))
+            ids.extend(self._codificar_trecho(texto[pos:m.start()]))
             ids.append(self.especial_para_id[m.group(0)])
             pos = m.end()
-
-        if pos < len(texto):
-            for pedaco in self._pre_tokenizar(texto[pos:]):
-                if pedaco:
-                    ids.extend(self._codificar_peca(pedaco.encode("utf-8")))
+        ids.extend(self._codificar_trecho(texto[pos:]))
         return ids
 
     def decode(self, ids: list[int] | tuple[int, ...], pular_especiais: bool = False) -> str:
@@ -638,7 +452,7 @@ class TokenizadorTekken:
                             ids.extend([ID_IMG] * w_m)
                             ids.append(ID_IMG_QUEBRA if linha + 1 < h_m else ID_IMG_FIM)
                         imagens_prompt.append(
-                            ImagemNoPrompt(img_pix, inicio_img, 0, comprimento=h_m * (w_m + 1))
+                            ImagemNoPrompt(img_pix, inicio_img, comprimento=h_m * (w_m + 1))
                         )
                 ids.append(ID_FIM_INST)
             elif papel == "assistant":

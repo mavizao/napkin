@@ -1,4 +1,4 @@
-"""Residente dos pesos no Windows: subir, conferir, registrar e encerrar o `napkin-resident.exe`.
+"""Residente dos pesos no Windows e no Linux: subir, conferir, registrar e encerrar o `napkin-resident`.
 
 Responsabilidades:
 - ler a identidade `{PID, criacao_FILETIME}` de um processo e falar com o residente pelo pipe de controle;
@@ -10,9 +10,8 @@ Responsabilidades:
 - terminar um processo só depois de reconferir PID e criação, para nunca matar um PID reciclado.
 
 @package napkin
-@llmdoc Só roda no Windows (usa o `TransporteWin32` do servidor). Compartilhado pela CLI (`napkin resident`) e pelo
-        runner de benchmark (`benchmarks/run_benchmarks.py`), que importa daqui as funções de identidade, de controle,
-        de gravação atômica e de subida. Textos para a pessoa em inglês; identificadores em português.
+@llmdoc Usa o transporte do servidor de cada sistema (`TransporteWin32` ou `TransportePOSIX`). Textos para a pessoa em
+        inglês; identificadores em português.
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ TASKLIST_WIN = r"C:\Windows\System32\tasklist.exe"
 """Lista de processos do Windows, usada para saber se um PID ainda existe."""
 
 DETACHED_PROCESS = 0x00000008
-"""`creationflags` de processo sem console (o runner de benchmark deixa o residente vivo depois de sair)."""
+"""`creationflags` de processo sem console: o residente em segundo plano sobrevive ao fim da CLI."""
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 """`creationflags` de grupo próprio: o Ctrl+C do console não chega ao residente, que é encerrado pelo pipe."""
@@ -60,8 +59,8 @@ def gravar_texto_atomico(destino: Path, conteudo: str) -> None:
     @param conteudo Texto UTF-8 completo a persistir.
     @return None
     @throws OSError Se a criação, sincronização ou substituição falhar no sistema de arquivos.
-    @llmdoc Impede truncamento parcial de `compartilhado.json` e dos relatórios do benchmark em caso de interrupção ou
-            leitura concorrente por outro processo.
+    @llmdoc Impede truncamento parcial de `compartilhado.json` em caso de interrupção ou leitura concorrente por outro
+            processo.
     """
     destino.parent.mkdir(parents=True, exist_ok=True)
     arq_tmp = destino.with_name(f".{destino.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
@@ -269,7 +268,7 @@ def derrubar_residente_novo(processo: subprocess.Popen, controle: str, identidad
 
 
 def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *, creationflags: int,
-                    delta_esperado: bool, gdn_esperado: int | None, prazo_s: float = PRAZO_PRONTO_S) -> ResidenteVivo:
+                    gdn_esperado: int) -> ResidenteVivo:
     """Sobe o residente, espera os pesos carregarem e confere o estado vivo.
 
     @param argv Argv completo do residente (o executável primeiro, com `controle=<controle>`).
@@ -277,9 +276,7 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
     @param ambiente Ambiente do processo.
     @param log Arquivo do log (stdout e stderr do residente).
     @param creationflags Flags do `Popen` (`DETACHED_PROCESS`, `CREATE_NEW_PROCESS_GROUP`).
-    @param delta_esperado Verdadeiro para exigir `mxfp4_delta_e8m0` ligado no estado.
-    @param gdn_esperado Modo `gdn_mxfp4` exigido no estado, ou None para não conferir.
-    @param prazo_s Prazo até `RESIDENTE pronto`.
+    @param gdn_esperado Modo `gdn_mxfp4` exigido no estado.
     @return ResidenteVivo Processo, identidade, estado e tempo até ficar pronto.
     @throws RuntimeError Saída precoce (com a cauda do log), prazo esgotado, residente contaminado, Delta-E8M0 ou modo
             diferente do pedido. Em qualquer falha (ou Ctrl+C) o processo novo é derrubado antes de relançar.
@@ -308,7 +305,7 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
                 pass
             cauda = log.read_text(encoding="utf-8", errors="replace")[-2500:]
             raise RuntimeError(f"the resident exited prematurely ({processo.returncode}):\n{cauda}") from None
-        limite = time.monotonic() + prazo_s
+        limite = time.monotonic() + PRAZO_PRONTO_S
         while time.monotonic() < limite:
             if processo.poll() is not None:
                 cauda = log.read_text(encoding="utf-8", errors="replace")[-2500:]
@@ -319,15 +316,15 @@ def subir_residente(argv: list[str], controle: str, ambiente: dict, log: Path, *
                 estado = comando_controle_residente(controle, identidade, {"comando": "estado"}, prazo=15.0)
                 if estado.get("contaminado"):
                     raise RuntimeError(f"the resident started contaminated: {estado}")
-                if delta_esperado and not bool(estado.get("mxfp4_delta_e8m0")):
+                if not estado.get("mxfp4_delta_e8m0"):
                     raise RuntimeError(f"the resident started without mxfp4_delta_e8m0=true: {estado}")
-                if gdn_esperado is not None and "gdn_mxfp4_modo" in estado \
-                        and estado.get("gdn_mxfp4_modo") != gdn_esperado:
+                if "gdn_mxfp4_modo" in estado and estado["gdn_mxfp4_modo"] != gdn_esperado:
                     raise RuntimeError(f"the resident started with gdn_mxfp4_modo={estado.get('gdn_mxfp4_modo')}, "
                                        f"expected {gdn_esperado}")
                 return ResidenteVivo(processo, controle, identidade, estado, pronto_s, log)
             time.sleep(0.5)
-        raise RuntimeError(f"timed out after {prazo_s:.0f} s waiting for the resident to load the weights (log: {log})")
+        raise RuntimeError(f"timed out after {PRAZO_PRONTO_S:.0f} s waiting for the resident to load the weights "
+                           f"(log: {log})")
     except BaseException:
         derrubar_residente_novo(processo, controle, identidade, pronto=pronto_visto)
         raise
@@ -382,26 +379,33 @@ def residente_registrado_vivo(registro: Path) -> dict | None:
     """Lê um registro existente e diz se o residente dele ainda está vivo.
 
     @param registro Caminho do `compartilhado.json`.
-    @return dict | None A identidade do residente vivo, ou None (sem registro, ilegível ou processo encerrado).
-    @llmdoc Vivo = o PID existe e tem a mesma criação gravada (PID reciclado não conta).
+    @return dict | None A identidade do residente vivo, ou None (sem registro ou processo encerrado).
+    @throws SystemExit Registro ilegível: dizer que não há residente deixaria os pesos presos na GPU sem dono.
+    @llmdoc Vivo = o PID existe e tem a mesma criação gravada (PID reciclado não conta, nem o de um processo que este
+            usuário não pode consultar).
     """
     try:
-        dados = json.loads(registro.read_text(encoding="utf-8"))
-        identidade = dados["identidade_servidor_controle"]
-        return identidade if obter_identidade_pid(int(identidade["PID"])) == identidade else None
-    except Exception:
+        identidade = json.loads(registro.read_text(encoding="utf-8"))["identidade_servidor_controle"]
+        pid = int(identidade["PID"])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as erro:
+        raise SystemExit(f"unreadable resident registry {registro} ({type(erro).__name__}: {erro}): stop the resident "
+                         "process, if any, and delete this file") from None
+    try:
+        return identidade if obter_identidade_pid(pid) == identidade else None
+    except OSError:
         return None
 
 
-def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_dll: str, delta_e8m0: bool,
-                    gdn_mxfp4: int, primeiro_plano: bool) -> int:
+def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_dll: str, gdn_mxfp4: int,
+                    primeiro_plano: bool) -> int:
     """Sobe o residente de `napkin resident`, grava o registro e o deixa em segundo plano (ou até o Ctrl+C).
 
     @param argv Argv do residente (de `argv_residente`), com `controle=`, `pesos=` e `contexto=`.
     @param modelo Entrada do catálogo do modelo carregado.
     @param pasta_dados Pasta `dados\\residente` (registro e logs).
     @param motor_dll DLL do motor do mesmo build (`kernels\\<id>\\napkin-engine.dll`), gravada no registro.
-    @param delta_e8m0 Verdadeiro com Delta-E8M0 pedido no argv.
     @param gdn_mxfp4 Modo `gdn_mxfp4` pedido (0 no modo normal).
     @param primeiro_plano Verdadeiro com `--foreground`: a CLI fica com o residente até o Ctrl+C.
     @return int 0 com o residente pronto em segundo plano ou encerrado pelo Ctrl+C; o código do residente se ele sair
@@ -434,7 +438,7 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
     try:
         flags = CREATE_NEW_PROCESS_GROUP if primeiro_plano else DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         vivo = subir_residente(argv, controle, ambiente, log, creationflags=flags,
-                               delta_esperado=delta_e8m0, gdn_esperado=gdn_mxfp4)
+                               gdn_esperado=gdn_mxfp4)
     except RuntimeError as erro:
         raise SystemExit(f"napkin resident: {erro}") from None
     try:
@@ -442,7 +446,6 @@ def rodar_residente(argv: list[str], *, modelo: dict, pasta_dados: Path, motor_d
             "controle": controle,
             "identidade_servidor_controle": vivo.identidade,
             "contrato_carga": {"pesos": opcoes["pesos"], "contexto": opcoes["contexto"]},
-            "ambiente_diagnostico": {"GPU_RESOURCE_CACHE_SIZE": "0", "MK395_GDN_MXFP4": str(gdn_mxfp4)},
             "comando_residente": argv,
             "residente_exe": argv[0],
             "residente_exe_sha256": hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest(),

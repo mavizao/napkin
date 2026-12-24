@@ -78,7 +78,6 @@ inline void aplicar_overlay_delta_e8m0_prefill(prefill_grande::ModeloPrefill& mo
         c.especialistas.bytes_escala_expansao_delta = overlay.moe_us[i].bytes;
         c.especialistas.escala_reducao = overlay.moe_ds[i].ptr;
         c.especialistas.bytes_escala_reducao_delta = overlay.moe_ds[i].bytes;
-        c.especialistas.escala_delta_e8m0 = true;
     }
 }
 
@@ -208,7 +207,7 @@ public:
             }
             if (plano_ && l.banco_plano >= 0 && size_t(l.banco_plano) < plano_->bancos.size()) {
                 const auto& bp = plano_->bancos[size_t(l.banco_plano)];
-                if (bp.bytes_delta_e8m0 > 0u) return bp.bytes_delta_e8m0;
+                return bp.bytes_delta_e8m0 > 0u ? bp.bytes_delta_e8m0 : bp.bytes;
             }
             return l.bytes;
         };
@@ -278,7 +277,7 @@ inline const T* peso_prefill_grande(const Plano& plano, const IndicePrefillGrand
     const auto banco = plano.exigir(banco_do_binding(nome));
     const auto& b = plano.bancos.at(banco);
     if (l.banco_plano != banco || l.banco != b.nome || b.classe != "peso" || b.dtype != dtype ||
-        b.forma != forma_texto(forma) || b.bytes != prefill_grande::alinhar_bytes(l.bytes) ||
+        b.forma != forma_texto(forma) || b.bytes_uteis != prefill_grande::alinhar_bytes(l.bytes) ||
         !b.endereco || b.endereco % 256 || indice.endereco(l) != b.endereco)
         throw std::runtime_error("prefill: incompatible weight bank: " + nome);
     return reinterpret_cast<const T*>(b.endereco);
@@ -309,7 +308,7 @@ inline prefill_grande::PesosProjecao projecao_mxfp4_prefill_grande(
     const uint64_t bytesPeso = prefill_grande::alinhar_bytes(prefill_grande::multiplicar_bytes(n, k / 2));
     const uint64_t bytesEscala = prefill_grande::alinhar_bytes(prefill_grande::multiplicar_bytes(n, k / 32));
     if (bPeso.classe != "peso" || bPeso.dtype != "U8_MXFP4_DENSA" || bPeso.forma != forma_texto(formaPeso) ||
-        bPeso.bytes != bytesPeso || !bPeso.endereco || bPeso.endereco % 256)
+        bPeso.bytes_uteis != bytesPeso || !bPeso.endereco || bPeso.endereco % 256)
         throw std::runtime_error("prefill: incompatible dense MXFP4 weight bank: " + nome + ".peso");
     if (bEscala.classe != "peso" || bEscala.dtype != "E8M0_DENSA" || bEscala.forma != forma_texto(formaEscala) ||
         bEscala.bytes != bytesEscala || !bEscala.endereco || bEscala.endereco % 256)
@@ -480,7 +479,7 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
         camada.entrada = entradaMXFP4
             ? projecao_mxfp4_prefill_grande(plano, nomeEntrada, nEntrada, dimensoes_modelo::OCULTO)
             : projecao(nomeEntrada, nEntrada, dimensoes_modelo::OCULTO);
-        if (entradaMXFP4 && !camada.QSA && (plano.gdn_mxfp4_modo == 2 || plano.gdn_mxfp4_modo == 5 || plano.gdn_mxfp4_modo == 6)) {
+        if (entradaMXFP4 && !camada.QSA) {
             const uint32_t nAB = 2u * uint32_t(dimensoes_modelo::GDN_CABECAS_V);
             const std::string baseAB = pre + ".gdn.in_proj_ab";
             const auto& bPesoAB = plano.bancos.at(plano.exigir(baseAB + ".peso"));
@@ -490,7 +489,7 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
             const uint64_t bytesEscAB = prefill_grande::alinhar_bytes(uint64_t(nAB) * 4u);
             if (bPesoAB.classe != "peso" || bPesoAB.dtype != "I8" ||
                 bPesoAB.forma != forma_texto({nAB, dimensoes_modelo::OCULTO}) ||
-                bPesoAB.bytes != bytesPesoAB || !bPesoAB.endereco || bPesoAB.endereco % 256)
+                bPesoAB.bytes_uteis != bytesPesoAB || !bPesoAB.endereco || bPesoAB.endereco % 256)
                 throw std::runtime_error("prefill: incompatible in_proj_ab.peso bank: " + baseAB);
             if (bEscAB.classe != "peso" || bEscAB.dtype != "F32_ESCALA" ||
                 bEscAB.forma != forma_texto({nAB}) || bEscAB.bytes != bytesEscAB ||
@@ -751,11 +750,12 @@ inline void publicar_controles_prefill(const LigacaoPrefillGrande& ligacao,
         if (programas.empty() || ciclo.invalidada || !ciclo.controlesPendentes ||
             !resultado.residuoHC || resultado.residuoHC != ciclo.residuoPendente ||
             pedido.contexto != contextoHOST || uint64_t(pedido.posicao) != posicaoHOST ||
-            resultado.engram.contextoFinal != contexto_apos_prefill(pedido))
+            resultado.contextoFinal != contexto_apos_prefill(pedido))
             throw std::runtime_error("prefill: HOST publication without a valid receipt or identity");
         // Aplicações de controle_gdn_final no bloco: 1 no executor de hoje; no M8B, uma por sub-bloco de 2048.
+        // A guarda no meio da chamada pede um sub-bloco a mais.
         const uint32_t esperadas = pedido.quantidade > 2048 ? (pedido.quantidade + 2047) / 2048 : 1;
-        if (resultado.subblocos != esperadas)
+        if (resultado.subblocos != esperadas && resultado.subblocos != esperadas + 1)
             throw std::runtime_error("prefill: receipt sub-blocks differ from the requested count");
         const uint32_t aplicacoes = resultado.subblocos;
         std::vector<ControlesGDN> preparados;
@@ -793,7 +793,7 @@ inline void publicar_controles_prefill(const LigacaoPrefillGrande& ligacao,
         }
         for (size_t i = 0; i < programas.size(); ++i)
             programas[i].controles.camadas.swap(preparados[i].camadas);
-        contextoHOST = resultado.engram.contextoFinal;
+        contextoHOST = resultado.contextoFinal;
         posicaoHOST += pedido.quantidade;
         ciclo.controlesPendentes = false;
     } catch (...) {
@@ -804,7 +804,7 @@ inline void publicar_controles_prefill(const LigacaoPrefillGrande& ligacao,
 }
 
 /**
- * Drena a antecipação depois de uma falha anterior à entrada no executor.
+ * Drena a antecipação depois de uma falha ao começar a leitura das linhas.
  * @param auxiliar antecipador exclusivo da sessão
  * @param ciclo recebe falhas secundárias sem substituir a causa original
  * @return void
@@ -816,41 +816,13 @@ inline void publicar_controles_prefill(const LigacaoPrefillGrande& ligacao,
 __attribute__((noinline)) inline void drenar_antecipacao_na_falha(
     soma_cpu::AntecipacaoNgram& auxiliar, prefill_grande::CicloPrefill& ciclo) noexcept {
     try {
-        const auto drenagem = auxiliar.cancelar_e_drenar();
-        if (drenagem.erro_pedido) ciclo.erroAntecipacao = drenagem.erro_pedido;
+        if (const auto erro = auxiliar.cancelar_e_drenar()) ciclo.erroAntecipacao = erro;
     } catch (...) {
         ciclo.erroLimpeza = std::current_exception();
         ciclo.invalidada = true;
     }
 }
 
-/**
- * Liga e executa o bloco sem deixar uma antecipação órfã se a ligação falhar.
- * @param plano pesos efetivamente carregados
- * @param programas formas alvo compartilhadas
- * @param paginasHOST espelho autoritativo da tabela já publicada
- * @param pedido bloco completo conhecido
- * @param configuracao opções explícitas da execução
- * @param auxiliar antecipador F9 exclusivo deste dono
- * @param tabela tabela Engram aberta
- * @param quente cache Engram da sessão
- * @param arena memória privada previamente reservada
- * @param bytesArena capacidade da memória privada
- * @param ciclo estado persistente da execução
- * @param ligacao recebe o vínculo usado, necessário para publicar controles
- * @param cache ligação guardada do dono (LIGACAO-REAPROVEITADA-1131); nulo liga o bloco por inteiro, como antes
- * @param M8B verdadeiro só na rota M8B: chama executar_prefill_M8B em vez do executor de hoje
- * @return ResultadoPrefill bloco concluído, ainda sem publicação HOST
- * @throws std::exception erro original de ligação, preparação ou execução
- * @llmdoc Se a limpeza falha, guarda erroLimpeza e invalida a sessão, mas
- *   relança a causa original. O dono deve relatar também erroAntecipacao e
- *   erroLimpeza quando presentes. A ligação e a execução têm fronteiras de erro
- *   distintas: depois da ligação, somente o executor assume a drenagem e registra
- *   sua causa original. Sem consumidor F6 implícito. O observador HOST opt-in
- *   delimita ligação e execução separadamente, sem criar sincronizações. Com cache,
- *   a fase `ligacao_admissao` continua medida no mesmo lugar e só refaz os controles
- *   GDN quando a ligação guardada vale; uma falha de ligação invalida o cache.
- */
 /**
  * Aplica frequências e fator de atenção YaRN (`mscale`) nas camadas QSA do modelo de prefill grande.
  * @param modelo modelo ligado
@@ -869,43 +841,54 @@ inline void aplicar_yarn_prefill(decltype(LigacaoPrefillGrande::modelo)& modelo,
     }
 }
 
+/**
+ * Liga e executa o bloco.
+ * @param plano pesos efetivamente carregados
+ * @param programas formas alvo compartilhadas
+ * @param paginasHOST espelho autoritativo da tabela já publicada
+ * @param pedido bloco completo conhecido
+ * @param configuracao opções explícitas da execução, com o preparo Engram já iniciado
+ * @param auxiliar antecipador do hash exclusivo deste dono (sub-blocos seguintes da rota M8B)
+ * @param tabela tabela Engram aberta
+ * @param quente cache Engram da sessão
+ * @param arena memória privada previamente reservada
+ * @param bytesArena capacidade da memória privada
+ * @param ciclo estado persistente da execução
+ * @param ligacao recebe o vínculo usado, necessário para publicar controles
+ * @param cache ligação guardada do dono
+ * @param M8B verdadeiro só na rota M8B: chama executar_prefill_M8B
+ * @param deltaE8M0 overlay dos bancos MoE comprimidos
+ * @param yarnFreqDev frequências YaRN na GPU, ou nulo
+ * @param yarnMscale fator de atenção YaRN
+ * @return ResultadoPrefill bloco concluído, ainda sem publicação HOST
+ * @throws std::exception erro original de ligação ou execução
+ * @llmdoc A ligação só refaz os controles GDN quando a guardada vale; uma falha de ligação invalida o cache. A ligação e
+ *   a execução têm fronteiras de erro distintas: depois da ligação, o executor registra a sua causa original.
+ */
 inline prefill_grande::ResultadoPrefill executar_prefill_ligado(const Plano& plano,
     const std::vector<ProgramaPrefillCompartilhado>& programas, const std::vector<int32_t>& paginasHOST,
     const soma_cpu::PedidoAntecipacaoNgram& pedido, const prefill_grande::ConfiguracaoPrefill& configuracao,
     soma_cpu::AntecipacaoNgram& auxiliar, const engram::TabelaPLE& tabela, engram::NivelQuente& quente,
     uint64_t arena, uint64_t bytesArena, prefill_grande::CicloPrefill& ciclo, LigacaoPrefillGrande& ligacao,
-    CacheLigacaoPrefillGrande* cache = nullptr, bool M8B = false,
-    const OverlayDeltaE8M0Prefill* deltaE8M0 = nullptr,
-    const float* yarnFreqDev = nullptr, float yarnMscale = 1.0f) {
+    CacheLigacaoPrefillGrande& cache, bool M8B, const OverlayDeltaE8M0Prefill* deltaE8M0,
+    const float* yarnFreqDev, float yarnMscale) {
     try {
         if (ciclo.invalidada || ciclo.controlesPendentes || ciclo.residuoPendente)
             throw std::runtime_error("prefill: session busy or invalid before binding");
         ciclo.erroLimpeza = nullptr; ciclo.erroAntecipacao = nullptr;
-        prefill_grande::MedicaoHOSTPrefill medicaoLigacao("ligacao_admissao");
-        if (cache)
-            (void)ligar_com_cache_prefill_grande(ligacao, *cache, plano, programas, configuracao.capacidadeTokens,
-                paginasHOST, arena, bytesArena, deltaE8M0, configuracao.paginasPoolQSA, configuracao.kvCacheFp8);
-        else {
-            ligacao = ligar_e_conferir_prefill_grande(plano, programas, configuracao.capacidadeTokens, paginasHOST,
-                arena, bytesArena, configuracao.paginasPoolQSA, configuracao.kvCacheFp8);
-            if (deltaE8M0) aplicar_overlay_delta_e8m0_prefill(ligacao.modelo, *deltaE8M0);
-        }
+        (void)ligar_com_cache_prefill_grande(ligacao, cache, plano, programas, configuracao.capacidadeTokens,
+            paginasHOST, arena, bytesArena, deltaE8M0, configuracao.paginasPoolQSA, configuracao.kvCacheFp8);
         aplicar_yarn_prefill(ligacao.modelo, yarnFreqDev, yarnMscale);
-        medicaoLigacao.concluir();
     } catch (...) {
-        if (cache) cache->valida = false;
+        cache.valida = false;
         ciclo.erroOriginal = std::current_exception();
-        if (configuracao.antecipacaoSubmetida)
-            drenar_antecipacao_na_falha(auxiliar, ciclo);
         std::rethrow_exception(ciclo.erroOriginal);
     }
-    return prefill_grande::medir_HOST_prefill("execucao_nativa_ate_cerca", [&] {
-        if (M8B)
-            return prefill_grande::executar_prefill_M8B(pedido, configuracao, ligacao.modelo,
-                auxiliar, tabela, quente, arena, bytesArena, ciclo);
-        return prefill_grande::executar_prefill_grande(pedido, configuracao, ligacao.modelo,
+    if (M8B)
+        return prefill_grande::executar_prefill_M8B(pedido, configuracao, ligacao.modelo,
             auxiliar, tabela, quente, arena, bytesArena, ciclo);
-    });
+    return prefill_grande::executar_prefill_grande(pedido, configuracao, ligacao.modelo,
+        tabela, quente, arena, bytesArena, ciclo);
 }
 
 }  // namespace megakernel::host_win

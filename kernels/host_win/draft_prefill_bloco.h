@@ -1,22 +1,16 @@
 /**
- * DRAFT-PREFILL-BLOCO: planejamento HOST do caminho de bloco do draft-prefill MTP, sem HIP.
+ * DRAFT-PREFILL-BLOCO: planejamento HOST do draft-prefill MTP, sem HIP.
  *
  * Responsabilidades:
- * - traduzir o plano de microjanelas de um sub-bloco nas linhas contíguas (token, hidden, comprimento) que o caminho
- *   de bloco calcula de uma vez, com as mesmas condições causais do caminho de microjanelas;
- * - declarar o executor do caminho de bloco (a implementação HIP fica em draft_prefill_bloco_hip.h);
+ * - dividir uma chamada do alvo em sub-blocos de 2048 linhas e, em cada um, montar as linhas contíguas (token, hidden,
+ *   comprimento) do draft;
+ * - declarar o executor de bloco (a implementação HIP fica em draft_prefill_bloco_hip.h);
  * - resolver, por nome, tipo, categoria e elementos exatos, os vínculos da camada MTP no manifesto do re-draft M1;
- * - dimensionar a arena do caminho de bloco (linhas por sub-bloco e sub-blocos por chamada);
- * - ler a opção `draft_prefill_caminho=janelas|bloco` do HOST.
+ * - dimensionar a arena (linhas por sub-bloco e sub-blocos por chamada).
  *
  * @package megakernel.host_win
- * @llmdoc Origem: frente A do decode (decode-draft-prefill-m2048-r1, tarefa 1149), rebaseada na árvore do contexto
- *   de 262144 tokens (CONTEXTO-262K-r4, cópia DEC26-E01-262K) e portada sem mudança para a DLL de lote B4 adaptativa
- *   (E01-PORTE-B4-20261202, sobre a VAGAS-ADAPTATIVO ff9781e7), onde serve às vagas do lote e ao servir_mtp de uma
- *   vaga. Só HOST e só metadados: nenhum acesso à GPU, nenhuma estimativa de duração. O caminho de bloco é
- *   escolha de configuração, não fallback: sem a opção, o draft-prefill segue nas microjanelas do persistente. O KV do
- *   draft pode sair com bits diferentes dos das microjanelas (os GEMMs de bloco somam em outra ordem); a saída greedy
- *   é decidida pelo verify e não muda.
+ * @llmdoc Só HOST e só metadados: nenhum acesso à GPU, nenhuma estimativa de duração. O KV do draft não decide a saída
+ *   greedy, que é a do verify.
  */
 #pragma once
 #include <algorithm>
@@ -24,18 +18,22 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "planejamento_draft_prefill.h"
+#include "redraft_mtp.h"
 #include "../native/gfx1151/dimensoes_modelo.h"
 #include "../native/gfx1151/f3_qsahc/kv_fp8_e4m3fn.h"
 #include "../native/gfx1151/prefill_grande/multimodal_prefill.h"
 
 namespace megakernel::host_win {
 
+/** @llmdoc Linhas de cada sub-bloco do alvo; o draft-prefill trata cada um como um bloco. */
+constexpr uint32_t LINHAS_SUBBLOCO_DRAFT_PREFILL=2048;
+
 /**
- * Linhas do draft-prefill de um sub-bloco no caminho de bloco, na mesma correspondência das microjanelas do plano.
- * @llmdoc Linha r: token tokens[r], hidden da linha `inicio + r − 1` do resíduo do sub-bloco (com fronteira, a linha 0
- *   lê o hidden anterior HOST) e comprimento primeiro_comprimento + r. Os IDs vão em I64 porque o embedding do prefill
- *   (prefill_grande::expandir_embedding) os lê assim. Sem linhas: bloco de um token em p0 (não há draft).
+ * Linhas do draft-prefill de um sub-bloco.
+ * @llmdoc Linha r: token tokens[r] e comprimento primeiro_comprimento + r. Com fronteira, a linha 0 lê o hidden anterior
+ *   HOST e a linha r ≥ 1 o resíduo r − 1; sem ela (posição 0), a linha r lê o resíduo r e o primeiro token do bloco não
+ *   tem draft. Os IDs vão em I64 porque o embedding do prefill (prefill_grande::expandir_embedding) os lê assim. Sem
+ *   linhas: bloco de um token em p0.
  */
 struct LinhasDraftPrefillBlocoMTP {
     std::vector<int64_t> tokens;     ///< ID original de cada linha, na ordem causal
@@ -44,48 +42,82 @@ struct LinhasDraftPrefillBlocoMTP {
 };
 
 /**
- * Traduz o plano de microjanelas de um sub-bloco nas linhas contíguas do caminho de bloco.
- * @param plano plano íntegro devolvido por planejar_draft_prefill_mtp (um sub-bloco)
- * @param anterior hidden alvo da linha anterior ao sub-bloco; nullptr em p0
- * @return LinhasDraftPrefillBlocoMTP mesmas linhas, na mesma ordem, que as janelas do plano cobrem
- * @throws std::runtime_error janela fora da ordem causal, fronteira sem anterior (ou fora da linha 0) ou plano que
- *   não cobre o sub-bloco até o último token
- * @llmdoc Só HOST, antes de qualquer lançamento. As mesmas condições causais de conferir_plano_draft_prefill, menos a
- *   grade M8 e as formas exatas, que só o caminho de microjanelas usa: aqui todas as linhas do sub-bloco vão num
- *   lançamento por operador, e cada operador é por linha (normas, soma, preparação QSA) ou um GEMM de bloco.
+ * Draft-prefill de uma chamada do alvo, dividido em sub-blocos de 2048 linhas sobre o resíduo único da chamada.
+ * @llmdoc A fronteira do sub-bloco k ≥ 1 lê o hidden da última linha do sub-bloco anterior; anteriores[k-1] guarda essa
+ *   linha (HOST) e é preenchido depois do alvo, antes de o resíduo ser liberado.
  */
-inline LinhasDraftPrefillBlocoMTP linhas_draft_prefill_bloco(const PlanoDraftPrefillMTP& plano,const float* anterior) {
-    LinhasDraftPrefillBlocoMTP linhas;
-    if(plano.janelas.empty()) {
-        if(plano.tokens.size()!=1 || anterior) throw std::runtime_error("block draft-prefill without windows outside p0");
-        return linhas;
+struct SubblocosDraftPrefillMTP {
+    std::vector<LinhasDraftPrefillBlocoMTP> linhas;  ///< um por sub-bloco, em ordem causal
+    std::vector<uint32_t> linhasIniciais;            ///< primeira linha de cada sub-bloco no resíduo da chamada
+    std::vector<std::vector<float>> anteriores;      ///< hidden alvo da linha linhasIniciais[k]−1, para k ≥ 1
+};
+
+/** Sub-bloco pronto para o executor; linhas, resíduo e anterior vivos até o retorno. */
+struct BlocoDraftPrefillMTP {
+    const LinhasDraftPrefillBlocoMTP* linhas=nullptr;  ///< linhas do sub-bloco
+    uint64_t residuo=0;                                ///< endereço GPU F32[tokens,10240] do resíduo HC alvo do sub-bloco
+    const float* anterior=nullptr;                     ///< hidden alvo da fronteira; nulo em p0
+};
+
+/**
+ * Planeja o draft-prefill de uma chamada do alvo por sub-blocos de 2048 linhas.
+ * @param tokens IDs da chamada inteira, na ordem causal
+ * @param posicao posição inicial da chamada
+ * @param contexto_maximo capacidade lógica reservada
+ * @param vocabulario limite exclusivo dos IDs originais
+ * @return SubblocosDraftPrefillMTP sub-blocos sem os anteriores (preenchidos depois do alvo)
+ * @throws std::runtime_error token, posição, cardinalidade ou contexto inválidos
+ * @llmdoc Só HOST. A partição é a do executor grande: fatias de 2048 a partir da posição da chamada e a última com o que
+ *   sobra. Só a fatia da posição 0 não tem fronteira: o token 0 não tem hidden anterior.
+ */
+inline SubblocosDraftPrefillMTP planejar_subblocos_draft_prefill(const std::vector<int64_t>& tokens,int64_t posicao,
+                                                                 int64_t contexto_maximo,int64_t vocabulario) {
+    if(tokens.empty() || posicao<0 || contexto_maximo<1 || contexto_maximo>INT32_MAX || posicao>=contexto_maximo ||
+       tokens.size()>uint64_t(contexto_maximo-posicao) || vocabulario<1 || vocabulario>INT32_MAX)
+        throw std::runtime_error("draft-prefill block outside the context/I32");
+    for(const auto token:tokens)
+        if(token<0 || token>=vocabulario) throw std::runtime_error("draft-prefill token outside the vocabulary");
+    SubblocosDraftPrefillMTP r;
+    for(size_t inicio=0;inicio<tokens.size();inicio+=LINHAS_SUBBLOCO_DRAFT_PREFILL) {
+        const size_t fim=std::min<size_t>(tokens.size(),inicio+LINHAS_SUBBLOCO_DRAFT_PREFILL);
+        const int64_t primeira=posicao+int64_t(inicio);
+        LinhasDraftPrefillBlocoMTP linhas;
+        linhas.fronteira=primeira>0;
+        linhas.primeiro_comprimento=linhas.fronteira ? int32_t(primeira-1) : 0;
+        linhas.tokens.assign(tokens.begin()+ptrdiff_t(inicio+(linhas.fronteira ? 0u : 1u)),tokens.begin()+ptrdiff_t(fim));
+        r.linhas.push_back(std::move(linhas));
+        r.linhasIniciais.push_back(uint32_t(inicio));
     }
-    const auto& primeira=plano.janelas.front();
-    linhas.fronteira=primeira.linha_hidden<0;
-    if((linhas.fronteira && (!anterior || primeira.inicio!=0 || primeira.quantidade!=1)) ||
-       (!linhas.fronteira && (anterior || primeira.inicio!=1)) || primeira.primeiro_comprimento<0)
-        throw std::runtime_error("invalid block draft-prefill boundary");
-    linhas.primeiro_comprimento=primeira.primeiro_comprimento;
-    uint64_t proximo=primeira.inicio;
-    for(size_t k=0;k<plano.janelas.size();++k) {
-        const auto& janela=plano.janelas[k];
-        if(janela.inicio!=proximo || !janela.quantidade || uint64_t(janela.inicio)+janela.quantidade>plano.tokens.size() ||
-           janela.linha_hidden!=int64_t(janela.inicio)-1 || (k && janela.linha_hidden<0) ||
-           int64_t(janela.primeiro_comprimento)!=int64_t(linhas.primeiro_comprimento)+(janela.inicio-primeira.inicio) ||
-           int64_t(janela.primeiro_comprimento)+janela.quantidade>INT32_MAX)
-            throw std::runtime_error("invalid block draft-prefill causal window");
-        proximo+=janela.quantidade;
-    }
-    if(proximo!=plano.tokens.size()) throw std::runtime_error("block draft-prefill omits the causal tail");
-    linhas.tokens.assign(plano.tokens.begin()+primeira.inicio,plano.tokens.end());
-    return linhas;
+    return r;
 }
 
 /**
- * Executor do caminho de bloco do draft-prefill (draft_prefill_caminho=bloco).
+ * Acrescenta os sub-blocos de uma chamada do alvo à lista do executor, em ordem causal.
+ * @param blocos lista que recebe um bloco por sub-bloco
+ * @param subblocos sub-blocos com os anteriores já lidos
+ * @param residuo endereço GPU F32[linhas,10240] do resíduo da chamada (cedido ou cópia estacionada)
+ * @param anteriorPrimeiro hidden alvo da fronteira do primeiro sub-bloco; nulo em p0
+ * @param kInicio primeiro sub-bloco acrescentado
+ * @return void
+ * @throws std::runtime_error sub-blocos sem linhas iniciais ou anteriores na quantidade certa, ou kInicio fora deles
+ * @llmdoc Os ponteiros apontam para dentro de subblocos, que precisa ficar vivo até o retorno do draft.
+ */
+inline void anexar_subblocos_draft_prefill(std::vector<BlocoDraftPrefillMTP>& blocos,
+    const SubblocosDraftPrefillMTP& subblocos,uint64_t residuo,const float* anteriorPrimeiro,size_t kInicio=0) {
+    if(kInicio>=subblocos.linhas.size() || subblocos.linhasIniciais.size()!=subblocos.linhas.size() ||
+       subblocos.anteriores.size()+1!=subblocos.linhas.size())
+        throw std::runtime_error("sub-block draft-prefill without complete initial or previous rows");
+    const uint64_t bytes_linha=uint64_t(REDRAFT_LARGURA_HIDDEN)*sizeof(float);
+    for(size_t k=kInicio;k<subblocos.linhas.size();++k)
+        blocos.push_back({&subblocos.linhas[k],residuo+uint64_t(subblocos.linhasIniciais[k])*bytes_linha,
+                          k ? subblocos.anteriores[k-1].data() : anteriorPrimeiro});
+}
+
+/**
+ * Executor do draft-prefill de bloco.
  * @llmdoc Calcula o KV do draft de cada sub-bloco com os kernels de bloco do prefill (GEMM WMMA W8A16, norma e mistura
  *   HC de bloco, preparação QSA de M linhas) sobre os pesos da camada MTP, escrevendo nos mesmos quatro caches do
- *   draft M1. Não substitui o caminho de microjanelas nem cai nele: é escolha de configuração.
+ *   draft M1.
  */
 struct ExecutorDraftPrefillBlocoMTP {
     /** @return void @llmdoc Destruição virtual; não possui caches nem resíduos. */
@@ -93,11 +125,11 @@ struct ExecutorDraftPrefillBlocoMTP {
     /**
      * Calcula, em ordem causal, o KV do draft dos sub-blocos, marca opcionalmente páginas QSA omitidas após os
      * lançamentos e espera o dispositivo concluir.
-     * @param blocos sub-blocos na ordem causal da requisição (plano, resíduo GPU e anterior HOST de cada um)
+     * @param blocos sub-blocos na ordem causal da requisição
      * @param paginasOmitidasInicio primeira página lógica de 16 tokens omitida a marcar após os sub-blocos (`0` padrão)
      * @param paginasOmitidasFim fim exclusivo das páginas lógicas omitidas (`<= paginasOmitidasInicio` não marca nada)
-     * @return TemposDraftPrefillMTP parede HOST do envio (cópias e lançamentos) e da conclusão (uma espera)
-     * @throws std::runtime_error lista vazia, plano inválido, sub-bloco/páginas acima da capacidade, enfileiramento ou
+     * @return void
+     * @throws std::runtime_error lista vazia, linhas inválidas, sub-bloco/páginas acima da capacidade, enfileiramento ou
      *   conclusão recusados
      * @llmdoc Uma espera por chamada. Quando `paginasOmitidasFim > paginasOmitidasInicio`, grava a sentinela NaN
      *   quieto `0x7fc07fc0u` (convertida em `-INFINITY` por `draft_qsa_pontuar_lote_m16`) **depois** de `enfileirar_bloco`
@@ -105,22 +137,17 @@ struct ExecutorDraftPrefillBlocoMTP {
      *   foi tocado pela linha 0 do primeiro sub-bloco executado com os 3 raws anteriores omitidos. Em falha a sessão
      *   encerra (protocolo estrito): os caches podem estar parcialmente escritos e não há segunda tentativa.
      */
-    virtual TemposDraftPrefillMTP executar(const std::vector<BlocoDraftPrefillUnidoMTP>& blocos,
-                                           uint32_t paginasOmitidasInicio = 0,
-                                           uint32_t paginasOmitidasFim = 0)=0;
-    /** @return double intervalo GPU (hipEvent) da última chamada, em ms @llmdoc Medida, não estimativa. */
-    virtual double ultimo_GPU_ms() const=0;
+    virtual void executar(const std::vector<BlocoDraftPrefillMTP>& blocos,uint32_t paginasOmitidasInicio = 0,
+                          uint32_t paginasOmitidasFim = 0)=0;
     /**
      * Liga (ou, com nulo, desliga) a entrada multimodal da requisição aberta para os próximos executar.
      * @param multimodal descritor de device da requisição, vivo até a próxima chamada; nulo = texto puro
      * @return void
-     * @throws std::runtime_error executor sem entrada multimodal com descritor não nulo
-     * @llmdoc O padrão aceita só o nulo. No executor HIP, a linha r do draft (token do slot comprimento + 1) recebe o
-     *   mesmo vetor que o alvo recebeu nesse slot e gira pelas posições T, H e W dele.
+     * @throws Não lança.
+     * @llmdoc A linha r do draft (token do slot comprimento + 1) recebe o mesmo vetor que o alvo recebeu nesse slot e
+     *   gira pelas posições T, H e W dele.
      */
-    virtual void definir_multimodal(const prefill_grande::EntradaMultimodalPrefill* multimodal) {
-        if (multimodal) throw std::runtime_error("multimodal input not implemented in this draft-prefill executor");
-    }
+    virtual void definir_multimodal(const prefill_grande::EntradaMultimodalPrefill* multimodal)=0;
 };
 
 /**
@@ -158,9 +185,8 @@ struct VinculosDraftPrefillBlocoMTP {
  * @return VinculosDraftPrefillBlocoMTP vínculos prontos para os kernels de bloco
  * @throws std::runtime_error vínculo ausente, repetido, com tipo, categoria ou tamanho divergente, endereço nulo ou
  *   caches fora da capacidade da tabela
- * @llmdoc Só metadados HOST. Os nomes são os do emissor do re-draft (runtime/redraft_mtp_395.py) e os do manifesto
- *   C:\mk395\build\REDRAFT-FORMAS-r1\redraft-m1.tsv. A identidade dos caches com o draft M1 já é exigida na ligação
- *   do re-draft (estados aliasados por nome).
+ * @llmdoc Só metadados HOST. A identidade dos caches com o draft M1 já é exigida na ligação do re-draft (estados
+ *   aliasados por nome).
  */
 template <class Ligacoes>
 inline VinculosDraftPrefillBlocoMTP resolver_draft_prefill_bloco(const Ligacoes& ligacoes,
@@ -290,12 +316,26 @@ struct OrcamentoDraftPrefillBlocoMTP {
  * @param capacidadeTokens maior chamada do alvo da rota grande (capacidade_tokens_prefill)
  * @return uint32_t min(capacidade, LINHAS_SUBBLOCO_DRAFT_PREFILL)
  * @throws std::runtime_error capacidade nula
- * @llmdoc O draft-prefill é planejado por sub-blocos de 2048 (planejar_draft_prefill_subblocos_mtp) e cada sub-bloco
+ * @llmdoc O draft-prefill é planejado por sub-blocos de 2048 (planejar_subblocos_draft_prefill) e cada sub-bloco
  *   tem no máximo 2048 linhas de draft; a arena não cresce com o pedaço de 8192.
  */
 inline uint32_t linhas_draft_prefill_bloco_por_capacidade(uint32_t capacidadeTokens) {
     if (!capacidadeTokens) throw std::runtime_error("block draft-prefill without capacity");
     return std::min(capacidadeTokens, LINHAS_SUBBLOCO_DRAFT_PREFILL);
+}
+
+/** @llmdoc Piso de sub-blocos por chamada. */
+constexpr size_t SEGMENTOS_MINIMOS_DRAFT_PREFILL=4;
+
+/**
+ * Sub-blocos da maior chamada que o laço pode montar: os estacionados (um por banco) e o pendente.
+ * @param capacidadeTokens maior chamada do alvo (prefill_pedaco_M8B)
+ * @param estacionaveis bancos de estacionamento reservados
+ * @return size_t max(SEGMENTOS_MINIMOS_DRAFT_PREFILL, (estacionaveis + 1) · ceil(capacidadeTokens / 2048))
+ */
+inline size_t segmentos_draft_prefill(uint32_t capacidadeTokens,size_t estacionaveis) noexcept {
+    return std::max<size_t>(SEGMENTOS_MINIMOS_DRAFT_PREFILL,(estacionaveis+1)*
+        ((size_t(capacidadeTokens)+LINHAS_SUBBLOCO_DRAFT_PREFILL-1)/LINHAS_SUBBLOCO_DRAFT_PREFILL));
 }
 
 /**
@@ -335,7 +375,7 @@ inline OrcamentoDraftPrefillBlocoMTP orcar_draft_prefill_bloco(uint32_t linhas, 
     };
     o.residuo = regiao(std::max(m * dimensoes_modelo::HC_LARGURA * 4, alinhar(m * dimensoes_modelo::ATENCAO_DIM * 2) +
                                 m * (dimensoes_modelo::INDEXADOR_CABECAS * dimensoes_modelo::INDEXADOR_DIM_CABECA) * 4));
-    o.normado = regiao(m * dimensoes_modelo::HC_LARGURA * 2);
+    o.normado = regiao(m * dimensoes_modelo::PASSO_NORMADO * 2);
     o.projecao = regiao(std::max(dimensoes_modelo::HC_RAMOS * m * dimensoes_modelo::OCULTO * 4,
                                  m * dimensoes_modelo::ATENCAO_LINHAS_ENTRADA * 4));
     o.normaEmbedding = regiao(m * dimensoes_modelo::OCULTO * 2);

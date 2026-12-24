@@ -14,7 +14,7 @@
  *   materializar os escores, e gravar a saída [token][cabeça·72 + d] em BF16.
  *
  * @package megakernel.native.gfx1151.visao
- * @llmdoc Fase própria, fora do programa estático do kernel persistente: o host (host_win/torre_visao_hip.h) lança
+ * @llmdoc Fase própria: o host (host_win/torre_visao_hip.h) lança
  *   estes kernels em sequência num fluxo. A referência é transformers/models/qwen4_exp/modeling_qwen4_exp.py:1684-2008:
  *   a ordem das operações segue a dela, com os operandos das GEMM e da atenção em BF16. Paridade com a referência é
  *   por tolerância, não por bits: o critério é o erro contra a referência FP32 não passar o da referência BF16 contra

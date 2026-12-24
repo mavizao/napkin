@@ -26,7 +26,7 @@ from pathlib import Path
 from llm_http_server.contract import Capabilities, ModelSwitchInProgress, Engine
 from llm_http_server.core.queue import MultiplexedQueue
 from llm_http_server.metrics.registry import Registry
-from napkin.server.motor.real import detectar_modo_gdn_mxfp4, identificar_modelo_ativo
+from napkin.server.motor.real import identificar_modelo_ativo
 from napkin.server.catalogo_modelos import (
     ControladorTrocaModelo,
     id_modelo_ativo,
@@ -172,7 +172,7 @@ class TestIdentificacaoModelo(unittest.TestCase):
                                 "num_experts_per_tok": 10, "hc_lowrank": 320},
             }), encoding="utf-8")
             info_fn = identificar_modelo_ativo(str(pasta_fn), r"C:\mk395\build\RMP16\mk395_motor.dll",
-                                               "batch", 4, 65536, "NPU_entrada")
+                                               4, 65536, "NPU_entrada", gdn_mxfp4_modo=0)
             self.assertEqual(info_fn["id"], "Qwen3.8-Flash-Next")
             self.assertEqual(info_fn["name"], "Qwen3.8-Flash-Next")
             self.assertEqual(info_fn["ui_family"], "qwen3.8-flash-next")
@@ -188,7 +188,7 @@ class TestIdentificacaoModelo(unittest.TestCase):
                                 "num_experts_per_tok": 8, "hc_lowrank": 256},
             }), encoding="utf-8")
             info_q4 = identificar_modelo_ativo(str(pasta_q4), r"C:\mk395\build\QWEN4-35B-A3B-20261208\mk395_motor.dll",
-                                               "batch", 4, 65536, "NPU_entrada")
+                                               4, 65536, "NPU_entrada", gdn_mxfp4_modo=0)
             self.assertEqual(info_q4["id"], "Qwen4-35B-A3B")
             self.assertEqual(info_q4["name"], "Qwen4-35B-A3B")
             self.assertEqual(info_q4["ui_family"], "qwen4-35b-a3b")
@@ -197,7 +197,7 @@ class TestIdentificacaoModelo(unittest.TestCase):
             self.assertEqual(info_q4["gdn_mxfp4_mode"], 0)
 
             info_fn_fast = identificar_modelo_ativo(str(pasta_fn), r"C:\mk395\build\FAST\mk395_motor.dll",
-                                                    "batch", 4, 65536, "NPU_entrada", gdn_mxfp4_modo=1)
+                                                    4, 65536, "NPU_entrada", gdn_mxfp4_modo=1)
             self.assertEqual(info_fn_fast["id"], "Qwen3.8-Flash-Next-fast")
             self.assertEqual(info_fn_fast["name"], "Qwen3.8-Flash-Next-fast")
             self.assertEqual(info_fn_fast["ui_family"], "qwen3.8-flash-next")
@@ -205,16 +205,12 @@ class TestIdentificacaoModelo(unittest.TestCase):
             self.assertEqual(info_fn_fast["gdn_mxfp4_mode"], 1)
 
             info_q4_fast = identificar_modelo_ativo(str(pasta_q4), r"C:\mk395\build\FAST\mk395_motor.dll",
-                                                    "batch", 4, 131072, "NPU_entrada", gdn_mxfp4_modo=3)
+                                                    4, 131072, "NPU_entrada", gdn_mxfp4_modo=3)
             self.assertEqual(info_q4_fast["id"], "Qwen4-35B-A3B-fast")
             self.assertEqual(info_q4_fast["name"], "Qwen4-35B-A3B-fast")
             self.assertEqual(info_q4_fast["ui_family"], "qwen4-35b-a3b")
             self.assertTrue(info_q4_fast["gdn_mxfp4"])
             self.assertEqual(info_q4_fast["gdn_mxfp4_mode"], 3)
-
-            self.assertEqual(detectar_modo_gdn_mxfp4({"ambiente_diagnostico": {"MK395_GDN_MXFP4": "3"}}, []), 3)
-            self.assertEqual(detectar_modo_gdn_mxfp4({"ambiente_diagnostico": {}}, ["gdn_mxfp4=1"]), 1)
-            self.assertEqual(detectar_modo_gdn_mxfp4({}, []), 0)
 
     def test_id_modelo_ativo_propaga_erro_da_leitura(self) -> None:
         """Erro de `model_metadata()` ou `state()` sobe; o ID nunca vira o modelo padrão por causa de uma falha.
@@ -252,18 +248,6 @@ class TestIdentificacaoModelo(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "state unavailable"):
             id_modelo_ativo(SoEstado())
 
-    def test_detectar_checkpoints_reais_no_disco_se_presentes(self) -> None:
-        """Confere detecção direta nos diretórios reais `C:\\mk395\\pesos*` quando acessíveis."""
-        fn_ok = Path(r"C:\mk395\pesos\config.json") if os.name == "nt" else Path("/mnt/c/mk395/pesos/config.json")
-        q4_ok = (Path(r"C:\mk395\pesos-qwen4-35b-a3b\config.json") if os.name == "nt"
-                 else Path("/mnt/c/mk395/pesos-qwen4-35b-a3b/config.json"))
-        if fn_ok.is_file():
-            res = identificar_modelo_ativo(r"C:\mk395\pesos", None, "batch", 4, 65536)
-            self.assertEqual(res["name"], "Qwen3.8-Flash-Next")
-        if q4_ok.is_file():
-            res = identificar_modelo_ativo(r"C:\mk395\pesos-qwen4-35b-a3b", None, "batch", 4, 65536)
-            self.assertEqual(res["name"], "Qwen4-35B-A3B")
-
 
 class TestExtracaoAnexosHTTP(unittest.TestCase):
     """Valida `/api/attachments/extract`, `/api/state` e `/v1/models` em servidor HTTP real."""
@@ -291,7 +275,7 @@ class TestExtracaoAnexosHTTP(unittest.TestCase):
         self.controlador = ControladorTrocaModelo(
             caminho_catalogo=self.catalogo_path,
             caminho_estado=self.estado_troca_path,
-            executor=lambda entrada, rotulo, pasta, estado_arq: self.trocas_disparadas.append((entrada["production"], rotulo)),
+            executor=lambda entrada, rotulo: self.trocas_disparadas.append((entrada["production"], rotulo)),
             habilitar_troca=True,
         )
         self.servidor = montar_servidor(self.motor, self.registro, self.controlador)

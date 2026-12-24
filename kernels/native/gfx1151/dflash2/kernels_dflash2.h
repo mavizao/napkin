@@ -1333,27 +1333,20 @@ __global__ void __launch_bounds__(128) dflash2_qkv_rope_attn_swa_w32(const uint1
 }
 
 // =================================================================================================
-// 6. Cabeça podada INT8 Top-16 nas GAMMA = 7 linhas de máscara + CandidateSelector (wave32)
+// 6. Cabeça podada Top-16 nas GAMMA = 7 linhas de máscara + CandidateSelector (wave32)
 // =================================================================================================
 
-/** Número de blocos INT8 de 128 threads na Fase 1 do fallback INT8 Top-16 (80 blocos = 2 por CU em 40 CUs). */
-inline constexpr int DF2_CABECA_BLOCOS = 80;
-/** Blocos extras reservados para a cauda privada INT8 (escala máxima de alocação `parc_ids_dev_`/`parc_vals_dev_`). */
-inline constexpr int DF2_CABECA_BLOCOS_CAUDA = 6;
-/** Total máximo de blocos parciais alocados para a Fase 2 (`80 + 6 = 86`). */
-inline constexpr int DF2_CABECA_BLOCOS_MAX = DF2_CABECA_BLOCOS + DF2_CABECA_BLOCOS_CAUDA;
-
-/** Blocos extras de `seletor_h_proj` (`256 / 16 = 16` tiles Split-K4 de 4 ondas) no fallback INT8 de 128 threads. */
-inline constexpr int DF2_SELETOR_H_BLOCOS = SELETOR_RANK_DF2 / 16;
+/** Tiles Split-K4 de 4 ondas de `seletor_h_proj` (`256 / 16 = 16`). */
+inline constexpr int DF2_SELETOR_H_TILES = SELETOR_RANK_DF2 / 16;
 
 /** Blocos MXFP4 de 256 threads (8 ondas) na Fase 1 híbrida Top-16 (40 CTAs × 8 ondas = 320 ondas, Occ 3 -> 6). */
 inline constexpr int DF2_CABECA_BLOCOS_MX = 40;
 /** Blocos extras de 256 threads (8 ondas) da cauda privada INT8 (3 CTAs × 8 ondas × 11 tiles = 264 tiles = 4224 linhas). */
 inline constexpr int DF2_CABECA_BLOCOS_CAUDA_MX = 3;
-/** Total máximo de blocos parciais de 256 threads na Fase 1 híbrida (`40 + 3 = 43 <= DF2_CABECA_BLOCOS_MAX`). */
+/** Blocos parciais de 256 threads na Fase 1 híbrida (`40 + 3 = 43`). */
 inline constexpr int DF2_CABECA_BLOCOS_MAX_MX = DF2_CABECA_BLOCOS_MX + DF2_CABECA_BLOCOS_CAUDA_MX;
 /** Blocos de 256 threads de `seletor_h_proj` (`16` tiles Split-K4 / `2` tiles por CTA de 8 ondas = `8` blocos). */
-inline constexpr int DF2_SELETOR_H_BLOCOS_MX = DF2_SELETOR_H_BLOCOS / 2;
+inline constexpr int DF2_SELETOR_H_BLOCOS_MX = DF2_SELETOR_H_TILES / 2;
 
 /**
  * Insere candidato `(cand_v, cand_id)` em `val_arr[0..15]` / `id_arr[0..15]` na LDS em ordem decrescente estrita
@@ -1397,7 +1390,8 @@ __device__ __forceinline__ void df2_inserir_topk16_lds(float* val_arr, int32_t* 
  * Fase 1 híbrida MXFP4 + Cauda Privada INT8 Top-16 nas `GAMMA = 7` linhas de máscara `[1..7]` usando WMMA `16×16×16`.
  *
  * @param oculto_norm saída normalizada final BF16 `[8, H]` (consome linhas `1..7`)
- * @param base_peso_mx pesos MXFP4 `[N_mx/16][H/32][16][16 B]` de `BaseCabecaDraftMXFP4HIP` (65.536 linhas)
+ * @param base_peso_mx pesos MXFP4 de `BaseCabecaDraftMXFP4HIP` (65.536 linhas), em ladrilhos `[H/32][16][16 B]` a cada
+ *   `PASSO_LADRILHO_CABECA` bytes
  * @param base_esc_e8m0 escalas E8M0 `[N_mx/16][H/32][16 B]`
  * @param base_mapa_mx mapa de IDs originais `I32 [N_mx]`
  * @param n_base_mx número de linhas da base MXFP4 (`65536`)
@@ -1457,12 +1451,12 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
         const int sub_tile = onda >> 2;
         const int onda_sk = onda & 3;
         const int tile_sel = blk_sel * 2 + sub_tile;
-        const int tile_clamp = min(tile_sel, DF2_SELETOR_H_BLOCOS - 1);
+        const int tile_clamp = min(tile_sel, DF2_SELETOR_H_TILES - 1);
         auto* s_parcial = reinterpret_cast<float(*)[BLOCO_T_DF2][16]>(&s_val[0][0][0]) + sub_tile * 3;
         f3_gdn::v8f32 acc;
         df2_acumular_tile_splitk4<K>(sel_w_u4, sel_esc_e8m0, oculto_norm, tile_clamp, BLOCO_T_DF2, s_parcial, acc,
                                      onda_sk);
-        if (onda_sk == 0 && tile_sel < DF2_SELETOR_H_BLOCOS) {
+        if (onda_sk == 0 && tile_sel < DF2_SELETOR_H_TILES) {
             const int n = tile_sel * 16 + l16;
 #pragma unroll
             for (int i = 0; i < (BLOCO_T_DF2 / 2); ++i) {
@@ -1495,9 +1489,9 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
     if (int(blockIdx.x) < DF2_CABECA_BLOCOS_MX) {
         const int num_tiles = n_base_mx >> 4;
         for (int tile = int(blockIdx.x) * N_WAVES + onda; tile < num_tiles; tile += DF2_CABECA_BLOCOS_MX * N_WAVES) {
-            const size_t base_e = (size_t(tile) * GRUPOS_K + size_t(metade)) * 16u + size_t(l16);
-            const uint8_t* pw = base_peso_mx + base_e * 16u;
-            const uint8_t* pe = base_esc_e8m0 + base_e;
+            const size_t no_ladrilho = size_t(metade) * 16u + size_t(l16);
+            const uint8_t* pw = base_peso_mx + size_t(tile) * lote_real_m16::PASSO_LADRILHO_CABECA + no_ladrilho * 16u;
+            const uint8_t* pe = base_esc_e8m0 + size_t(tile) * GRUPOS_K * 16u + no_ladrilho;
 
             uint4 w_meu = f3moe::carregar_peso<true>(pw);
             uint32_t e_meu = f3moe::carregar_escala<false>(pe);
@@ -1658,196 +1652,12 @@ __global__ void __launch_bounds__(256) dflash2_cabeca_mxfp4_topk16_fase1_w32(
 }
 
 /**
- * Fase 1 da cabeça podada INT8 Top-16 nas `GAMMA = 7` linhas de máscara `[1..7]` usando WMMA `16×16×16`.
- *
- * @param oculto_norm saída normalizada final BF16 `[8, H]` (consome linhas `1..7`)
- * @param cabeca_peso pesos INT8 `[N_cab, H]` da cabeça podada residente (ou cheia)
- * @param cabeca_escala escalas FP32 `[N_cab]`
- * @param cabeca_mapa mapa de IDs originais `I32 [N_cab]` (`nullptr` se cabeça cheia)
- * @param ctrl controle device contendo `cabeca_linhas` (`N_cab`)
- * @param parc_ids saída parcial Top-16 IDs `[DF2_CABECA_BLOCOS, GAMMA_DF2, 16]`
- * @param parc_vals saída parcial Top-16 logits FP32 `[DF2_CABECA_BLOCOS, GAMMA_DF2, 16]`
- * @param sel_w_u4 pesos MXFP4 de `seletor_h_proj` `[16][H/32][16][16 B]`
- * @param sel_esc_e8m0 escalas E8M0 de `seletor_h_proj`
- * @param sel_h_out saída BF16 `[8, 256]` de `seletor_h_proj`
- * @return void
- * @llmdoc Grid `(DF2_CABECA_BLOCOS + DF2_SELETOR_H_BLOCOS)` × `128` (4 waves32). Blocos `0..79` varrem a cabeça INT8
- *   com WMMA `16×16×16` e os `16` blocos finais executam `seletor_h_proj` Split-K4 em paralelo.
- */
-__global__ void __launch_bounds__(128) dflash2_cabeca_podada_topk16_fase1_w32(
-    const uint16_t* __restrict__ oculto_norm,
-    const int8_t* __restrict__ cabeca_peso,
-    const float* __restrict__ cabeca_escala,
-    const int32_t* __restrict__ cabeca_mapa,
-    const ControlePassoDFlash2Dev* __restrict__ ctrl,
-    int32_t* __restrict__ parc_ids,
-    float* __restrict__ parc_vals,
-    const uint8_t* __restrict__ sel_w_u4,
-    const uint8_t* __restrict__ sel_esc_e8m0,
-    uint16_t* __restrict__ sel_h_out) {
-    constexpr int K = OCULTO_DF2;
-    constexpr int NBLOCOS64 = K / 64;
-    constexpr int N_WAVES = 4;
-
-    __shared__ uint16_t x_lds[GAMMA_DF2][K];
-    __shared__ float s_val[N_WAVES][GAMMA_DF2][16];
-    __shared__ int32_t s_id[N_WAVES][GAMMA_DF2][16];
-    static_assert(sizeof(s_val) >= 3u * BLOCO_T_DF2 * 16u * sizeof(float), "s_val must hold Split-K4 s_parcial");
-
-    const int tid = int(threadIdx.x);
-    const int onda = tid >> 5;
-    const int lane = tid & 31;
-    const int l16 = lane & 15;
-    const int metade = lane >> 4;
-
-    if (int(blockIdx.x) >= DF2_CABECA_BLOCOS) {
-        const int tile_sel = int(blockIdx.x) - DF2_CABECA_BLOCOS;
-        if (tile_sel >= DF2_SELETOR_H_BLOCOS) return;
-        auto* s_parcial = reinterpret_cast<float(*)[BLOCO_T_DF2][16]>(&s_val[0][0][0]);
-        f3_gdn::v8f32 acc;
-        df2_acumular_tile_splitk4<K>(sel_w_u4, sel_esc_e8m0, oculto_norm, tile_sel, BLOCO_T_DF2, s_parcial, acc);
-        if (onda == 0) {
-            const int n = tile_sel * 16 + l16;
-#pragma unroll
-            for (int i = 0; i < (BLOCO_T_DF2 / 2); ++i) {
-                const int m = 2 * i + metade;
-                const float soma = (acc[i] + s_parcial[0][m][l16]) +
-                                   (s_parcial[1][m][l16] + s_parcial[2][m][l16]);
-                sel_h_out[size_t(m) * size_t(SELETOR_RANK_DF2) + size_t(n)] = df2_f32_para_bf16_rne(soma);
-            }
-        }
-        return;
-    }
-    const int n_cab = ctrl->cabeca_linhas;
-    if (n_cab <= 0) {
-        if (onda == 0 && l16 < 16 && metade == 0) {
-            for (int g = 0; g < GAMMA_DF2; ++g) {
-                const size_t base_out = (size_t(blockIdx.x) * size_t(GAMMA_DF2) + size_t(g)) * 16u;
-                parc_ids[base_out + size_t(l16)] = -1;
-                parc_vals[base_out + size_t(l16)] = -INFINITY;
-            }
-        }
-        return;
-    }
-
-    // 1) Carrega as 7 linhas de máscara [1..7] UMA única vez na LDS (7 * 2560 * 2 B = 35 KiB <= 64 KiB).
-    constexpr int TOTAL_U4 = (GAMMA_DF2 * K) / 8;
-    const uint4* src_u4 = reinterpret_cast<const uint4*>(oculto_norm + size_t(K));  // pula linha 0 (âncora)
-    uint4* dst_u4 = reinterpret_cast<uint4*>(&x_lds[0][0]);
-    for (int i = tid; i < TOTAL_U4; i += 128) dst_u4[i] = src_u4[i];
-    __syncthreads();
-
-    // Top-16 local por onda: cada lane l16 (0..15) guarda 1 slot do Top-16 para cada posição g em 0..6!
-    // Como l16 = 0..15 e metade = 0..1: lane 0..15 calcula m pares {0,2,4,6}, lane 16..31 calcula {1,3,5}.
-    // Mantemos um heap/top-4 por lane por posição e fundimos no final do bloco: aqui usamos top-16 direto por onda
-    // em LDS `s_val[onda][g][16]` (atualizado apenas quando o max do tile supera o 16º elemento atual!).
-    if (metade == 0) {
-#pragma unroll
-        for (int g = 0; g < GAMMA_DF2; ++g) {
-            s_val[onda][g][l16] = -INFINITY;
-            s_id[onda][g][l16] = -1;
-        }
-    }
-    __syncthreads();
-
-    const int num_tiles = (n_cab + 15) >> 4;
-    const int m_linha = min(l16, GAMMA_DF2 - 1);
-    const uint16_t* pa_lds = &x_lds[m_linha][0];
-
-    for (int tile = int(blockIdx.x) * N_WAVES + onda; tile < num_tiles; tile += DF2_CABECA_BLOCOS * N_WAVES) {
-        const int n_row = tile * 16 + l16;
-        const int n_clamp = min(n_row, n_cab - 1);
-        const int8_t* pl = cabeca_peso + size_t(n_clamp) * size_t(K) + 32 * metade;
-
-        f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll 1
-        for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
-            const int kf = g64 * 64;
-            const auto* p64 = reinterpret_cast<const f3_gdn::v4i32*>(pl + kf);
-            const f3_gdn::v4i32 c0 = f3_gdn::carregar_peso<true>(p64 + 0);
-            const f3_gdn::v4i32 c1 = f3_gdn::carregar_peso<true>(p64 + 1);
-
-            const f3_gdn::v16i16 b0 = f3_gdn::ler_fragmento(pa_lds + kf + 0);
-            const f3_gdn::v16i16 b1 = f3_gdn::ler_fragmento(pa_lds + kf + 16);
-            const f3_gdn::v16i16 b2 = f3_gdn::ler_fragmento(pa_lds + kf + 32);
-            const f3_gdn::v16i16 b3 = f3_gdn::ler_fragmento(pa_lds + kf + 48);
-
-            // Incondicional em wave32 cheia (nunca dentro de metade ? ... : ...).
-            f3_gdn::v4i32 o0, o1;
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-                o0[i] = __builtin_amdgcn_permlanex16(c0[i], c0[i], 0x76543210u, 0xfedcba98u, false, false);
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-                o1[i] = __builtin_amdgcn_permlanex16(c1[i], c1[i], 0x76543210u, 0xfedcba98u, false, false);
-
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, f3_gdn::int8_para_bf16(metade ? o0 : c0), acc);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, f3_gdn::int8_para_bf16(metade ? c0 : o0), acc);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, f3_gdn::int8_para_bf16(metade ? o1 : c1), acc);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, f3_gdn::int8_para_bf16(metade ? c1 : o1), acc);
-        }
-
-        const float esc = cabeca_escala[n_clamp];
-        const int32_t tok_id = (n_row < n_cab) ? (cabeca_mapa ? cabeca_mapa[n_row] : n_row) : -1;
-
-        // Inserção rápida no Top-16 da onda: checagem por máscara de ballot evita trabalho em >98% dos tiles!
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int g = 2 * i + metade;
-            const bool valido = (g < GAMMA_DF2) && (n_row < n_cab);
-            const float val = valido ? (acc[i] * esc) : -INFINITY;
-
-            for (int mh = 0; mh < 2; ++mh) {
-                const int g_alvo = 2 * i + mh;
-                if (g_alvo >= GAMMA_DF2) continue;
-                const float piso = s_val[onda][g_alvo][15];
-                const int32_t id_piso = s_id[onda][g_alvo][15];
-                const bool passa = (metade == mh) && valido &&
-                                   (val > piso || (val == piso && tok_id < id_piso));
-                uint32_t mask = uint32_t(__ballot(passa));
-                while (mask != 0u) {
-                    const int src_lane = __ffs(mask) - 1;
-                    mask &= (mask - 1u);
-                    const float cand_v = __uint_as_float(
-                        uint32_t(__builtin_amdgcn_readlane(__float_as_uint(val), src_lane)));
-                    const int32_t cand_id = __builtin_amdgcn_readlane(tok_id, src_lane);
-                    if (lane == 0) df2_inserir_topk16_lds(s_val[onda][g_alvo], s_id[onda][g_alvo], cand_v, cand_id);
-                }
-            }
-        }
-    }
-
-    __syncthreads();
-
-    // Reduz as 4 ondas do bloco diretamente em s_val[0][g] / s_id[0][g] na LDS (0 B/lane spill) e publica em parc_*.
-    if (tid < GAMMA_DF2) {
-        const int g = tid;
-        for (int w = 1; w < N_WAVES; ++w) {
-            for (int k = 0; k < 16; ++k) {
-                const float cv = s_val[w][g][k];
-                const int32_t ci = s_id[w][g][k];
-                if (cv < s_val[0][g][15] || ci < 0) break;
-                df2_inserir_topk16_lds(s_val[0][g], s_id[0][g], cv, ci);
-            }
-        }
-    }
-    __syncthreads();
-    if (onda == 0 && l16 < 16 && metade == 0) {
-        for (int g = 0; g < GAMMA_DF2; ++g) {
-            const size_t base_out = (size_t(blockIdx.x) * size_t(GAMMA_DF2) + size_t(g)) * 16u;
-            parc_ids[base_out + size_t(l16)] = s_id[0][g][l16];
-            parc_vals[base_out + size_t(l16)] = s_val[0][g][l16];
-        }
-    }
-}
-
-/**
  * Redução Top-16 global das `GAMMA = 7` posições fundida com a caminhada sequencial do `CandidateSelector` em 1 CTA.
  *
  * @param ctrl controle device contendo `ancora_id`
  * @param parc_ids IDs parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
  * @param parc_vals logits parciais `[n_blocos, GAMMA_DF2, 16]` produzidos pela Fase 1
- * @param n_blocos quantidade de blocos parciais da Fase 1 (`80` ou `86`)
+ * @param n_blocos quantidade de blocos parciais da Fase 1 (`43`)
  * @param h_proj projeção do seletor BF16 `[8, 256]` (usa linhas `1..7`)
  * @param pred_codebook dicionário predecessor BF16 `[VOCAB, 256]`
  * @param succ_codebook dicionário sucessor BF16 `[VOCAB, 256]`

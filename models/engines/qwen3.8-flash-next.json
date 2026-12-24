@@ -9,37 +9,15 @@
   },
   "argv": [
     "modo=serve",
-    "draft_cabeca=inteira",
     "contexto={contexto}",
     "quente_linhas={quente_linhas}",
     "prefill_grande=2048",
-    "prefill_CPU=15",
-    "prefill_CPU_modo=antecipado",
-    "prefill_blocos=80",
-    "perfil_395=desligado",
-    "perfil_prefill=desligado",
-    "diagnostico_prefill_MOE=desligado",
-    "draft_prefill_formas=16,32,64",
-    "prefill_publicacao_engram=fluxo",
     "draft_selecao={pacote}\\draft-selection\\ids.i32le",
-    "draft_selecao_manifesto={pacote}\\draft-selection\\manifesto.json",
-    "draft_selecao_texto=sim",
-    "modo_serve=24604",
-    "prefill_zeragem=apos_entrada_camada0",
-    "prefill_tokens=fixados",
-    "prefill_engram_inicio=antes_ligacao",
-    "prefill_ligacao=reaproveitada",
-    "prefill_misturador_final=ultimo_ladrilho",
     "prefill_M8B=sim",
-    "lote_drafts_juntos=nao",
-    "draft_prefill_caminho=bloco",
-    "lote_zeragem=alcance",
-    "lote_estacionamento_sozinha=1",
+    "lote_adaptativo_streak=3",
     "prefill_NPU=entrada",
     "prefill_NPU_camadas=0",
     "prefill_NPU_diretorio={pacote}\\npu",
-    "prefill_NPU_fontes=c153123cdb85bab220b4cc125b73b50edbb72443c84b160c38df2349bd8569a0",
-    "prefill_preparo_B=antecipado_faixa_apos_X",
     "gdn_mxfp4={gdn_mxfp4}",
     "mxfp4_delta_e8m0=sim",
     "imagem_linhas_max=2048",
@@ -47,29 +25,23 @@
   ],
   "programas": {
     "524288": {
-      "nativo": true,
       "yarn_fator": 2.0,
       "quente_linhas": 10500000
     },
     "262144": {
-      "nativo": true,
       "quente_linhas": 10500000
     },
     "131072": {
-      "nativo": true,
       "quente_linhas": 10500000
     },
     "65536": {
-      "nativo": true,
       "quente_linhas": 10500000
     }
   },
   "opcoes_por_vagas": {
     "1": [],
     "2": [],
-    "4": [
-      "lote_subconjuntos=j2j3"
-    ]
+    "4": []
   },
   "dflash2": "dflash2",
   "memoria": {

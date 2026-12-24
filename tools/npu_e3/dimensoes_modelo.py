@@ -1,4 +1,4 @@
-"""Leitor Python das dimensões do modelo: a fonte é `native/gfx1151/dimensoes_modelo.h`, sem cópia dos valores.
+"""Leitor Python das dimensões do modelo: a fonte é `kernels/native/gfx1151/dimensoes_modelo.h`, sem cópia dos valores.
 
 Responsabilidades:
   - ler, no lugar da linha `#include "modelos/modelo_escolhido.h"` do cabeçalho, o arquivo de bases do modelo pedido
@@ -38,20 +38,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
-_RAIZ_NAPKIN = Path(__file__).resolve().parents[2]
-_CAB_NAPKIN = _RAIZ_NAPKIN / "kernels" / "native" / "gfx1151" / "dimensoes_modelo.h"
-CABECALHO = _CAB_NAPKIN if _CAB_NAPKIN.is_file() else (Path(__file__).resolve().parents[1] / "native" / "gfx1151" / "dimensoes_modelo.h")
+CABECALHO = Path(__file__).resolve().parents[2] / "kernels" / "native" / "gfx1151" / "dimensoes_modelo.h"
 # Variável de ambiente que escolhe o modelo de DIMENSOES (nome do modelo; ausente = MODELO_PADRAO).
 VARIAVEL_MODELO = "MK395_MODELO"
-PREFIXO_MACRO = "MK395_MODELO_"
 # Modelo do `#else` de modelos/modelo_escolhido.h: o que o compilador toma sem macro e este leitor sem modelo.
 MODELO_PADRAO = "qwen3.8-flash-next"
 # Linha do cabeçalho que inclui a escolha por macro; o leitor lê no lugar dela o arquivo de bases do modelo pedido.
 INCLUSAO_ESCOLHA = '#include "modelos/modelo_escolhido.h"'
-# Linhas aceitas do cabeçalho: a constante e os static_assert de coerência (divisão exata e comparação == ou >=).
+# Linha de constante aceita no cabeçalho e no arquivo de bases.
 LINHA = re.compile(r"^inline constexpr (?:int|uint32_t|uint64_t) ([A-Z][A-Z0-9_]*) = ([^;]+);$")
-DIVISAO_EXATA = re.compile(r'^static_assert\((.+) % (.+) == 0, "([^"]*)"\);$')
-COMPARACAO = re.compile(r'^static_assert\((.+) (==|>=) (.+), "([^"]*)"\);$')
 LITERAL_INTEIRO = re.compile(r"^[0-9]+$")
 NOME_MODELO = re.compile(r"^[a-z0-9]+(?:[.\-][a-z0-9]+)*$")
 
@@ -80,18 +75,6 @@ def arquivo_do_modelo(nome: str) -> str:
     if type(nome) is not str or NOME_MODELO.match(nome) is None:
         raise ValueError(f"nome de modelo fora da forma: {nome!r}")
     return "modelos/" + re.sub(r"[.\-]", "_", nome) + ".h"
-
-
-def macro_do_modelo(nome: str) -> str:
-    """Macro de pré-processador que escolhe o arquivo de bases de um modelo.
-
-    @param nome nome do modelo
-    @return "MK395_MODELO_<NOME DO ARQUIVO EM MAIÚSCULAS>"
-    @throws ValueError nome fora da forma
-    @llmdoc Para o MODELO_PADRAO a macro também escolhe o modelo certo (cai no `#else` de modelo_escolhido.h), mas a
-        receita de hoje não a passa.
-    """
-    return PREFIXO_MACRO + Path(arquivo_do_modelo(nome)).stem.upper()
 
 
 def modelo_do_ambiente() -> str | None:

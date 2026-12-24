@@ -50,21 +50,6 @@ def sistema_atual() -> str:
     return "windows" if eh_windows() else "linux"
 
 
-def releases_por_sistema(molde: dict) -> dict[str, dict]:
-    """Lê a seção `release` do molde como `{sistema: seção}`.
-
-    @param molde Molde do modelo.
-    @return dict[str, dict] Uma seção `{tag, partes, binarios[, requisitos]}` por sistema publicado; vazio sem release.
-    @llmdoc Aceita o formato anterior, uma seção única com `tag` na raiz: o sistema dela sai dos nomes dos binários
-            (`.dll`/`.exe` = Windows).
-    """
-    secao = molde.get("release") or {}
-    if "tag" not in secao:
-        return dict(secao)
-    windows = any(nome.endswith((".dll", ".exe")) for nome in secao["binarios"])
-    return {"windows" if windows else "linux": secao}
-
-
 class EscritorPartes(io.RawIOBase):
     """Arquivo de escrita que corta o fluxo em partes de tamanho fixo e calcula o SHA-256 de cada uma.
 
@@ -273,7 +258,7 @@ def montar_release(modelo_id: str, origem: Path, pasta_build: Path, saida: Path,
     secao = {"tag": tag, "partes": escritor.partes, "binarios": binarios, **requisitos}
     (saida / f"{prefixo}.json").write_text(json.dumps({"modelo": modelo_id, "sistema": sistema_atual(), **secao},
                                                       indent=2) + "\n", encoding="utf-8")
-    molde["release"] = dict(sorted({**releases_por_sistema(molde), sistema_atual(): secao}.items()))
+    molde["release"] = dict(sorted({**molde.get("release", {}), sistema_atual(): secao}.items()))
     caminho_molde = pacote.caminho_molde(modelo_id)
     temporario = caminho_molde.with_name(caminho_molde.name + ".tmp")
     temporario.write_text(json.dumps(molde, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -563,7 +548,7 @@ def garantir_pacote(modelo_id: str, pasta_pacote: Path, pasta_pesos: Path, pasta
 
     molde = pacote.carregar_molde(modelo_id)
     faltas = pacote.conferir_pacote(molde, pasta_pacote, pasta_pesos=pasta_pesos)
-    releases = releases_por_sistema(molde)
+    releases = molde.get("release")
     if not releases:
         if not faltas:
             print(f"Engine package of {modelo_id} already installed in {pasta_pacote}")

@@ -98,7 +98,7 @@ $codigoDoctor = $LASTEXITCODE
 
 Write-Host 'Choosing the largest model that fits'
 & $python -m napkin pull --recommend-only
-if ($LASTEXITCODE -ne 0) { Parar 'no measured model fits this machine (see the doctor output above).' }
+if ($LASTEXITCODE -ne 0) { Parar 'no model fits this machine (see the doctor output above).' }
 Write-Host "Installation done. Next step (Quickstart step 2), from ${Raiz}: .\napkin pull"
 Write-Host 'After a git pull, run this installer again: a new version may need new Python packages.'
 exit $codigoDoctor

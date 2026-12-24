@@ -21,7 +21,6 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -36,23 +35,6 @@ COR_BORDA = "#2c3a52"
 COR_TEXTO = "#e6edf3"
 COR_SUBTEXTO = "#9aa7b8"
 
-PALETA_CARGAS = {
-    "prose": "#38bdf8",
-    "repetitive_prose": "#2dd4bf",
-    "code_creation": "#f59e0b",
-    "repetitive_code_creation": "#ef4444",
-    "code_edit": "#a855f7",
-    "repetitive_code_edit": "#22c55e",
-}
-
-ROTULOS_CARGAS = {
-    "prose": "Prose",
-    "repetitive_prose": "Rep. Prose",
-    "code_creation": "Code Creation",
-    "repetitive_code_creation": "Rep. Code",
-    "code_edit": "Code Edit",
-    "repetitive_code_edit": "Rep. Edit",
-}
 
 ORDEM_CARGAS = (
     "prose",
@@ -138,10 +120,9 @@ def indexar_celulas(dados: dict) -> dict[tuple[str, int, int, str], dict]:
     return indice
 
 
-def gerar_grafico_01_decode_scaling(dados: dict, indice: dict) -> Path:
+def gerar_grafico_01_decode_scaling(indice: dict) -> Path:
     """Gera `01_decode_scaling_b1_to_b4.png` com decode médio (`avg`) e picos (`max tok/s`) em `B=1, 2, 4`.
 
-    @param dados Estrutura JSON oficial.
     @param indice Índice de células `cold`.
     @return Path Caminho do PNG gravado.
     @llmdoc Compara lado a lado `--fast` (`MK395_GDN_MXFP4=6`) e `Normal` (`INT8`), destacando picos de `140.6` e `235.6 tok/s`.
@@ -286,10 +267,9 @@ def _distribuir_posicoes_y(valores: list[float], passo_minimo: float) -> list[fl
     return resultado
 
 
-def gerar_grafico_02_context_scaling(dados: dict, indice: dict) -> Path:
+def gerar_grafico_02_context_scaling(indice: dict) -> Path:
     """Gera `02_context_scaling_0_to_32k.png` mostrando estabilidade de decode de `0` até `32k` tokens.
 
-    @param dados Estrutura JSON oficial.
     @param indice Índice de células `cold`.
     @return Path Caminho do PNG gravado.
     @llmdoc Usa o corpus real de Domínio Público (`cached_tokens = 0`) em `B=1` e `B=4` no modo `--fast`.
@@ -383,10 +363,9 @@ def gerar_grafico_02_context_scaling(dados: dict, indice: dict) -> Path:
     return destino
 
 
-def gerar_grafico_03_cold_prefill(dados: dict, indice: dict) -> Path:
+def gerar_grafico_03_cold_prefill(indice: dict) -> Path:
     """Gera `03_cold_prefill_85w.png` com cold prefill `100%` frio (`cached_tokens = 0`) a 85 W.
 
-    @param dados Estrutura JSON oficial.
     @param indice Índice de células `cold`.
     @return Path Caminho do PNG gravado.
     @llmdoc Painel esquerdo: Qwen3.8-Flash-Next (`4k, 8k, 32k`, `--fast` vs Normal, avg e max); painel direito:
@@ -607,9 +586,9 @@ def principal() -> None:
     dados = carregar_dados()
     indice = indexar_celulas(dados)
     saidas = [
-        gerar_grafico_01_decode_scaling(dados, indice),
-        gerar_grafico_02_context_scaling(dados, indice),
-        gerar_grafico_03_cold_prefill(dados, indice),
+        gerar_grafico_01_decode_scaling(indice),
+        gerar_grafico_02_context_scaling(indice),
+        gerar_grafico_03_cold_prefill(indice),
         gerar_grafico_04_memoria_e_kernels(dados),
     ]
     for s in saidas:

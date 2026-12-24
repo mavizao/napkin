@@ -18,9 +18,7 @@
 #error "memoria_processo_posix.h: POSIX/Linux only"
 #endif
 
-#if !defined(MK395_SEM_HIP)
 #include <hip/hip_runtime_api.h>
-#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -104,12 +102,10 @@ inline std::filesystem::path localizar_device_amdgpu() {
  */
 inline LUID luid_do_dispositivo() {
     LUID l{};
-#if !defined(MK395_SEM_HIP)
     hipDeviceProp_t p{};
     if(hipGetDeviceProperties(&p,0)!=hipSuccess) throw std::runtime_error("hipGetDeviceProperties for the adapter");
     l.LowPart=uint32_t(p.pciBusID);
     l.HighPart=int32_t(p.pciDomainID);
-#endif
     return l;
 }
 
@@ -125,13 +121,11 @@ inline LUID luid_do_dispositivo() {
 inline MemoriaProcesso medir_memoria_processo(const LUID& luid) {
     (void)luid;
     MemoriaProcesso m;
-#if !defined(MK395_SEM_HIP)
     if(hipDeviceSynchronize()!=hipSuccess) throw std::runtime_error("hipDeviceSynchronize for the memory measurement");
     size_t livre=0,total=0;
     if(hipMemGetInfo(&livre,&total)!=hipSuccess) throw std::runtime_error("hipMemGetInfo for the memory measurement");
     m.livre_GPU=uint64_t(livre);
     m.total_GPU=uint64_t(total);
-#endif
     const auto dev=detalhe_mem_posix::localizar_device_amdgpu();
     if(!dev.empty()) {
         uint64_t vram_usada=0,gtt_usada=0,vram_total=0,gtt_total=0;

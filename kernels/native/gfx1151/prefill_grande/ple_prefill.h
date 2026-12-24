@@ -8,7 +8,7 @@
  * - expor uma cadeia HIP ordenada sem sincronização ou alocação implícita.
  *
  * @package megakernel.prefill_grande
- * @llmdoc Leiautes e ordem aritmética vêm de operacoes_ple.h. A diferença é a
+ * @llmdoc A ordem aritmética é a do decode; a diferença é a
  *   indexação global do bloco: tokens anteriores são lidos do tensor normado,
  *   com RNE BF16, não de histórico sendo escrito por outro bloco. A publicação
  *   tem lançamento separado. A aprovação numérica de cada forma pertence às
@@ -16,9 +16,7 @@
  *   A cadeia depois das duas densas tem três kernels: normar_porta_PLE (norma da
  *   chave, norma da consulta, gate e norma conv por linha), convoluir_fechar_PLE
  *   (convolução e fechamento do resíduo, com o modulado recalculado como
- *   porta × value) e publicar_historico_PLE. Cada operação F32 é a mesma, nos
- *   mesmos operandos e na mesma ordem da cadeia de sete kernels de operacoes_ple.h;
- *   só some o tráfego F32 intermediário entre kernels.
+ *   porta × value) e publicar_historico_PLE.
  *   A combinação HC da camada que precede a PLE entra no
  *   normar_porta_combinando_PLE: ele lê o
  *   resíduo x', a saída do bloco y e os logits da injeção, faz a mesma FMA de
@@ -128,21 +126,6 @@ __device__ __forceinline__ float dividir_PLE(float a, float b) {
 }
 
 /**
- * Converte FP8 E4M3FN em FP32.
- * @param bits byte FP8
- * @return float valor exato ou NaN canônico
- * @throws Não lança no device.
- * @llmdoc Mesmo mapa de fp8 em operacoes.h; escala e linhas já admitidas pelo Engram.
- */
-__device__ __forceinline__ float expandir_FP8_PLE(uint8_t bits) {
-    const int expoente = (bits >> 3) & 15, mantissa = bits & 7;
-    float valor = expoente == 0 ? mantissa * 0.001953125f
-        : (1.0f + mantissa * 0.125f) * ldexpf(1.0f, expoente - 7);
-    if (expoente == 15 && mantissa == 7) valor = __uint_as_float(0x7fc00000u);
-    return bits & 128 ? -valor : valor;
-}
-
-/**
  * Reúne o embedding PLE pelos slots do bloco inteiro.
  * @param entrada slots e nível quente admitidos pelo resolvedor síncrono
  * @param embedding saída BF16[M,2560]
@@ -157,111 +140,8 @@ __global__ void __launch_bounds__(256) reunir_PLE(EntradaPLE entrada, uint16_t* 
     const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= uint64_t(entrada.tokens) * PLE_DIM_U) return;
     const uint64_t slot = uint64_t(entrada.slots[i / ENGRAM_LARG_U]);
-    const float valor = multiplicar_PLE(expandir_FP8_PLE(entrada.nivelQuente[slot * ENGRAM_LARG_U + i % ENGRAM_LARG_U]), entrada.escala);
+    const float valor = multiplicar_PLE(f3_qsahc::fp8_e4m3fn_para_f32(entrada.nivelQuente[slot * ENGRAM_LARG_U + i % ENGRAM_LARG_U]), entrada.escala);
     embedding[i] = f3_qsahc::f32_para_bf16(valor);
-}
-
-/**
- * Normaliza um ramo PLE FP32 por RMS/Gemma.
- * @param x entrada F32[M,4,OCULTO]
- * @param peso peso BF16[4,OCULTO]
- * @param y saída F32[M,4,OCULTO], pode coincidir exatamente com x
- * @return void
- * @throws Não lança no device; o executor verifica a conclusão HIP.
- * @llmdoc Thread j soma os quadrados de 4j+512i+e, i=0..OCULTO/512-1 / e=0..3;
- *   __shfl_down16..1 e total(s0+s1)+(s2+s3), como executar_norma_ple_a16.
- */
-__global__ void __launch_bounds__(128) normar_PLE(const float* x, const uint16_t* peso, float* y) {
-    constexpr uint32_t PLE_POR = uint32_t(dimensoes_modelo::OCULTO / 512);
-    constexpr uint32_t PLE_VAL = uint32_t(dimensoes_modelo::OCULTO / 128);
-    __shared__ float parciais[4];
-    const uint32_t j = threadIdx.x, ramo = blockIdx.x & 3u;
-    const uint64_t base = uint64_t(blockIdx.x) * dimensoes_modelo::OCULTO;
-    float valores[PLE_VAL];
-    float soma = 0.0f;
-    for (uint32_t i = 0; i < PLE_POR; ++i) {
-        for (uint32_t e = 0; e < 4; ++e) {
-            const float valor = x[base + 4 * j + 512 * i + e];
-            valores[4 * i + e] = valor;
-            soma = somar_PLE(soma, multiplicar_PLE(valor, valor));
-        }
-    }
-    for (uint32_t d = 16; d; d /= 2) soma = somar_PLE(soma, __shfl_down(soma, d, 32));
-    if ((j & 31u) == 0) parciais[j >> 5] = soma;
-    __syncthreads();
-    const float total = somar_PLE(somar_PLE(parciais[0], parciais[1]), somar_PLE(parciais[2], parciais[3]));
-    const float inversa =
-        dividir_PLE(1.0f, sqrtf(somar_PLE(dividir_PLE(total, float(dimensoes_modelo::OCULTO)), 1e-6f)));
-    for (uint32_t i = 0; i < PLE_POR; ++i)
-        for (uint32_t e = 0; e < 4; ++e) {
-            const uint32_t d = 4 * j + 512 * i + e;
-            const float w = f3_qsahc::bf16_para_f32(peso[ramo * dimensoes_modelo::OCULTO + d]);
-            y[base + d] = multiplicar_PLE(multiplicar_PLE(valores[4 * i + e], inversa), somar_PLE(1.0f, w));
-        }
-}
-
-/**
- * Aplica o gate A16 a um ramo por wave.
- * @param chave chave normada F32[M,4,OCULTO]
- * @param consulta consulta normada F32[M,4,OCULTO]
- * @param valor value F32[M,OCULTO]
- * @param modulado saída F32[M,4,OCULTO]
- * @return void
- * @throws Não lança no device; o executor verifica a conclusão HIP.
- * @llmdoc Ordem por lane 4l+128i+e e árvore __shfl_down16..1, como o
- *   executar_ple_gate_a16. Produtos, somas, divisão e raiz não são fundidos.
- */
-__global__ void __launch_bounds__(32) aplicar_porta_PLE(const float* chave, const float* consulta,
-                                                      const float* valor, float* modulado) {
-    constexpr uint32_t PLE_VAL = uint32_t(dimensoes_modelo::OCULTO / 128);
-    const uint32_t via = threadIdx.x;
-    const uint64_t base = uint64_t(blockIdx.x) * dimensoes_modelo::OCULTO;
-    float soma = 0.0f;
-    for (uint32_t i = 0; i < PLE_VAL; ++i)
-        for (uint32_t e = 0; e < 4; ++e) {
-            const uint32_t d = 4 * via + 128 * i + e;
-            soma = somar_PLE(soma, multiplicar_PLE(chave[base + d], consulta[base + d]));
-        }
-    for (uint32_t d = 16; d; d /= 2) soma = somar_PLE(soma, __shfl_down(soma, d, 32));
-    const float pontuacao = dividir_PLE(__shfl(soma, 0, 32), sqrtf(float(dimensoes_modelo::OCULTO)));
-    const float sinal = pontuacao > 0.0f ? 1.0f : pontuacao < 0.0f ? -1.0f : 0.0f;
-    const float argumento = multiplicar_PLE(sinal, sqrtf(fmaxf(fabsf(pontuacao), 1e-6f)));
-    const float gate = dividir_PLE(1.0f, somar_PLE(1.0f, exp2f(multiplicar_PLE(-argumento, 0x1.715476p+0f))));
-    const uint64_t baseValor = uint64_t(blockIdx.x / dimensoes_modelo::HC_RAMOS) * dimensoes_modelo::OCULTO;
-    for (uint32_t d = via; d < dimensoes_modelo::OCULTO; d += 32)
-        modulado[base + d] = multiplicar_PLE(gate, valor[baseValor + d]);
-}
-
-/**
- * Calcula a convolução causal sem tocar no histórico.
- * @param x norm_conv F32[M,10240]
- * @param peso peso BF16[10240,4]
- * @param historico estado anterior BF16[10240,9], somente leitura
- * @param y saída F32[M,10240]
- * @param tokens linhas reais, sem padding causal
- * @return void
- * @throws Não lança no device; o executor verifica a conclusão HIP.
- * @llmdoc Taps t-9,t-6,t-3,t: anteriores do bloco usam RNE_BF16(x),
- *   anteriores ao bloco usam histórico; tap atual permanece F32. Soma0..3 semFMA.
- */
-__global__ void __launch_bounds__(256) convoluir_PLE(const float* x, const uint16_t* peso,
-                                                   const uint16_t* historico, float* y, uint32_t tokens) {
-    const uint64_t indice = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (indice >= uint64_t(tokens) * dimensoes_modelo::HC_LARGURA) return;
-    const uint32_t token = uint32_t(indice / dimensoes_modelo::HC_LARGURA),
-                   canal = uint32_t(indice % dimensoes_modelo::HC_LARGURA);
-    float soma = 0.0f;
-    for (uint32_t tap = 0; tap < 4; ++tap) {
-        const int64_t posicao = int64_t(token) - 9 + 3 * tap;
-        float valor;
-        if (tap == 3) valor = x[indice];
-        else if (posicao >= 0)
-            valor = f3_qsahc::bf16_para_f32(
-                f3_qsahc::f32_para_bf16(x[uint64_t(posicao) * dimensoes_modelo::HC_LARGURA + canal]));
-        else valor = f3_qsahc::bf16_para_f32(historico[uint64_t(canal) * 9 + uint32_t(9 + posicao)]);
-        soma = somar_PLE(soma, multiplicar_PLE(valor, f3_qsahc::bf16_para_f32(peso[canal * 4 + tap])));
-    }
-    y[indice] = dividir_PLE(soma, somar_PLE(1.0f, exp2f(multiplicar_PLE(-soma, 0x1.715476p+0f))));
 }
 
 /**
@@ -287,23 +167,6 @@ __global__ void __launch_bounds__(256) publicar_historico_PLE(const float* x, ui
             ? f3_qsahc::f32_para_bf16(x[uint64_t(linha) * dimensoes_modelo::HC_LARGURA + canal])
             : anteriores[tokens + coluna];
     }
-}
-
-/**
- * Fecha o resíduo PLE em valores BF16 representados como F32.
- * @param x resíduo de entrada
- * @param modulado saída do gate
- * @param convolucao saída da convolução
- * @param y resíduo final F32, pode coincidir exatamente com x
- * @param elementos valores HC do bloco
- * @return void
- * @throws Não lança no device; o executor verifica a conclusão HIP.
- * @llmdoc RNE_BF16(x+(modulado+conv)), com duas somas RN nesta ordem.
- */
-__global__ void __launch_bounds__(256) fechar_residuo_PLE(const float* x, const float* modulado,
-                                                        const float* convolucao, float* y, uint64_t elementos) {
-    const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < elementos) y[i] = f3_qsahc::bf16_para_f32(f3_qsahc::f32_para_bf16(somar_PLE(x[i], somar_PLE(modulado[i], convolucao[i]))));
 }
 
 /**

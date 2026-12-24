@@ -1,41 +1,29 @@
-// PORTE-395 ENGRAM-SERVE: Engram síncrono do primeiro serve, lado do host. A tabela n-gram FP8 da PLE (51,2 GB) fica
+// Engram síncrono do primeiro serve, lado do host. A tabela n-gram FP8 da PLE (51,2 GB) fica
 // nos shards do checkpoint; um nível quente de linhas fica residente na GPU e o host o preenche antes de cada passo.
 //
 // Responsabilidades:
-// - ConstantesPLE e ids_ngram: o hash n-gram do PLE_HASH caller (operacoes_ple.h, executar_ple_caller_p3c0) no host,
-//   bit a bit, com as constantes lidas do checkpoint;
+// - ConstantesPLE e ids_ngram: o hash n-gram da PLE no host, com as constantes lidas do checkpoint;
 // - TabelaPLE: localiza os 128 tensores FP8 da tabela pelo model.safetensors.index.json e pelos cabeçalhos dos shards,
 //   mapeia os arquivos (MapViewOfFile no Windows, mmap no POSIX) e entrega uma linha de 160 B por id global, recusando
 //   id fora da tabela e código FP8 NaN (como a desquantizar_fp8_por_tensor da F5);
-// - ContaNivelQuente, sondar_memoria_livre e dimensionar_nivel_quente: S = memória livre da GPU depois de ligar o
-//   programa, menos a reserva (2 GiB), em linhas de 160 B (D-MI300-32 item 4), medida pelo hipMemGetInfo e confirmada
-//   por alocação em degraus; S menor só por força da linha de comando, e nunca abaixo das linhas de um passo;
+// - ContaNivelQuente e dimensionar_nivel_quente: S é o menor entre as linhas desejadas e o que cabe na memória livre da
+//   GPU depois de ligar o programa, menos a reserva (2 GiB); abaixo das linhas de um passo, erro com a conta da memória;
 // - NivelQuente: buffer FP8 [S][160] residente na GPU e diretório LRU no host (mapa direto id → slot e lista
 //   duplamente encadeada por slot); resolve os ids de um passo, admite toda falta (despejando a linha menos recente
-//   que não seja do passo) e grava na GPU as linhas que faltam e a tabela do passo num só lançamento;
+//   que não seja do passo nem de um passo protegido) e grava na GPU as linhas que faltam e a tabela do passo num só
+//   lançamento;
 // - gravação do passo: staging fixado e mapeado (hipHostMalloc) com as linhas das faltas contíguas, os slots de
 //   destino e a tabela do passo, e um kernel de espalhamento (compilado uma vez por hiprtc) que lê o staging direto
 //   da memória do host e grava nos slots do nível quente e nos vínculos da tabela do passo;
-// - preparar_passo: o passo inteiro antes do lançamento (ids → slots → tabela do passo na GPU), que é o que o gather
-//   Engram do device (contrato_ple_gather_engram) lê; preparar_passo_no_fluxo: o mesmo passo com a gravação
-//   enfileirada no stream do consumidor, sem parar a GPU (verify do decode em lote);
-// - preparar_bloco_mtp e contextos_apos_bloco_mtp: verificação separada com [âncora,d1,d2,d3] já lidos pelo host,
-//   resolução única de todas as linhas e publicação do contexto somente pelo prefixo de 1 + num_bonus tokens.
+// - preparar_passo_no_fluxo: o passo inteiro antes do lançamento (ids → slots → tabela do passo na GPU), que é o que o
+//   gather Engram do device lê, com a gravação enfileirada no stream do consumidor, sem parar a GPU.
 // @package megakernel.native.gfx1151.engram
-// @llmdoc Síncrono (primeiro serve, D1 do plano): o host só mexe no nível quente e na tabela do passo com a GPU parada
-//   (nenhum lançamento em voo lendo o nível quente; imposto pelo hipDeviceSynchronize do efetivar, uma transação em
-//   três fases em que só a falha HIP da gravação envenena o objeto). A fase 1 (preparar: plano e leitura das linhas
-//   das faltas para o staging) não toca a GPU nem o diretório e pode correr numa thread auxiliar enquanto a dona
-//   enfileira trabalho que não lê o nível quente (prefill grande: camada 0); a gravação é um lançamento no stream nulo seguido de
-//   hipStreamSynchronize, então na volta do resolver tudo já está na GPU. Custo por passo O(1) chamadas HIP (antes,
-//   um hipMemcpy paginável por faixa contígua de slots: ~50 µs cada no Windows, medido na ENGRAM-COPIA). O nível
-//   quente fica em memória do dispositivo porque a sessão recusa banco mapeado no mk_executar. Sem caixa de correio e
-//   sem pré-carga por frequência (D2/D3). Depende do leitor JSON do host fino (host_win/json_minimo.h, o mesmo blob do
-//   porte395-f6; no mk395-win.sh, MK395_EXTRA=host_win) e do hiprtc (hiprtc.lib, ligado por #pragma no Windows).
-//   Telemetria HOST opt-in delimita fases e chamadas já existentes, sem criar fences,
-//   alterar staging ou atribuir duração GPU/DMA a paredes do consumidor HOST. No Windows,
-//   separa montagem de faixas e chamada consultiva de prefetch (na thread chamadora) da leitura inteira das faltas;
-//   conserva BOOL e erro Win32 observado sem alterar o tratamento consultivo da chamada.
+// @llmdoc A fase 1 (preparar: plano e leitura das linhas das faltas para o staging) não toca a GPU nem o diretório e pode
+//   correr numa thread auxiliar enquanto a dona enfileira trabalho que não lê o nível quente (prefill grande: camada 0).
+//   As fases 2 e 3 mexem no diretório e enfileiram um lançamento de gravação no stream do consumidor, que o lê depois.
+//   Só uma falha HIP dessa gravação envenena o objeto. O nível quente fica em memória do dispositivo, no banco que a
+//   sessão alocou. Depende do leitor JSON do host fino (host_win/json_minimo.h) e do hiprtc (hiprtc.lib, ligado por
+//   #pragma no Windows).
 //   As faltas de um passo grande são lidas em fatias contíguas paralelas (TabelaPLE::ler_linhas): cada fatia pede
 //   as próprias páginas e copia para a própria faixa do staging, então a fila de leitura do NVMe fica com várias
 //   requisições em voo e os bytes do staging são os mesmos da leitura serial.
@@ -83,7 +71,6 @@
 #include <vector>
 #include "../../../host_win/json_minimo.h"
 #include "../dimensoes_modelo.h"
-#include "../prefill_grande/telemetria_HOST_prefill.h"
 
 namespace megakernel::engram {
 
@@ -92,8 +79,8 @@ constexpr uint32_t CABECAS=uint32_t(dimensoes_modelo::ENGRAM_CABECAS),
     CABECAS_POR_ORDEM=uint32_t(dimensoes_modelo::ENGRAM_CABECAS_POR_ORDEM),
     LARGURA=uint32_t(dimensoes_modelo::ENGRAM_LARGURA),
     NGRAM=uint32_t(dimensoes_modelo::ENGRAM_ORDEM);
-static_assert(LARGURA % sizeof(uint64_t) == 0, "A1.6a: PLE WIDTH must be a multiple of 8 B for SWAR u64");
-static_assert(LARGURA % 16 == 0, "A1.2: PLE WIDTH must be a multiple of 16 B for engram_gravar_passo");
+static_assert(LARGURA % sizeof(uint64_t) == 0, "PLE WIDTH must be a multiple of 8 B for SWAR u64");
+static_assert(LARGURA % 16 == 0, "PLE WIDTH must be a multiple of 16 B for engram_gravar_passo");
 constexpr uint32_t SEM_SLOT=0xffffffffu;
 constexpr uint32_t TOKENS_PASSO_MAX=64;  ///< Espelho do PLE_HASH/gather gfx1151; B1 admite o prefill até M64.
 constexpr const char* PREFIXO="model.language_model.layers.1.ple.ple_embedding.";
@@ -103,7 +90,7 @@ constexpr const char* PREFIXO="model.language_model.layers.1.ple.ple_embedding."
  *
  * @param w 8 bytes FP8 E4M3FN
  * @return bool true se qualquer byte b satisfizer (b & 0x7F) == 0x7F
- * @llmdoc A1.6a: para todo byte x = b & 0x7F em [0, 127], x + 1 está em [1, 128] (sem carry para o byte vizinho)
+ * @llmdoc para todo byte x = b & 0x7F em [0, 127], x + 1 está em [1, 128] (sem carry para o byte vizinho)
  *   e o bit 7 de x + 1 liga se e somente se x == 0x7F. Equivalência exata byte a byte com o laço escalar (δ = 0).
  */
 inline bool contem_nan_fp8_u64(uint64_t w) noexcept {
@@ -112,7 +99,7 @@ inline bool contem_nan_fp8_u64(uint64_t w) noexcept {
 }
 
 /**
- * Pool persistente de threads trabalhadoras para leitura fatiada de linhas PLE (A1.6b).
+ * Pool persistente de threads trabalhadoras para leitura fatiada de linhas PLE.
  *
  * @llmdoc Elimina criação/destruição de até 63 std::thread + SetThreadPriority a cada bloco de prefill.
  *   Mantém as mesmas fatias [n·f/F, n·(f+1)/F) e propaga a exceção da menor fatia f em erro.
@@ -302,7 +289,7 @@ struct ConstantesPLE {
  * @param eos token de fim de sequência (interrompe o n-grama)
  * @param ids saída [tokens][16]: cabeça (ordem − 1)·8 + h
  * @return void
- * @throws std::runtime_error: forma que o PLE_HASH do device recusa (validar_ple_caller em operacoes_ple.h): requisições
+ * @throws std::runtime_error: forma recusada: requisições
  *   fora de [1, 8], tokens fora de [1, 64], com mais de uma requisição tokens ≠ requisições e ≠ 4·requisições ou
  *   requisição com mais de 4 tokens; inicios[0] ≠ 0, inícios fora de ordem ou inicios[requisicoes] ≠ total_tokens
  * @llmdoc misto = token·m0 ⊕ anterior1·m1 [⊕ anterior2·m2] em u64 com overflow, anterior = EOS a partir do primeiro EOS
@@ -638,14 +625,11 @@ public:
      *   borda leva as duas); falha do prefetch não é erro (a cópia lê a página de qualquer jeito). POSIX: ordena e
      *   coalesce faixas contíguas de páginas e despacha em lote vetorial via `SYS_process_madvise(MADV_WILLNEED)`
      *   (em fatias de até `IOV_MAX` = 1024 faixas por syscall, equivalente ao `PrefetchVirtualMemory`), com fallback
-     *   automático para `madvise(MADV_WILLNEED)` por faixa coalescida em kernels sem `process_madvise`. Com telemetria
-     *   HOST ativa no Windows, separa montagem de faixas e chamada, preserva o BOOL real e captura GetLastError
-     *   imediatamente em falha, sem lançar por ela.
+     *   automático para `madvise(MADV_WILLNEED)` por faixa coalescida em kernels sem `process_madvise`.
      */
     void pre_carregar(const int64_t* ids,size_t n) const {
         if(!n) return;
 #if defined(_WIN32)
-        prefill_grande::MedicaoHOSTPrefill medicaoFaixas("Engram_montagem_faixas_prefetch");
         std::vector<WIN32_MEMORY_RANGE_ENTRY> faixas;
         faixas.reserve(n);
         for(size_t i=0;i<n;++i) {
@@ -654,17 +638,7 @@ public:
             const uintptr_t pagina=p&~uintptr_t(4095);
             faixas.push_back({reinterpret_cast<PVOID>(pagina),SIZE_T(((p+LARGURA+4095)&~uintptr_t(4095))-pagina)});
         }
-        medicaoFaixas.concluir();
-        if(prefill_grande::telemetriaHOSTPrefillAtual) {
-            prefill_grande::MedicaoHOSTPrefill medicaoPrefetch("Engram_chamada_PrefetchVirtualMemory");
-            const BOOL retorno=PrefetchVirtualMemory(GetCurrentProcess(),faixas.size(),faixas.data(),0);
-            if(!retorno) {
-                const DWORD erro=GetLastError();
-                medicaoPrefetch.concluir();
-                medicaoPrefetch.registrar_erro_Win32(uint32_t(erro));
-            } else medicaoPrefetch.concluir();
-            medicaoPrefetch.registrar_retorno(int64_t(retorno));
-        } else PrefetchVirtualMemory(GetCurrentProcess(),faixas.size(),faixas.data(),0);
+        PrefetchVirtualMemory(GetCurrentProcess(),faixas.size(),faixas.data(),0);
 #else
         // Coalesce páginas contíguas ordenadas e despacha em lote vetorial (`process_madvise` Linux 5.10+, até IOV_MAX).
         std::vector<std::pair<uintptr_t,uintptr_t>> faixas;
@@ -791,7 +765,7 @@ private:
     mutable std::unique_ptr<PoolLeituraPLE> pool_;
 
     /**
-     * Obtém (inicializando uma única vez) o pool persistente de leitura PLE (A1.6b).
+     * Obtém (inicializando uma única vez) o pool persistente de leitura PLE.
      *
      * @return PoolLeituraPLE& referência ao pool persistente
      * @throws std::runtime_error falha na criação das threads trabalhadoras
@@ -822,29 +796,41 @@ private:
     }
 };
 
-/** Conta do dimensionamento do nível quente pela memória livre da GPU (D-MI300-32 item 4). */
+/** Conta do dimensionamento do nível quente pela memória livre da GPU. */
 struct ContaNivelQuente {
-    uint64_t livre_informada=0;  ///< bytes livres segundo hipMemGetInfo (0 = a chamada falhou ou veio incoerente)
-    uint64_t livre_medida=0;     ///< bytes de fato alocáveis: maior degrau que o hipMalloc aceitou + reserva
-    uint64_t reserva=0;          ///< bytes deixados livres (2 GiB da decisão)
-    uint64_t linhas=0;           ///< S, em linhas de 160 B
-    uint64_t bytes=0;            ///< S·160
-    bool forcada=false;          ///< S veio da linha de comando (menor que o calculado)
-    bool sondada=false;          ///< consulta direta não foi confiável e a medida veio só da sondagem em degraus
-    bool via_dxcore=false;       ///< folga lida via DXCore (budget - currentUsage) + GlobalMemoryStatusEx no Windows
+    uint64_t livre=0;      ///< bytes livres na GPU depois de ligar o programa
+    uint64_t reserva=0;    ///< bytes deixados livres
+    uint64_t desejadas=0;  ///< linhas do molde, o máximo que o nível quente usa
+    uint64_t linhas=0;     ///< S concedido, em linhas de 160 B
+    uint64_t bytes=0;      ///< S·160
     /**
-     * @return std::string a conta numa linha (GiB com duas casas, S e bytes)
-     * @llmdoc É o que o host escreve no log: "nivel_quente livre_informada=... livre_medida=... reserva=... S=... origem=...".
+     * @return std::string a conta numa linha (GiB com duas casas, linhas desejadas e concedidas)
+     * @llmdoc É o que o host escreve no log.
      */
     std::string resumo() const {
-        char b[360];
-        const char* orig=forcada ? "forcada" : (via_dxcore ? "dxcore" : (sondada ? "sondagem" : "hipMemGetInfo"));
-        std::snprintf(b,sizeof b,"nivel_quente livre_informada=%.2fGiB livre_medida=%.2fGiB reserva=%.2fGiB S=%llu rows bytes=%llu (%.2fGiB) origem=%s",
-                      livre_informada/1073741824.0,livre_medida/1073741824.0,reserva/1073741824.0,(unsigned long long)linhas,
-                      (unsigned long long)bytes,bytes/1073741824.0,orig);
+        char b[256];
+        std::snprintf(b,sizeof b,"hot tier: wanted=%llu rows, granted=%llu rows (%.2f GiB), free=%.2f GiB, reserve=%.2f GiB",
+                      (unsigned long long)desejadas,(unsigned long long)linhas,bytes/1073741824.0,
+                      livre/1073741824.0,reserva/1073741824.0);
         return b;
     }
 };
+
+/**
+ * Mensagem de falta de memória na abertura do motor, para quem usa o servidor.
+ *
+ * @param precisa bytes livres de que a abertura precisa neste ponto
+ * @param livre bytes livres agora
+ * @return std::string texto em inglês: quanto precisa, quanto há, quanto falta e o que fazer
+ * @llmdoc O servidor entrega este texto na resposta da API sem reescrevê-lo.
+ */
+inline std::string mensagem_falta_memoria(uint64_t precisa,uint64_t livre) {
+    char b[384];
+    std::snprintf(b,sizeof b,"not enough free memory: the engine needs %.2f GiB and %.2f GiB is free (%.2f GiB short). "
+                  "Close other programs and send the request again, or restart the server with fewer --slots or a smaller --context",
+                  precisa/1073741824.0,livre/1073741824.0,(precisa>livre ? precisa-livre : 0)/1073741824.0);
+    return b;
+}
 
 /**
  * Consulta a folga real de memória utilizável pela GPU sem sofrer do bug 2x do hipMemGetInfo no ROCm Windows.
@@ -987,71 +973,29 @@ inline bool consultar_folga_gpu_real(uint64_t& livreOut,uint64_t& totalOut,bool&
 }
 
 /**
- * Mede quanto a GPU ainda aceita alocar, em degraus: tenta hipMalloc de `alvo` e a cada recusa desce `degrau`.
- *
- * @param alvo bytes do primeiro degrau (o que se espera livre menos a reserva)
- * @param degrau bytes descontados a cada recusa
- * @return uint64_t bytes do maior degrau aceito (o bloco é liberado antes de voltar)
- * @throws std::runtime_error: degrau 0, hipFree recusado ou nenhum degrau aceito
- * @llmdoc Usada apenas no dimensionamento automático sem `linhas_forcadas`, sempre com `alvo` já limitado pela folga
- *   real DXCore + RAM física (nunca com tentativa gigante acima do disponível, que pode envenenar o contexto HIP no
- *   ROCm 10.2 Windows). O bloco de prova é liberado na hora.
- */
-inline uint64_t sondar_memoria_livre(uint64_t alvo,uint64_t degrau) {
-    if(!degrau) throw std::runtime_error("free memory probing: step 0");
-    for(uint64_t b=alvo;b>=degrau;b-=degrau) {
-        void* p=nullptr;
-        if(hipMalloc(&p,size_t(b))==hipSuccess && p) {
-            if(hipFree(p)!=hipSuccess) throw std::runtime_error("hipFree of the free memory probe");
-            return b;
-        }
-        (void)hipGetLastError();
-    }
-    throw std::runtime_error("free memory probing: the GPU did not accept even "+std::to_string(degrau)+" B");
-}
-
-/**
- * Dimensiona o nível quente: S = (memória livre real da GPU − reserva) / 160, ou menos se a linha de comando forçar.
+ * Dimensiona o nível quente pela memória livre real da GPU.
  *
  * @param reserva bytes a deixar livres (2 GiB)
- * @param linhas_forcadas S pedido na linha de comando (0 = o calculado); maior que o calculado é erro
- * @param linhas_minimas linhas de um passo (16·M_max): S abaixo disso é erro
- * @param degrau degrau da sondagem em bytes
- * @return ContaNivelQuente a conta (livre informada e medida, reserva, S, bytes, origem)
- * @throws std::runtime_error: livre ≤ reserva, S < linhas_minimas, S forçado acima do calculado ou falha da sondagem
+ * @param desejadas linhas do molde: o máximo que o nível quente usa
+ * @param minimas linhas de que um passo precisa
+ * @return ContaNivelQuente a conta, com S = min(desejadas, o que cabe)
+ * @throws std::runtime_error: consulta de memória indisponível, desejadas < minimas ou memória livre menor que a
+ *   reserva mais as linhas mínimas (mensagem_falta_memoria)
  * @llmdoc Chamar depois de ligar o programa inteiro (pesos, buffers próprios, estado), para a memória livre ser a real.
- *   Usa `consultar_folga_gpu_real` (DXCore + GlobalMemoryStatusEx no Windows; hipMemGetInfo fora dele). Com
- *   `linhas_forcadas > 0` (produção), valida diretamente contra `livre - reserva` sem disparar sondagem OOM gigante
- *   que envenene o contexto HIP; sem `linhas_forcadas`, confirma o alvo por `sondar_memoria_livre` dentro da folga real.
+ *   Só consulta (consultar_folga_gpu_real); não aloca.
  */
-inline ContaNivelQuente dimensionar_nivel_quente(uint64_t reserva,uint64_t linhas_forcadas,uint64_t linhas_minimas,
-                                                 uint64_t degrau=256ull<<20) {
-    ContaNivelQuente c;c.reserva=reserva;
+inline ContaNivelQuente dimensionar_nivel_quente(uint64_t reserva,uint64_t desejadas,uint64_t minimas) {
+    if(desejadas<minimas)
+        throw std::runtime_error("hot tier: "+std::to_string(desejadas)+" rows requested, below the minimum of one step ("+
+                                 std::to_string(minimas)+")");
     uint64_t livre=0,total=0;
     bool viaDXCore=false;
-    const bool confiavel=consultar_folga_gpu_real(livre,total,viaDXCore);
-    c.livre_informada=livre;c.via_dxcore=viaDXCore;c.sondada=!confiavel;
-    if(!confiavel)
+    if(!consultar_folga_gpu_real(livre,total,viaDXCore))
         throw std::runtime_error("hot tier: GPU free memory query unavailable (DXCore/hipMemGetInfo)");
-    if(livre<=reserva)
-        throw std::runtime_error("hot tier: free memory ("+std::to_string(livre)+" B) does not cover the reservation of "+std::to_string(reserva)+" B");
-    const uint64_t alvo=livre-reserva;
-    if(linhas_forcadas) {
-        c.livre_medida=livre;
-        const uint64_t linhasDisponiveis=alvo/LARGURA;
-        if(linhas_forcadas>linhasDisponiveis)
-            throw std::runtime_error("hot tier: S forced "+std::to_string(linhas_forcadas)+" above the computed "+std::to_string(linhasDisponiveis));
-        if(linhas_forcadas<linhas_minimas)
-            throw std::runtime_error("hot tier: S = "+std::to_string(linhas_forcadas)+" lines below the minimum of one step ("+std::to_string(linhas_minimas)+")");
-        c.linhas=linhas_forcadas;c.bytes=linhas_forcadas*LARGURA;c.forcada=true;
-        return c;
-    }
-    const uint64_t medido=sondar_memoria_livre(alvo,degrau);
-    c.livre_medida=medido+reserva;
-    const uint64_t linhas=medido/LARGURA;
-    if(linhas<linhas_minimas) throw std::runtime_error("hot tier: S = "+std::to_string(linhas)+" lines below the minimum of one step ("+std::to_string(linhas_minimas)+")");
-    c.linhas=linhas;c.bytes=linhas*LARGURA;
-    return c;
+    const uint64_t cabem=livre>reserva ? (livre-reserva)/LARGURA : 0;
+    if(cabem<minimas) throw std::runtime_error(mensagem_falta_memoria(reserva+minimas*LARGURA,livre));
+    const uint64_t linhas=std::min(desejadas,cabem);
+    return {livre,reserva,desejadas,linhas,linhas*LARGURA};
 }
 
 /**
@@ -1171,62 +1115,34 @@ inline bool descarregar_gravar_passo() {
 /** Nível quente: linhas FP8 residentes na GPU com diretório LRU no host. */
 class NivelQuente {
 public:
-    /** Contagem de consultas ao diretório. */
-    struct Contagem {
-        uint64_t acertos=0;   ///< id já no diretório ao ser consultado (inclui repetição dentro do passo)
-        uint64_t faltas=0;    ///< id admitido (linha lida da tabela e gravada na GPU)
-        uint64_t despejos=0;  ///< linha menos recente retirada para dar lugar a uma falta
-        uint64_t copias=0;    ///< lançamentos do kernel de gravação do passo (0 ou 1 por resolver)
-    };
-
     /**
-     * Aloca o buffer na GPU e o diretório.
+     * Monta o diretório sobre o banco da GPU que a sessão alocou.
      *
      * @param capacidade S slots (linhas de 160 B)
      * @param linhas_logicas linhas lógicas da tabela (tamanho do mapa direto)
-     * @throws std::runtime_error: capacidade 0 ou ≥ 2³¹ (o slot do device é I32), falha HIP ou falha do hiprtc no
-     *   kernel de gravação do passo
+     * @param gpu banco FP8 [S][160] na GPU, já zerado e de quem chama
+     * @param stagings quantidade K de stagings fixados no anel, um por vaga
+     * @throws std::runtime_error: capacidade 0 ou ≥ 2³¹ (o slot do device é I32), linhas, banco ou stagings inválidos, ou
+     *   falha do hiprtc no kernel de gravação do passo
      * @llmdoc O mapa direto custa 4 B por linha lógica (1,28 GB com a tabela inteira), e cada slot custa 16 B no host.
-     *   O buffer da GPU começa zerado.
+     *   O anel de K stagings e K eventos evita que uma vaga espere a gravação da outra.
      */
-    NivelQuente(uint64_t capacidade,uint64_t linhas_logicas):NivelQuente(capacidade,linhas_logicas,nullptr) {}
-    /**
-     * Usa um buffer da GPU que já existe (o vínculo do nível quente alocado pela sessão, `mk_alocar`) e o diretório.
-     *
-     * @param capacidade S slots (linhas de 160 B)
-     * @param linhas_logicas linhas lógicas da tabela (tamanho do mapa direto)
-     * @param gpu_externo buffer FP8 [S][160] na GPU, de quem chama (nullptr = alocar com hipMalloc e liberar no fim)
-     * @param stagings quantidade K de stagings fixados no anel (A1.2; [1, 16], padrão 1; no B4 usar serve_lote = 4)
-     * @param ja_zerado true somente quando `gpu_externo` já foi zerado pelo chamador (A1.6c; proibido com dono_ == true)
-     * @throws std::runtime_error: capacidade/stagings inválidos, dono_ && ja_zerado, falha HIP ou falha do hiprtc
-     * @llmdoc A admissão do mk_executar só aceita binding dentro da sessão: o modo serve do mk395_host passa o banco do
-     *   vínculo `global.engram.nivel_quente`. A1.2: anel de K stagings + K eventos elimina 3 hipEventSynchronize seriais
-     *   por passo mtp_lote no B4. A1.6c: ja_zerado evita dupla zeragem síncrona hipMemset sobre gpu_externo.
-     */
-    NivelQuente(uint64_t capacidade,uint64_t linhas_logicas,uint8_t* gpu_externo,
-                size_t stagings=1,bool ja_zerado=false)
-        :cap_(capacidade),gpu_(gpu_externo),dono_(gpu_externo==nullptr) {
+    NivelQuente(uint64_t capacidade,uint64_t linhas_logicas,uint8_t* gpu,size_t stagings):cap_(capacidade),gpu_(gpu) {
+        if(!gpu) throw std::runtime_error("hot tier: null GPU bank");
         if(!capacidade || capacidade>=0x7fffffffull) throw std::runtime_error("hot tier: capacity outside [1, 2^31)");
         if(linhas_logicas>=SEM_SLOT) throw std::runtime_error("hot tier: logical rows beyond u32 id");
-        if(stagings<1 || stagings>16) throw std::runtime_error("hot tier: engram_quente_stagings outside [1, 16]");
-        if(dono_ && ja_zerado) throw std::runtime_error("hot tier: already_zeroed=true invalid for own buffer");
+        if(stagings<1 || stagings>16) throw std::runtime_error("hot tier: stagings outside [1, 16]");
         anel_.resize(stagings);
         mapa_.assign(linhas_logicas,SEM_SLOT);
         id_.assign(capacidade,SEM_SLOT); anterior_.assign(capacidade,SEM_SLOT); proximo_.assign(capacidade,SEM_SLOT);
         passo_.assign(capacidade,0);
         gravar_=funcao_gravar_passo();
-        if(dono_) verificar(hipMalloc(reinterpret_cast<void**>(&gpu_),capacidade*LARGURA),"hipMalloc of the hot tier");
-        if(!ja_zerado) {
-            const hipError_t r=hipMemset(gpu_,0,capacidade*LARGURA);
-            if(r!=hipSuccess && dono_) { (void)hipFree(gpu_); gpu_=nullptr; }
-            verificar(r,"hipMemset of the hot tier");
-        }
     }
     NivelQuente(const NivelQuente&)=delete;
     NivelQuente& operator=(const NivelQuente&)=delete;
-    /** Libera os stagings fixados do anel, eventos e o buffer da GPU quando ele é do nível quente.
+    /** Libera os stagings fixados do anel e os eventos.
      * @return void
-     * @llmdoc Sempre sincroniza todos os slots com gravação pendente antes de liberar eventos e stagings (A1.2).
+     * @llmdoc Sempre sincroniza todos os slots com gravação pendente antes de liberar eventos e stagings.
      */
     ~NivelQuente() {
         for(auto& s : anel_) {
@@ -1234,14 +1150,10 @@ public:
             if(s.evento) (void)hipEventDestroy(s.evento);
             if(s.host) (void)hipHostFree(s.host);
         }
-        if(dono_ && gpu_) (void)hipFree(gpu_);
     }
 
-    /** @return size_t quantidade K de slots de staging no anel (A1.2). */
-    size_t stagings() const noexcept { return anel_.size(); }
-
     /**
-     * Consulta somente leitura se um id global já reside no nível quente (A1.6a).
+     * Consulta somente leitura se um id global já reside no nível quente.
      *
      * @param id id global da tabela PLE
      * @return bool true se já existe slot válido no diretório HOST
@@ -1259,23 +1171,18 @@ public:
      * @llmdoc Capacidade real admitida na construção, sem reduzir o orçamento.
      */
     uint64_t capacidade() const { return cap_; }
-    /** @return const Contagem& contagem acumulada desde a criação
-     * @llmdoc Contagens lógicas dos passos, sem métricas físicas de transporte.
-     */
-    const Contagem& total() const { return total_; }
+    /** @return uint64_t número do último passo resolvido (0 antes do primeiro) */
+    uint64_t passo_atual() const { return passo_atual_; }
     /**
-     * Id guardado num slot.
+     * Protege do despejo as linhas usadas de um passo em diante.
      *
-     * @param slot slot
-     * @return int64_t id, ou −1 se o slot nunca foi ocupado
-     * @throws std::runtime_error: slot fora da capacidade
-     * @llmdoc Consulta só o diretório HOST, sem ler o buffer device.
+     * @param passo passo mais antigo cuja tabela ainda vai ser lida por um lançamento, ou SEM_PASSO sem nenhuma pendente
+     * @return void
+     * @llmdoc Quem prepara tabelas de várias vagas antes do lançamento conjunto chama com o passo mais antigo pendente:
+     *   efetivar_no_fluxo nunca entrega o slot de uma linha dele a outra linha.
      */
-    int64_t id_do_slot(uint64_t slot) const {
-        if(slot>=cap_) throw std::runtime_error("slot outside the hot tier");
-        return id_[slot]==SEM_SLOT ? -1 : int64_t(id_[slot]);
-    }
-
+    void proteger_desde(uint64_t passo) { protegido_desde_=passo; }
+    static constexpr uint64_t SEM_PASSO=UINT64_MAX;  ///< nenhum passo protegido
     /** @llmdoc Fase 1 do resolver concluída sem mutar o diretório: faltas em ordem de id e linhas já no staging. */
     struct PreparoResolver {
         const int64_t* ids=nullptr;      ///< ids do passo planejado (identidade conferida no efetivar)
@@ -1283,24 +1190,40 @@ public:
         bool com_tabela=false;           ///< a tabela do passo vai para a GPU
         uint64_t passo=0;                ///< passo_atual_ no planejamento: outro resolver no meio invalida o preparo
         uint64_t inicio_tabela=0;        ///< byte da tabela do passo no staging
-        size_t indice_staging=0;         ///< slot do anel usado neste preparo (A1.2)
+        size_t indice_staging=0;         ///< slot do anel usado neste preparo
         uint64_t geracao_staging=0;      ///< geração do slot no planejamento (detecta reuso/realocação)
         std::vector<int64_t> ids_faltas; ///< ids ausentes, em ordem crescente (ordem das linhas no staging)
     };
 
+    /**
+     * Reserva o staging do pior caso de um preparo do prefill grande.
+     * @param n ids do bloco
+     * @param com_tabela a tabela do passo vai para a GPU
+     * @return void
+     * @throws std::runtime_error: objeto envenenado, bloco grande demais ou alocação recusada
+     */
     void reservar_preparo(size_t n,bool com_tabela) {
         if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
         if(n>=(1ull<<28)) throw std::runtime_error("hot tier: step beyond the write's u32 indices");
-        // Prefill grande usa exclusivamente slot 0 para não multiplicar pico de memória fixada por K (A1.2).
+        // Prefill grande usa exclusivamente slot 0 para não multiplicar pico de memória fixada por K.
         reservar_staging_slot(0,(uint64_t(n)*(LARGURA+4)+15)/16*16+(com_tabela ? uint64_t(n)*12 : 0));
     }
 
+    /**
+     * Fase 1 do resolver no staging do prefill grande (slot 0).
+     * @param ids ids globais do bloco
+     * @param n quantidade
+     * @param tabela tabela FP8
+     * @param com_tabela a tabela do passo vai para a GPU
+     * @return PreparoResolver
+     * @throws std::runtime_error os de preparar_no_slot
+     */
     PreparoResolver preparar(const int64_t* ids,size_t n,const TabelaPLE& tabela,bool com_tabela) {
         return preparar_no_slot(ids,n,tabela,com_tabela,0);
     }
 
     /**
-     * Fase 1 do resolver gravando no slot `idx` do anel de stagings (A1.2).
+     * Fase 1 do resolver gravando no slot `idx` do anel de stagings.
      *
      * @param ids ids globais do passo
      * @param n quantidade
@@ -1312,7 +1235,6 @@ public:
      * @llmdoc Aguarda somente `anel_[idx].evento` quando pendente, evitando stalls entre vagas no B4.
      */
     PreparoResolver preparar_no_slot(const int64_t* ids,size_t n,const TabelaPLE& tabela,bool com_tabela,size_t idx) {
-        prefill_grande::MedicaoHOSTPrefill medicaoPlano("Engram_planejamento_IDS");
         if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
         if(idx>=anel_.size()) throw std::runtime_error("hot tier: staging slot index outside the ring");
         aguardar_slot(idx);
@@ -1343,41 +1265,11 @@ public:
         }
         const size_t f=p.ids_faltas.size();
         p.inicio_tabela=(uint64_t(f)*(LARGURA+4)+15)/16*16;  // linhas [f][160], destinos u32 [f], tabela
-        medicaoPlano.concluir();
         if(f || com_tabela)
-            prefill_grande::medir_HOST_prefill("Engram_reserva_staging", [&] {
-                reservar_staging_slot(idx,p.inicio_tabela+(com_tabela ? uint64_t(n)*12 : 0));
-            }, p.inicio_tabela+(com_tabela ? uint64_t(n)*12 : 0), "HOST_mapeado");
+            reservar_staging_slot(idx,p.inicio_tabela+(com_tabela ? uint64_t(n)*12 : 0));
         p.geracao_staging=anel_[idx].geracao;
-        if(f) {
-            prefill_grande::MedicaoHOSTPrefill medicaoLinhas("Engram_leitura_linhas_staging", uint64_t(f)*LARGURA, "arquivo_HOST");
-            tabela.ler_linhas(p.ids_faltas.data(),f,anel_[idx].host);
-            medicaoLinhas.concluir();
-        }
+        if(f) tabela.ler_linhas(p.ids_faltas.data(),f,anel_[idx].host);
         return p;
-    }
-
-    /**
-     * Resolve os ids de um passo em slots e grava na GPU as linhas que faltam.
-     *
-     * @param ids ids globais do passo
-     * @param n quantidade
-     * @param slots saída [n]: slot de cada id
-     * @param tabela tabela FP8 (fonte das faltas)
-     * @param ids_gpu destino I64 [n] na GPU da tabela do passo (os ids), ou nullptr para não gravá-la
-     * @param slots_gpu destino I32 [n] na GPU da tabela do passo (os slots), nulo junto com ids_gpu
-     * @return Contagem deste passo
-     * @throws std::runtime_error: os de preparar e os de efetivar
-     * @llmdoc preparar (fase 1, sem mutar) seguido de efetivar (cerca do device, fases 2 e 3) na mesma thread. A
-     *   cerca vem depois da leitura das linhas: a fase 1 não toca a GPU nem o nível quente, então os bytes gravados
-     *   e a ordem das mutações são os mesmos da transação de antes.
-     */
-    Contagem resolver(const int64_t* ids,size_t n,int32_t* slots,const TabelaPLE& tabela,int64_t* ids_gpu=nullptr,
-                      int32_t* slots_gpu=nullptr) {
-        if((ids_gpu==nullptr)!=(slots_gpu==nullptr))
-            throw std::runtime_error("hot tier: step table with only one of the destinations");
-        const auto p=preparar(ids,n,tabela,ids_gpu!=nullptr);
-        return efetivar(p,ids,n,slots,ids_gpu,slots_gpu);
     }
 
     /**
@@ -1390,48 +1282,18 @@ public:
      * @param ids_gpu destino I64 [n] na GPU da tabela do passo, ou nullptr para não gravá-la
      * @param slots_gpu destino I32 [n] na GPU da tabela do passo, nulo junto com ids_gpu
      * @param fluxo stream do consumidor (o stream nulo é válido)
-     * @return Contagem deste passo
+     * @return void
      * @throws std::runtime_error: os de preparar e os de efetivar_no_fluxo
-     * @llmdoc ENGRAM-FLUXO-DECODE: o mesmo preparar e o mesmo LRU/staging/gravação do resolver; só a cerca do device e a
-     *   espera da gravação dão lugar à ordem do stream e ao evento (contrato do chamador em efetivar_no_fluxo).
+     * @llmdoc Contrato do chamador em efetivar_no_fluxo.
      */
-    Contagem resolver_no_fluxo(const int64_t* ids,size_t n,int32_t* slots,const TabelaPLE& tabela,int64_t* ids_gpu,
+    void resolver_no_fluxo(const int64_t* ids,size_t n,int32_t* slots,const TabelaPLE& tabela,int64_t* ids_gpu,
                                int32_t* slots_gpu,hipStream_t fluxo) {
         if((ids_gpu==nullptr)!=(slots_gpu==nullptr))
             throw std::runtime_error("hot tier: step table with only one of the destinations");
-        // No B4 (anel_.size() > 1), rotaciona o slot para eliminar hipEventSynchronize entre vagas (A1.2).
+        // No B4 (anel_.size() > 1), rotaciona o slot para eliminar hipEventSynchronize entre vagas.
         const size_t idx=proximo_slot_;
         const auto p=preparar_no_slot(ids,n,tabela,ids_gpu!=nullptr,idx);
-        return efetivar_no_fluxo(p,ids,n,slots,ids_gpu,slots_gpu,fluxo);
-    }
-
-    /**
-     * Fases 2 e 3 do resolver sobre um preparo da mesma identidade: cerca do device, LRU e gravação.
-     *
-     * @param p preparo devolvido por preparar para estes ids, sem outro resolver no meio
-     * @param ids ids globais do passo (os mesmos do preparo)
-     * @param n quantidade
-     * @param slots saída [n]: slot de cada id
-     * @param ids_gpu destino I64 [n] na GPU da tabela do passo, ou nullptr se o preparo não tem tabela
-     * @param slots_gpu destino I32 [n] na GPU da tabela do passo, nulo junto com ids_gpu
-     * @return Contagem deste passo
-     * @throws std::runtime_error: preparo de outra identidade/passo, só um dos destinos da tabela nulo ou objeto
-     *   envenenado (antes de mutar), falha da cerca (antes de mutar, sem envenenar), falha HIP no lançamento ou na
-     *   espera da gravação (envenena: o buffer da GPU pode ter ficado sem o dado dos slots já apontados)
-     * @llmdoc (Cerca) hipDeviceSynchronize: a pré-condição "GPU parada" é imposta aqui, não presumida (um stream
-     *   non-blocking pode ainda ler o nível quente). (2) Efetivar o LRU, sem nada que lance: primeiro todos os
-     *   acertos do passo vão para a frente e ficam marcados com o passo; depois, na ordem do passo, acerto renova a
-     *   posição e falta ocupa um slot nunca usado (em ordem crescente) ou o da cauda, que assim nunca é de um id deste
-     *   passo (com ids distintos ≤ S, a cauda é a linha menos recente fora do passo; sem essa marcação prévia, uma
-     *   falta despejaria um acerto ainda não visitado e o gather leria a linha errada nos dois slots); os slots de
-     *   destino e, com destinos, a tabela do passo vão para o staging. (3) Um lançamento de engram_gravar_passo no
-     *   stream nulo lê o staging direto da memória do host e grava as linhas e a tabela do passo, e o
-     *   hipStreamSynchronize espera o fim (o staging é reusado no passo seguinte). Sem falta e sem tabela, nenhuma
-     *   chamada HIP.
-     */
-    Contagem efetivar(const PreparoResolver& p,const int64_t* ids,size_t n,int32_t* slots,int64_t* ids_gpu,
-                      int32_t* slots_gpu) {
-        return efetivar_interno(p,ids,n,slots,ids_gpu,slots_gpu,false,nullptr);
+        efetivar_no_fluxo(p,ids,n,slots,ids_gpu,slots_gpu,fluxo);
     }
 
     /**
@@ -1445,68 +1307,24 @@ public:
      * @param slots_gpu destino I32 [n] na GPU da tabela do passo, nulo junto com ids_gpu
      * @param fluxo stream do único consumidor do nível quente (a PLE do prefill); o stream nulo é válido e é o do
      *   prefill grande de produção (ConfiguracaoPrefill::fluxo)
-     * @return Contagem deste passo
-     * @throws std::runtime_error: os de efetivar ou falha da criação/gravação do evento (envenena)
-     * @llmdoc Contrato do chamador, no lugar do hipDeviceSynchronize: todo leitor anterior do nível quente ou da
-     *   tabela do passo foi enfileirado em `fluxo` ou já terminou (no prefill grande, o bloco anterior termina com
-     *   hipStreamSynchronize no concluir e nenhum outro stream lê o nível quente durante o prefill). A gravação entra
-     *   em `fluxo` depois do trabalho já enfileirado e antes do consumidor enfileirado a seguir, então o consumidor lê
-     *   os mesmos bytes nos mesmos slots que leria com a GPU parada: o LRU é o mesmo código, na mesma ordem, sobre o
-     *   mesmo diretório. O HOST não espera a gravação: um evento marca o fim dela e toda escrita seguinte no staging
-     *   (preparar, efetivar, reservar_preparo, destrutor) espera esse evento antes (aguardar_gravacao_pendente). Assim
-     *   a GPU não fica parada durante o LRU e a submissão; antes ficava ~3,4 ms por bloco [M camada0-excesso-r1].
-     *   O stream nulo segue a mesma regra: ele é assíncrono ao HOST e ordenado consigo mesmo (e com os streams
-     *   bloqueantes), então a gravação nele fica entre a camada 0 e a PLE do mesmo jeito. A escolha entre parado e no
-     *   fluxo é do chamador (publicar_engram_prefill), nunca deduzida do valor do stream.
-     */
-    Contagem efetivar_no_fluxo(const PreparoResolver& p,const int64_t* ids,size_t n,int32_t* slots,int64_t* ids_gpu,
-                               int32_t* slots_gpu,hipStream_t fluxo) {
-        return efetivar_interno(p,ids,n,slots,ids_gpu,slots_gpu,true,fluxo);
-    }
-
-    /**
-     * Espera a gravação enfileirada por efetivar_no_fluxo antes de qualquer reescrita do staging.
-     *
      * @return void
-     * @throws std::runtime_error: falha do hipEventSynchronize (a gravação pode não ter chegado à GPU)
-     * @llmdoc Sem gravação pendente, nenhuma chamada HIP. Pode rodar na thread auxiliar do preparar: lá só lê
-     *   gravacaoPendente_ (a thread dona não o escreve enquanto o preparo corre) e não o limpa; quem limpa é a
-     *   thread dona (efetivar, reservar_preparo), e uma segunda espera num evento já concluído não custa trabalho.
+     * @throws std::runtime_error: preparo de outra identidade ou passo, só um dos destinos da tabela nulo ou objeto
+     *   envenenado (antes de mutar), cauda do passo ou de um passo protegido (envenena: o diretório já mudou) e falha HIP
+     *   no lançamento ou na gravação do evento (envenena: o buffer da GPU pode ter ficado sem o dado dos slots já
+     *   apontados)
+     * @llmdoc Contrato do chamador: todo leitor anterior do nível quente ou da tabela do passo foi enfileirado em `fluxo`
+     *   ou já terminou. A gravação entra em `fluxo` depois do trabalho já enfileirado e antes do consumidor enfileirado a
+     *   seguir. (2) O LRU, sem nada que lance: primeiro todos os acertos do passo vão para a frente e ficam marcados com
+     *   o passo; depois, na ordem do passo, acerto renova a posição e falta ocupa um slot nunca usado (em ordem
+     *   crescente) ou o da cauda, que assim nunca é de um id deste passo (com ids distintos ≤ S, a cauda é a linha menos
+     *   recente fora do passo; sem essa marcação prévia, uma falta despejaria um acerto ainda não visitado e o gather
+     *   leria a linha errada nos dois slots); os slots de destino e, com destinos, a tabela do passo vão para o staging.
+     *   (3) Um lançamento de engram_gravar_passo lê o staging direto da memória do host e grava as linhas e a tabela do
+     *   passo. O HOST não espera: um evento marca o fim da gravação, e toda escrita seguinte no mesmo staging espera esse
+     *   evento antes. Sem falta e sem tabela, nenhuma chamada HIP.
      */
-    void aguardar_gravacao_pendente() const {
-        for(size_t i=0;i<anel_.size();++i) aguardar_slot(i);
-    }
-
-private:
-    struct EntradaStaging {
-        uint8_t* host=nullptr;
-        uint8_t* gpu=nullptr;
-        uint64_t bytes=0;
-        hipEvent_t evento=nullptr;
-        bool pendente=false;
-        uint64_t geracao=0;
-    };
-
-    void aguardar_slot(size_t idx) const {
-        const EntradaStaging& s=anel_[idx];
-        if(!s.pendente) return;
-        verificar(prefill_grande::medir_HOST_prefill("Engram_espera_gravacao_no_fluxo", [&] {
-            return hipEventSynchronize(s.evento);
-        }),"hipEventSynchronize of the Engram write enqueued on the stream");
-    }
-
-    void concluir_slot(size_t idx) {
-        aguardar_slot(idx);
-        anel_[idx].pendente=false;
-    }
-
-    void aguardar_todos_slots() {
-        for(size_t i=0;i<anel_.size();++i) concluir_slot(i);
-        tem_fluxo_pendente_=false;
-    }
-
-    Contagem efetivar_interno(const PreparoResolver& p,const int64_t* ids,size_t n,int32_t* slots,int64_t* ids_gpu,
-                              int32_t* slots_gpu,bool noFluxo,hipStream_t fluxo) {
+    void efetivar_no_fluxo(const PreparoResolver& p,const int64_t* ids,size_t n,int32_t* slots,int64_t* ids_gpu,
+                               int32_t* slots_gpu,hipStream_t fluxo) {
         if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
         if((ids_gpu==nullptr)!=(slots_gpu==nullptr))
             throw std::runtime_error("hot tier: step table with only one of the destinations");
@@ -1516,30 +1334,19 @@ private:
         if(p.ids!=ids || p.n!=n || p.com_tabela!=(ids_gpu!=nullptr) || p.passo!=passo_atual_ ||
            p.geracao_staging!=slotSt.geracao)
             throw std::runtime_error("hot tier: preparation of another identity or with another resolver in between");
-        if(noFluxo) {
-            bool algum_pendente=false;
-            for(const auto& s : anel_) if(s.pendente) { algum_pendente=true; break; }
-            if(algum_pendente && tem_fluxo_pendente_ && ultimo_fluxo_pendente_!=fluxo)
-                throw std::runtime_error("NivelQuente multi-staging requires the same stream across pending writes");
-            concluir_slot(p.indice_staging);
-        } else {
-            aguardar_todos_slots();
-        }
+        const bool algum_pendente=std::any_of(anel_.begin(),anel_.end(),[](const EntradaStaging& s) { return s.pendente; });
+        if(algum_pendente && ultimo_fluxo_pendente_!=fluxo)
+            throw std::runtime_error("hot tier: pending writes on another stream");
+        concluir_slot(p.indice_staging);
         const std::vector<int64_t>& ids_faltas=p.ids_faltas;
         const size_t f=ids_faltas.size();
         const bool gravar=f || ids_gpu;
         const uint64_t inicio_tabela=p.inicio_tabela;
-        if(gravar && !noFluxo)
-            verificar(prefill_grande::medir_HOST_prefill("Engram_cerca_device_existente", [&] {
-                return hipDeviceSynchronize();
-            }),"hipDeviceSynchronize before writing the hot tier");
-        if(gravar && noFluxo && !slotSt.evento)
+        if(gravar && !slotSt.evento)
             verificar(hipEventCreateWithFlags(&slotSt.evento,hipEventDisableTiming),
                       "hipEventCreateWithFlags of the Engram write on the stream");
         // Fase 2: efetivar o diretório (nada lança daqui até a gravação).
-        prefill_grande::MedicaoHOSTPrefill medicaoDiretorio("Engram_diretorio_e_tabela_staging", ids_gpu ? uint64_t(n)*12 : 0, "HOST_mapeado");
         ++passo_atual_;
-        Contagem c;
         uint32_t* destinos=f ? reinterpret_cast<uint32_t*>(slotSt.host+uint64_t(f)*LARGURA) : nullptr;  // slot da linha j
         // 2a: todo acerto do passo é marcado e vai para a frente antes da primeira falta, para que nenhuma falta despeje
         // uma linha que um id posterior do mesmo passo ainda vai ler (com o slot já apontado para outra linha).
@@ -1553,27 +1360,27 @@ private:
             uint32_t s=mapa_[size_t(id)];
             if(s!=SEM_SLOT) {
                 desligar(s); ligar_na_frente(s);
-                passo_[s]=passo_atual_; slots[i]=int32_t(s); ++c.acertos;
+                passo_[s]=passo_atual_; slots[i]=int32_t(s);
                 continue;
             }
             if(usados_<cap_) s=uint32_t(usados_++);
             else {
                 s=cauda_;
-                if(passo_[s]==passo_atual_) {  // impossível após a guarda de distintos; se ocorrer, o diretório já mudou
+                // Com S ≥ linhas do maior bloco mais as das tabelas pendentes, a cauda é sempre de um passo já lido.
+                if(passo_[s]==passo_atual_ || passo_[s]>=protegido_desde_) {
                     envenenado_=true;
-                    throw std::runtime_error("hot tier: current step tail after the distinct guard (poisoned)");
+                    throw std::runtime_error("hot tier: the least recent row still belongs to a pending step (poisoned)");
                 }
-                mapa_[id_[s]]=SEM_SLOT; desligar(s); ++c.despejos;
+                mapa_[id_[s]]=SEM_SLOT; desligar(s);
             }
             mapa_[size_t(id)]=s; id_[s]=uint32_t(id); ligar_na_frente(s);
-            passo_[s]=passo_atual_; slots[i]=int32_t(s); ++c.faltas;
+            passo_[s]=passo_atual_; slots[i]=int32_t(s);
             destinos[std::lower_bound(ids_faltas.begin(),ids_faltas.end(),id)-ids_faltas.begin()]=s;
         }
         if(ids_gpu) {
             std::memcpy(slotSt.host+inicio_tabela,ids,n*8);
             std::memcpy(slotSt.host+inicio_tabela+uint64_t(n)*8,slots,n*4);
         }
-        medicaoDiretorio.concluir();
         // Fase 3: um lançamento grava as linhas das faltas e a tabela do passo; falha HIP envenena.
         if(gravar) {
             const uint64_t grupos=uint64_t(f)*(LARGURA/16)+(ids_gpu ? 3*uint64_t(n) : 0);
@@ -1585,45 +1392,56 @@ private:
             uint32_t* slots32=reinterpret_cast<uint32_t*>(slots_gpu);
             void* args[]={&staging_gpu,&faltas32,&n32,&tabela_bytes,&quente,&ids32,&slots32};
             const uint32_t blocos=uint32_t(std::min<uint64_t>((grupos+255)/256,64));
-            const hipStream_t fluxoGravacao=noFluxo ? fluxo : nullptr;
-            hipError_t r=prefill_grande::medir_HOST_prefill("Engram_publicacao_kernel_submissao", [&] {
-                return hipModuleLaunchKernel(gravar_,blocos,1,1,256,1,1,0,fluxoGravacao,args,nullptr);
-            }, uint64_t(f)*LARGURA+(ids_gpu ? uint64_t(n)*12 : 0), "HOST_mapeado_para_device_por_kernel");
+            hipError_t r=hipModuleLaunchKernel(gravar_,blocos,1,1,256,1,1,0,fluxo,args,nullptr);
             if(r!=hipSuccess) envenenado_=true;
             verificar(r,"hipModuleLaunchKernel of the Engram step write");
-            if(noFluxo) {
-                r=hipEventRecord(slotSt.evento,fluxo);
-                if(r!=hipSuccess) envenenado_=true;
-                verificar(r,"hipEventRecord of the Engram step write on the stream");
-                slotSt.pendente=true;
-                ++slotSt.geracao;
-                tem_fluxo_pendente_=true;
-                ultimo_fluxo_pendente_=fluxo;
-                proximo_slot_=(p.indice_staging+1)%anel_.size();
-            } else {
-                r=prefill_grande::medir_HOST_prefill("Engram_cerca_publicacao_existente", [&] {
-                    return hipStreamSynchronize(nullptr);
-                });
-                if(r!=hipSuccess) envenenado_=true;
-                verificar(r,"hipStreamSynchronize of the Engram step write");
-                ++slotSt.geracao;
-            }
-            ++c.copias;
+            r=hipEventRecord(slotSt.evento,fluxo);
+            if(r!=hipSuccess) envenenado_=true;
+            verificar(r,"hipEventRecord of the Engram step write on the stream");
+            slotSt.pendente=true;
+            ++slotSt.geracao;
+            ultimo_fluxo_pendente_=fluxo;
+            proximo_slot_=(p.indice_staging+1)%anel_.size();
         }
-        total_.acertos+=c.acertos; total_.faltas+=c.faltas; total_.despejos+=c.despejos; total_.copias+=c.copias;
-        return c;
     }
 
-public:
-    /** @return bool o objeto foi envenenado por falha HIP no meio de uma transação
-     * @llmdoc Objeto envenenado recusa qualquer próximo resolver, sem recuperação implícita.
-     */
-    bool envenenado() const { return envenenado_; }
-
 private:
-    std::vector<EntradaStaging> anel_;           ///< anel de K stagings fixados + eventos (A1.2)
+    /** Um staging fixado e mapeado do anel, com o evento da última gravação que o lê. */
+    struct EntradaStaging {
+        uint8_t* host=nullptr;
+        uint8_t* gpu=nullptr;
+        uint64_t bytes=0;
+        hipEvent_t evento=nullptr;
+        bool pendente=false;
+        uint64_t geracao=0;
+    };
+
+    /**
+     * Espera a gravação que lê um staging.
+     * @param idx posição no anel
+     * @return void
+     * @throws std::runtime_error falha da espera
+     * @llmdoc Pode rodar na thread auxiliar do preparar: só lê `pendente`, que a thread dona limpa em concluir_slot.
+     */
+    void aguardar_slot(size_t idx) const {
+        const EntradaStaging& s=anel_[idx];
+        if(!s.pendente) return;
+        verificar(hipEventSynchronize(s.evento),"hipEventSynchronize of the Engram write enqueued on the stream");
+    }
+
+    /**
+     * Espera a gravação que lê um staging e o libera para reescrita.
+     * @param idx posição no anel
+     * @return void
+     * @throws std::runtime_error os de aguardar_slot
+     */
+    void concluir_slot(size_t idx) {
+        aguardar_slot(idx);
+        anel_[idx].pendente=false;
+    }
+
+    std::vector<EntradaStaging> anel_;           ///< anel de K stagings fixados + eventos
     size_t proximo_slot_=0;                      ///< próximo slot circular para resolver_no_fluxo
-    bool tem_fluxo_pendente_=false;              ///< algum slot pendente tem stream registrado
     hipStream_t ultimo_fluxo_pendente_=nullptr;  ///< invariante de stream único entre gravações pendentes
     uint64_t cap_, usados_=0, passo_atual_=0;
     bool envenenado_=false;                      ///< falha HIP após mutar o diretório: o nível quente não é confiável
@@ -1631,10 +1449,9 @@ private:
     std::vector<uint32_t> id_, anterior_, proximo_;  ///< por slot: id e vizinhos na lista LRU
     std::vector<uint64_t> passo_;                ///< por slot: último passo que o usou (proteção contra despejo)
     uint32_t cabeca_=SEM_SLOT, cauda_=SEM_SLOT;  ///< mais recente e menos recente
-    uint8_t* gpu_=nullptr;
-    bool dono_=true;                             ///< gpu_ alocado aqui (hipMalloc) e liberado no destrutor
+    uint8_t* gpu_=nullptr;                       ///< banco da sessão
     hipFunction_t gravar_=nullptr;               ///< engram_gravar_passo (funcao_gravar_passo)
-    Contagem total_;
+    uint64_t protegido_desde_=SEM_PASSO;         ///< passo mais antigo cujas linhas não podem perder o slot
 
     /**
      * Garante staging fixado e mapeado no slot `idx` do anel com pelo menos `bytes`.
@@ -1643,7 +1460,7 @@ private:
      * @param bytes tamanho pedido
      * @return void
      * @throws std::runtime_error: falha do hipHostMalloc/hipHostGetDevicePointer
-     * @llmdoc Cresce apenas o slot `idx` sem realocar nem inflar os demais slots do anel (A1.2).
+     * @llmdoc Cresce apenas o slot `idx` sem realocar nem inflar os demais slots do anel.
      */
     void reservar_staging_slot(size_t idx,uint64_t bytes) {
         EntradaStaging& s=anel_[idx];
@@ -1698,13 +1515,6 @@ private:
     }
 };
 
-/** Tabela de um passo: ids e slots, também gravados na GPU. */
-struct PassoEngram {
-    std::vector<int64_t> ids;   ///< [tokens][16]
-    std::vector<int32_t> slots; ///< [tokens][16]
-    NivelQuente::Contagem contagem;
-};
-
 /**
  * Confere a forma do passo e calcula os ids n-gram, sem tocar o nível quente nem a GPU.
  *
@@ -1717,56 +1527,25 @@ struct PassoEngram {
  * @param eos token de fim de sequência
  * @param ids_gpu destino I64 da tabela do passo (só conferido não nulo)
  * @param slots_gpu destino I32 da tabela do passo (só conferido não nulo)
- * @return PassoEngram ids calculados e slots dimensionados (contagem zerada)
+ * @return std::vector<int64_t> [tokens·16] ids
  * @throws std::runtime_error: requisições fora de [1, 8], inícios fora do contrato do PLE_HASH, destino nulo ou os de
  *   ids_ngram
- * @llmdoc Parte comum de preparar_passo e preparar_passo_no_fluxo, na ordem de antes (forma, destinos, ids).
  */
-inline PassoEngram ids_do_passo(const TabelaPLE& tabela,const int64_t* tokens,size_t total_tokens,const int32_t* inicios,
+inline std::vector<int64_t> ids_do_passo(const TabelaPLE& tabela,const int64_t* tokens,size_t total_tokens,const int32_t* inicios,
                                 uint32_t requisicoes,const int64_t* contextos,int64_t eos,const int64_t* ids_gpu,
                                 const int32_t* slots_gpu) {
-    PassoEngram p;
-    if(!requisicoes || requisicoes>8) throw std::runtime_error("preparar_passo: requests outside [1, 8]");
+    if(!requisicoes || requisicoes>8) throw std::runtime_error("Engram step: requests outside [1, 8]");
     if(inicios[0]!=0 || inicios[requisicoes]<1 || inicios[requisicoes]>int32_t(TOKENS_PASSO_MAX))
-        throw std::runtime_error("preparar_passo: starts outside the PLE_HASH contract");
+        throw std::runtime_error("Engram step: starts outside the PLE_HASH contract");
     const size_t n=size_t(inicios[requisicoes])*CABECAS;
-    p.ids.resize(n); p.slots.resize(n);
-    if(!ids_gpu || !slots_gpu) throw std::runtime_error("preparar_passo: step table destination null");
-    ids_ngram(tabela.constantes(),tokens,total_tokens,inicios,requisicoes,contextos,eos,p.ids.data());
-    return p;
+    std::vector<int64_t> ids(n);
+    if(!ids_gpu || !slots_gpu) throw std::runtime_error("Engram step: step table destination null");
+    ids_ngram(tabela.constantes(),tokens,total_tokens,inicios,requisicoes,contextos,eos,ids.data());
+    return ids;
 }
 
 /**
- * Prepara o passo antes do lançamento: ids n-gram, resolução no nível quente e tabela do passo na GPU.
- *
- * @param tabela tabela FP8
- * @param quente nível quente
- * @param tokens tokens do passo
- * @param total_tokens tokens do passo (tamanho de tokens; conferido contra inicios[requisicoes])
- * @param inicios [requisicoes + 1] início de cada requisição em tokens
- * @param requisicoes requisições
- * @param contextos [requisicoes][2] tokens anteriores (o mais antigo primeiro)
- * @param eos token de fim de sequência
- * @param ids_gpu destino I64 [tokens·16] na GPU (o a1 do gather Engram)
- * @param slots_gpu destino I32 [tokens·16] na GPU (o a2 do gather Engram)
- * @return PassoEngram ids, slots e contagem
- * @throws std::runtime_error: destino nulo, os de ids_ngram (forma do passo conferida antes de tocar o nível quente)
- *   ou os de NivelQuente::resolver
- * @llmdoc Síncrono: a forma é conferida antes de tudo (requisições ≤ 8 e ids ≤ 64·16 cabem no passo) e o resolver
- *   impõe a GPU parada por hipDeviceSynchronize. A tabela do passo vai para a GPU no mesmo lançamento que grava as
- *   linhas das faltas (NivelQuente::resolver): uma chamada de gravação por passo, qualquer que seja M. O gather
- *   confere na admissão que os ids do device (PLE_HASH) são estes.
- */
-inline PassoEngram preparar_passo(const TabelaPLE& tabela,NivelQuente& quente,const int64_t* tokens,size_t total_tokens,
-                                  const int32_t* inicios,uint32_t requisicoes,const int64_t* contextos,int64_t eos,
-                                  int64_t* ids_gpu,int32_t* slots_gpu) {
-    PassoEngram p=ids_do_passo(tabela,tokens,total_tokens,inicios,requisicoes,contextos,eos,ids_gpu,slots_gpu);
-    p.contagem=quente.resolver(p.ids.data(),p.ids.size(),p.slots.data(),tabela,ids_gpu,slots_gpu);
-    return p;
-}
-
-/**
- * Prepara o passo sem parar a GPU: os mesmos ids e a mesma resolução de preparar_passo, com a gravação enfileirada.
+ * Prepara o passo antes do lançamento, sem parar a GPU: ids n-gram, slots e gravação enfileirada das faltas e da tabela.
  *
  * @param tabela tabela FP8
  * @param quente nível quente
@@ -1779,84 +1558,18 @@ inline PassoEngram preparar_passo(const TabelaPLE& tabela,NivelQuente& quente,co
  * @param ids_gpu destino I64 [tokens·16] na GPU
  * @param slots_gpu destino I32 [tokens·16] na GPU
  * @param fluxo stream do consumidor (o stream nulo é válido)
- * @return PassoEngram ids, slots e contagem
+ * @return void
  * @throws std::runtime_error: os de ids_do_passo e os de NivelQuente::resolver_no_fluxo
- * @llmdoc ENGRAM-FLUXO-DECODE (verify do decode em lote): contrato do chamador do efetivar_no_fluxo — nenhum leitor do
- *   nível quente nem da tabela do passo em voo fora de `fluxo`, e o consumidor enfileirado depois em `fluxo`. Bytes e
- *   ordem LRU iguais aos do preparar_passo.
+ * @llmdoc Contrato do chamador do efetivar_no_fluxo: nenhum leitor do nível quente nem da tabela do passo em voo fora
+ *   de `fluxo`, e o consumidor enfileirado depois em `fluxo`.
  */
-inline PassoEngram preparar_passo_no_fluxo(const TabelaPLE& tabela,NivelQuente& quente,const int64_t* tokens,
-                                           size_t total_tokens,const int32_t* inicios,uint32_t requisicoes,
+inline void preparar_passo_no_fluxo(const TabelaPLE& tabela,NivelQuente& quente,const int64_t* tokens,
+                                    size_t total_tokens,const int32_t* inicios,uint32_t requisicoes,
                                            const int64_t* contextos,int64_t eos,int64_t* ids_gpu,int32_t* slots_gpu,
                                            hipStream_t fluxo) {
-    PassoEngram p=ids_do_passo(tabela,tokens,total_tokens,inicios,requisicoes,contextos,eos,ids_gpu,slots_gpu);
-    p.contagem=quente.resolver_no_fluxo(p.ids.data(),p.ids.size(),p.slots.data(),tabela,ids_gpu,slots_gpu,fluxo);
-    return p;
-}
-
-/**
- * Confere o bloco de verificação MTP conhecido no host.
- *
- * @param tokens [requisições][4], âncora seguida dos três drafts
- * @param contextos [requisições][2], estado anterior à âncora
- * @return uint32_t número de requisições
- * @throws std::runtime_error bloco vazio, incompleto, maior que oito requisições ou contexto de outra forma
- * @llmdoc A forma fixa impede preparar os tokens separadamente e despejar uma linha necessária ao mesmo verify.
- */
-inline uint32_t requisicoes_bloco_mtp(const std::vector<int64_t>& tokens,const std::vector<int64_t>& contextos) {
-    if(tokens.empty() || tokens.size()>32 || tokens.size()%4 || contextos.size()!=tokens.size()/2)
-        throw std::runtime_error("MTP block: requires 1..8 requests of four tokens and two context tokens");
-    return uint32_t(tokens.size()/4);
-}
-
-/**
- * Prepara todas as linhas Engram da âncora e dos três drafts para uma verificação separada.
- *
- * @param tabela tabela FP8 @param quente nível quente
- * @param tokens [requisições][4], âncora e d1..d3 já conhecidos no host
- * @param contextos [requisições][2] antes da âncora; não é alterado
- * @param eos token que interrompe o n-grama
- * @param ids_gpu destino I64 [requisições·64] @param slots_gpu destino I32 [requisições·64]
- * @return PassoEngram tabela de todos os tokens
- * @throws std::runtime_error forma inválida ou falha de preparar_passo
- * @llmdoc Uma chamada ao resolver protege simultaneamente os ids do bloco contra despejo. O host deve lançar e
- *   terminar o verify antes de preparar outro passo no mesmo nível quente. Não é D2/D3 intrakernel: requer a leitura
- *   dos drafts antes do lançamento. O contexto só pode ser publicado após o aceite com contextos_apos_bloco_mtp.
- */
-inline PassoEngram preparar_bloco_mtp(const TabelaPLE& tabela,NivelQuente& quente,const std::vector<int64_t>& tokens,
-                                     const std::vector<int64_t>& contextos,int64_t eos,
-                                     int64_t* ids_gpu,int32_t* slots_gpu) {
-    const uint32_t r=requisicoes_bloco_mtp(tokens,contextos);
-    std::array<int32_t,9> inicios{};
-    for(uint32_t i=0;i<=r;++i) inicios[i]=int32_t(4*i);
-    return preparar_passo(tabela,quente,tokens.data(),tokens.size(),inicios.data(),r,contextos.data(),eos,
-                         ids_gpu,slots_gpu);
-}
-
-/**
- * Calcula o contexto n-gram publicado depois da verificação, sem alterar a origem.
- *
- * @param tokens [requisições][4], mesmo bloco fornecido a preparar_bloco_mtp
- * @param contextos [requisições][2] antes da âncora
- * @param num_bonus [requisições], drafts aceitos em 0..3 (CORPO 64)
- * @return std::vector<int64_t> contexto depois da âncora e dos drafts aceitos, antigo primeiro
- * @throws std::runtime_error forma ou aceite inválido
- * @llmdoc Confere todos os aceites antes de calcular. Zero drafts ainda consome a âncora; o token de substituição
- *   (próximo) não está consumido. EOS é guardado literalmente, como a janela n-gram da F5; ids_ngram aplica a quebra.
- */
-inline std::vector<int64_t> contextos_apos_bloco_mtp(const std::vector<int64_t>& tokens,
-    const std::vector<int64_t>& contextos,const std::vector<int32_t>& num_bonus) {
-    const uint32_t r=requisicoes_bloco_mtp(tokens,contextos);
-    if(num_bonus.size()!=r) throw std::runtime_error("MTP block: requires one acceptance per request");
-    for(const int32_t a:num_bonus)
-        if(a<0 || a>3) throw std::runtime_error("MTP block: num_bonus outside [0, 3]");
-    std::vector<int64_t> novos(contextos);
-    for(uint32_t i=0;i<r;++i) {
-        const uint32_t a=uint32_t(num_bonus[i]);
-        novos[2*i]=a ? tokens[4*i+a-1] : contextos[2*i+1];
-        novos[2*i+1]=tokens[4*i+a];
-    }
-    return novos;
+    const auto ids=ids_do_passo(tabela,tokens,total_tokens,inicios,requisicoes,contextos,eos,ids_gpu,slots_gpu);
+    std::vector<int32_t> slots(ids.size());
+    quente.resolver_no_fluxo(ids.data(),ids.size(),slots.data(),tabela,ids_gpu,slots_gpu,fluxo);
 }
 
 }  // namespace megakernel::engram

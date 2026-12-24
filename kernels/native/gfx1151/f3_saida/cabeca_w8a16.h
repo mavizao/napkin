@@ -1,21 +1,10 @@
-// F3-saída (porte 395, gfx1151): lm_head W8A16 com argmax/top-k fundido e a poda da cabeça pelos planos de nibbles.
+// lm_head W8A16 com argmax/top-k fundido no gfx1151.
 //
 // Responsabilidades:
 // - cabeca_int8_topk: lm_head INT8 por canal [V][K] linha a linha (o leiaute da referência da F5), top-K por linha de
-//   ativação fundido no mesmo kernel (ticket do último bloco), M = 1..4;
-// - cabeca_triagem + cabeca_refino (CABECA-PODA do 395): o INT8 fica guardado em dois planos de nibbles (alto
-//   a = (q >> 4) + 8 e baixo b = q & 15; q = 16·(a − 8) + b), sem cópia extra. A triagem lê só o plano alto (metade
-//   dos bytes) e dá, por linha j, a aproximação A_j = s_j·(16·Σ(a − 8)·x + μ_j·Σx) com o erro modelado
-//   σ_j = s_j·ρ_j·‖x‖ (μ_j, ρ_j: média e desvio do nibble baixo da linha) e o viés de alinhamento κ'_j·max(A_j, 0);
-//   grava o superior por tile de 16 linhas U_t = max(A + z·σ + κ'·max(A, 0)) e o maior inferior L = max(A − z·σ).
-//   O refino relê os dois planos só dos tiles com U_t >= L e tira o argmax exato INT8 deles;
-// - cabeca_planos_exata: o lm_head inteiro dos dois planos (mesma conta INT8 do refino, sem triagem);
+//   ativação fundido no mesmo kernel (ticket do último bloco);
 // - cabeca_int8_topk pede os pesos da unidade seguinte e a escala da unidade corrente antes de calcular a corrente
 //   (dois jogos de registradores alternados), sem mudar nenhuma conta.
-//
-// A poda NÃO é rigorosa: z·σ é um modelo estatístico do erro do nibble baixo (Cauchy–Schwarz daria uma cota rigorosa,
-// mas larga demais em 4 bits: ~0,16·‖w‖‖x‖, que não poda nada). Serve exata para o draft (ids divergentes só mudam a
-// aceitação) e, no target, só com a taxa de erro medida contra a referência.
 //
 // Chave do argmax: u6_chave/u6_melhor de ../argmax_chave.h (NaN vence, −0 == +0, empate pela menor coluna).
 //
@@ -23,6 +12,7 @@
 // @llmdoc Grid persistente; tiles de 16 linhas = 8 unidades de 2 linhas por wave. Saídas: ids/valores [M][TOPK].
 #pragma once
 #include "w8a16_device.h"
+#include "../amostragem_espalhada_m16.h"
 #include "../argmax_chave.h"
 #include "../dimensoes_modelo.h"
 
@@ -237,7 +227,7 @@ __device__ __forceinline__ void calcular_unidade_int8(const uint4 (&qv)[cargas_u
  * @param parcial trabalho [gridDim][M][TOPK]
  * @param ticket contador zerado
  * @param saida [M][TOPK] (chave ordenada, coluna)
- * @param c carimbos (ou nullptr)
+ * @param sorteio como pontuar a linha; `SEM_SORTEIO` compara os próprios logits
  * @return void
  * @llmdoc Cada wave anda tiles de 16 linhas (8 unidades de 2) com passo do total de waves; logit = s·Σ q·x em FP32.
  *     As unidades andam aos pares em dois jogos de registradores: a escala da
@@ -251,10 +241,14 @@ __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __r
                                                               const uint16_t* __restrict__ x, int v_linhas,
                                                               ResultadoCabeca* __restrict__ parcial,
                                                               unsigned int* ticket, ResultadoCabeca* __restrict__ saida,
-                                                              Carimbos* c) {
+                                                              megakernel::amostragem::SorteioDaLinha sorteio) {
+    static_assert(M == 1, "the sampling position belongs to a single activation row");
     __shared__ uint32_t xs[M * CAB_K / 2];
-    carimbar_inicio(c);
-    carregar_ativacao<M, CAB_K, 16>(x, xs, nullptr, nullptr, nullptr);
+    carregar_ativacao<M, CAB_K, 16>(x, xs);
+    auto pontuar = [&](float logit, uint32_t linha) __attribute__((always_inline)) {
+        using namespace megakernel::amostragem;
+        return u6_chave(pontos_sorteio(sorteio, logit, ruido_sorteio(sorteio, linha)));
+    };
     const int lane = threadIdx.x & 31;
     const int onda = blockIdx.x * CAB_ONDAS_BLOCO + (threadIdx.x >> 5);
     const int ondas = gridDim.x * CAB_ONDAS_BLOCO;
@@ -281,7 +275,7 @@ __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __r
                 float accA[V];
                 calcular_unidade_int8<CAB_K, CAB_RU, M>(jogoA, xs, lane, accA);
                 reduzir_borboleta<V>(accA, lane);
-                inserir_topk<TOPK>(chv, ids, u6_chave(accA[0] * escalaA), uint32_t(base + r));
+                inserir_topk<TOPK>(chv, ids, pontuar(accA[0] * escalaA, uint32_t(base + r)), uint32_t(base + r));
                 const float escalaB = escala[base + CAB_RU + r];
                 const bool mesmoLadrilho = u + 2 < UNIDADES;
                 if (mesmoLadrilho || t + ondas < tiles) {
@@ -291,159 +285,12 @@ __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __r
                 float accB[V];
                 calcular_unidade_int8<CAB_K, CAB_RU, M>(jogoB, xs, lane, accB);
                 reduzir_borboleta<V>(accB, lane);
-                inserir_topk<TOPK>(chv, ids, u6_chave(accB[0] * escalaB), uint32_t(base + CAB_RU + r));
+                inserir_topk<TOPK>(chv, ids, pontuar(accB[0] * escalaB, uint32_t(base + CAB_RU + r)), uint32_t(base + CAB_RU + r));
             }
         }
     }
     const bool unica = (lane & ((ONDA / V) - 1)) == 0;
-    const bool fim = juntar_topk<M, TOPK>(chv, ids, m, unica, parcial, ticket, saida);
-    __syncthreads();
-    carimbar_fim(c);
-    if (fim && c && threadIdx.x == 0) atomicAdd(&c->execucoes, 1ull);
-}
-
-/**
- * Triagem da poda: lê só o plano alto e grava o superior por tile e o maior inferior por linha de ativação.
- * @param alto plano alto [V][K/2]
- * @param par parâmetros por linha [V]
- * @param x ativação BF16 [M][K]
- * @param v_linhas V
- * @param z largura do intervalo em desvios
- * @param sup saída [M][V/16] (superior por tile)
- * @param inf chave ordenada do maior inferior [M] (atomicMax; o refino a reinicia em INT32_MIN)
- * @param c carimbos (ou nullptr)
- * @return void
- * @llmdoc Σx e ‖x‖ calculados por bloco sobre o F16 da LDS.
- */
-template <int M>
-__global__ void __launch_bounds__(CAB_BLOCO) cabeca_triagem(const uint8_t* __restrict__ alto,
-                                                            const ParLinha* __restrict__ par,
-                                                            const uint16_t* __restrict__ x, int v_linhas, float z,
-                                                            float* __restrict__ sup, int32_t* inf, Carimbos* c) {
-    __shared__ uint32_t xs[M * CAB_K / 2];
-    __shared__ float soma[M], norma[M], red[2 * M * CAB_ONDAS_BLOCO];
-    __shared__ int32_t inf_bloco[M];
-    carimbar_inicio(c);
-    if (threadIdx.x < M) inf_bloco[threadIdx.x] = INT32_MIN;
-    carregar_ativacao<M, CAB_K, 32>(x, xs, soma, norma, red);
-    const int lane = threadIdx.x & 31;
-    const int onda = blockIdx.x * CAB_ONDAS_BLOCO + (threadIdx.x >> 5);
-    const int ondas = gridDim.x * CAB_ONDAS_BLOCO;
-    constexpr int V = CAB_RU * M;
-    const int idx = indice_borboleta<V>(lane);
-    const int r = idx / M, m = idx - r * M;
-    const float sm = soma[m], nm = norma[m];
-    float inferior = -INFINITY;
-    const int tiles = v_linhas / CAB_TILE;
-    for (int t = onda; t < tiles; t += ondas) {
-        float superior = -INFINITY;
-#pragma unroll 1
-        for (int u = 0; u < CAB_TILE / CAB_RU; ++u) {
-            const int base = t * CAB_TILE + u * CAB_RU;
-            float acc[V];
-            unidade_planos<CAB_K, CAB_RU, M, false>(alto + uint64_t(base) * (CAB_K / 2), nullptr, xs, lane, acc);
-            reduzir_borboleta<V>(acc, lane);
-            const ParLinha p = par[base + r];
-            const float a = fmaf(16.f * p.s, acc[0], p.s_mu * sm);
-            const float zs = z * p.s_rho * nm;
-            superior = fmaxf(superior, a + zs + p.kappa * fmaxf(a, 0.f));
-            inferior = fmaxf(inferior, a - zs);
-        }
-        superior = max_meias(superior);
-        if ((lane & 16) == 0 && (lane & ((ONDA / V) - 1)) == 0) sup[m * tiles + t] = superior;
-    }
-    atomicMax(&inf_bloco[m], u6_chave(inferior));
-    __syncthreads();
-    if (threadIdx.x < M) atomicMax(&inf[threadIdx.x], inf_bloco[threadIdx.x]);
-    __syncthreads();
-    carimbar_fim(c);
-}
-
-/**
- * Refino da poda (TODAS = false) ou cabeça exata inteira dos planos (TODAS = true): argmax INT8 exato.
- * @param alto plano alto [V][K/2]
- * @param baixo plano baixo [V][K/2]
- * @param escala FP32 [V]
- * @param x ativação BF16 [M][K]
- * @param v_linhas V
- * @param sup superior por tile [M][V/16] (só sem TODAS)
- * @param inf maior inferior [M] (só sem TODAS; reiniciado aqui no último bloco)
- * @param parcial trabalho [gridDim][M][1]
- * @param ticket contador zerado
- * @param saida [M] (chave, coluna)
- * @param vivos contador global de tiles refeitos (só sem TODAS; o host zera)
- * @param c carimbos (ou nullptr)
- * @return void
- * @llmdoc Sem TODAS, cada wave varre grupos de 32 tiles por lane, ballot dos vivos e refaz cada vivo inteiro (16
- *     linhas, todas as linhas de ativação). Tile vivo: chave(U_t) >= inf[m] para algum m.
- */
-template <int M, bool TODAS>
-__global__ void __launch_bounds__(CAB_BLOCO) cabeca_refino(const uint8_t* __restrict__ alto,
-                                                           const uint8_t* __restrict__ baixo,
-                                                           const float* __restrict__ escala,
-                                                           const uint16_t* __restrict__ x, int v_linhas,
-                                                           const float* __restrict__ sup, int32_t* inf,
-                                                           ResultadoCabeca* __restrict__ parcial, unsigned int* ticket,
-                                                           ResultadoCabeca* __restrict__ saida, unsigned int* vivos,
-                                                           Carimbos* c) {
-    __shared__ uint32_t xs[M * CAB_K / 2];
-    carimbar_inicio(c);
-    carregar_ativacao<M, CAB_K, 32>(x, xs, nullptr, nullptr, nullptr);
-    const int lane = threadIdx.x & 31;
-    const int onda = blockIdx.x * CAB_ONDAS_BLOCO + (threadIdx.x >> 5);
-    const int ondas = gridDim.x * CAB_ONDAS_BLOCO;
-    constexpr int V = CAB_RU * M;
-    const int idx = indice_borboleta<V>(lane);
-    const int r = idx / M, m = idx - r * M;
-    int32_t chv[1] = {INT32_MIN};
-    uint32_t ids[1] = {0xFFFFFFFFu};
-    const int tiles = v_linhas / CAB_TILE;
-    int32_t limiar[M];
-    if constexpr (!TODAS) {
-#pragma unroll
-        for (int mm = 0; mm < M; ++mm) limiar[mm] = ler_coerente(&inf[mm]);
-    }
-    auto refazer = [&](int t) {
-#pragma unroll 1
-        for (int u = 0; u < CAB_TILE / CAB_RU; ++u) {
-            const int base = t * CAB_TILE + u * CAB_RU;
-            float acc[V];
-            unidade_planos<CAB_K, CAB_RU, M, true>(alto + uint64_t(base) * (CAB_K / 2),
-                                                    baixo + uint64_t(base) * (CAB_K / 2), xs, lane, acc);
-            reduzir_borboleta<V>(acc, lane);
-            const int n = base + r;
-            inserir_topk<1>(chv, ids, u6_chave(acc[0] * escala[n]), uint32_t(n));
-        }
-    };
-    if constexpr (TODAS) {
-        for (int t = onda; t < tiles; t += ondas) refazer(t);
-    } else {
-        unsigned int meus = 0;
-        for (int g = onda * ONDA; g < tiles; g += ondas * ONDA) {
-            const int t = g + lane;
-            bool vivo = false;
-            if (t < tiles) {
-#pragma unroll
-                for (int mm = 0; mm < M; ++mm) vivo |= u6_chave(sup[mm * tiles + t]) >= limiar[mm];
-            }
-            uint32_t mascara = uint32_t(__ballot(vivo));
-            while (mascara) {
-                const int b = __builtin_ctz(mascara);
-                mascara &= mascara - 1;
-                refazer(g + b);
-                ++meus;
-            }
-        }
-        if (lane == 0 && meus) atomicAdd(vivos, meus);
-    }
-    const bool unica = (lane & ((ONDA / V) - 1)) == 0;
-    const bool fim = juntar_topk<M, 1>(chv, ids, m, unica, parcial, ticket, saida);
-    if constexpr (!TODAS) {
-        if (fim && threadIdx.x < M) inf[threadIdx.x] = INT32_MIN;
-    }
-    __syncthreads();
-    carimbar_fim(c);
-    if (fim && c && threadIdx.x == 0) atomicAdd(&c->execucoes, 1ull);
+    juntar_topk<M, TOPK>(chv, ids, m, unica, parcial, ticket, saida);
 }
 
 }  // namespace f3s

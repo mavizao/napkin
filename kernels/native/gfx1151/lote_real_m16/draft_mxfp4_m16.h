@@ -1,15 +1,14 @@
 /**
- * Kernels MXFP4 (W4A16 ladrilhado N16×K32) dedicados ao draft MTP em lote real (Frente Q1):
- * FC, QSA (entrada + o_proj), ponte de lista MoE W4A16 e cabeça podada (padrão 65.536 linhas) em MXFP4.
+ * Kernels MXFP4 (W4A16 ladrilhado N16×K32) dedicados ao draft MTP em lote real:
+ * FC, QSA (entrada + o_proj) e base da cabeça podada (65.536 linhas) em MXFP4.
  *
  * Responsabilidades:
  * - executar projeções densas MXFP4 do MTP para M ∈ 1..16 (qsa_entrada sem LDS, fc/qsa_o_proj em Split-K4);
- * - quantizar na GPU uma única vez a base da cabeça podada (padrão 65.536 linhas) de INT8 para MXFP4 N16×K32;
+ * - quantizar na GPU uma única vez a base da cabeça podada (65.536 linhas) de INT8 para MXFP4 N16×K32;
  * - executar o argmax completo WMMA 16×16×16 por faixa para V ∈ 1..4 vagas simultaneamente.
  *
  * @package megakernel.native.gfx1151.lote_real_m16
- * @llmdoc Todos os kernels rodam fora do persistente.hsaco (0 impacto na pilha de 548 B e nos pesos do alvo).
- *   Usam exclusivamente instruções nativas wave32 do gfx1151 (WMMA BF16 16×16×16, v_permlanex16, DPP).
+ * @llmdoc Usam exclusivamente instruções nativas wave32 do gfx1151 (WMMA BF16 16×16×16, v_permlanex16, DPP).
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -22,9 +21,6 @@
 #include "../dimensoes_modelo.h"
 
 namespace megakernel::lote_real_m16 {
-
-/** Tamanho alvo padrão da base MXFP4 da cabeça podada do draft (65.536 linhas: preserva 100% do AL em prosa PT e ~2× menos banda que INT8). */
-inline constexpr int32_t DRAFT_CABECA_MXFP4_BASE_PADRAO = 65536;
 
 /**
  * Projeção densa W4A16 (MXFP4 ladrilhado N16×K32) por WMMA 16×16×16 para M ∈ 1..16 linhas (ex.: mtp.qsa.entrada).
@@ -60,9 +56,9 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) draft_densa_w4a16_wmma_m16(con
     const int num_tiles = N >> 4;
     if (tile >= num_tiles) return;
 
-    const size_t base_e = (size_t(tile) * GRUPOS_K + size_t(metade)) * 16u + size_t(l16);
-    const uint8_t* pw = W + base_e * 16u;
-    const uint8_t* pe = escala_e8m0 + base_e;
+    const size_t no_ladrilho = size_t(metade) * 16u + size_t(l16);
+    const uint8_t* pw = W + size_t(tile) * leiaute_densas::passo_ladrilho_mxfp4(K) + no_ladrilho * 16u;
+    const uint8_t* pe = escala_e8m0 + size_t(tile) * GRUPOS_K * 16u + no_ladrilho;
     const uint16_t* pa = x + size_t(m_linha) * K;
 
     uint4 w_meu = f3moe::carregar_peso<true>(pw);
@@ -158,10 +154,10 @@ __global__ void __launch_bounds__(128) draft_densa_w4a16_wmma_splitk4_m16(const 
     const int m_linha = min(l16, M - 1);
     const int tile = int(blockIdx.x);
     const int num_tiles = N >> 4;
-    const int tile_clamp = min(tile, num_tiles - 1);
-    const size_t base_e = (size_t(tile_clamp) * GRUPOS_K + size_t(onda * 2 + metade)) * 16u + size_t(l16);
-    const uint8_t* pw = W + base_e * 16u;
-    const uint8_t* pe = escala_e8m0 + base_e;
+    const size_t ladrilho = size_t(min(tile, num_tiles - 1));
+    const size_t no_ladrilho = size_t(onda * 2 + metade) * 16u + size_t(l16);
+    const uint8_t* pw = W + ladrilho * leiaute_densas::passo_ladrilho_mxfp4(K) + no_ladrilho * 16u;
+    const uint8_t* pe = escala_e8m0 + ladrilho * GRUPOS_K * 16u + no_ladrilho;
     const uint16_t* pa = x + size_t(m_linha) * K + onda * 64;
 
     uint4 w_meu = f3moe::carregar_peso<true>(pw);
@@ -238,11 +234,11 @@ __global__ void __launch_bounds__(128) draft_densa_w4a16_wmma_splitk4_m16(const 
 /**
  * Quantiza na GPU a base da cabeça podada selecionada (INT8 + F32) para MXFP4 ladrilhado N16×K32.
  *
- * @param peso_int8 origem INT8 [N_ORIG][OCULTO] (base_comum_peso)
- * @param escala_f32 origem F32 [N_ORIG] (base_comum_escala)
- * @param indices_orig índices [N_BASE] dentro da base_comum a quantizar (N_BASE múltiplo de 256)
+ * @param peso_int8 lm_head INT8 completa [VOCABULARIO][OCULTO]
+ * @param escala_f32 escalas F32 [VOCABULARIO] da lm_head
+ * @param indices_orig linhas da lm_head a quantizar, I32 [n_base] (n_base múltiplo de 256)
  * @param n_base número de linhas destino (ex.: 65536)
- * @param dst_peso destino U8_MXFP4_DENSA [n_base/16][OCULTO/32][16][16 B]
+ * @param dst_peso destino em ladrilhos [OCULTO/32][16][16 B] a cada PASSO_LADRILHO_CABECA bytes
  * @param dst_escala destino E8M0_DENSA [n_base/16][OCULTO/32][16 B]
  * @return void
  * @llmdoc Grid (n_base / 16) × 256 (16 linhas × 16 grupos em paralelo por CTA). Roda uma única vez na subida (~0,4 ms).
@@ -275,9 +271,11 @@ static __global__ void __launch_bounds__(256) quantizar_cabeca_draft_mxfp4_n16(c
             max_abs = fmaxf(max_abs, fabsf(v));
         }
         const size_t base_e = (size_t(tile) * size_t(GRUPOS) + size_t(g)) * 16u + size_t(r);
+        uint4* const destino =
+            reinterpret_cast<uint4*>(dst_peso + size_t(tile) * PASSO_LADRILHO_CABECA + (size_t(g) * 16u + size_t(r)) * 16u);
         if (max_abs == 0.0f) {
             dst_escala[base_e] = 0u;
-            *reinterpret_cast<uint4*>(dst_peso + base_e * 16u) = make_uint4(0u, 0u, 0u, 0u);
+            *destino = make_uint4(0u, 0u, 0u, 0u);
             continue;
         }
         const uint32_t bits_max = __float_as_uint(max_abs);
@@ -312,7 +310,7 @@ static __global__ void __launch_bounds__(256) quantizar_cabeca_draft_mxfp4_n16(c
             const uint8_t b3 = uint8_t((c[8 * w + 6] & 0xFu) | ((c[8 * w + 7] & 0xFu) << 4));
             words[w] = uint32_t(b0) | (uint32_t(b1) << 8) | (uint32_t(b2) << 16) | (uint32_t(b3) << 24);
         }
-        *reinterpret_cast<uint4*>(dst_peso + base_e * 16u) = make_uint4(words[0], words[1], words[2], words[3]);
+        *destino = make_uint4(words[0], words[1], words[2], words[3]);
     }
 }
 
@@ -321,7 +319,7 @@ static __global__ void __launch_bounds__(256) quantizar_cabeca_draft_mxfp4_n16(c
  *
  * @tparam V número de vagas do conjunto (1..4)
  * @param x ativação BF16 [V][OCULTO] (arena_.hc_mix final do draft)
- * @param peso_mx base MXFP4 N16×K32 [n_base/16][OCULTO/32][16][16 B]
+ * @param peso_mx base MXFP4 em ladrilhos [OCULTO/32][16][16 B] a cada PASSO_LADRILHO_CABECA bytes
  * @param escala_mx escalas E8M0 N16×K32 [n_base/16][OCULTO/32][16 B]
  * @param mapa_mx mapa de IDs originais I32 [n_base]
  * @param n_base quantidade de linhas (múltiplo de 256, ex.: 65536)
@@ -380,9 +378,9 @@ __global__ void __launch_bounds__(256) draft_cabeca_base_mxfp4_lote_m16(const ui
         for (int tv = 0; tv < 2; ++tv) {
             const int tile = tile0 + tv;
             ativa[tv] = (tile < num_tiles);
-            const size_t base_e = (size_t(min(tile, num_tiles - 1)) * GRUPOS_K + size_t(metade)) * 16u + size_t(l16);
-            pw[tv] = peso_mx + base_e * 16u;
-            pe[tv] = escala_mx + base_e;
+            const size_t ladrilho = size_t(min(tile, num_tiles - 1)), no_ladrilho = size_t(metade) * 16u + size_t(l16);
+            pw[tv] = peso_mx + ladrilho * PASSO_LADRILHO_CABECA + no_ladrilho * 16u;
+            pe[tv] = escala_mx + ladrilho * GRUPOS_K * 16u + no_ladrilho;
             acc[tv] = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
         }
 

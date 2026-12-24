@@ -12,7 +12,7 @@
  * - registrar no stdout a reserva e no stderr o tempo e a memória da torre por publicação.
  *
  * @package megakernel.host_win
- * @llmdoc Decisão da sessão V3 (reversível): o banco da torre é da DLL e é relido a cada troca (cerca de 1,1 s), sem
+ * @llmdoc O banco da torre é do motor e é relido a cada troca (cerca de 1,1 s), sem
  *   mexer no residente_pesos.exe nem nos bancos de texto. A expansão BF16 → F32 é exata (o valor BF16 nos 16 bits
  *   altos), e o executor arredonda o F32 de volta a BF16 ao par mais próximo antes do patch embed, então a torre recebe
  *   os mesmos bits que o servidor mandou. A reserva cobre duas grades: uma imagem só de 4·imagem_linhas_max patches,

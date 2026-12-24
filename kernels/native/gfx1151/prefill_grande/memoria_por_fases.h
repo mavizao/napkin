@@ -130,7 +130,7 @@ inline PlanoMemoriaPorFases planejar_memoria_por_fases(uint32_t tokens,const Tem
                F::ATUALIZAR_ATENCAO,F::COMBINAR_MOE,F::PLE,F::NORMA_FINAL,F::MISTURADOR_FINAL,F::CABECA,F::CONSUMIDOR_HC}),true,0);
     comum(BancoPrefill::RESIDUO_B,"RESIDUO_B",HC,
         fases({F::ATUALIZAR_ATENCAO,F::MISTURADOR_MOE,F::MOE,F::COMBINAR_MOE})|combinacaoNaPLE,true,alinhar_bytes(HC));
-    comum(BancoPrefill::NORMADO,"NORMADO",multiplicar_bytes(tokens,dimensoes_modelo::HC_LARGURA*2),
+    comum(BancoPrefill::NORMADO,"NORMADO",multiplicar_bytes(tokens,dimensoes_modelo::PASSO_NORMADO*2),
         fases({F::NORMA_ATENCAO,F::MISTURADOR_ATENCAO,F::ATUALIZAR_ATENCAO,F::MISTURADOR_MOE,F::COMBINAR_MOE,
                F::NORMA_FINAL,F::MISTURADOR_FINAL}));
     // A segunda metade da entrada GDN lê o x de ENTRADA_DENSA enquanto a primeira faixa da recorrência roda.

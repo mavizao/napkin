@@ -516,17 +516,14 @@ struct ResultadoDLL {
  * @param biblioteca caminho da biblioteca `.so` do motor
  * @param copias três cópias de fd (entrada, saída e arquivo de stderr da troca); transferidas aqui
  * @param i interface da troca (campos entrada/saida/erros recebem 0, 1, 2 no POSIX)
- * @param fio_novo true para rodar numa std::thread nova; false para rodar na thread atual
  * @param marcar callback chamado em `antes_carregar_dll`, `apos_motor` e `apos_descarregar_dll`
- * @param carregado callback opcional chamado com o handle `void*` retornado por `dlopen` antes da execução
  * @return ResultadoDLL códigos, tempos e estado de descarga efetiva
  * @throws exceções de `marcar`; falhas de carga/símbolo/descarga voltam em `ResultadoDLL::falha`
  * @llmdoc `PadraoSalvoPosix` mantém `0, 1, 2` redirecionados apenas durante a chamada do motor e os restaura antes de
  *   `marcar("apos_motor")`. Confere `dlopen(..., RTLD_NOLOAD)` após `dlclose` para detectar retenção indevida.
  */
 inline ResultadoDLL rodar_motor_dll(const std::string& biblioteca,const int copias[3],InterfaceMotor i,
-                                    bool fio_novo,const std::function<void(const char*)>& marcar,
-                                    const std::function<void(void*)>& carregado) {
+                                    const std::function<void(const char*)>& marcar) {
     ResultadoDLL r;
     const auto fechar_copias=[&] { for(int k=0;k<3;++k) if(copias[k]>=0) ::close(copias[k]); };
     if(void* ja=::dlopen(biblioteca.c_str(),RTLD_LAZY|RTLD_NOLOAD)) {
@@ -560,15 +557,10 @@ inline ResultadoDLL rodar_motor_dll(const std::string& biblioteca,const int copi
     i.saida=1;
     i.erros=2;
     try {
-        if(carregado) carregado(motor);
         const PadraoSalvoPosix padrao(copias);
         const auto m0=std::chrono::steady_clock::now();
-        if(fio_novo) {
-            std::thread t([&] { r.codigo=executar(&i); });
-            t.join();
-        } else {
-            r.codigo=executar(&i);
-        }
+        std::thread t([&] { r.codigo=executar(&i); });
+        t.join();
         const auto m1=std::chrono::steady_clock::now();
         r.s_motor=std::chrono::duration<double>(m1-m0).count();
         r.executou=true;

@@ -5,27 +5,20 @@ Responsabilidades:
   FNV-1a de 64 bits dos ids em int32 little-endian (`fnv1a64_ids`, igual a modo_serve.h::fnv1a64_ids), que pode
   continuar do hash já conhecido de um prefixo em vez de recalcular desde o início.
 - Calcular a guarda G de um prompt (último múltiplo de 2048) e o plano de linhas do prompt a partir da base, com a
-  linha que cruzaria G cortada nela (`guarda_prefixo`, `plano_prefill_reaproveitado`), pela mesma regra do HOST
-  (rodar_serve_texto, mk395_host.cpp da árvore FRENTE-KVPREFIXO).
-- Guardar, por troca aberta, o prefixo vigente que o HOST guardou e decidir a base de cada requisição nova
-  (`CachePrefixoSessao`): a guarda vigente quando os ids guardados são prefixo exato do prompt novo e sobra ao menos
-  um bloco de 2048 depois dela (lote textual) ou ao menos um token (sessão aberta), senão 0 (recalcular desde o
-  início, o que descarta o prefixo no HOST); e o hash desse prefixo, que vai no cabeçalho (`fnv_prefixo`).
-- Montar a linha `retomar <base> <fnv hexadecimal>` que abre a requisição a partir do prefixo guardado (lote
-  textual); na sessão aberta o real.py manda a base e o `fnv1a64_ids` no cabeçalho `requisicao` (JUNCAO-KV-SESSAO).
+  linha que cruzaria G cortada nela (`guarda_prefixo`, `plano_prefill_reaproveitado`), pela mesma regra do HOST.
+- Espelhar no servidor os nós da árvore de prefixos compartilhada entre vagas (`ArvorePrefixoRadix`), de onde o
+  condutor tira a base de uma requisição quando outra vaga ou outro turno já calculou o prefixo.
 
 @package napkin.server.motor
-@llmdoc Funções puras e um objeto de estado sem E/S. O KV mora nos estados GPU da troca aberta (sessão) e num banco
-        reservado pelo HOST antes do Engram; morre com a troca, então o cache é invalidado em todo fim de troca,
-        erro, recusa ou interrupção. Bits: com o reaproveitamento ligado, toda requisição (inclusive a de base 0)
-        corta uma linha em G, e a partição em sub-blocos de 2048 sai igual à da mesma requisição recalculada numa
-        troca nova com prefill_prefixo_reaproveitado=0; a prova de bits está em
-        execucoes/PORTE-395/FRENTE-KVPREFIXO-20261125.
+@llmdoc Funções puras e um índice sem E/S. O KV mora nos estados GPU da troca aberta e morre com ela, então quem
+        encerra a troca esquece os prefixos (`CondutorLote.esquecer_prefixos`). Toda requisição, inclusive a de base 0,
+        corta uma linha em G, e a partição em sub-blocos de 2048 sai igual à da mesma requisição recalculada.
 """
 
 from __future__ import annotations
 
 from array import array
+from dataclasses import dataclass
 from itertools import islice
 import struct
 import sys
@@ -115,8 +108,8 @@ def fnv1a64_ids(ids: list[int], anterior: int | None = None) -> int:
     @param anterior None para começar da base do FNV, ou o `fnv1a64_ids` dos ids que precedem `ids`.
     @return int hash de 64 bits dos ids precedentes (se houver) seguidos de `ids`.
     @throws struct.error id fora de int32; ValueError `anterior` fora de 64 bits sem sinal.
-    @llmdoc Mesma conta do HOST (modo_serve.h::fnv1a64_ids): o cliente manda o hash na linha `retomar` e o HOST o
-            confere contra o do prefixo guardado; a comparação exata dos ids fica no `CachePrefixoSessao`. O FNV-1a
+    @llmdoc Mesma conta do HOST (modo_serve.h::fnv1a64_ids): o condutor manda o hash na linha `entrar` e o HOST o
+            confere contra o do prefixo guardado; a comparação exata dos ids é do condutor e da árvore Radix. O FNV-1a
             não tem passo de finalização: o estado depois de `ids[:p]` é o próprio hash deles, então
             `fnv1a64_ids(ids[p:q], fnv1a64_ids(ids[:p]))` é igual a `fnv1a64_ids(ids[:q])` bit a bit. Para tokens
             positivos (< 2^24, caso de 100% dos vocabulários), colapsa os bytes altos nulos em potências exatas do
@@ -188,7 +181,7 @@ def fnv1a64_prefixo_com_ids(chave: list, fnv_ids: int) -> int:
     @throws ValueError trecho sem marcas.
     @llmdoc Só a cauda do contrato (`FF FF FF FF`, o d e as imagens antes de G) entra aqui: o laço caro, sobre os 4·G
             bytes dos IDs, fica com quem tem o hash dos IDs (o condutor continua o do maior prefixo de IDs que já
-            conhece, `CondutorLote._hash_ids_conhecido`).
+            conhece, `CondutorLote._buscar_hash_em_retrato`).
     """
     if not tem_marcas(chave):
         raise ValueError("fnv1a64_prefixo_com_ids requires a prompt span with images")
@@ -259,27 +252,91 @@ def ultima_fronteira_prefixo(inicio: int, fim: int, base: int, guarda: int) -> i
     return 0
 
 
+PAGINA_PREFIXO = 16
+"""A guarda fina dos Qwen termina no fim de uma página da atenção (a mesma constante do HOST)."""
+
+SUBBLOCO_MINIMO = 65
+"""Menor sub-bloco do prefill dos Qwen ao lado da guarda fina (a mesma constante do HOST)."""
+
+LINHA_COM_GUARDA = 2 * SUBBLOCO_MINIMO + PAGINA_PREFIXO - 1
+"""Menor linha final dos Qwen que sempre tem a guarda fina (a mesma constante do HOST)."""
+
+
+def guarda_do_prompt(total: int, base: int) -> int:
+    """Última posição em que o HOST dos Qwen guarda o prefixo de um prompt (mesma conta de `PlanoTextoLote` do HOST).
+
+    @param total tokens do prompt.
+    @param base prefixo reaproveitado (0 sem ele).
+    @return int guarda fina, a SUBBLOCO_MINIMO tokens ou mais do fim; sem lugar para ela, `guarda_prefixo(total)` com base
+            múltipla de 2048, ou 0 com as outras (o prefixo da base continua valendo).
+    @llmdoc A volta da conversa repete o prompt menos os tokens que abrem a resposta, então recomeça da guarda fina.
+    """
+    cheio = guarda_prefixo(total)
+    fina = max(0, total - SUBBLOCO_MINIMO) // PAGINA_PREFIXO * PAGINA_PREFIXO
+    if fina >= (base if base % SUBBLOCO_PREFIXO else cheio) + SUBBLOCO_MINIMO:
+        return fina
+    return 0 if base % SUBBLOCO_PREFIXO else cheio
+
+
+def guardas_no_bloco(total: int) -> tuple[int, int]:
+    """Posições em que o HOST guarda o prefixo de um prompt quando ele não corta o bloco (Mistral 5).
+
+    @param total tokens do prompt (>= 0).
+    @return tuple[int, int] (grossa, fina): a fina fica CAUDA_MINIMA tokens antes do fim, e a grossa, no último múltiplo de
+            2048 até ela. Zero quando não há guarda: prompt com menos do dobro de CAUDA_MINIMA não guarda nada.
+    @throws ValueError total negativo.
+    @llmdoc A volta da conversa repete o prompt anterior menos os poucos tokens que abrem a resposta, então continua da
+            guarda fina e só calcula a resposta e a mensagem nova. A grossa serve ao pedido que divide só o começo do prompt.
+    """
+    fina = total - CAUDA_MINIMA if total >= 2 * CAUDA_MINIMA else 0
+    return guarda_prefixo(fina), fina
+
+
 def plano_prefill_reaproveitado(total: int, base: int, capacidade: int,
                                 guarda_no_bloco: bool = False) -> list[tuple[int, int]]:
     """Linhas `bloco` (posição, tokens) e passos M1 do prompt a partir da base, com a linha cortada na guarda.
 
     @param total tokens do prompt.
-    @param base 0 ou a guarda vigente (múltiplo de 2048, no máximo G do prompt).
+    @param base 0, um múltiplo de 2048 até G do prompt ou uma guarda fina (múltiplo de PAGINA_PREFIXO que deixe ao menos
+           SUBBLOCO_MINIMO tokens); com `guarda_no_bloco`, qualquer posição que deixe ao menos CAUDA_MINIMA tokens.
     @param capacidade maior linha do executor (prefill_pedaco_M8B, ou o prefixo inteiro sem pedaços).
     @param guarda_no_bloco verdadeiro quando o HOST guarda o prefixo no meio do bloco (Mistral 5): as linhas vão cheias
-           até o fim do prompt, sem corte na guarda nem passos M1 na cauda.
+           até o fim do prompt, sem corte na guarda nem passos M1 na cauda; a penúltima cede tokens para a última ter ao
+           menos CAUDA_MINIMA.
     @return list de (posição, tokens); tokens = 1 é um `passo` (cauda abaixo de 16).
     @throws ValueError base fora do contrato ou capacidade abaixo de 2048.
     @llmdoc Mesma regra do HOST: até G, linhas de min(capacidade, G − consumidos); depois de G, linhas de
             min(capacidade, prefixo − consumidos), com o prefixo = G mais a cauda de 16 ou mais; cauda menor vai em
-            passos M1. Para prompt de até 2048 tokens o plano é o da rota 2048 (uma linha ou passos).
+            passos M1. Para prompt de até 2048 tokens o plano é o da rota 2048 (uma linha ou passos). Da guarda fina em
+            diante as linhas vão cheias, e a penúltima cede 2048 tokens quando a última ficaria sem lugar para a guarda.
     """
     guarda = guarda_prefixo(total)
-    if base < 0 or base % SUBBLOCO_PREFIXO or base > guarda or total <= base or capacidade < SUBBLOCO_PREFIXO:
+    if guarda_no_bloco:
+        base_valida = base == 0 or 0 < base <= total - CAUDA_MINIMA
+    elif base % SUBBLOCO_PREFIXO:
+        base_valida = 0 < base <= total - SUBBLOCO_MINIMO and not base % PAGINA_PREFIXO and capacidade >= 2 * SUBBLOCO_PREFIXO
+    else:
+        base_valida = 0 <= base <= guarda
+    if not base_valida or total <= base or capacidade < SUBBLOCO_PREFIXO:
         raise ValueError("reused prefix plan outside the contract: total=%r base=%r capacidade=%r" % (
             total, base, capacidade))
     if guarda_no_bloco:
-        return [(p, min(capacidade, total - p)) for p in range(base, total, capacidade)]
+        plano, p = [], base
+        while p < total:
+            n = min(capacidade, total - p)
+            sobra = total - p - n
+            n -= CAUDA_MINIMA - sobra if 0 < sobra < CAUDA_MINIMA else 0
+            plano.append((p, n))
+            p += n
+        return plano
+    if base % SUBBLOCO_PREFIXO:
+        plano, p = [], base
+        while p < total:
+            sobra = total - p - capacidade
+            n = total - p if sobra <= 0 else capacidade if sobra >= LINHA_COM_GUARDA else capacidade - SUBBLOCO_PREFIXO
+            plano.append((p, n))
+            p += n
+        return plano
     cauda = total - guarda
     prefixo = guarda + (cauda if cauda >= CAUDA_MINIMA else 0)
     plano, consumidos = [], base
@@ -292,165 +349,46 @@ def plano_prefill_reaproveitado(total: int, base: int, capacidade: int,
     return plano
 
 
-def linha_retomar(base: int, ids: list[int]) -> str:
-    """Linha do protocolo que abre a requisição a partir do prefixo guardado.
+@dataclass
+class _NoEspelho:
+    """Um nó do espelho, com os mesmos campos que decidem o despejo no HOST.
 
-    @param base guarda vigente (> 0).
-    @param ids ids do prompt novo (os primeiros `base` são o prefixo guardado).
-    @return str `retomar <base> <fnv de 16 dígitos hexadecimais>` (sem quebra de linha).
-    @throws ValueError base nula ou maior que o prompt.
-    @llmdoc O HOST responde `retomado <base>`; posição ou hash diferentes do guardado derrubam a troca (não há recusa
-            limpa depois da primeira linha), por isso o cliente só manda a linha com o cache conferido.
-    """
-    if base <= 0 or base > len(ids):
-        raise ValueError("resume requires a positive base inside the prompt")
-    return "retomar %d %016x" % (base, fnv1a64_ids(ids[:base]))
-
-
-class CachePrefixoSessao:
-    """Prefixo guardado pelo HOST na troca aberta e a regra da base da próxima requisição.
-
-    @llmdoc Um por MotorReal. `consultar` decide a base sem mudar nada; `registrar` anota o prefixo que o HOST acabou
-            de guardar (depois da resposta à linha que termina em G); `invalidar` esquece tudo (fim da troca, erro,
-            recusa, interrupção ou requisição de base 0, que o HOST trata como recálculo). Contadores só informativos.
+    @llmdoc `ids` é a chave de identidade [0, pos); `pai` é a chave (pos, fnv) do ancestral mais profundo na guarda, ou
+            None; `fixacoes` conta os `entrar` aceitos que ainda vão restaurar o nó; `colidida` marca a chave que o HOST
+            recusa, porque apareceu com outros ids ou porque ele já a recusou com o nó fixado.
     """
 
-    def __init__(self) -> None:
-        """Começa sem prefixo.
-
-        @return None
-        @llmdoc ids vazio = nenhum prefixo válido. `_fnv` é o `fnv1a64_ids` dos `_fnv_ate` primeiros ids guardados
-                (None com `_fnv_ate` 0), completado sob demanda por `fnv_prefixo`.
-        """
-        self._ids: list[int] = []
-        self._fnv: int | None = None
-        self._fnv_ate = 0
-        self.reaproveitamentos = 0
-        self.tokens_reaproveitados = 0
-        self.invalidacoes = 0
-        self.ultimo_motivo_invalidacao: str | None = None
-
-    @property
-    def posicao(self) -> int:
-        """Posição do prefixo guardado.
-
-        @return int G vigente, ou 0 sem prefixo.
-        @llmdoc Igual a len(ids guardados).
-        """
-        return len(self._ids)
-
-    def consultar(self, ids: list[int], sobra_minima: int = SUBBLOCO_PREFIXO) -> int:
-        """Base da próxima requisição para o prompt dado.
-
-        @param ids prompt novo, completo.
-        @param sobra_minima tokens exigidos entre a guarda vigente e a guarda do prompt novo: 2048 no lote textual
-               (padrão), 0 na sessão aberta (JUNCAO-KV-SESSAO).
-        @return int a guarda vigente, quando os ids guardados são prefixo exato de `ids`, o prompt novo tem ao menos
-                um token depois dela e a sobra até a guarda dele é de pelo menos `sobra_minima`; senão 0.
-        @throws ValueError sobra_minima negativa.
-        @llmdoc No lote textual a sobra de um bloco é exigência do plano NPU (cada requisição do lote com NPU cobre ao
-                menos um bloco de base a G). Na sessão aberta o plug abre a requisição com zero blocos NPU quando a
-                guarda nova é a própria base, então o turno curto de uma conversa (menos de 2048 tokens novos) também
-                reaproveita; o prefixo guardado continua o mesmo nesse caso. Comparação exata, sem hash: colisão não é
-                possível aqui.
-        """
-        if sobra_minima < 0:
-            raise ValueError("minimum prefix remainder requires a non-negative value")
-        g = self.posicao
-        if (not g or len(ids) <= g or guarda_prefixo(len(ids)) - g < sobra_minima or ids[:g] != self._ids):
-            return 0
-        return g
-
-    def registrar(self, ids: list[int], posicao: int) -> None:
-        """Anota o prefixo que o HOST guardou.
-
-        @param ids prompt da requisição em curso. @param posicao G desta requisição (o HOST escreveu
-               `prefixo_KV guardado posicao=G`).
-        @return None
-        @throws ValueError posição diferente da guarda do prompt.
-        @llmdoc Chamado logo depois da resposta à linha que termina em G, no meio do prefill: aqui não se calcula
-                hash nenhum (só a comparação dos ids, em C). Quando o prefixo vigente é prefixo exato do novo (a
-                requisição reaproveitou a base), o hash parcial guardado continua valendo para os primeiros ids;
-                senão é descartado. O restante entra no `fnv_prefixo` da requisição seguinte, fora do prefill.
-        """
-        if posicao != guarda_prefixo(len(ids)) or not posicao:
-            raise ValueError("prefix record outside the prompt guard")
-        novos = list(ids[:posicao])
-        vigente = len(self._ids)
-        if not (vigente <= posicao and novos[:vigente] == self._ids):
-            self._fnv, self._fnv_ate = None, 0
-        self._ids = novos
-
-    def fnv_prefixo(self, base: int) -> int:
-        """Hash do prefixo guardado, que vai no cabeçalho da requisição que o reaproveita.
-
-        @param base base devolvida por `consultar` (positiva).
-        @return int `fnv1a64_ids` dos ids guardados, igual ao dos `base` primeiros ids do prompt que os reaproveita.
-        @throws ValueError base diferente da posição guardada ou sem prefixo guardado.
-        @llmdoc Continua o hash parcial (`_fnv` cobre os `_fnv_ate` primeiros ids guardados) só pelos ids que
-                faltam e o guarda completo: numa conversa cada id entra no laço uma vez, em vez da base inteira a
-                cada turno. Bits iguais ao cálculo completo pela continuação do `fnv1a64_ids`.
-        """
-        if not base or base != self.posicao:
-            raise ValueError("hash requested for base %r outside the stored prefix (position %r)" % (base, self.posicao))
-        if self._fnv_ate != base:
-            self._fnv = fnv1a64_ids(self._ids[self._fnv_ate:], self._fnv)
-            self._fnv_ate = base
-        return self._fnv
-
-    def contar_reaproveitamento(self, base: int) -> None:
-        """Soma um reaproveitamento aceito pelo HOST (resposta `retomado <base>`).
-
-        @param base tokens que não foram recalculados.
-        @return None
-        @llmdoc Só contadores do estado.
-        """
-        self.reaproveitamentos += 1
-        self.tokens_reaproveitados += base
-
-    def invalidar(self, motivo: str) -> None:
-        """Esquece o prefixo.
-
-        @param motivo texto curto para o estado (fim_troca, erro, recusa, interrupcao, base_zero).
-        @return None
-        @llmdoc Sem prefixo, a requisição seguinte começa em 0.
-        """
-        if self._ids:
-            self.invalidacoes += 1
-        self._ids, self._fnv, self._fnv_ate = [], None, 0
-        self.ultimo_motivo_invalidacao = motivo
-
-    def estado(self, disponivel: bool, motivo: str | None) -> dict:
-        """Bloco `cache_prefixo` do estado do motor.
-
-        @param disponivel o modo da troca permite reaproveitar. @param motivo explicação quando não permite.
-        @return dict com disponivel, motivo, posição guardada e contadores.
-        @llmdoc Formato lido pelo painel e pelo chat (`cache_prefixo.disponivel`).
-        """
-        return {"available": disponivel, "reason": motivo, "saved_position": self.posicao,
-                "reuses": self.reaproveitamentos, "reused_tokens": self.tokens_reaproveitados,
-                "invalidations": self.invalidacoes, "last_invalidation_reason": self.ultimo_motivo_invalidacao}
+    ids: list[int]
+    ids_mv: memoryview | None
+    pai: tuple[int, int] | None
+    uso: int
+    filhos: int = 0
+    fixacoes: int = 0
+    colidida: bool = False
 
 
 class ArvorePrefixoRadix:
-    """Índice em árvore Radix de prefixos (múltiplos de 2048) compartilhados entre vagas e turnos (Frente F).
+    """Espelho, no servidor, da árvore de prefixos que o HOST compartilha entre vagas (`ArvorePrefixoRadixHIP`).
 
-    @llmdoc Espelha no servidor os nós mantidos por `ArvorePrefixoRadixHIP` no HOST: comparação exata dos IDs
-            sem colisão de hash, com despejo LRU conservador para ficar alinhado ao orçamento do HOST.
+    @llmdoc Tem os lugares que o HOST alocou e repete a regra de despejo dele (`guardar`, `restaurar` e
+            `despejar_folha_lru` em `host_win/radix_prefixo_hip.h`): sai a folha usada há mais tempo que não esteja
+            fixada nem seja ancestral do nó novo. O condutor chama cada operação na ordem em que o HOST a executa. Só o
+            despejo por falta de páginas no pool KV não é visto daqui: nesse caso o `entrar` volta recusado e
+            `esquecer_chave` acerta o espelho.
     """
 
-    def __init__(self, max_nos: int = 8) -> None:
+    def __init__(self, lugares: int) -> None:
         """Inicia a árvore vazia.
 
-        @param max_nos limite conservador de nós simultâneos (alinhado ao orçamento de 2 GiB do HOST).
+        @param lugares nós que o HOST consegue guardar (`radix_lugares` da linha de prontidão); 0 não guarda nada.
         @return None
-        @throws ValueError se max_nos < 1.
+        @throws ValueError se lugares < 0.
         @llmdoc Sem E/S; protegido pela condição do condutor em lote.
         """
-        if max_nos < 1:
-            raise ValueError("max_nos of ArvorePrefixoRadix must be positive")
-        self._max_nos = max_nos
-        self._nos: dict[tuple[int, int], tuple[list[int], memoryview | None, int]] = {}
+        if lugares < 0:
+            raise ValueError("lugares of ArvorePrefixoRadix must not be negative")
+        self._lugares = lugares
+        self._nos: dict[tuple[int, int], _NoEspelho] = {}
         self._relogio = 0
 
     @property
@@ -462,100 +400,152 @@ class ArvorePrefixoRadix:
         """
         return len(self._nos)
 
-    def registrar(self, ids: list[int], guarda: int, fnv: int) -> None:
-        """Registra o prefixo [0, guarda) recém-guardado por qualquer vaga na árvore compartilhada.
+    def _usar(self, no: _NoEspelho) -> None:
+        """Marca o nó como o usado mais recentemente.
 
-        @param ids ids completos [0, guarda).
-        @param guarda posição múltipla de 2048.
-        @param fnv fnv1a64_ids(ids).
+        @param no nó do espelho.
         @return None
-        @throws ValueError se guarda inválido ou tamanho divergente.
-        @llmdoc Atualiza relógio LRU; despeja o nó mais antigo quando excede `max_nos`. Guarda também o `memoryview`
-                int32 (quando texto puro) para comparação zero-copy em C. Chave já registrada com outros ids (colisão
-                do FNV-1a) é sobrescrita pelos ids novos: o HOST, na colisão, pula a guarda e marca o nó antigo, cujo
-                `fixar` passa a recusar a chave; o `entrar` que depende do radix volta recusado e `esquecer_chave` a
-                tira daqui. Limite: o reaproveitamento pelo prefixo local da vaga (`atender_entrar`, `bateLocal` em
-                host_win/lote_justaposto.h) casa só posição e fnv e não passa pelo `fixar`. Se a vaga ainda guarda o
-                outro prefixo da colisão, ela o reaproveita, como antes desta marca.
         """
-        if guarda <= 0 or guarda % SUBBLOCO_PREFIXO or len(ids) != guarda:
-            raise ValueError("radix record outside the contract")
         self._relogio += 1
-        chave = (guarda, fnv)
-        copia = list(ids)
-        self._nos[chave] = (copia, empacotar_ids_i32(copia), self._relogio)
-        while len(self._nos) > self._max_nos:
-            vitima = min(self._nos.items(), key=lambda kv: kv[1][2])[0]
-            if vitima == chave:
-                break
-            del self._nos[vitima]
+        no.uso = self._relogio
+
+    def _cadeia(self, chave: tuple[int, int] | None) -> list[tuple[int, int]]:
+        """Chaves da raiz até um nó.
+
+        @param chave nó de partida, ou None.
+        @return list[tuple[int, int]] ancestrais em ordem de posição, com o próprio nó no fim; vazia com None.
+        """
+        cadeia = []
+        while chave is not None:
+            cadeia.append(chave)
+            chave = self._nos[chave].pai
+        return cadeia[::-1]
+
+    def registrar(self, ids: list[int], guarda: int, fnv: int) -> None:
+        """Registra o prefixo [0, guarda) que o HOST acabou de guardar.
+
+        @param ids chave de identidade completa [0, guarda).
+        @param guarda posição múltipla de PAGINA_PREFIXO.
+        @param fnv `fnv1a64_prefixo` da chave.
+        @return None
+        @throws ValueError se guarda inválido ou tamanho divergente, numa árvore com lugares.
+        @llmdoc Mesmos desfechos do `guardar` do HOST: nó já existente só renova o uso; chave igual com outros ids fica
+                marcada como colidida e o nó antigo continua no lugar; sem lugar e sem folha despejável, nada é guardado.
+                Sem árvore (0 lugares), nada é conferido: a guarda fina do Mistral 5 é só da vaga e não cai em múltiplo
+                de PAGINA_PREFIXO.
+        """
+        if not self._lugares:
+            return
+        if guarda <= 0 or guarda % PAGINA_PREFIXO or len(ids) != guarda:
+            raise ValueError("radix record outside the contract")
+        chave, copia = (guarda, fnv), list(ids)
+        copia_mv = empacotar_ids_i32(copia)
+        existente = self._nos.get(chave)
+        if existente is not None:
+            if chave_igual_prefixo(existente.ids, copia, guarda, existente.ids_mv, copia_mv):
+                self._usar(existente)
+            else:
+                existente.colidida = True
+            return
+        pai = max((c for c, no in self._nos.items()
+                   if c[0] < guarda and chave_igual_prefixo(copia, no.ids, c[0], copia_mv, no.ids_mv)), default=None)
+        protegidos = self._cadeia(pai)
+        while len(self._nos) >= self._lugares:
+            folhas = [(no.uso, c) for c, no in self._nos.items()
+                      if not no.filhos and not no.fixacoes and c not in protegidos]
+            if not folhas:
+                return
+            self._remover(min(folhas)[1])
+        novo = _NoEspelho(copia, copia_mv, pai, 0)
+        self._usar(novo)
+        self._nos[chave] = novo
+        if pai is not None:
+            self._nos[pai].filhos += 1
+
+    def _remover(self, chave: tuple[int, int]) -> None:
+        """Tira uma folha da árvore.
+
+        @param chave nó sem filhos.
+        @return None
+        """
+        no = self._nos.pop(chave)
+        if no.pai is not None:
+            self._nos[no.pai].filhos -= 1
 
     def retrato_nos(self) -> list[tuple[int, int, list[int], memoryview | None]]:
-        """Devolve cópia rasa da lista de nós imutáveis para consulta fora de trava.
+        """Cópia rasa dos nós que podem ser oferecidos, para consulta fora de trava.
 
         @return list[tuple[int, int, list[int], memoryview | None]] tuplas `(pos, fnv, prefixo_ids, prefixo_mv)`.
-        @llmdoc Cada `prefixo_ids` e `prefixo_mv` guardado em `_nos` nunca é mutado após `registrar`, permitindo rodar
-                comparações de prefixo fora de `CondutorLote._condicao`.
+        @llmdoc Os ids de um nó nunca mudam depois de `registrar`, então a comparação roda fora de
+                `CondutorLote._condicao`. O nó colidido fica de fora, porque o HOST recusa a chave dele.
         """
-        return [(pos, fnv, prefixo_ids, prefixo_mv) for (pos, fnv), (prefixo_ids, prefixo_mv, _uso) in self._nos.items()]
+        return [(pos, fnv, no.ids, no.ids_mv) for (pos, fnv), no in self._nos.items() if not no.colidida]
 
-    def marcar_uso(self, pos: int, fnv: int) -> None:
-        """Atualiza o relógio LRU de um nó específico após escolha confirmada sob trava.
+    def tem(self, pos: int, fnv: int) -> bool:
+        """Diz se o nó existe e o HOST o aceitaria num `entrar`.
+
+        @param pos posição G do nó.
+        @param fnv hash FNV-1a do nó.
+        @return bool
+        """
+        no = self._nos.get((pos, fnv))
+        return no is not None and not no.colidida
+
+    def fixar(self, pos: int, fnv: int) -> None:
+        """Protege do despejo o nó de um `entrar` que o HOST aceitou pela árvore.
 
         @param pos posição G do nó.
         @param fnv hash FNV-1a do nó.
         @return None
-        @llmdoc No-op se o nó tiver sido despejado nesse meio tempo.
+        @throws KeyError nó ausente (o HOST aceitou um nó que o espelho não tem: as duas árvores divergiram).
         """
-        chave = (pos, fnv)
-        atual = self._nos.get(chave)
-        if atual is not None:
-            self._relogio += 1
-            self._nos[chave] = (atual[0], atual[1], self._relogio)
+        self._nos[(pos, fnv)].fixacoes += 1
 
-    def consultar_melhor(self, ids: list[int], ids_mv: memoryview | None = None) -> tuple[int, int | None]:
-        """Devolve o maior prefixo compartilhado (base, fnv) presente na árvore que seja prefixo exato de `ids`.
+    def soltar(self, pos: int, fnv: int) -> None:
+        """Desfaz uma fixação.
 
-        @param ids IDs completos do novo prompt.
-        @param ids_mv `memoryview` opcional de `ids` para comparação zero-copy em C.
-        @return tuple (base, fnv) ou (0, None) se nenhum nó casar.
-        @llmdoc Exige len(ids) > base para sobrar ao menos um token novo após o prefixo.
+        @param pos posição G do nó.
+        @param fnv hash FNV-1a do nó.
+        @return None
+        @throws KeyError nó ausente.
         """
-        melhor_base, melhor_fnv = 0, None
-        total = len(ids)
-        for (pos, fnv), (prefixo_ids, prefixo_mv, _uso) in self._nos.items():
-            if pos > melhor_base and total > pos and chave_igual_prefixo(ids, prefixo_ids, pos, ids_mv, prefixo_mv):
-                melhor_base, melhor_fnv = pos, fnv
-        if melhor_base and melhor_fnv is not None:
-            self.marcar_uso(melhor_base, melhor_fnv)
-        return melhor_base, melhor_fnv
+        self._nos[(pos, fnv)].fixacoes -= 1
 
-    def hash_conhecido(self, ids: list[int], limite: int, ids_mv: memoryview | None = None) -> tuple[int, int | None]:
-        """Maior prefixo da árvore, até `limite` ids, que é prefixo exato de `ids`, com o hash guardado dele.
+    def restaurar(self, pos: int, fnv: int) -> None:
+        """Registra que o HOST restaurou o nó numa vaga, na primeira linha do prompt.
 
-        @param ids IDs do prompt.
-        @param limite maior posição aceita (a guarda do prompt).
-        @param ids_mv `memoryview` opcional de `ids` para comparação zero-copy em C.
-        @return tuple (posição, fnv) ou (0, None) se nenhum nó casar.
-        @llmdoc Só leitura, sem tocar no relógio LRU (a escolha de despejo continua igual à do HOST): serve de ponto
-                de partida para continuar o `fnv1a64_ids` da guarda em vez de recalculá-lo desde o início.
+        @param pos posição G do nó.
+        @param fnv hash FNV-1a do nó.
+        @return None
+        @throws KeyError nó ausente.
+        @llmdoc Renova o uso da raiz até o nó, na ordem do `restaurar` do HOST.
         """
-        melhor_posicao, melhor_fnv = 0, None
-        for (posicao, fnv), (prefixo_ids, prefixo_mv, _uso) in self._nos.items():
-            if melhor_posicao < posicao <= limite and chave_igual_prefixo(ids, prefixo_ids, posicao, ids_mv, prefixo_mv):
-                melhor_posicao, melhor_fnv = posicao, fnv
-        return melhor_posicao, melhor_fnv
+        for chave in self._cadeia((pos, fnv)):
+            self._usar(self._nos[chave])
 
-    def esquecer_chave(self, base: int, fnv: int | None) -> None:
-        """Remove uma chave específica da árvore (em caso de recusa do HOST).
+    def esquecer_chave(self, pos: int, fnv: int) -> None:
+        """Remove o nó que o HOST recusou, com os descendentes que ninguém fixou.
 
-        @param base posição G.
+        @param pos posição G.
         @param fnv hash FNV-1a.
         @return None
-        @llmdoc Conservador: evita repetir tentativa de retomada se o HOST tiver despejado o nó por LRU.
+        @llmdoc O HOST só despeja folhas, então os descendentes saíram com o nó. A exceção é o descendente que ele guardou de
+                novo, sem o pai: se uma vaga o fixou, ele existe no HOST, e aqui fica sem pai até ser restaurado. O próprio nó
+                fixado também fica, marcado como colidido, para não ser oferecido de novo. Sem o nó, nada muda.
         """
-        if fnv is not None:
-            self._nos.pop((base, fnv), None)
+        chave = (pos, fnv)
+        no = self._nos.get(chave)
+        if no is None:
+            return
+        if no.fixacoes:
+            no.colidida = True
+            return
+        for filho in [c for c, n in self._nos.items() if n.pai == chave]:
+            if self._nos[filho].fixacoes:
+                self._nos[filho].pai = None
+            else:
+                self.esquecer_chave(*filho)
+        self._remover(chave)
 
     def limpar(self) -> None:
         """Esquece todos os nós (fim de troca ou falha).

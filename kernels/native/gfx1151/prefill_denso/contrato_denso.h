@@ -3,12 +3,9 @@
  *
  * Responsabilidades:
  * - fixar os formatos INT8 por canal, ativações BF16 e epílogos de produção;
- * - selecionar variantes sem ablações e dimensionar grade, parciais e contadores;
+ * - selecionar variantes e dimensionar grade, parciais e contadores;
  * - escolher a ordem da grade (grupoM) que lê da DRAM uma vez os pesos maiores que o MALL;
  * - recusar formas inválidas antes de qualquer lançamento ou alocação GPU;
- * - transportar os campos do testemunho535, que o lançador recusa por exceção desde
- *   que o HC baixo deixou a geometria 32x336 observada por ele;
- * - transportar seleção explícita da zeragem GPU do HC baixo da atenção3/M2048;
  * - distinguir as representações privadas F32 de GDN e QSA sem mudar os modos lineares;
  * - transportar o campo linhasInvertidas, com que o HC baixo do misturador HC do MoE e o HC baixo do misturador HC
  *   da atenção percorrem as linhas de ladrilho do último token para o primeiro;
@@ -18,11 +15,11 @@
  *   as mesmas partes S8;
  * - admitir as projeções blocadas e o ladrilho N256 em todo bloco de m >= 256 múltiplo de 256;
  * - dizer quantas linhas de uma faixa da entrada GDN blocada vão ao ladrilho de 128 tokens, também nos blocos
- *   diferentes de 2048 linhas (candidata K2b, linhas_principais_entrada_GDN_faixa).
+ *   diferentes de 2048 linhas (linhas_principais_entrada_GDN_faixa).
  *
  * @package megakernel.native.gfx1151.prefill_denso
- * @llmdoc Cabeçalho C++ puro para o executor F2: não inclui HIP, carregador de pesos,
- *   infraestrutura de bancada nem referência numérica. Os bancos pertencem ao chamador.
+ * @llmdoc Cabeçalho C++ puro para o executor F2: não inclui HIP, carregador de pesos nem
+ *   referência numérica. Os bancos pertencem ao chamador.
  *   F32_GDN_BLOCADA identifica somente uma representação privada do prefill integral:
  *   o lançador reutiliza o contrato F32, e produtor e leitor preservam o banco sem padding.
  *   F32_QSA_BLOCADA identifica somente a transposição local de Q/K no prefill QSA
@@ -38,35 +35,31 @@
 #include <cstdint>
 #include <stdexcept>
 #include "../dimensoes_modelo.h"
-#include "../f4_moe_grande/interface.h"
+#include "../leiaute_densas.h"
 
 namespace megakernel::prefill_denso {
 
-/** Epílogos da cadeia densa; valores próprios, distintos do enum da bancada.
- * @llmdoc Os modos existentes conservam sua numeração; os dois modos privados alteram somente transporte. */
-enum class ModoSaidaDensa : uint32_t { F32, BF16, HC_BAIXO, HC_CIMA, F32_GDN_BLOCADA, F32_QSA_BLOCADA };
+/** Epílogos da cadeia densa.
+ * @llmdoc Os dois modos blocados alteram somente a posição em que o mesmo valor F32 é gravado. */
+enum class ModoSaidaDensa : uint32_t { F32, HC_BAIXO, HC_CIMA, F32_GDN_BLOCADA, F32_QSA_BLOCADA };
 
 /** Dados de um lançamento; todos os ponteiros referem-se a bancos distintos da GPU. */
 struct ParametrosDensos {
-    const int8_t* peso = nullptr;       ///< INT8 [N][K], com alinhamento de 16 bytes.
+    const int8_t* peso = nullptr;       ///< INT8 [N][K], uma linha a cada passo_linha_int8(K) bytes, alinhado a 16 B.
     const float* escala = nullptr;      ///< F32 [N], imutável durante a execução.
     const uint16_t* x = nullptr;        ///< BF16 [M][K], com alinhamento de 16 bytes.
     int m = 0, n = 0, k = 0;
     float* saidaF32 = nullptr;          ///< F32 [M][N] ou logits do HC baixo [M][4].
-    uint16_t* saidaBF16 = nullptr;      ///< BF16 [M][N], HC baixo [M][320] ou cima [M][2560].
-    const uint16_t* normado = nullptr;  ///< HC cima: BF16 [M][4][2560], ordem de ramo original.
+    uint16_t* saidaBF16 = nullptr;      ///< BF16: HC baixo [M][320] ou cima [M][2560].
+    const uint16_t* normado = nullptr;  ///< HC cima: BF16, quatro ramos por token a cada PASSO_NORMADO elementos.
     float* parciais = nullptr;          ///< F32 [ladrilho][S][threads * FM * FN * 8].
-    uint32_t* contadores = nullptr;     ///< Um por ladrilho M,N; zerados pelo lançador.
-    int passoSaidaF32 = 0;              ///< Preenchido pelo lançador: Ntotal ou passoY da faixa.
+    uint32_t* contadores = nullptr;     ///< Um por ladrilho M,N; o kernel anterior do mesmo stream já os zerou.
+    int passoSaidaF32 = 0;              ///< Preenchido pelo lançador: Ntotal.
     int grupoM = 1;                     ///< Preenchido pelo lançador: linhas de ladrilho por grupo da grade (PlanoDenso::grupoM).
-    moe_grande::RegistroPublicacaoHCAtencao* publicacaoHCAtencao = nullptr;  ///< opt-in535: recusado pelo lançador
-    moe_grande::IdentidadeHCMOE identidadePublicacao{};                      ///< opt-in535: recusado pelo lançador
-    uint64_t bytesSaidaPublicacao = 0;   ///< opt-in535: recusado pelo lançador
-    bool inicializarContadoresHC = false;  ///< seleção do chamador, independente do diagnóstico; os executores nunca a ligam (contadores_HC_atencao_sem_reinicio)
     bool linhasInvertidas = false;  ///< HC baixo/cima: linha de ladrilho percorrida do último token ao primeiro (HC baixo do HC_MoE e do HC_atencao)
-    const uint8_t* pesoMXFP4 = nullptr;   ///< U8_MXFP4_DENSA ladrilhado N16×K32 [N/16][K/32][16][16 B], alinhado a 16 B (nulo no INT8).
+    const uint8_t* pesoMXFP4 = nullptr;   ///< U8_MXFP4_DENSA em ladrilhos [K/32][16][16 B] a cada passo_ladrilho_mxfp4(K) bytes, alinhado a 16 B (nulo no INT8).
     const uint8_t* escalaE8M0 = nullptr;  ///< E8M0_DENSA ladrilhada N16×K32 [N/16][K/32][16 B], imutável durante a execução (nulo no INT8).
-    const int8_t* pesoAB = nullptr;       ///< INT8 [linhasAB][K] para portas GDN b|a em modo sem_ab (nulo nos demais).
+    const int8_t* pesoAB = nullptr;       ///< INT8 [linhasAB][K], com o passo de peso, para portas GDN b|a em modo sem_ab (nulo nos demais).
     const float* escalaAB = nullptr;      ///< F32 [linhasAB] das portas GDN b|a em modo sem_ab (nulo nos demais).
     int inicioAB = 0;                     ///< Primeira coluna de saída (GDN_LINHA_PORTAS) sobrescrita por pesoAB.
     int linhasAB = 0;                     ///< Quantidade de colunas (2 * GDN_CABECAS_V) sobrescritas por pesoAB.
@@ -76,7 +69,7 @@ struct ParametrosDensos {
 struct PlanoDenso {
     ModoSaidaDensa modo;
     int m, n, k;
-    int linhasLadrilho, colunasLadrilho, passoK, fragmentosN, partesK, unidadeK, grupoM;
+    int linhasLadrilho, colunasLadrilho, passoK, fragmentosN, partesK, grupoM;
     uint32_t threads, ladrilhos, blocos;
     uint64_t bytesParciais, bytesContadores;
 };
@@ -108,7 +101,7 @@ inline bool forma_densa_existente(int n, int k) {
  * @param m tokens do bloco.
  * @return Verdadeiro para m == 2048 e para todo m >= 256 múltiplo de 256.
  * @throws Não lança.
- * @llmdoc Admite projecaoGDNBlocada, projecaoQSABlocada e saidaQSAN256 (A3.1). Todos os ladrilhos envolvidos têm
+ * @llmdoc Admite projecaoGDNBlocada, projecaoQSABlocada e saidaQSAN256. Todos os ladrilhos envolvidos têm
  *   altura BM = 128, logo todo m múltiplo de 256 fecha em número inteiro par de linhas de ladrilho sem cauda
  *   parcial, preservando δ = 0.
  */
@@ -158,7 +151,7 @@ constexpr int linhas_ladrilho_HC_baixo(int m) {
  * @llmdoc HC baixo conserva S8/U4 da primitiva de produção, com o ladrilho de tokens de
  *   linhas_ladrilho_HC_baixo (128x336 com m >= 128, 64x336 abaixo) e a mesma ordem FP32 por
  *   elemento (p0+...+p7). HC cima usa quarteto na lane, 128x128x32, S1 e grupoM1.
- *   F32/BF16 usam K32, exceto K=6144 (out_proj GDN e o_proj QSA), que usa K64: o
+ *   F32 usa K32, exceto K=6144 (out_proj GDN e o_proj QSA), que usa K64: o
  *   K32 desses dois rodou 3,2–3,8 ms por camada contra 2,4–3,0 ms com K64 no RGP do
  *   prefill (capturas 611 × 599), apesar das oito ondas por SIMD. A cadeia de WMMA de
  *   cada acumulador percorre K de 16 em 16 na mesma ordem com qualquer passo, então
@@ -173,10 +166,9 @@ constexpr int linhas_ladrilho_HC_baixo(int m) {
  */
 inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
     if (m < 1 || m > 32768) throw std::invalid_argument("dense block outside 1..32768 tokens");
-    PlanoDenso p{modo, m, n, k, 128, 128, 32, 4, 1, 128, 1, 0, 0, 0, 0, 0};
+    PlanoDenso p{modo, m, n, k, 128, 128, 32, 4, 1, 1, 0, 0, 0, 0, 0};
     switch (modo) {
     case ModoSaidaDensa::F32:
-    case ModoSaidaDensa::BF16:
         if (!forma_densa_existente(n, k)) throw std::invalid_argument("dense shape without production contract");
         if (k == int(dimensoes_modelo::SAIDA_MISTURADOR) || k == int(dimensoes_modelo::GDN_DIM_V) ||
             k == int(dimensoes_modelo::ATENCAO_DIM)) p.passoK = 64;
@@ -211,30 +203,6 @@ inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
     return p;
 }
 
-/**
- * Planeja uma faixa de canais de uma projeção FP32 sem alterar o formato dos bancos.
- * @param m tokens do bloco.
- * @param n canais totais do banco de peso e de saída.
- * @param k colunas da ativação.
- * @param inicioN primeiro canal produzido pela GPU.
- * @param quantidadeN canais produzidos pela GPU, pelo menos um.
- * @return Plano da faixa; não requer área temporária.
- * @throws std::invalid_argument Forma ou intervalo inválidos.
- * @llmdoc A saída conserva passo Ntotal; o lançador desloca peso, escala e saída
- *   para inicioN. Uma faixa vazia deve ser omitida pelo orquestrador, não lançada.
- */
-inline PlanoDenso planejar_faixa_densa(int m, int n, int k, int inicioN, int quantidadeN) {
-    PlanoDenso p = planejar_densa(ModoSaidaDensa::F32, m, n, k);
-    if (inicioN < 0 || quantidadeN < 1 || inicioN > n || quantidadeN > n - inicioN)
-        throw std::invalid_argument("dense range outside the bank channels");
-    p.n = quantidadeN;
-    const uint32_t linhas = uint32_t((m + p.linhasLadrilho - 1) / p.linhasLadrilho);
-    const uint32_t colunas = uint32_t((quantidadeN + p.colunasLadrilho - 1) / p.colunasLadrilho);
-    p.ladrilhos = linhas * colunas;
-    p.blocos = p.ladrilhos;
-    return p;
-}
-
 /** Tokens do ladrilho da cauda separada do lançamento principal de 128 tokens.
  * @llmdoc Metade do ladrilho de 128: o resto M1856 = 14*128 + 64 enche exatamente uma linha. */
 constexpr int LINHAS_CAUDA_DENSA = 64;
@@ -245,23 +213,22 @@ constexpr int LINHAS_CAUDA_DENSA = 64;
  * @param m tokens do bloco.
  * @return m quando a cauda fica no lançamento único; senão o maior múltiplo de 128 abaixo de m.
  * @throws Não lança.
- * @llmdoc Só separa em F32, BF16, HC cima e nas blocadas GDN/QSA,
+ * @llmdoc Só separa em F32, HC cima e nas blocadas GDN/QSA,
  *   com pelo menos uma linha completa e resto de 1 a 64 tokens. O HC baixo usa ladrilho de 128 em m >= 128 (com a
  *   última linha 64x336 no M2048) e de 64 abaixo disso.
  *   O principal termina num múltiplo de 128, portanto de 16: nenhum grupo de 16 tokens das
  *   bijeções blocadas atravessa a fronteira, e as guardas da cauda valem sobre os mesmos grupos.
  */
 inline int linhas_principais_cauda_densa(ModoSaidaDensa modo, int m) {
-    const bool modoAdmitido = modo == ModoSaidaDensa::F32 || modo == ModoSaidaDensa::BF16 ||
-        modo == ModoSaidaDensa::HC_CIMA || modo == ModoSaidaDensa::F32_GDN_BLOCADA ||
-        modo == ModoSaidaDensa::F32_QSA_BLOCADA;
+    const bool modoAdmitido = modo == ModoSaidaDensa::F32 || modo == ModoSaidaDensa::HC_CIMA ||
+        modo == ModoSaidaDensa::F32_GDN_BLOCADA || modo == ModoSaidaDensa::F32_QSA_BLOCADA;
     const int resto = m % 128;
     if (modoAdmitido && m > 128 && resto >= 1 && resto <= LINHAS_CAUDA_DENSA) return m - resto;
     return m;
 }
 
 /**
- * Confere uma faixa de linhas da entrada GDN blocada e diz quantas dela vão ao ladrilho de 128 tokens (candidata K2b).
+ * Confere uma faixa de linhas da entrada GDN blocada e diz quantas dela vão ao ladrilho de 128 tokens.
  * @param linhasBloco linhas do bloco inteiro (m da entrada GDN), de 256 a 2048.
  * @param inicioM primeira linha da faixa, múltipla de 128.
  * @param quantidadeM linhas da faixa, pelo menos 128; múltipla de 128, salvo se a faixa termina no fim do bloco.
@@ -271,11 +238,11 @@ inline int linhas_principais_cauda_densa(ModoSaidaDensa modo, int m) {
  *   aplicada à faixa. Como inicioM é múltiplo de 128, a faixa tem o mesmo resto módulo 128 que o bloco quando termina
  *   no fim dele, e com quantidadeM >= 128 o principal da faixa termina na mesma linha global que o da rota inteira:
  *   cada linha cai no mesmo ladrilho (mesma instância, mesmas fronteiras de 128 e de 16 da bijeção blocada).
- *   Candidata K2b: os executores (executor_prefill.h e executor_prefill_M8B.h) dividem a entrada GDN blocada em
+ *   Os executores (executor_prefill.h e executor_prefill_M8B.h) dividem a entrada GDN blocada em
  *   qualquer bloco do recorte dos extremos fundidos (m >= 256, como a cauda M = 1841 do 8k), com a primeira metade de
  *   metade_sobreposicao_saida_gdn(m) linhas (896 no M1841, não m/2), e lancar_densa_entrada_GDN_linhas aceita a
  *   última faixa do bloco com quantidade não múltipla de 128, lançando a cauda de 1 a 64 linhas no ladrilho 64x128 da
- *   rota inteira, sem barreira. Antes a divisão só valia em M2048.
+ *   rota inteira, sem barreira.
  */
 inline int linhas_principais_entrada_GDN_faixa(int linhasBloco, int inicioM, int quantidadeM) {
     const bool terminaNoFim = inicioM >= 0 && quantidadeM >= 0 && inicioM + quantidadeM == linhasBloco;

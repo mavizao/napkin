@@ -1,20 +1,15 @@
-"""Planeja e monta especializações MoE E3 reutilizando o gerador existente.
+"""Regra de ladrilho e contrato `.e3` das formas E3, reusados por gerar_densa_e3.py.
 
-Responsabilidades: selecionar M físico por contagem CSR, compilar só formas
-necessárias pelo gemm_e3_npu.compilar e vincular forma/fontes/binários em metadados;
-ler as dimensões do modelo do cabeçalho único (modelo/dimensoes_modelo.py) e derivar
-o ladrilho E3 de qualquer K pela regra das restrições do desenho (ladrilho_por_K),
-regra que o gerador denso reusa.
+Responsabilidades: ler as dimensões do modelo do cabeçalho único (dimensoes_modelo.py);
+derivar o ladrilho E3 de qualquer K pela regra das restrições do desenho (ladrilho_por_K);
+carregar o gerador gemm_e3_npu.py e vincular forma, fontes e binários no texto do contrato.
 @package megakernel.gfx1151.NPU.E3
-@llmdoc Planejar não importa IRON nem compila. Compilar exige Windows/ironenv;
-    não executa NPU/GPU nem define aceite numérico ou política de lifetime.
-    As dimensões vêm de native/gfx1151/dimensoes_modelo.h pela posição deste
-    arquivo na árvore; fora dela o import falha com erro explícito.
+@llmdoc Biblioteca sem linha de comando. Não importa IRON, não compila e não executa
+    NPU/GPU. As dimensões vêm de kernels/native/gfx1151/dimensoes_modelo.h pela posição
+    deste arquivo na árvore; fora dela o import falha com erro explícito.
 """
-import argparse
 import hashlib
 import importlib.util
-import json
 import sys
 from pathlib import Path
 
@@ -22,20 +17,15 @@ from pathlib import Path
 def carregar_dimensoes():
     """Carrega o leitor único das dimensões do modelo pela posição deste arquivo na árvore.
 
-    @return: módulo modelo/dimensoes_modelo.py, já com o cabeçalho lido
-    @throws RuntimeError: este arquivo fora de native/gfx1151/npu_e3 de uma árvore com modelo/
+    @return: módulo dimensoes_modelo.py, já com o cabeçalho lido
+    @throws RuntimeError: leitor ausente ao lado deste arquivo
     @throws ValueError: cabeçalho fora da forma (erro do próprio leitor)
-    @throws OSError: cabeçalho native/gfx1151/dimensoes_modelo.h ausente ou ilegível
+    @throws OSError: cabeçalho kernels/native/gfx1151/dimensoes_modelo.h ausente ou ilegível
     @llmdoc Sem cópia de valor nem caminho alternativo: quem roda o gerador fora da
-        árvore leva junto modelo/dimensoes_modelo.py e native/gfx1151/dimensoes_modelo.h
+        árvore leva junto dimensoes_modelo.py e kernels/native/gfx1151/dimensoes_modelo.h
         na mesma posição relativa (o leitor acha o cabeçalho pela posição dele).
     """
-    aqui = Path(__file__).resolve()
-    leitor = aqui.with_name("dimensoes_modelo.py")
-    if not leitor.is_file():
-        if len(aqui.parents) < 4:
-            raise RuntimeError(f"gerador E3 fora de <árvore>/tools/npu_e3 ou native/gfx1151/npu_e3: {aqui}")
-        leitor = aqui.parents[3] / "modelo" / "dimensoes_modelo.py"
+    leitor = Path(__file__).resolve().with_name("dimensoes_modelo.py")
     if not leitor.is_file():
         raise RuntimeError(f"leitor das dimensões do modelo ausente: {leitor}; rodar o gerador de dentro da árvore "
                            "ou levar dimensoes_modelo.py e kernels/native/gfx1151/dimensoes_modelo.h")
@@ -102,7 +92,7 @@ def ladrilho_por_K(reducao):
 def forma_E3(linhas, reducao, canais):
     """Forma física x1bf16 mínima que comporta linhas × canais com o ladrilho do K.
 
-    @param linhas: linhas úteis (M ou tokens do especialista), já validadas pelo chamador
+    @param linhas: linhas úteis (M), já validadas pelo chamador
     @param reducao: K da projeção
     @param canais: colunas úteis (N), já validadas pelo chamador
     @return: dicionário de parâmetros E3 na ordem de argumentos_gerador
@@ -134,93 +124,16 @@ def SHA256_arquivo(caminho):
     return resumo.hexdigest()
 
 
-def selecionar_forma(quantidade, reducao):
-    """Escolhe a forma física mínima de uma projeção do especialista.
-
-    @param quantidade: tokens úteis do expert, de1 a32768
-    @param reducao: OCULTO para porta/expansão ou MOE_INTERMEDIARIO para redução
-    @return: dicionário de parâmetros E3
-    @throws ValueError: quantidade, projeção ou K fora do contrato
-    @llmdoc Forma de forma_E3 com N = MOE_INTERMEDIARIO na porta/expansão e OCULTO
-        na redução; não é seleção por tempo ou estimativa. Hoje: M ao múltiplo 256
-        (4·mc64), N640 preenche 1024 e N2560, 3072.
-    """
-    oculto, intermediario = DIMENSOES.dimensao("OCULTO"), DIMENSOES.dimensao("MOE_INTERMEDIARIO")
-    if type(quantidade) is not int or not 1 <= quantidade <= 32768:
-        raise ValueError("quantidade do especialista fora de1..32768")
-    if type(reducao) is not int or reducao not in (oculto, intermediario):
-        raise ValueError(f"redução MoE E3 deve ser{oculto} ou{intermediario}")
-    return forma_E3(quantidade, reducao, intermediario if reducao == oculto else oculto)
-
-
 def argumentos_gerador(forma):
     """Traduz a forma para a API posicional do gerador canônico.
 
     @param forma: parâmetros E3
-    @return: tupla para gemm_e3_npu.compilar
+    @return: tupla para gemm_e3_npu.montar e nome_artefato
     @llmdoc A API é modo,M,K,N,mc,ma,k,n,passos_L2, sem alteração do gerador.
     """
     return (forma["modo"], forma["linhas"], forma["reducao"], forma["colunas"],
             forma["linhas_C"], forma["linhas_A"], forma["fatia_K"],
             forma["colunas_unidade"], forma["passos_L2"])
-
-
-def nome_metadados(forma):
-    """Nomeia o contrato consumido pelo montador C++.
-
-    @param forma: parâmetros E3
-    @return: nome de arquivo sem diretório
-    @llmdoc Inclui M,K,N; demais parâmetros são fixos e validados no leitor.
-    """
-    return f"moe_M{forma['linhas']}_K{forma['reducao']}_N{forma['colunas']}.e3"
-
-
-def ler_contagens(caminho):
-    """Lê as contagens da CSR canônica, sem inferir roteamento.
-
-    @param caminho: JSON com tokens e contagens[513]
-    @return: tokens, contagens
-    @throws ValueError: estrutura ou invariantes da CSR inválidas
-    @llmdoc Exige sum(contagens)=11M e compartilhado512 com M linhas (hoje; os
-        números saem de MOE_LINHAS_ROTEADOR, MOE_PARCELAS e MOE_INDICE_COMPARTILHADO).
-    """
-    especialistas = DIMENSOES.dimensao("MOE_LINHAS_ROTEADOR")
-    parcelas = DIMENSOES.dimensao("MOE_PARCELAS")
-    compartilhado = DIMENSOES.dimensao("MOE_INDICE_COMPARTILHADO")
-    dados = json.loads(caminho.read_text(encoding="utf-8"))
-    M, contagens = dados["tokens"], dados["contagens"]
-    if type(M) is not int or not 1 <= M <= 32768:
-        raise ValueError("tokens fora de1..32768")
-    if not isinstance(contagens, list) or len(contagens) != especialistas:
-        raise ValueError(f"contagens deve ter{especialistas} especialistas")
-    if any(type(valor) is not int or not 0 <= valor <= M for valor in contagens):
-        raise ValueError("contagem inválida na CSR")
-    if contagens[compartilhado] != M or sum(contagens) != parcelas * M:
-        raise ValueError(f"CSR deve conter{parcelas}M linhas e M no compartilhado{compartilhado}")
-    return M, contagens
-
-
-def planejar(M, contagens):
-    """Relaciona experts ativos às formas especializadas necessárias.
-
-    @param M: tokens globais
-    @param contagens: lista canônica de513 contagens
-    @return: plano JSON sem alegação de binários prontos
-    @llmdoc Mantém expertasc e início CSR. Não cria programa para expert vazio.
-    """
-    oculto, intermediario = DIMENSOES.dimensao("OCULTO"), DIMENSOES.dimensao("MOE_INTERMEDIARIO")
-    programas, especialistas, inicio = {}, [], 0
-    for especialista, quantidade in enumerate(contagens):
-        if quantidade:
-            porta, reducao = selecionar_forma(quantidade, oculto), selecionar_forma(quantidade, intermediario)
-            for forma in (porta, reducao):
-                programas[nome_metadados(forma)] = forma
-            especialistas.append({"especialista": especialista, "inicio": inicio,
-                                  "quantidade": quantidade, "porta_expansao": nome_metadados(porta),
-                                  "reducao": nome_metadados(reducao)})
-        inicio += quantidade
-    return {"versao": 1, "estado": "planejado", "tokens": M,
-            "linhas_CSR": inicio, "programas": programas, "especialistas": especialistas}
 
 
 def identidade_fontes(gerador):
@@ -277,7 +190,7 @@ def texto_metadados(forma, fontes, xclbin, instrucoes):
     @return: texto do protocolo E3PROGRAMA1
     @throws ValueError: instruções vazias ou não alinhadas, ou passos_L2 inválido
     @llmdoc O leitor C++ verifica os mesmos bytes antes de criar o dispositivo.
-        passos_L2 vem da forma: "r" (B residente, MoE e densas K2560) ou inteiro
+        passos_L2 vem da forma: "r" (B residente, densas K2560) ou inteiro
         (B sem residência, densa K6144); o leitor confere contra a forma esperada.
     """
     if instrucoes.stat().st_size == 0 or instrucoes.stat().st_size % 4:
@@ -295,12 +208,12 @@ def texto_metadados(forma, fontes, xclbin, instrucoes):
 
 
 def carregar_gerador(caminho):
-    """Importa o módulo existente sem executar sua CLI.
+    """Importa o gerador canônico pelo caminho dado.
 
     @param caminho: gemm_e3_npu.py explícito
     @return: módulo carregado
     @throws RuntimeError: plataforma, carregamento ou API incompatível
-    @llmdoc Somente a ação compilar importa IRON por meio da API existente.
+    @llmdoc O gerador só importa IRON quando montar é chamado.
     """
     if sys.platform != "win32":
         raise RuntimeError("compilar E3 exige Windows nativo com ironenv")
@@ -309,91 +222,6 @@ def carregar_gerador(caminho):
         raise RuntimeError("não carregou especificação do gerador E3")
     modulo = importlib.util.module_from_spec(especificacao)
     especificacao.loader.exec_module(modulo)
-    if not callable(getattr(modulo, "compilar", None)) or not callable(getattr(modulo, "nome_artefato", None)):
-        raise RuntimeError("gerador não expõe compilar e nome_artefato")
+    if not callable(getattr(modulo, "montar", None)) or not callable(getattr(modulo, "nome_artefato", None)):
+        raise RuntimeError("gerador não expõe montar e nome_artefato")
     return modulo
-
-
-def montar(plano, gerador, saida, fontes, compilar):
-    """Compila ou verifica as formas únicas e seus metadados.
-
-    @param plano: seleção de formas por especialista
-    @param gerador: caminho do gerador existente
-    @param saida: diretório de artefatos desta rodada
-    @param fontes: identidade agregada esperada
-    @param compilar: True permite compilar formas ainda ausentes
-    @return: None
-    @throws ValueError: binário/contrato ausente, parcial ou divergente
-    @llmdoc Reuso só aceita contrato completo com hashes atuais. Diretório
-        parcial sem metadados é recusado, nunca apagado ou tomado como prova.
-    """
-    modulo = carregar_gerador(gerador)
-    for nome, forma in plano["programas"].items():
-        contrato = saida / nome
-        build = saida / nome.removesuffix(".e3")
-        if contrato.exists():
-            # O manifesto já vincula os caminhos; os nomes do gerador são determinísticos.
-            argumentos = argumentos_gerador(forma)
-            nome_binario = modulo.nome_artefato(*argumentos)
-            esperado = texto_metadados(forma, fontes, build / f"{nome_binario}.xclbin", build / f"{nome_binario}.bin")
-            if contrato.read_text(encoding="utf-8") != esperado:
-                raise ValueError(f"forma/fontes/binários divergentes: {contrato}")
-            continue
-        if not compilar:
-            raise ValueError(f"programa ainda não montado: {contrato}")
-        if build.exists() and any(build.iterdir()):
-            raise ValueError(f"build parcial sem contrato; preservar e usar nova saída: {build}")
-        build.mkdir(parents=True, exist_ok=True)
-        xclbin, instrucoes, _ = modulo.compilar(argumentos_gerador(forma), build)
-        gravar_sem_sobrescrever(contrato, texto_metadados(forma, fontes, xclbin, instrucoes))
-
-
-def validar_destino(saida):
-    """Recusa artefatos dentro do worktree que contém este módulo.
-
-    @param saida: diretório explicitamente escolhido
-    @return: caminho absoluto
-    @throws ValueError: destino está sob o repositório
-    @llmdoc Consulta somente os ancestrais do próprio arquivo; não varre disco.
-    """
-    destino = saida.resolve()
-    for ancestral in Path(__file__).resolve().parents:
-        if (ancestral / ".git").exists() and destino.is_relative_to(ancestral):
-            raise ValueError("artefatos E3 devem ficar fora do repositório")
-    return destino
-
-
-def principal():
-    """CLI explícita de planejar, compilar ou verificar; nunca roda o programa.
-
-    @return: None
-    @throws Exception: falha de contrato, I/O ou compilação, sem retry
-    @llmdoc Saída deve estar fora do repositório. Metadados não concedem aceite.
-    """
-    analisador = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    analisador.add_argument("acao", choices=("planejar", "compilar", "verificar"))
-    analisador.add_argument("--contagens", type=Path, required=True)
-    analisador.add_argument("--gerador", type=Path, required=True)
-    analisador.add_argument("--saida", type=Path, required=True)
-    argumentos = analisador.parse_args()
-    M, contagens = ler_contagens(argumentos.contagens)
-    plano = planejar(M, contagens)
-    fontes = identidade_fontes(argumentos.gerador.resolve())
-    plano["fontes"] = fontes
-    saida = validar_destino(argumentos.saida)
-    texto_plano = json.dumps(plano, ensure_ascii=False, indent=2) + "\n"
-    if argumentos.acao == "verificar":
-        if (saida / "plano_programas.json").read_text(encoding="utf-8") != texto_plano:
-            raise ValueError("plano existente diverge de contagens/formas/fontes atuais")
-    else:
-        saida.mkdir(parents=True, exist_ok=True)
-        gravar_sem_sobrescrever(saida / "plano_programas.json", texto_plano)
-    if argumentos.acao != "planejar":
-        montar(plano, argumentos.gerador.resolve(), saida, fontes,
-               argumentos.acao == "compilar")
-    print(json.dumps({"acao": argumentos.acao, "programas": len(plano["programas"]),
-                      "especialistas": len(plano["especialistas"]), "fontes": fontes}, ensure_ascii=False))
-
-
-if __name__ == "__main__":
-    principal()

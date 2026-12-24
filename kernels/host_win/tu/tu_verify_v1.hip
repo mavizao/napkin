@@ -29,14 +29,12 @@ std::shared_ptr<PesosModeloVerifyM16> criar_pesos_verify_m16_hip(
             }
         }
     }
-    if (mapear_delta_e8m0) {
-        for (int c = 0; c < int(dimensoes_modelo::CAMADAS); ++c) {
-            auto& cam = p->camadas[size_t(c)];
-            cam.moe_banco.gate_s = mapear_delta_e8m0(cam.moe_banco.gate_s, "verify moe.gs");
-            cam.moe_banco.up_s = mapear_delta_e8m0(cam.moe_banco.up_s, "verify moe.us");
-            cam.moe_banco.down_s = mapear_delta_e8m0(cam.moe_banco.down_s, "verify moe.ds");
-        }
-        p->usar_delta_e8m0 = true;
+    if (!mapear_delta_e8m0) throw std::runtime_error("verify M16: MoE scales require the Delta-E8M0 bank");
+    for (int c = 0; c < int(dimensoes_modelo::CAMADAS); ++c) {
+        auto& banco = p->camadas[size_t(c)].moe_banco;
+        banco.gate_s = mapear_delta_e8m0(banco.gate_s, "verify moe.gs");
+        banco.up_s = mapear_delta_e8m0(banco.up_s, "verify moe.us");
+        banco.down_s = mapear_delta_e8m0(banco.down_s, "verify moe.ds");
     }
     return p;
 }
@@ -53,13 +51,12 @@ ResultadoFabricaExecutor criar_verify_lote_v1_hip(const ParamVerifyLoteFabrica& 
     banco.grupos_max_qsa = p.grupos_max_qsa;
     banco.mscale_yarn = p.mscale_yarn;
     auto ptr = std::make_unique<ExecutorVerifyLoteHIP<1>>(
-        p.sessao, *p.ls_conj, *p.end_conj, *p.pesos, banco, p.arena_base, p.arena_bytes,
-        p.usar_wmma, p.fallback_engram);
+        *p.ls_conj, *p.end_conj, *p.pesos, banco, p.arena_base, p.arena_bytes,
+        p.fallback_engram);
     auto* raw = ptr.get();
     ResultadoFabricaExecutor r{};
     r.bytes_arena = raw->bytes_arena_usados();
     r.capturar = [raw] { raw->capturar(); };
-    r.resumo = [raw] { return std::pair<uint64_t, double>{raw->lancamentos, raw->captura_ms}; };
     r.configurar_taps_dflash2 = [raw](uint16_t* taps) { raw->configurar_taps_dflash2(taps); };
     r.executor = std::move(ptr);
     return r;

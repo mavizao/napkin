@@ -76,36 +76,6 @@ __device__ __forceinline__ uint4 carregar_peso_nt(const void* p) {
 }
 
 /**
- * Decodifica um nibble MXFP4 (OCP E2M1) para `float` sem ramificações.
- *
- * @param nib 4 bits [0..15] (bit 3 = sinal, bits 2..0 = magnitude E2M1)
- * @return float valor exato em `{-6,-4,-3,-2,-1.5,-1,-0.5,-0,+0,0.5,1,1.5,2,3,4,6}`
- * @llmdoc Aritmética pura de inteiros/bits convertida para IEEE-754 F32 (zero tabela em memória e zero salto).
- */
-__device__ __forceinline__ float decodificar_e2m1(uint32_t nib) {
-    const uint32_t mag = nib & 7u;
-    const uint32_t exp_b = mag >> 1;      // 0..3
-    const uint32_t man_b = mag & 1u;      // 0..1
-    const uint32_t f_bits = (mag == 0u) ? 0u
-        : ((mag == 1u) ? 0x3F000000u : (((exp_b + 126u) << 23) | (man_b << 22)));
-    const uint32_t sinal = (nib & 8u) << 28;
-    return __uint_as_float(f_bits | sinal);
-}
-
-/**
- * Converte byte de escala OCP UE8M0 para `float` (`2^(e - 127)`).
- *
- * @param e byte UE8M0 (`0..254`, `255 = NaN`)
- * @return float fator de escala exato
- * @llmdoc Reinterpretação direta no expoente IEEE-754 F32 (sem lookup table nem divisão).
- */
-__device__ __forceinline__ float decodificar_e8m0(uint8_t e) {
-    if (e == 0u) return __uint_as_float(0x00400000u);  // 2^-127
-    if (e == 255u) return nanf("");
-    return __uint_as_float(uint32_t(e) << 23);
-}
-
-/**
  * Escala UE8M0 corrigida pelo fator `2^14` do desquantizador FP16 `v_perm_b32`: `2^(e - 113)`.
  *
  * @param e byte UE8M0 (`0..255`)

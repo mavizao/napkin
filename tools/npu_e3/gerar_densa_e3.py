@@ -10,8 +10,7 @@ Responsabilidades:
   em destino C:\\ novo, com recibo e sha256 (ação "gerar", sem compilar);
 - compilar e empacotar os contratos densa_*.e3 em destino novo, ou conferir os
   contratos existentes, reusando o montador MoE (ações "compilar"/"verificar");
-- emitir contrato v2 de usos HOST após conferir o lowering real, inclusive em
-  ação "atestar" somente de metadados, sem SDK ou recompilação de binários.
+- emitir contrato v2 de usos HOST após conferir o lowering real.
 @package megakernel.gfx1151.NPU.E3
 @llmdoc Só a ação explícita compilar chama o compilador. Nenhuma ação executa
     o modelo ou abre runtime de medição; metadados não habilitam a guarda E3.
@@ -23,9 +22,8 @@ Responsabilidades:
     `ladrilho_por_K` do gerador MoE: B residente `"r"` quando a faixa de B cabe na
     memtile (`K <= 3072`, ex.: `K2560` no Flash-Next e `K2048` no Qwen4), senão sem
     residência com `passos_L2=1` (ex.: `K6144` / `K4096`); K que não é múltiplo de
-    128 é recusado. O consumidor C++ (`selecionar_forma_densa_E3` em
-    `montador_moe_e3.hip.h`) é paramétrico sobre `dimensoes_modelo::OCULTO` e
-    `SAIDA_MISTURADOR`, aceitando tanto Flash-Next quanto Qwen4.
+    128 é recusado. O consumidor C++ (`montador_e3.hip.h`) só carrega a
+    entrada GDN com M2048.
 """
 import argparse
 import hashlib
@@ -52,7 +50,7 @@ def carregar_montador_MoE():
         raise RuntimeError(f"não carregou o gerador MoE vizinho: {caminho}")
     modulo = importlib.util.module_from_spec(especificacao)
     especificacao.loader.exec_module(modulo)
-    for nome in ("argumentos_gerador", "identidade_fontes", "carregar_gerador", "SHA256_arquivo", "montar",
+    for nome in ("argumentos_gerador", "identidade_fontes", "carregar_gerador", "SHA256_arquivo", "texto_metadados",
                  "forma_E3"):
         if not callable(getattr(modulo, nome, None)):
             raise RuntimeError(f"gerador MoE não expõe {nome}")
@@ -63,7 +61,7 @@ MOE = carregar_montador_MoE()
 """Gerador MoE E3 reusado (DRY)."""
 
 LINHAS_MAXIMAS = 32768
-"""M máximo do bloco de prefill (soma_densa_e3.hip.h, selecionar_forma_densa_E3)."""
+"""M máximo aceito pelo gerador."""
 
 FRACAO_NPU_MEDIDA = (6144, 16480)
 """N_npu/N do melhor ponto medido da soma GPU+NPU C BF16 (NPU-E3/RELATORIO.md:119,129).
@@ -100,7 +98,7 @@ def montar_projecoes():
 
 
 PROJECOES = montar_projecoes()
-"""As três projeções densas cedíveis à NPU (PROJECOES_DENSAS_E3, montador_moe_e3.hip.h:181-184)."""
+"""As três projeções densas do prefill; o motor cede à NPU só a entrada GDN."""
 
 M_PADRAO = (256, 2048)
 """Decisão da MAIN: M=256 candidato de prova e 2048 primeiro caso real."""
@@ -133,8 +131,7 @@ def selecionar_forma_densa(M, reducao, canais_NPU):
     @return: dicionário de forma E3 aceito por argumentos_gerador
     @throws ValueError: dimensão fora do contrato ou K fora do desenho E3 (múltiplo de 128)
     @llmdoc Regra MOE.forma_E3 com o ladrilho de MOE.ladrilho_por_K: linhas e colunas
-        arredondadas a 4·linhas_C e 8·colunas_unidade; fatia_K 128 fixa. Para K2560 e
-        K6144 dá o mesmo de montador_moe_e3.hip.h:145-157.
+        arredondadas a 4·linhas_C e 8·colunas_unidade; fatia_K 128 fixa.
     """
     if type(M) is not int or not 1 <= M <= LINHAS_MAXIMAS:
         raise ValueError(f"M fora de 1..{LINHAS_MAXIMAS}: {M}")
@@ -225,7 +222,7 @@ def gerar_MLIR(plano, gerador):
     @param gerador: Path de gemm_e3_npu.py
     @return: dict nome-base → texto MLIR
     @throws RuntimeError: fora do Windows/ironenv ou gerador incompatível
-    @llmdoc Seleção estática NPU2 de 8 colunas (desenho 4x8, gemm_e3_npu.py:33) antes do
+    @llmdoc Seleção estática NPU2 de 8 colunas (desenho 4x8, gemm_e3_npu.LINHAS e COLUNAS) antes do
         montar, para get_current_device não abrir runtime XRT. Só generate_mlir; nenhuma
         chamada a compile(). gemm_e3_npu.montar grava mm_e3_<marca>.cc ao lado dele.
     """
@@ -292,16 +289,12 @@ def caminho_local_contrato(texto):
     @param texto: caminho absoluto nativo gravado no .e3
     @return: Path do mesmo arquivo no host leitor
     @throws ValueError: caminho relativo ou UNC não suportado
-    @llmdoc No Windows mantém o caminho. No host de acervo traduz unidade para
-        /mnt/letra sem mudar o texto emitido ao consumidor Windows.
+    @llmdoc Só é chamada no Windows (montar_densas exige a plataforma antes).
     """
     nativo = PureWindowsPath(texto)
-    if nativo.is_absolute() and len(nativo.drive) == 2 and nativo.drive[1] == ":":
-        return Path(texto) if sys.platform == "win32" else Path("/mnt", nativo.drive[0].lower(), *nativo.parts[1:])
-    caminho = Path(texto)
-    if not caminho.is_absolute() or texto.startswith(("\\\\", "//")):
+    if not nativo.is_absolute() or len(nativo.drive) != 2 or nativo.drive[1] != ":":
         raise ValueError("contrato exige caminho absoluto sem UNC")
-    return caminho
+    return Path(texto)
 
 
 def conferir_metadados_densos(texto, forma, fontes):
@@ -354,8 +347,7 @@ def texto_metadados_HOST(texto, forma, fontes):
         pinos ou recompilação do consumidor C++. Não altera xclbin/instruções.
     """
     linhas, caminhos = conferir_metadados_densos(texto, forma, fontes)
-    binario = PureWindowsPath(caminhos[0]) if PureWindowsPath(caminhos[0]).drive else Path(caminhos[0])
-    IR_texto = str(binario.with_suffix(".prj") / "npu_dma_lowered.mlir")
+    IR_texto = str(PureWindowsPath(caminhos[0]).with_suffix(".prj") / "npu_dma_lowered.mlir")
     IR = caminho_local_contrato(IR_texto)
     dados = IR.read_bytes()
     contagens = atestar_usos_HOST(dados.decode("utf-8"))
@@ -368,35 +360,6 @@ def texto_metadados_HOST(texto, forma, fontes):
     if linhas[0] == "E3PROGRAMA 2" and texto != emitido:
         raise ValueError("contrato v2 não corresponde aos usos HOST/IR reais")
     return emitido, {"IR_HOST": IR_texto, "SHA256_IR": resumo, "patches_HOST": contagens}
-
-
-def atestar_metadados_densos(plano, gerador, origem, destino):
-    """Reemite somente contratos densos em diretório novo, sem SDK/compilação.
-
-    @param plano: formas/divisões esperadas da receita
-    @param gerador: fontes canônicas usadas para a identidade, somente leitura
-    @param origem: diretório dos contratos/binários/IR já produzidos
-    @param destino: diretório novo de metadados, sem cópia dos binários
-    @return: None
-    @throws Exception: destino existente, fonte/contrato/IR divergente ou erro de escrita
-    @llmdoc Prepara todas as atestações antes de criar saída. Os caminhos dos
-        binários e IR continuam apontando ao acervo anterior; não gera MLIR,
-        importa SDK, compila, transfere ou toca hardware.
-    """
-    if destino.exists():
-        raise FileExistsError(f"destino já existe; sem sobrescrita: {destino}")
-    fontes = MOE.identidade_fontes(gerador)
-    textos, provas = {}, {}
-    for nome, registro in plano["formas"].items():
-        anterior = (origem / nome).read_text(encoding="utf-8")
-        textos[nome], provas[nome] = texto_metadados_HOST(anterior, registro["forma"], fontes)
-    destino.mkdir(parents=True, exist_ok=False)
-    gravar_novo(destino / "plano_densas.json", json.dumps(dict(plano, fontes=fontes), ensure_ascii=False, indent=2) + "\n")
-    resumos = {nome: gravar_novo(destino / nome, texto) for nome, texto in textos.items()}
-    gravar_novo(destino / "recibo_atestacao_HOST.json", json.dumps(
-        {"acao": "atestar", "fontes_E3": fontes, "contratos_SHA256": resumos, "provas": provas,
-         "SDK_importado": False, "binarios_alterados": False, "hardware": False}, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps({"acao": "atestar", "formas": len(textos), "destino": str(destino)}, ensure_ascii=False))
 
 
 def configurar_ambiente_compilacao():
@@ -486,8 +449,7 @@ def montar_densas(plano, gerador, destino, compilar):
     @param compilar: True para compilar; False apenas confere plano e hashes
     @return: None
     @throws Exception: plataforma, identidade, plano, compilação ou contrato divergente
-    @llmdoc Não fabrica CSR: adapta somente o mapa de formas para a API montar.
-        Reusa o texto E3PROGRAMA1 como base e emite v2 após atestar usos HOST
+    @llmdoc Reusa o texto E3PROGRAMA1 como base e emite v2 após atestar usos HOST
         no lowering; verificar aceita v1 legado e confere integralmente v2.
         O recibo final só existe após todas as formas; falha preserva parcial.
         Seleção NPU2/8 colunas é estática, antes da compilação; não consulta device.
@@ -541,7 +503,7 @@ def montar_densas(plano, gerador, destino, compilar):
 
 
 def principal():
-    """CLI: listar, gerar MLIR, compilar, verificar ou atestar metadados densos.
+    """CLI: listar, gerar MLIR, compilar ou verificar as formas densas.
 
     @return: None
     @throws ValueError: argumento, divisão, K sem forma ou destino inválido
@@ -552,17 +514,14 @@ def principal():
         recibos finais não são emitidos para compilação incompleta.
     """
     analisador = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    analisador.add_argument("acao", choices=("listar", "gerar", "compilar", "verificar", "atestar"))
+    analisador.add_argument("acao", choices=("listar", "gerar", "compilar", "verificar"))
     analisador.add_argument("--projecoes", nargs="+", default=list(PROJECOES), choices=list(PROJECOES))
     analisador.add_argument("--M", nargs="+", type=int, default=list(M_PADRAO), dest="valores_M")
     analisador.add_argument("--canais-npu", action="append", default=[], metavar="PROJECAO=CANAIS",
                             help="sobrepõe a divisão padrão de uma projeção")
     analisador.add_argument("--gerador", help="cópia isolada de gemm_e3_npu.py (exceto listar)")
-    analisador.add_argument("--destino", help="pasta nova; nativa Windows exceto atestar, existente em verificar")
-    analisador.add_argument("--origem", help="pasta dos contratos existentes, somente em atestar")
+    analisador.add_argument("--destino", help="pasta nativa do Windows: nova, ou existente em verificar")
     argumentos = analisador.parse_args()
-    if argumentos.acao != "atestar" and argumentos.origem:
-        raise ValueError("--origem só é aceito em atestar")
     canais = {}
     for item in argumentos.canais_npu:
         projecao, separador, valor = item.partition("=")
@@ -577,12 +536,6 @@ def principal():
         return
     if not argumentos.gerador or not argumentos.destino:
         raise ValueError(f"{argumentos.acao} exige --gerador e --destino")
-    if argumentos.acao == "atestar":
-        if not argumentos.origem:
-            raise ValueError("atestar exige --origem dos contratos reais")
-        atestar_metadados_densos(plano, Path(argumentos.gerador).resolve(),
-                                Path(argumentos.origem).resolve(), Path(argumentos.destino).resolve())
-        return
     if argumentos.acao in ("compilar", "verificar"):
         montar_densas(plano, Path(argumentos.gerador).resolve(), Path(argumentos.destino),
                       argumentos.acao == "compilar")

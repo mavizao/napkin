@@ -43,7 +43,6 @@ inline constexpr uint32_t CAMADAS = 30u;
 inline constexpr uint32_t OCULTO = 2048u;
 inline constexpr uint32_t INTERMEDIARIO = 6144u;
 inline constexpr uint32_t CABECAS = 16u;
-inline constexpr uint32_t DIM_CABECA = 128u;
 inline constexpr uint32_t PATCH = 14u;
 inline constexpr uint32_t CANAIS = 3u;
 inline constexpr uint32_t ENTRADA_PATCH = CANAIS * PATCH * PATCH;  ///< 588
@@ -388,9 +387,6 @@ public:
     ExecutorTorrePixtralHIP(const ExecutorTorrePixtralHIP&) = delete;
     ExecutorTorrePixtralHIP& operator=(const ExecutorTorrePixtralHIP&) = delete;
     ~ExecutorTorrePixtralHIP() { liberar_scratch(); }
-
-    /** @return uint32_t máximo de tokens pós-merge suportado pela reserva. */
-    uint32_t linhas_max() const noexcept { return linhas_max_; }
 
     /**
      * Executa a torre Pixtral 30L sobre `pixels_bf16_host` (`[4 * h_m * w_m, 588]`) gravando `[h_m * w_m, 3072]` BF16

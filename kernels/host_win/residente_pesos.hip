@@ -16,16 +16,10 @@
  *   por vez no mesmo pipe. Fechar uma sessão não limpa contaminação nem equivale a encerrar o processo.
  *
  * Uso: residente_pesos.exe controle=<nome do pipe> pesos=<dir> [cabecalhos=<dir>] [config=<config.json>]
- *                          [contexto=32768] [lote=1] [m=4] [rastrear_hip=0|1] [fio_motor=novo|principal] [manter_vivo=0|1]
- *                          [gdn_mxfp4=0..6] [mxfp4_delta_e8m0=0|1|nao|sim]
- *   fio_motor=principal (braço (b) da rodada discriminante, PLANO §6.4): o motor roda na thread principal do
- *   residente em vez de numa std::thread nova por troca.
- *   rastrear_hip=1 (só rodada de diagnóstico): cada troca troca a IAT do motor pelos invólucros de rastreio_hip.h e a
- *   resposta `fim` leva os recursos HIP que o motor criou e não liberou ("rastreio").
+ *                          [contexto=32768] [lote=1] [m=4] [manter_vivo=0|1] [gdn_mxfp4=0|3|6] [mxfp4_delta_e8m0=0|1|nao|sim]
  *
  * @package megakernel.host_win
- * @llmdoc Compilado pela receita versionada (scripts/receita_build_395.sh compilar … --residente), do mesmo commit e
- *   com o mesmo SDK da DLL do motor, com o argv da receita HOST de produção. O residente prende a DLL obrigatória de
+ * @llmdoc Compilado por `napkin build`, do mesmo commit e com o mesmo SDK da DLL do motor. O residente prende a DLL obrigatória de
  *   DLL_PRESAS (o hiprtc do SDK da compilação, NOME_DLL_HIPRTC; LoadLibrary sem FreeLibrary) para não ser descarregada
  *   e recarregada a cada troca, e tenta prender opcionalmente `xrt_coreutil.dll` (quando presente no sistema): se
  *   `xrt_coreutil.dll` estiver ausente, registra aviso e expõe `npu_xrt_disponivel=false` no `estado`, permitindo que
@@ -38,7 +32,6 @@
 #if defined(_WIN32)
 #include "troca_win32.h"
 #include "memoria_processo.h"
-#include "rastreio_hip.h"
 #else
 #include "troca_posix.h"
 #include "memoria_processo_posix.h"
@@ -186,14 +179,8 @@ void hip_ok(hipError_t r,const char* onde) {
 struct OpcoesResidente {
     std::string controle,pesos,cabecalhos,config;
     uint32_t contexto=32768,lote=1,m=4;
-    bool rastrear_hip=false;  ///< diagnóstico: rastreio dos recursos HIP do motor (rastreio_hip.h)
-    bool fio_novo=true;       ///< false com fio_motor=principal: motor na thread principal
     bool manter_vivo=false;   ///< mantém os bancos entre sessões limpas; erros retêm o processo sem nova sessão
-    /// modo MXFP4 W4A16 (código de interpretar_gdn_mxfp4, leiaute_pesos.h): 0=INT8 (Normal); 1=tudo (GDN in_proj a partir
-    /// da camada 1, a 0 fica em INT8 para a NPU, e out_proj); 2=sem_ab (como 1, com as portas b|a em INT8); 3=out (só GDN out_proj); 4=out_miolo (só GDN out_proj
-    /// das camadas centrais, sem as 3 primeiras e as 4 últimas antes do MTP); 5=qsa_sem_ab (2 + QSA + densas MTP
-    /// fc_embedding/fc_hidden, com os experts MoE do MTP também em MXFP4); 6=qsa_sem_ab_moe_int8 (5 com mtp.moe.* em
-    /// INT8; modo --fast do Flash-Next)
+    /// 0 = normal; senão, o modo --fast do modelo (`fast_mode` de models/catalog.json): 3 no Qwen4, 6 nos outros
     int gdn_mxfp4=0;
 #if defined(MK395_MODELO_MISTRAL5_NANO)
     bool mxfp4_delta_e8m0=true;   ///< obrigatório no Mistral 5 Nano (kernels MoE decodificam Delta-E8M0)
@@ -209,19 +196,12 @@ struct OpcoesResidente {
  * @param argv argumentos chave=valor
  * @return OpcoesResidente opções
  * @throws std::runtime_error: argumento sem '=', chave desconhecida ou repetida, controle ou pesos ausentes,
- *   rastrear_hip/manter_vivo fora de 0/1, gdn_mxfp4 (ou env MK395_GDN_MXFP4) fora de 0..6, fio_motor diferente de novo e principal
- * @throws std::invalid_argument: mxfp4_delta_e8m0 ou env MK395_DELTA_E8M0 fora de sim|nao|1|0, ou MK395_DELTA_E8M0=1|sim
- *   herdado no ambiente sem mxfp4_delta_e8m0= explícito no argv do residente
- * @llmdoc Padrões iguais aos do mk395_host: cabecalhos = pesos e config = <pesos>/config.json; contexto, lote e m
- *   com os padrões do serve. Quando `gdn_mxfp4=` não vem em argv, lê `MK395_GDN_MXFP4` do ambiente do berço. Já
- *   `mxfp4_delta_e8m0` altera o formato físico dos 144 bancos MoE: a sintaxe de `MK395_DELTA_E8M0` é sempre validada,
- *   e `MK395_DELTA_E8M0=1|sim` herdado sem `mxfp4_delta_e8m0=` explícito em argv falha imediatamente antes da carga
- *   de 71,7 GB (evitando comprimir bancos por acidente em berço que não pediu `mxfp4_delta_e8m0=1`).
+ *   manter_vivo fora de 0/1, gdn_mxfp4 fora de 0, 3 e 6
+ * @throws std::invalid_argument: mxfp4_delta_e8m0 fora de sim|nao|1|0
+ * @llmdoc Sem as opções, cabecalhos = pesos e config = <pesos>/config.json.
  */
 OpcoesResidente ler_opcoes(int argc,char** argv) {
     OpcoesResidente o;
-    bool gdn_mxfp4_argv=false;
-    bool delta_e8m0_argv=false;
     std::vector<std::string> vistas;
     for(int i=1;i<argc;++i) {
         const std::string a=argv[i];
@@ -233,42 +213,13 @@ OpcoesResidente ler_opcoes(int argc,char** argv) {
         if(k=="controle") o.controle=v; else if(k=="pesos") o.pesos=v; else if(k=="cabecalhos") o.cabecalhos=v;
         else if(k=="config") o.config=v; else if(k=="contexto") o.contexto=uint32_t(std::stoul(v));
         else if(k=="lote") o.lote=uint32_t(std::stoul(v)); else if(k=="m") o.m=uint32_t(std::stoul(v));
-        else if(k=="rastrear_hip") {
-            if(v!="0" && v!="1") throw std::runtime_error("rastrear_hip= accepts 0 or 1: "+v);
-#if !defined(_WIN32)
-            if(v=="1") throw std::runtime_error("rastrear_hip=1 unavailable on Linux; use rocprofv3");
-#endif
-            o.rastrear_hip=v=="1";
-        }
         else if(k=="manter_vivo") {
             if(v!="0" && v!="1") throw std::runtime_error("manter_vivo= accepts 0 or 1: "+v);
             o.manter_vivo=v=="1";
         }
-        else if(k=="gdn_mxfp4") {
-            o.gdn_mxfp4=interpretar_gdn_mxfp4(v);
-            gdn_mxfp4_argv=true;
-        }
-        else if(k=="mxfp4_delta_e8m0") {
-            o.mxfp4_delta_e8m0=mxfp4_delta_e8m0::interpretar_delta_e8m0_texto(v.c_str(),"mxfp4_delta_e8m0");
-            delta_e8m0_argv=true;
-        }
-        else if(k=="fio_motor") {
-            if(v!="novo" && v!="principal") throw std::runtime_error("fio_motor= accepts novo or principal: "+v);
-            o.fio_novo=v=="novo";
-        }
+        else if(k=="gdn_mxfp4") o.gdn_mxfp4=interpretar_gdn_mxfp4(v);
+        else if(k=="mxfp4_delta_e8m0") o.mxfp4_delta_e8m0=mxfp4_delta_e8m0::interpretar_delta_e8m0_texto(v.c_str(),"mxfp4_delta_e8m0");
         else throw std::runtime_error("unknown option: "+k);
-    }
-    if(!gdn_mxfp4_argv) {
-        if(const char* env_mx=std::getenv("MK395_GDN_MXFP4"); env_mx && env_mx[0]!='\0')
-            o.gdn_mxfp4=interpretar_gdn_mxfp4(env_mx);
-    }
-    {
-        bool env_delta_def=false;
-        const bool env_delta_val=mxfp4_delta_e8m0::ler_delta_e8m0_ambiente_opcional(env_delta_def);
-        if(!delta_e8m0_argv && env_delta_def && env_delta_val) {
-            throw std::invalid_argument(
-                "MK395_DELTA_E8M0=1 in the environment requires an explicit mxfp4_delta_e8m0=1|0 in the resident argv before loading");
-        }
     }
     if(o.controle.empty() || o.pesos.empty())
         throw std::runtime_error("controle= and pesos= are required");
@@ -353,7 +304,6 @@ void carregar(Residente& r) {
         r.bancos.clear();
         r.bancos.push_back({reinterpret_cast<uint64_t>(&r.tabela_mistral5_abi),
                             uint64_t(sizeof(r.tabela_mistral5_abi))});
-        r.plano.mtp_moe_mxfp4=false;  // Mistral 5 não usa opt-in de requantização de MTP (experts já vêm MXFP4 no checkpoint)
         const double seg=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
         std::printf("RESULTADO load modelo=mistral-5-nano modo=%s delta_e8m0=%d bancos_alocados=%zu "
                     "bancos_bytes=%llu delta_economizado_gib=%.3f tempo_total=%.1fs\n",
@@ -518,8 +468,7 @@ void carregar(Residente& r) {
  *   compartilhamento de leitura e escrita. argv[0] do pedido vira o caminho da DLL. Erro real (falha do ciclo da DLL,
  *   motor com código ≠ 0, DLL que não descarrega, erro HIP) contamina o residente. A resposta `fim` leva a lista "memoria" com as medidas de memoria_processo.h em
  *   antes_troca, antes_carregar_dll, apos_motor (motor retornou, DLL carregada), apos_descarregar_dll e depois_troca;
- *   o motor escreve as fronteiras internas (MEMORIA_TROCA) no stderr da captura. O juiz faz as diferenças. Com
- *   rastrear_hip=1, "rastreio" leva os recursos HIP criados pelo motor e vivos quando ele retornou (senão null).
+ *   o motor escreve as fronteiras internas (MEMORIA_TROCA) no stderr da captura. O juiz faz as diferenças.
  *   Se o cliente fechar o canal de controle depois de a troca já concluir limpa (`!r.contaminado`), devolve `false`
  *   sem contaminar os pesos para que o laço principal reabra o canal em `manter_vivo=1`.
  */
@@ -535,17 +484,10 @@ bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
     std::vector<std::string> argumentos{dll};
     for(size_t i=1;i<lista.lista.size();++i) argumentos.push_back(lista.lista[i].str());
     if(r.o.mxfp4_delta_e8m0) {
-        bool tem_serve_lote=false,delta_motor_ligado=false,delta_motor_desligado=false;
-        for(size_t i=1;i<argumentos.size();++i) {
-            const auto& ag=argumentos[i];
-            if(ag.rfind("serve_lote=",0)==0) tem_serve_lote=true;
-            else if(ag=="mxfp4_delta_e8m0=1" || ag=="mxfp4_delta_e8m0=sim") delta_motor_ligado=true;
-            else if(ag=="mxfp4_delta_e8m0=0" || ag=="mxfp4_delta_e8m0=nao") delta_motor_desligado=true;
-        }
-        bool env_def=false;
-        const bool env_val=mxfp4_delta_e8m0::ler_delta_e8m0_ambiente_opcional(env_def);
-        const bool delta_efetivo=delta_motor_ligado || (!delta_motor_desligado && env_def && env_val);
-        if(!tem_serve_lote || !delta_efetivo) {
+        const auto tem=[&](const char* prefixo) {
+            return std::any_of(argumentos.begin()+1,argumentos.end(),[&](const std::string& a) { return a.rfind(prefixo,0)==0; });
+        };
+        if(!tem("serve_lote=") || !(tem("mxfp4_delta_e8m0=sim") || tem("mxfp4_delta_e8m0=1"))) {
             recusar("resident loaded with mxfp4_delta_e8m0=1 requires a serve_lote engine with mxfp4_delta_e8m0=sim","");
             return true;
         }
@@ -581,16 +523,8 @@ bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
     entrada.conectar(PRAZO_CONEXAO_MS);
     saida.conectar(PRAZO_CONEXAO_MS);
     const HANDLE copias[3]={duplicar(entrada.handle()),duplicar(saida.handle()),duplicar(arquivo)};
-    uint32_t entradas_IAT=0;
-    const auto carregado=[&](HMODULE motor) {
-        if(!r.o.rastrear_hip) return;
-        entradas_IAT=rastreio_hip::instalar(motor);
-        if(!entradas_IAT) throw std::runtime_error("HIP trace: no engine IAT entry was replaced");
-    };
-    const ResultadoDLL d=rodar_motor_dll(largo(dll),copias,i,r.o.fio_novo,medir,carregado);
-    const std::string rastreio=r.o.rastrear_hip && d.executou ? rastreio_hip::relatorio_JSON(entradas_IAT) : "null";
+    const ResultadoDLL d=rodar_motor_dll(largo(dll),copias,i,medir);
 #else
-    if(r.o.rastrear_hip) throw std::runtime_error("rastrear_hip=1 unavailable on Linux; use rocprofv3");
     const std::string base=(diretorio_runtime_napkin()/("mk395-residente-"+std::to_string(pid_processo_atual())+"-"+std::to_string(troca))).string();
     PipeTroca entrada(base+"-entrada.sock"),saida(base+"-saida.sock");
     const int arq_fd=::open(erros.c_str(),O_WRONLY|O_CLOEXEC);
@@ -607,8 +541,7 @@ bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
         GuardaTrocaAtiva() noexcept { g_em_troca_ativa_residente=1; }
         ~GuardaTrocaAtiva() noexcept { g_em_troca_ativa_residente=0; }
     } guarda_troca_ativa;
-    const ResultadoDLL d=rodar_motor_dll(dll,copias,i,r.o.fio_novo,medir,nullptr);
-    const std::string rastreio="null";
+    const ResultadoDLL d=rodar_motor_dll(dll,copias,i,medir);
 #endif
     const hipError_t sincronizacao=hipDeviceSynchronize();
     if(sincronizacao!=hipSuccess) {  // sem medir com o dispositivo em erro
@@ -643,7 +576,6 @@ bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
     const std::string resposta_fim=
         "{\"etapa\":\"fim\",\"troca\":"+std::to_string(troca)+",\"rotulo\":"+texto_JSON(rotulo)+","+numeros+
         ",\"memoria\":"+memoria+",\"pronto\":"+memoria_JSON("pronto",r.pronto)+
-        ",\"rastreio\":"+rastreio+
         ",\"falha\":"+texto_JSON(d.falha)+",\"contaminado\":"+(r.contaminado ? "true" : "false")+
         ",\"motivo\":"+texto_JSON(r.motivo)+"}";
     if(!r.contaminado) {
@@ -672,12 +604,12 @@ bool atender_motor(Residente& r,const json::Valor& pedido,CanalControle& canal) 
  *
  * @param r residente
  * @return std::string linha JSON
- * @llmdoc Trocas, regime (manter_vivo, fio_motor, rastrear_hip, gdn_mxfp4, mtp_moe_mxfp4, mxfp4_delta_e8m0,
+ * @llmdoc Trocas, regime (manter_vivo, gdn_mxfp4, mxfp4_delta_e8m0,
  *   npu_xrt_disponivel), contaminação e a memória de quando o residente ficou pronto.
  */
 std::string estado_JSON(const Residente& r) {
-    return "{\"etapa\":\"estado\",\"trocas\":"+std::to_string(r.trocas)+",\"manter_vivo\":"+(r.o.manter_vivo ? "true" : "false")+",\"fio_motor\":"+(r.o.fio_novo ? "\"novo\"" : "\"principal\"")+",\"rastrear_hip\":"+
-           (r.o.rastrear_hip ? "true" : "false")+",\"gdn_mxfp4\":"+(r.o.gdn_mxfp4 ? "true" : "false")+",\"gdn_mxfp4_modo\":"+std::to_string(r.o.gdn_mxfp4)+",\"mtp_moe_mxfp4\":"+(r.plano.mtp_moe_mxfp4 ? "true" : "false")+",\"mxfp4_delta_e8m0\":"+(r.o.mxfp4_delta_e8m0 ? "true" : "false")+",\"npu_xrt_disponivel\":"+(r.npu_xrt_disponivel ? "true" : "false")+",\"contaminado\":"+(r.contaminado ? "true" : "false")+",\"pronto\":"+
+    return "{\"etapa\":\"estado\",\"trocas\":"+std::to_string(r.trocas)+",\"manter_vivo\":"+(r.o.manter_vivo ? "true" : "false")+
+           ",\"gdn_mxfp4\":"+(r.o.gdn_mxfp4 ? "true" : "false")+",\"gdn_mxfp4_modo\":"+std::to_string(r.o.gdn_mxfp4)+",\"mxfp4_delta_e8m0\":"+(r.o.mxfp4_delta_e8m0 ? "true" : "false")+",\"npu_xrt_disponivel\":"+(r.npu_xrt_disponivel ? "true" : "false")+",\"contaminado\":"+(r.contaminado ? "true" : "false")+",\"pronto\":"+
            memoria_JSON("pronto",r.pronto)+"}";
 }
 
@@ -728,18 +660,9 @@ int main(int argc,char** argv) {
                 throw std::runtime_error(std::string("dlopen(")+soname_hip+"/libhiprtc.so) to pin between exchanges failed: "+(err ? err : "unknown error"));
             }
         }
-#if defined(MK395_COM_NPU_E3)
-        if(::dlopen("libxrt_coreutil.so.2",RTLD_LAZY|RTLD_LOCAL) || ::dlopen("libxrt_coreutil.so",RTLD_LAZY|RTLD_LOCAL)) {
-            r.npu_xrt_disponivel=true;
-        } else {
-            std::printf("resident warning: libxrt_coreutil.so missing — NPU unavailable; use the GPU_declarada route (--no-npu)\n");
-            std::fflush(stdout);
-        }
-#else
         r.npu_xrt_disponivel=false;
         std::printf("resident warning: built without NPU/XRT support on Linux — use the GPU_declarada route (--no-npu)\n");
         std::fflush(stdout);
-#endif
 #endif
         carregar(r);
         auto canal=std::make_unique<CanalControle>(o.controle);
@@ -753,8 +676,8 @@ int main(int argc,char** argv) {
 #else
         const std::string controle_log=canal->caminho();
 #endif
-        std::printf("RESIDENTE pronto controle=%s gdn_mxfp4=%d mtp_moe_mxfp4=%d mxfp4_delta_e8m0=%d npu_xrt=%d %s\n",controle_log.c_str(),
-                    int(o.gdn_mxfp4),int(r.plano.mtp_moe_mxfp4),int(o.mxfp4_delta_e8m0),int(r.npu_xrt_disponivel),memoria_linha("pronto",r.pronto).c_str());
+        std::printf("RESIDENTE pronto controle=%s gdn_mxfp4=%d mxfp4_delta_e8m0=%d npu_xrt=%d %s\n",controle_log.c_str(),
+                    int(o.gdn_mxfp4),int(o.mxfp4_delta_e8m0),int(r.npu_xrt_disponivel),memoria_linha("pronto",r.pronto).c_str());
         std::fflush(stdout);
         bool encerrar=false;
         bool encerrar_por_sinal=false;

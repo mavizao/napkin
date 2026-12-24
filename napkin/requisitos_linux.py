@@ -122,7 +122,7 @@ def erro_de_carga(biblioteca: Path) -> str | None:
 
     @param biblioteca `libnapkin-engine.so` já extraída.
     @return str | None Mensagem do carregador do sistema, ou None se carregou.
-    @llmdoc Pega o que a lista de requisitos não prevê (por exemplo, falta da `libcrypto.so.3`). Não abre a GPU: só
+    @llmdoc Pega o que a lista de requisitos não prevê (por exemplo, falta de uma biblioteca do ROCm). Não abre a GPU: só
             resolve as bibliotecas e os símbolos. A `libhiprtc` entra antes com RTLD_GLOBAL, como no residente
             (`residente_pesos.hip`): a biblioteca do motor usa os símbolos dela sem declará-la como dependência.
     """

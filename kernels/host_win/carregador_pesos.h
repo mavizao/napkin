@@ -1,4 +1,4 @@
-// PORTE-395 F6 / HOST-SERVE: carga do checkpoint cru (safetensors MXFP4-PLEFP8) nos bancos da GPU do host Windows.
+// Carga do checkpoint cru (safetensors MXFP4-PLEFP8) nos bancos da GPU do host Windows.
 // Responsabilidades:
 //   1. carga: ler o cru em leituras grandes e alinhadas, sem o cache de páginas do SO (FILE_FLAG_NO_BUFFERING no
 //      Windows), com LEITORES_CARGA threads em paralelo, uma por shard de cada vez, e subir para a GPU os bytes que

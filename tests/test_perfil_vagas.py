@@ -238,7 +238,7 @@ class TestesPerfisCatalogo(unittest.TestCase):
         self.trocas: list[str] = []
         self.controlador = ControladorTrocaModelo(
             caminho_catalogo=montar_catalogo(self.pasta), caminho_estado=self.pasta / "troca.json",
-            executor=lambda entrada, rotulo, pasta, estado: self.trocas.append(entrada["production"]),
+            executor=lambda entrada, rotulo: self.trocas.append(entrada["production"]),
             habilitar_troca=True)
         self.servidor = montar_servidor(self.motor, self.registro, self.controlador)
         self.fio = threading.Thread(target=self.servidor.serve_forever, daemon=True)
@@ -291,7 +291,7 @@ class TestesPerfisCatalogo(unittest.TestCase):
         self.assertEqual([i["production"] for i in qwen4["unavailable_profiles"]], ["QWEN435BA3BSEM"])
         flash = next(m for m in catalogo["models"] if m["id"] == "Qwen3.8-Flash-Next")
         self.assertEqual(([p["id"] for p in flash["profiles"]], flash["active_profile"]), (["4x65536", "1x262144"], None))
-        self.assertEqual([(p["side"], p["switchable"]) for p in flash["profiles"]], [("publico", True)] * 2)
+        self.assertEqual([p["switchable"] for p in flash["profiles"]], [True] * 2)
 
         status, modelos = self.requisitar("GET", "/v1/models")
         self.assertEqual(status, 200)
@@ -587,17 +587,12 @@ class TestesPartidaMotorReal(unittest.TestCase):
     trava_livre = tmr.TestesMotorReal.trava_livre
 
     def criar_lote(self, **extra):
-        """MotorReal de 2 vagas a 131072 com o residente falso em lote.
+        """MotorReal de 2 vagas a 131072.
 
         @param extra parâmetros do construtor.
         @return MotorReal
-        @llmdoc Mesma montagem de `test_lote.TestesMotorRealLote.criar_lote`.
         """
-        self.residente.fechar()
-        self.residente = test_lote.ResidenteFalsoLote()
-        self.gravar_registro("262144")
-        perfis = {"2": test_lote.gravar_perfil(self.pasta, 2, 131072)}
-        return self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=2, perfis_vagas=perfis, **extra)
+        return self.criar({"2": tmr.gravar_perfil(self.pasta, 2, 131072)}, vagas=2, **extra)
 
     def test_lote_partida_abre_a_troca_e_o_primeiro_pedido_nao_abre_outra(self) -> None:
         """Partida pela fila: `ready`, uma troca aberta; o pedido seguinte usa a mesma troca."""
@@ -613,7 +608,7 @@ class TestesPartidaMotorReal(unittest.TestCase):
         self.assertEqual(len(self.residente.trocas), 1)
 
     def test_uma_vaga_partida_abre_a_sessao_e_o_primeiro_pedido_nao_abre_outra(self) -> None:
-        """Sessão contínua de uma vaga: a partida abre a troca; o primeiro pedido não abre outra."""
+        """Perfil de uma vaga: a partida abre a troca; o primeiro pedido não abre outra."""
         motor = self.criar()
         fila = MultiplexedQueue(motor, test_lote.RegistroMemoria())
         self.assertEqual(fila.start_engine()["phase"], "ready")
@@ -626,13 +621,13 @@ class TestesPartidaMotorReal(unittest.TestCase):
         """Troca para um perfil de 1 vaga: o estado do `MotorReal` de 1 vaga casa com o catálogo e conclui a troca.
 
         @return None.
-        @llmdoc O `MotorReal` de sessão aberta a 262144 (carga de 262144) informa `vagas` 1 e `contexto_max` 262144, o
+        @llmdoc O `MotorReal` do perfil de uma vaga a 262144 informa `vagas` 1 e `contexto_max` 262144, o
                 mesmo par da produção de 1 vaga do catálogo; com a DLL publicada, o casamento exige o `motor_dll` dela.
                 Com o arquivo de estado em andamento para essa produção, a reconciliação conclui e solta a reserva da
                 fila.
         """
-        self.gravar_registro("262144")
-        motor = self.criar(tmr.ARGV_SESSAO_KV_262K)
+        argv = [a.replace(tmr.PESOS, "C:\\weights\\qwen4-35b-a3b") for a in tmr.argv_lote_base(262144)]
+        motor = self.criar({"1": tmr.gravar_perfil(self.pasta, 1, 262144, argv)})
         fila = MultiplexedQueue(motor, test_lote.RegistroMemoria())
         estado_vivo = fila.state()
         self.assertEqual((estado_vivo["slots"], estado_vivo["max_context"]), (1, 262144))

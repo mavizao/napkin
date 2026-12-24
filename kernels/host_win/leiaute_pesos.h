@@ -1,4 +1,4 @@
-// PORTE-395 HOST-SERVE: plano dos bancos de peso nos leiautes fundidos dos contratos da INTEG e transformação de cada
+// Plano dos bancos de peso nos leiautes fundidos dos contratos da INTEG e transformação de cada
 // tensor do checkpoint cru, sem HIP (testável na CPU).
 // Responsabilidades:
 //   1. classificar cada tensor do checkpoint MXFP4-PLEFP8 e dar-lhe o destino exigido pelos contratos de device
@@ -16,11 +16,10 @@
 //        e I64 seguem como vêm, cada um no seu banco;
 //   2. transformar o cru de um tensor nos bytes do destino (INT8 por canal da int8_canal/v2, BF16 → F32, permutação
 //      do up do HC, ladrilho MXFP4) e entregá-los a um callback (hipMemcpy no host, arquivo na prova de CPU);
-//   3. ligar os nomes de buffer do emissor (runtime/emissor_w8a16_395.py) aos bancos (`banco_do_binding`).
+//   3. ligar os nomes de buffer dos kernels aos bancos (`banco_do_binding`).
 // @package megakernel.host_win
-// @llmdoc A regra do INT8 é a de modelo/pesos_mxfp4.py::_eh_int8 (REGRA_INT8 = "int8_canal/v2:router+shared_gate-bf16"):
-//   todo BF16 2D, exceto `.mlp.gate.weight` e `.mlp.shared_expert_gate.weight`; a conta é a de
-//   modelo/quantizacao_mx.py::quantizar_int8_por_canal. A fusão é só posição de linhas: o INT8 é por linha, então
+// @llmdoc A regra do INT8 é "int8_canal/v2:router+shared_gate-bf16": todo BF16 2D, exceto `.mlp.gate.weight` e
+//   `.mlp.shared_expert_gate.weight`, quantizado por canal. A fusão é só posição de linhas: o INT8 é por linha, então
 //   quantizar cada parte e concatenar dá os mesmos bytes que quantizar a matriz fundida. Toda divergência de nome,
 //   forma ou dtype é exceção.
 #pragma once
@@ -28,7 +27,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -40,6 +38,8 @@
 #include <vector>
 #include "json_minimo.h"
 #include "../native/gfx1151/dimensoes_modelo.h"
+#include "../native/gfx1151/leiaute_densas.h"
+#include "../native/gfx1151/modelos/propriedades_modelo.h"
 
 namespace megakernel::host_win {
 
@@ -50,6 +50,7 @@ struct Banco {
     int camada=-1;
     uint64_t endereco=0;
     uint64_t bytes_delta_e8m0=0;  ///< > 0 quando o banco E8M0 MoE já reside comprimido em Delta-E8M0 na VRAM
+    uint64_t bytes_uteis=0;       ///< bytes sem a folga entre linhas (alinhados a 256 B); igual a bytes nos bancos contínuos
 };
 
 /** Tensor do checkpoint (cabeçalho safetensors). */
@@ -60,7 +61,7 @@ struct TensorCru {
 };
 
 /** Transformação de um tensor na carga. */
-enum class Transformacao { BRUTO, INT8_CANAL, BF16_F32, MXFP4_PESO, MXFP4_ESCALA, MXFP4_DENSA_BF16, MXFP4_EXPERT_BF16 };
+enum class Transformacao { BRUTO, INT8_CANAL, BF16_F32, MXFP4_PESO, MXFP4_ESCALA, MXFP4_DENSA_BF16 };
 
 /** Destino de um tensor: banco(s), deslocamento e transformação. */
 struct Destino {
@@ -69,6 +70,7 @@ struct Destino {
     uint64_t desl=0, desl_escala=0;    // bytes dentro dos bancos
     uint32_t lanes=0;                  // MXFP4: L lanes por linha do leiaute ladrilho
     bool permutar_hc=false;            // INT8 do up do HC: linha r·2560 + d → d·4 + r
+    uint64_t passo=0;                  // bytes entre linhas (INT8 por canal) ou entre ladrilhos de 16 linhas (MXFP4 denso)
 };
 
 /** Plano: bancos na ordem de alocação e destino de cada tensor carregado. */
@@ -78,9 +80,8 @@ struct Plano {
     std::vector<std::pair<TensorCru,Destino>> tensores;  // tensores que sobem para a GPU
     std::vector<std::pair<uint32_t,std::vector<float>>> calculados;  // bancos F32 calculados do config (RoPE)
     uint64_t fora_bytes=0, fora_tensores=0;
-    bool gdn_mxfp4=false;  ///< true quando qualquer modo GDN MXFP4 (1..6) está ativo
-    int gdn_mxfp4_modo=0;  ///< 0=INT8, 1=tudo, 2=sem_ab (b+a INT8), 3=out (só out_proj), 4=out_miolo, 5=qsa_sem_ab, 6=qsa_sem_ab_moe_int8
-    bool mtp_moe_mxfp4=false;  ///< true no modo=5 ou opt-in MK395_MTP_MOE_MXFP4=1 (só experts MoE do MTP em MXFP4)
+    bool gdn_mxfp4=false;  ///< true no modo --fast
+    int gdn_mxfp4_modo=0;  ///< 0 (normal) ou propriedades_modelo::MODO_MXFP4_RAPIDO
     /**
      * Banco pelo nome, criado na primeira vez.
      *
@@ -90,19 +91,21 @@ struct Plano {
      * @param bytes tamanho (alinhado a 256 B aqui)
      * @param forma forma lógica (texto)
      * @param camada camada (48 = MTP, -1 = global)
+     * @param bytes_uteis bytes sem a folga entre linhas (0 = banco contínuo, igual a bytes)
      * @return uint32_t índice do banco
      * @throws std::runtime_error: banco reaberto com outro tamanho ou dtype
      */
     uint32_t banco(const std::string& classe,const std::string& nome,const std::string& dtype,uint64_t bytes,
-                   const std::string& forma,int camada) {
+                   const std::string& forma,int camada,uint64_t bytes_uteis=0) {
         bytes=(bytes+255)/256*256;
+        bytes_uteis=bytes_uteis ? (bytes_uteis+255)/256*256 : bytes;
         const auto it=indice.find(nome);
         if(it!=indice.end()) {
             const auto& b=bancos[it->second];
             if(b.bytes!=bytes || b.dtype!=dtype || b.classe!=classe) throw std::runtime_error("bank reopened with another format: "+nome);
             return it->second;
         }
-        bancos.push_back({classe,nome,dtype,forma,bytes,camada,0});
+        bancos.push_back({classe,nome,dtype,forma,bytes,camada,0,0,bytes_uteis});
         indice[nome]=uint32_t(bancos.size()-1);
         return uint32_t(bancos.size()-1);
     }
@@ -124,7 +127,7 @@ constexpr uint32_t EXPERTS_BLOCOS=uint32_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR
     EXPERT_COMPARTILHADO=uint32_t(dimensoes_modelo::MOE_INDICE_COMPARTILHADO),
     CAMADA_MTP=uint32_t(dimensoes_modelo::CAMADA_MTP),
     FAIXAS_P4=320, E8M0_MAXIMO_KERNEL=240;
-constexpr uint32_t L_GATE_UP=8, L_DOWN=4;  // moe_w4a16_bench.hip da F3-MoE (T = (K/32)/L, W = 32/L)
+constexpr uint32_t L_GATE_UP=8, L_DOWN=4;  // T = (K/32)/L e W = 32/L
 constexpr uint64_t GDN_LINHAS=uint64_t(dimensoes_modelo::GDN_LINHAS_ENTRADA),
     QSA_ENTRADA_LINHAS=uint64_t(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA),
     HC_RAMOS=uint64_t(dimensoes_modelo::HC_RAMOS),
@@ -215,15 +218,33 @@ inline void exigir_forma(const TensorCru& x,const char* dtype,const std::vector<
  * @param k colunas
  * @param linha0 primeira linha deste tensor no banco
  * @param camada camada do banco
+ * @param passo bytes entre linhas do peso (>= k)
  * @return Destino
  */
-inline Destino destino_int8(Plano& p,const std::string& base,uint64_t linhas,uint64_t k,uint64_t linha0,int camada) {
+inline Destino destino_int8_com_passo(Plano& p,const std::string& base,uint64_t linhas,uint64_t k,uint64_t linha0,
+                                      int camada,uint64_t passo) {
     Destino d;
     d.t=Transformacao::INT8_CANAL;
-    d.banco=p.banco("peso",base+".peso","I8",linhas*k,forma_texto({linhas,k}),camada);
+    d.banco=p.banco("peso",base+".peso","I8",linhas*passo,forma_texto({linhas,k}),camada,linhas*k);
     d.banco_escala=p.banco("peso",base+".escala","F32_ESCALA",linhas*4,forma_texto({linhas}),camada);
-    d.desl=linha0*k;d.desl_escala=linha0*4;
+    d.desl=linha0*passo;d.desl_escala=linha0*4;d.passo=passo;
     return d;
+}
+
+/**
+ * Destino INT8 por canal de uma matriz lida pelas densas, com a folga de canal entre linhas.
+ *
+ * @param p plano
+ * @param base nome do banco sem o sufixo
+ * @param linhas linhas totais do banco fundido
+ * @param k colunas
+ * @param linha0 primeira linha deste tensor no banco
+ * @param camada camada do banco
+ * @return Destino
+ * @llmdoc Passo de `leiaute_densas::passo_linha_int8`, o mesmo que os kernels leitores usam.
+ */
+inline Destino destino_int8(Plano& p,const std::string& base,uint64_t linhas,uint64_t k,uint64_t linha0,int camada) {
+    return destino_int8_com_passo(p,base,linhas,k,linha0,camada,leiaute_densas::passo_linha_int8(k));
 }
 
 /**
@@ -239,7 +260,8 @@ inline Destino destino_int8(Plano& p,const std::string& base,uint64_t linhas,uin
  * @return Destino
  * @throws std::runtime_error: k não múltiplo positivo de 32, linhas não múltiplo positivo de 16 ou linha0 não múltiplo de 16
  * @llmdoc Leiaute ladrilhado N16×K32 (produzido por ladrilhar_densa_mxfp4_n16): cada tile de 16 linhas × 1 grupo K32
- *   ocupa 256 B contíguos em `<base>.peso` e 16 B contíguos em `<base>.escala`.
+ *   ocupa 256 B contíguos em `<base>.peso` e 16 B contíguos em `<base>.escala`. No peso, os k/32 grupos de um ladrilho
+ *   são seguidos pela folga de `leiaute_densas::passo_ladrilho_mxfp4`; a escala é contínua.
  */
 inline Destino destino_mxfp4_densa(Plano& p,const std::string& base,uint64_t linhas,uint64_t k,uint64_t linha0,int camada) {
     if(!k || k%32!=0)
@@ -249,9 +271,10 @@ inline Destino destino_mxfp4_densa(Plano& p,const std::string& base,uint64_t lin
                                  " linhas="+std::to_string(linhas)+" linha0="+std::to_string(linha0));
     Destino d;
     d.t=Transformacao::MXFP4_DENSA_BF16;
-    d.banco=p.banco("peso",base+".peso","U8_MXFP4_DENSA",linhas*(k/2),forma_texto({linhas,k/2}),camada);
+    d.passo=leiaute_densas::passo_ladrilho_mxfp4(k);
+    d.banco=p.banco("peso",base+".peso","U8_MXFP4_DENSA",linhas/16*d.passo,forma_texto({linhas,k/2}),camada,linhas*(k/2));
     d.banco_escala=p.banco("peso",base+".escala","E8M0_DENSA",linhas*(k/32),forma_texto({linhas,k/32}),camada);
-    d.desl=linha0*(k/2);d.desl_escala=linha0*(k/32);
+    d.desl=linha0/16*d.passo;d.desl_escala=linha0*(k/32);
     return d;
 }
 
@@ -274,7 +297,7 @@ inline Destino destino_f32(Plano& p,const std::string& nome,const TensorCru& x,i
 }
 
 /**
- * Frequências do RoPE como a referência (modelo/operacoes.py::frequencias_rope): theta ** (−arange(0, rotary, 2) / rotary)
+ * Frequências do RoPE como a referência: theta ** (−arange(0, rotary, 2) / rotary)
  * em F32.
  *
  * @param rotary dimensões rotacionadas (head_dim · partial_rotary_factor)
@@ -297,22 +320,18 @@ inline std::vector<float> frequencias_rope(uint32_t rotary,double theta) {
 }
 
 /**
- * Interpreta o valor da opção gdn_mxfp4 em código numérico canônico (0..6).
+ * Interpreta o valor da opção gdn_mxfp4: 0 no modo normal, ou o `fast_mode` do modelo em `models/catalog.json`.
  *
- * @param v texto da opção ("0"|"nao", "1"|"sim", "2"|"sem_ab", "3"|"out", "4"|"out_miolo", "5"|"qsa_sem_ab", "6"|"qsa_sem_ab_moe_int8")
- * @return int 0=INT8, 1=tudo, 2=sem_ab, 3=out, 4=out_miolo, 5=qsa_sem_ab (GDN sem_ab + QSA + MTP MXFP4), 6=qsa_sem_ab_moe_int8 (MTP MoE em INT8)
+ * @param v texto da opção ("0", "3" ou "6")
+ * @return int código do modo
  * @throws std::runtime_error: valor fora dos modos admitidos
- * @llmdoc Compartilhada por residente_pesos.hip, mk395_host.cpp e prova_leiaute_cpu.cpp para manter o contrato único.
+ * @llmdoc Compartilhada por residente_pesos.hip e mk395_host.cpp. Se o modo é o do modelo, quem confere é montar_plano.
  */
 inline int interpretar_gdn_mxfp4(const std::string& v) {
-    if(v=="0" || v=="nao") return 0;
-    if(v=="1" || v=="sim") return 1;
-    if(v=="2" || v=="sem_ab") return 2;
-    if(v=="3" || v=="out") return 3;
-    if(v=="4" || v=="out_miolo") return 4;
-    if(v=="5" || v=="qsa_sem_ab") return 5;
-    if(v=="6" || v=="qsa_sem_ab_moe_int8") return 6;
-    throw std::runtime_error("gdn_mxfp4 accepts 0/nao, 1/sim, 2/sem_ab, 3/out, 4/out_miolo, 5/qsa_sem_ab or 6/qsa_sem_ab_moe_int8: "+v);
+    if(v=="0") return 0;
+    if(v=="3") return 3;
+    if(v=="6") return 6;
+    throw std::runtime_error("gdn_mxfp4 accepts 0 (normal) or the fast mode of the model (3 or 6): "+v);
 }
 
 /**
@@ -324,20 +343,13 @@ inline int interpretar_gdn_mxfp4(const std::string& v) {
  * @param x tensor
  * @param cam camada
  * @param d recebe o destino
- * @param gdn_mxfp4_modo modo MXFP4 (0..6):
- *   - 0 = `nao`: GDN, QSA e MTP em INT8;
- *   - 1 = `sim` (tudo GDN): `in_proj` cam>=1 e `out_proj` cam>=0 da GDN em MXFP4;
- *   - 2 = `sem_ab`: `in_proj` `qkv+z` cam>=1 e `out_proj` cam>=0 da GDN em MXFP4 (`b|a` em `Lii.gdn.in_proj_ab` INT8);
- *   - 3 = `out`: `in_proj` da GDN todo INT8 e `out_proj` cam>=0 em MXFP4;
- *   - 4 = `out_miolo`: `out_proj` da GDN nas camadas intermediárias (`3..CAMADA_MTP-5`) em MXFP4;
- *   - 5 = `qsa_sem_ab`: GDN `sem_ab` + QSA (`qsa.entrada` e `qsa.o_proj`, alvo e MTP) + MTP `fc_embedding`/`fc_hidden`
- *     e `mtp.moe.*` em MXFP4;
- *   - 6 = `qsa_sem_ab_moe_int8`: igual ao modo 5 para GDN, QSA e MTP `fc_*`, mantendo `mtp.moe.*` em INT8.
+ * @param gdn_mxfp4_modo 0 (tudo em INT8) ou o modo --fast do modelo: `out_proj` da GDN em MXFP4 e, quando o
+ *   modelo tem ENTRADAS_MXFP4, também `qkv+z` da GDN (camadas 1 em diante) e as densas da QSA
  * @return bool
  * @throws std::runtime_error: forma ou dtype fora do contrato
- * @llmdoc Em todos os modos MXFP4, `L00.gdn.in_proj` permanece INT8 para preservar `PesosBImutaveisE3` da NPU E3; HC,
- *   PLE, `lm_head` e `embed_tokens` permanecem em INT8/F32. Nos modos 2, 5 e 6 (`sem_ab`), `Lii.gdn.in_proj` preserva
- *   a forma `[GDN_LINHAS, H/2]` com as últimas `2*GDN_CABECAS_V` linhas zeradas e os pesos `b|a` ficam em
+ * @llmdoc `L00.gdn.in_proj` permanece sempre INT8 para preservar `PesosBImutaveisE3` da NPU E3; HC, PLE, `lm_head` e
+ *   `embed_tokens` permanecem em INT8/F32. Com a entrada da GDN em MXFP4, `Lii.gdn.in_proj` preserva a forma
+ *   `[GDN_LINHAS, H/2]` com as últimas `2*GDN_CABECAS_V` linhas zeradas e os pesos `b|a` ficam em
  *   `Lii.gdn.in_proj_ab` INT8.
  */
 inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& resto,const TensorCru& x,int cam,Destino& d,
@@ -370,24 +382,16 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         IDX_LIN=uint64_t(dimensoes_modelo::INDEXADOR_LINHAS),
         IDX_DIM=uint64_t(dimensoes_modelo::INDEXADOR_DIM_CABECA),
         ATN_DC=uint64_t(dimensoes_modelo::ATENCAO_DIM_CABECA);
+    const bool entradas_mx=propriedades_modelo::ENTRADAS_MXFP4 && gdn_mxfp4_modo!=0;
     std::smatch g;
     if(std::regex_match(resto,g,re_in)) {
         const std::string parte=g[1];
         const uint64_t l0=in_proj.at(parte);
         const uint64_t n=parte=="qkv" ? GDN_CONV_CH : parte=="z" ? GDN_DV : GDN_HV;
         exigir_forma(x,"BF16",{n,H});
-        if(cam>=1 && cam<int(CAMADA_MTP)) {
-            if(gdn_mxfp4_modo==1) {
-                d=destino_mxfp4_densa(p,pre+".gdn.in_proj",GDN_LINHAS,H,l0,cam);
-            } else if(gdn_mxfp4_modo==2 || gdn_mxfp4_modo==5 || gdn_mxfp4_modo==6) {
-                if(parte=="b" || parte=="a") {
-                    d=destino_int8(p,pre+".gdn.in_proj_ab",2*GDN_HV,H,parte=="b" ? 0 : GDN_HV,cam);
-                } else {
-                    d=destino_mxfp4_densa(p,pre+".gdn.in_proj",GDN_LINHAS,H,l0,cam);
-                }
-            } else {
-                d=destino_int8(p,pre+".gdn.in_proj",GDN_LINHAS,H,l0,cam);
-            }
+        if(entradas_mx && cam>=1 && cam<int(CAMADA_MTP)) {
+            if(parte=="b" || parte=="a") d=destino_int8(p,pre+".gdn.in_proj_ab",2*GDN_HV,H,parte=="b" ? 0 : GDN_HV,cam);
+            else d=destino_mxfp4_densa(p,pre+".gdn.in_proj",GDN_LINHAS,H,l0,cam);
         } else {
             d=destino_int8(p,pre+".gdn.in_proj",GDN_LINHAS,H,l0,cam);
         }
@@ -395,8 +399,7 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
     }
     if(resto=="linear_attn.out_proj.weight") {
         exigir_forma(x,"BF16",{H,GDN_DV});
-        const bool out_mx=(((gdn_mxfp4_modo>=1 && gdn_mxfp4_modo<=3) || gdn_mxfp4_modo==5 || gdn_mxfp4_modo==6) && cam>=0 && cam<int(CAMADA_MTP)) ||
-                          (gdn_mxfp4_modo==4 && cam>=3 && cam<int(CAMADA_MTP)-4);
+        const bool out_mx=gdn_mxfp4_modo!=0 && cam>=0 && cam<int(CAMADA_MTP);
         d=out_mx ? destino_mxfp4_densa(p,pre+".gdn.out_proj",H,GDN_DV,0,cam)
                  : destino_int8(p,pre+".gdn.out_proj",H,GDN_DV,0,cam);
         return true;
@@ -409,7 +412,7 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
         const std::string parte=g[1];
         const uint64_t n=parte=="q_proj" ? ATN_Q_PORTA : parte=="indexer.index_qk_proj" ? IDX_LIN : ATN_KV;
         exigir_forma(x,"BF16",{n,H});
-        if((gdn_mxfp4_modo==5 || gdn_mxfp4_modo==6) && cam>=0) {
+        if(entradas_mx && cam>=0) {
             d=destino_mxfp4_densa(p,pre+".qsa.entrada",QSA_ENTRADA_LINHAS,H,entrada.at(parte),cam);
         } else {
             d=destino_int8(p,pre+".qsa.entrada",QSA_ENTRADA_LINHAS,H,entrada.at(parte),cam);
@@ -418,8 +421,8 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
     }
     if(resto=="self_attn.o_proj.weight") {
         exigir_forma(x,"BF16",{H,ATN_DIM});
-        d=((gdn_mxfp4_modo==5 || gdn_mxfp4_modo==6) && cam>=0) ? destino_mxfp4_densa(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam)
-                                                               : destino_int8(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam);
+        d=entradas_mx && cam>=0 ? destino_mxfp4_densa(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam)
+                                : destino_int8(p,pre+".qsa.o_proj",H,ATN_DIM,0,cam);
         return true;
     }
     if(std::regex_match(resto,g,re_nq)) {
@@ -445,28 +448,6 @@ inline bool destino_contrato(Plano& p,const std::string& pre,const std::string& 
 }
 
 /**
- * Informa se os experts MoE da camada MTP devem ser quantizados em MXFP4 ladrilhado.
- *
- * @param gdn_mxfp4_modo modo MXFP4 (0..6)
- * @return bool verdadeiro no modo 5 ou quando MK395_MTP_MOE_MXFP4 é "1"/"sim" nos modos 0..4; falso no modo 6 ou
- *   quando vazia/"0"/"nao"
- * @throws std::runtime_error quando MK395_MTP_MOE_MXFP4 traz valor inválido ou é ativado junto com gdn_mxfp4_modo == 6
- * @llmdoc No modo 6 (`qsa_sem_ab_moe_int8`), `mtp.moe.*` é obrigatoriamente INT8: qualquer opt-in `1|sim` herdado do
- *   ambiente é recusado de forma explícita (fail-loud).
- */
-inline bool mtp_moe_mxfp4_ativo(int gdn_mxfp4_modo) {
-    if(gdn_mxfp4_modo==5) return true;
-    const char* env=std::getenv("MK395_MTP_MOE_MXFP4");
-    if(!env || env[0]=='\0' || std::strcmp(env,"0")==0 || std::strcmp(env,"nao")==0) return false;
-    if(std::strcmp(env,"1")==0 || std::strcmp(env,"sim")==0) {
-        if(gdn_mxfp4_modo==6)
-            throw std::runtime_error("gdn_mxfp4=6 (qsa_sem_ab_moe_int8) keeps mtp.moe.* in INT8 and rejects MK395_MTP_MOE_MXFP4=1|sim");
-        return true;
-    }
-    throw std::runtime_error(std::string("invalid MK395_MTP_MOE_MXFP4 (accepts 0|1|nao|sim): ")+env);
-}
-
-/**
  * Monta o plano a partir dos cabeçalhos e do config.
  *
  * @param pasta_cabecalhos diretório com os 131 shards (ou só os cabeçalhos deles, com os mesmos nomes)
@@ -474,7 +455,7 @@ inline bool mtp_moe_mxfp4_ativo(int gdn_mxfp4_modo) {
  * @param contexto tokens de contexto por requisição (capacidade do KV)
  * @param lote requisições simultâneas
  * @param m tokens por requisição por passo (M do MTP; até 64 no prefill em blocos)
- * @param gdn_mxfp4_modo modo MXFP4 (0=nao, 1=sim, 2=sem_ab, 3=out, 4=out_miolo, 5=qsa_sem_ab, 6=qsa_sem_ab_moe_int8)
+ * @param gdn_mxfp4_modo 0 ou propriedades_modelo::MODO_MXFP4_RAPIDO
  * @return Plano
  * @throws std::runtime_error: número de shards diferente de 131, modo inválido, tensor fora das classes conhecidas,
  *   forma inesperada ou banco fundido sem todas as partes
@@ -485,8 +466,9 @@ inline bool mtp_moe_mxfp4_ativo(int gdn_mxfp4_modo) {
  */
 inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const json::Valor& config,uint32_t contexto,
                           uint32_t lote,uint32_t m,int gdn_mxfp4_modo=0) {
-    if(gdn_mxfp4_modo<0 || gdn_mxfp4_modo>6)
-        throw std::runtime_error("gdn_mxfp4_modo outside 0..6: "+std::to_string(gdn_mxfp4_modo));
+    if(gdn_mxfp4_modo!=0 && gdn_mxfp4_modo!=propriedades_modelo::MODO_MXFP4_RAPIDO)
+        throw std::runtime_error("gdn_mxfp4="+std::to_string(gdn_mxfp4_modo)+" is not a mode of this model");
+    const bool entradas_mx=propriedades_modelo::ENTRADAS_MXFP4 && gdn_mxfp4_modo!=0;
     std::vector<std::filesystem::path> shards;
     for(const auto& e:std::filesystem::directory_iterator(pasta_cabecalhos))
         if(e.path().extension()==".safetensors") shards.push_back(e.path());
@@ -498,7 +480,6 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
     Plano p;
     p.gdn_mxfp4_modo=gdn_mxfp4_modo;
     p.gdn_mxfp4=(gdn_mxfp4_modo!=0);
-    p.mtp_moe_mxfp4=mtp_moe_mxfp4_ativo(gdn_mxfp4_modo);
     const std::regex re_camada(R"(^model\.language_model\.layers\.(\d+)\.(.*)$)"), re_mtp(R"(^mtp\.(layers\.\d+\.)?(.*)$)"),
         re_expert(R"(^mlp\.(experts\.(\d+)|shared_expert)\.(gate|up|down)_proj\.(weight_scale|weight)$)");
     auto sem_weight=[](const std::string& s){ return s.size()>7 && s.compare(s.size()-7,7,".weight")==0 ? s.substr(0,s.size()-7) : s; };
@@ -528,23 +509,12 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
                 d.banco=p.banco("peso",pre+".moe."+mat[0]+(escala ? "s" : "w"),escala ? "E8M0" : "U8_MXFP4",EXPERTS_BLOCOS*bloco,
                                 "["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(bloco)+"]",cam);
                 d.desl=uint64_t(ex)*bloco;d.lanes=mat=="down" ? L_DOWN : L_GATE_UP;
-            } else if(x.dtype=="BF16" && !escala && x.forma.size()==2) {  // MTP: BF16 -> MXFP4 ladrilhado (modo 5) ou INT8 por canal
+            } else if(x.dtype=="BF16" && !escala && x.forma.size()==2) {  // MTP: BF16 -> INT8 por canal
                 const uint64_t n=x.forma[0],k=x.forma[1];
-                if(p.mtp_moe_mxfp4 && cam==int(CAMADA_MTP)) {
-                    const uint64_t bloco_w=n*(k/2), bloco_s=n*(k/32);
-                    d.t=Transformacao::MXFP4_EXPERT_BF16;
-                    d.banco=p.banco("peso",pre+".moe."+mat+".peso","U8_MXFP4",EXPERTS_BLOCOS*bloco_w,
-                                    "["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(bloco_w)+"]",cam);
-                    d.banco_escala=p.banco("peso",pre+".moe."+mat+".escala","E8M0",EXPERTS_BLOCOS*bloco_s,
-                                           "["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(bloco_s)+"]",cam);
-                    d.desl=uint64_t(ex)*bloco_w;d.desl_escala=uint64_t(ex)*bloco_s;
-                    d.lanes=mat=="down" ? L_DOWN : L_GATE_UP;
-                } else {
-                    d.t=Transformacao::INT8_CANAL;
-                    d.banco=p.banco("peso",pre+".moe."+mat+".peso","I8",EXPERTS_BLOCOS*n*k,"["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(n)+", "+std::to_string(k)+"]",cam);
-                    d.banco_escala=p.banco("peso",pre+".moe."+mat+".escala","F32_ESCALA",EXPERTS_BLOCOS*n*4,"["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(n)+"]",cam);
-                    d.desl=uint64_t(ex)*n*k;d.desl_escala=uint64_t(ex)*n*4;
-                }
+                d.t=Transformacao::INT8_CANAL;
+                d.banco=p.banco("peso",pre+".moe."+mat+".peso","I8",EXPERTS_BLOCOS*n*k,"["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(n)+", "+std::to_string(k)+"]",cam);
+                d.banco_escala=p.banco("peso",pre+".moe."+mat+".escala","F32_ESCALA",EXPERTS_BLOCOS*n*4,"["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(n)+"]",cam);
+                d.desl=uint64_t(ex)*n*k;d.desl_escala=uint64_t(ex)*n*4;d.passo=k;
             } else throw std::runtime_error("expert with unexpected dtype: "+x.nome+" "+x.dtype);
         } else if(resto=="mlp.gate.weight") {
             exigir_forma(x,"BF16",{uint64_t(dimensoes_modelo::EXPERTS),HC_H});
@@ -552,10 +522,12 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         } else if(resto=="mlp.shared_expert_gate.weight") {
             exigir_forma(x,"BF16",{1,HC_H});
             d.banco=p.banco("peso",pre+".moe.shared_gate","BF16",x.bytes,forma_texto({HC_H}),cam);
-        } else if(x.dtype=="BF16" && x.forma.size()==2) {  // _eh_int8: todo BF16 2D fora do router/shared_gate (fc MTP MXFP4 nos modos 5/6)
+        } else if(x.dtype=="BF16" && x.forma.size()==2) {  // _eh_int8: todo BF16 2D fora do router/shared_gate (densas FC do MTP em MXFP4 com entradas_mx)
             const std::string nome_sem=sem_weight(resto);
-            if((gdn_mxfp4_modo==5 || gdn_mxfp4_modo==6) && cam==int(CAMADA_MTP) && (nome_sem=="fc_embedding" || nome_sem=="fc_hidden")) {
+            if(entradas_mx && cam==int(CAMADA_MTP) && (nome_sem=="fc_embedding" || nome_sem=="fc_hidden")) {
                 d=destino_mxfp4_densa(p,pre+"."+nome_sem,x.forma[0],x.forma[1],0,cam);
+            } else if(cam<0) {  // embed_tokens e lm_head: linhas contínuas, lidas por kernels próprios
+                d=destino_int8_com_passo(p,pre+"."+nome_sem,x.forma[0],x.forma[1],0,cam,x.forma[1]);
             } else {
                 d=destino_int8(p,pre+"."+nome_sem,x.forma[0],x.forma[1],0,cam);
             }
@@ -564,7 +536,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
         } else throw std::runtime_error("tensor outside the plan classes: "+x.nome+" "+x.dtype);
         p.tensores.push_back({x,d});
     }
-    // Cobertura dos bancos fundidos: a soma dos bytes gravados por destino tem de fechar o banco (antes do 256 B).
+    // Cobertura dos bancos fundidos: a soma dos bytes de peso por destino tem de fechar os bytes úteis (antes do 256 B).
     std::map<uint32_t,uint64_t> cobertos;
     for(const auto& [x,d]:p.tensores) {
         if(d.t==Transformacao::INT8_CANAL) { cobertos[d.banco]+=x.forma[0]*x.forma[1]; cobertos[d.banco_escala]+=x.forma[0]*4; }
@@ -573,16 +545,12 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
             cobertos[d.banco]+=n_pad*(x.forma[1]/2);
             cobertos[d.banco_escala]+=n_pad*(x.forma[1]/32);
         }
-        else if(d.t==Transformacao::MXFP4_EXPERT_BF16) {
-            cobertos[d.banco]+=x.forma[0]*(x.forma[1]/2);
-            cobertos[d.banco_escala]+=x.forma[0]*(x.forma[1]/32);
-        }
         else if(d.t==Transformacao::BF16_F32) cobertos[d.banco]+=x.bytes*2;
         else cobertos[d.banco]+=x.bytes;
     }
     for(const auto& [b,n]:cobertos) {
         uint64_t esperado_coberto=n;
-        if(gdn_mxfp4_modo==2 || gdn_mxfp4_modo==5 || gdn_mxfp4_modo==6) {
+        if(entradas_mx) {
             const auto& bk=p.bancos[b];
             const uint64_t linhas_ab=2*uint64_t(dimensoes_modelo::GDN_CABECAS_V);
             if(bk.dtype=="U8_MXFP4_DENSA" && bk.nome.size()>17 &&
@@ -597,8 +565,8 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
                 esperado_coberto+=linhas_ab*(HC_H/32);
             }
         }
-        if((esperado_coberto+255)/256*256!=p.bancos[b].bytes)
-            throw std::runtime_error("incomplete fused bank: "+p.bancos[b].nome+" "+std::to_string(esperado_coberto)+" of "+std::to_string(p.bancos[b].bytes)+" B");
+        if((esperado_coberto+255)/256*256!=p.bancos[b].bytes_uteis)
+            throw std::runtime_error("incomplete fused bank: "+p.bancos[b].nome+" "+std::to_string(esperado_coberto)+" of "+std::to_string(p.bancos[b].bytes_uteis)+" B");
     }
     // Frequências do RoPE (QSA_PREPARAR a5, F32 [rotary/2]).
     {
@@ -647,14 +615,15 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
  * @param bf16 elementos BF16 [n, k]
  * @param n linhas (canais de saída)
  * @param k colunas
- * @param q recebe I8 [n, k]
+ * @param passo bytes entre linhas de q (>= k)
+ * @param q recebe I8 [n, k], uma linha a cada passo bytes, com zero na folga
  * @param escala recebe F32 [n]
  * @return void
  * @throws std::runtime_error: valor não finito
  * @llmdoc escala = amax(|linha|) / 127 em F32 (linha zero: 1,0); q = nearbyint(v / escala) no arredondamento padrão
  *   (meio para o par, como torch.round), limitado a [-127, 127]. Linhas repartidas entre as threads do host.
  */
-inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,int8_t* q,float* escala) {
+inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,uint64_t passo,int8_t* q,float* escala) {
     const uint32_t nt=std::max(1u,std::min(16u,std::thread::hardware_concurrency()));
     std::atomic<bool> nao_finito{false};
     auto faixa=[&](uint64_t a,uint64_t z) {
@@ -670,13 +639,14 @@ inline void quantizar_int8_canal(const uint16_t* bf16,uint64_t n,uint64_t k,int8
             escala[r]=s;
             for(uint64_t j=0;j<k;++j) {
                 const uint32_t b=uint32_t(l[j])<<16;float v;std::memcpy(&v,&b,4);
-                q[r*k+j]=int8_t(std::min(127.0f,std::max(-127.0f,std::nearbyint(v/s))));
+                q[r*passo+j]=int8_t(std::min(127.0f,std::max(-127.0f,std::nearbyint(v/s))));
             }
+            std::memset(q+r*passo+k,0,size_t(passo-k));
         }
     };
     std::vector<std::thread> ts;
-    const uint64_t passo=(n+nt-1)/nt;
-    for(uint32_t t=0;t<nt;++t) { const uint64_t a=t*passo,z=std::min(n,a+passo); if(a<z) ts.emplace_back(faixa,a,z); }
+    const uint64_t por_thread=(n+nt-1)/nt;
+    for(uint32_t t=0;t<nt;++t) { const uint64_t a=t*por_thread,z=std::min(n,a+por_thread); if(a<z) ts.emplace_back(faixa,a,z); }
     for(auto& t:ts) t.join();
     if(nao_finito) throw std::runtime_error("non-finite BF16 weight cannot be quantized to INT8");
 }
@@ -823,7 +793,8 @@ inline void ladrilhar_bloco(const uint8_t* natural,uint64_t linhas,uint64_t k,ui
  * @param escala_nat bytes naturais de escala E8M0 [linhas, k/32] (1 B por grupo K32)
  * @param linhas número de linhas de saída N (múltiplo de 16)
  * @param k largura de entrada K (múltiplo de 32)
- * @param peso_lad recebe os pesos em [N/16][K/32][16][16 B] (mesmo total de bytes)
+ * @param passo bytes entre ladrilhos de 16 linhas do peso (>= k*8)
+ * @param peso_lad recebe os pesos em ladrilhos [K/32][16][16 B] a cada passo bytes, com zero na folga
  * @param escala_lad recebe as escalas em [N/16][K/32][16 B] (mesmo total de bytes)
  * @return void
  * @throws std::runtime_error se linhas não for múltiplo de 16 ou k não for múltiplo de 32
@@ -832,18 +803,18 @@ inline void ladrilhar_bloco(const uint8_t* natural,uint64_t linhas,uint64_t k,ui
  *   a amplificação de linhas de cache do acesso strided [N][K/32].
  */
 inline void ladrilhar_densa_mxfp4_n16(const uint8_t* peso_nat,const uint8_t* escala_nat,uint64_t linhas,uint64_t k,
-                                      std::vector<uint8_t>& peso_lad,std::vector<uint8_t>& escala_lad) {
+                                      uint64_t passo,std::vector<uint8_t>& peso_lad,std::vector<uint8_t>& escala_lad) {
     if(linhas==0 || (linhas%16)!=0 || k==0 || (k%32)!=0)
         throw std::runtime_error("ladrilhar_densa_mxfp4_n16 requires linhas to be a multiple of 16 and k a multiple of 32");
     const uint64_t grupos=k/32;
     const uint64_t tiles=linhas/16;
-    peso_lad.resize(size_t(linhas*(k/2)));
+    peso_lad.assign(size_t(tiles*passo),0u);
     escala_lad.resize(size_t(linhas*grupos));
     for(uint64_t tile=0;tile<tiles;++tile) {
         const uint64_t l0=tile*16;
         for(uint64_t g=0;g<grupos;++g) {
             const uint64_t base_e=(tile*grupos+g)*16;
-            uint8_t* dst_p=peso_lad.data()+base_e*16;
+            uint8_t* dst_p=peso_lad.data()+tile*passo+g*256;
             uint8_t* dst_e=escala_lad.data()+base_e;
             for(uint64_t r=0;r<16;++r) {
                 const uint64_t lin=l0+r;
@@ -885,19 +856,20 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
             return;
         }
         case Transformacao::INT8_CANAL: {
-            const uint64_t n=x.forma[0],k=x.forma[1];
-            area.saida.resize(size_t(n*k));area.escala.resize(size_t(n));
-            quantizar_int8_canal(reinterpret_cast<const uint16_t*>(cru),n,k,reinterpret_cast<int8_t*>(area.saida.data()),area.escala.data());
+            const uint64_t n=x.forma[0],k=x.forma[1],passo=d.passo;
+            if(passo<k) throw std::runtime_error("INT8 destination with a row step below the row width: "+x.nome);
+            area.saida.resize(size_t(n*passo));area.escala.resize(size_t(n));
+            quantizar_int8_canal(reinterpret_cast<const uint16_t*>(cru),n,k,passo,reinterpret_cast<int8_t*>(area.saida.data()),area.escala.data());
             if(d.permutar_hc) {
                 if(n!=HC_RAMOS*HC_H) throw std::runtime_error("HC permutation outside [HC_LARGURA, k]: "+x.nome);
-                area.permutada.resize(size_t(n*k));area.escala_permutada.resize(size_t(n));
+                area.permutada.resize(size_t(n*passo));area.escala_permutada.resize(size_t(n));
                 for(uint64_t r=0;r<HC_RAMOS;++r) for(uint64_t dd=0;dd<HC_H;++dd) {
-                    std::memcpy(area.permutada.data()+(dd*HC_RAMOS+r)*k,area.saida.data()+(r*HC_H+dd)*k,size_t(k));
+                    std::memcpy(area.permutada.data()+(dd*HC_RAMOS+r)*passo,area.saida.data()+(r*HC_H+dd)*passo,size_t(passo));
                     area.escala_permutada[dd*HC_RAMOS+r]=area.escala[r*HC_H+dd];
                 }
-                subir(d.banco,d.desl,area.permutada.data(),n*k);subir(d.banco_escala,d.desl_escala,area.escala_permutada.data(),n*4);
+                subir(d.banco,d.desl,area.permutada.data(),n*passo);subir(d.banco_escala,d.desl_escala,area.escala_permutada.data(),n*4);
             } else {
-                subir(d.banco,d.desl,area.saida.data(),n*k);subir(d.banco_escala,d.desl_escala,area.escala.data(),n*4);
+                subir(d.banco,d.desl,area.saida.data(),n*passo);subir(d.banco_escala,d.desl_escala,area.escala.data(),n*4);
             }
             return;
         }
@@ -914,35 +886,19 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
         case Transformacao::MXFP4_DENSA_BF16: {
             const uint64_t n=x.forma[0],k=x.forma[1];
             const uint64_t n_pad=(n+15u)/16u*16u;
-            const uint64_t desl_bloco_p=16u*(k/2u),desl_bloco_e=16u*(k/32u);
-            if((d.desl%desl_bloco_p)!=0 || (d.desl_escala%desl_bloco_e)!=0)
+            const uint64_t desl_bloco_e=16u*(k/32u);
+            if(d.passo<k*8u) throw std::runtime_error("dense MXFP4 destination with a tile step below the tile size: "+x.nome);
+            if((d.desl%d.passo)!=0 || (d.desl_escala%desl_bloco_e)!=0)
                 throw std::runtime_error("dense MXFP4 offset not on a 16-row boundary: "+x.nome);
             const uint16_t* fonte_bf16=reinterpret_cast<const uint16_t*>(cru);
             std::vector<uint16_t> buf_tmp;
-            if(d.permutar_hc) {
-                if(n!=HC_RAMOS*HC_H) throw std::runtime_error("MXFP4 HC permutation outside [HC_LARGURA, k]: "+x.nome);
-                buf_tmp.resize(size_t(n*k));
-                for(uint64_t r=0;r<HC_RAMOS;++r) for(uint64_t dd=0;dd<HC_H;++dd)
-                    std::memcpy(buf_tmp.data()+(dd*HC_RAMOS+r)*k,fonte_bf16+(r*HC_H+dd)*k,size_t(k*2));
-                fonte_bf16=buf_tmp.data();
-            } else if(n_pad!=n) {
+            if(n_pad!=n) {
                 buf_tmp.assign(size_t(n_pad*k),0u);
                 std::memcpy(buf_tmp.data(),fonte_bf16,size_t(n*k*2));
                 fonte_bf16=buf_tmp.data();
             }
             quantizar_bf16_mxfp4_bloco32(fonte_bf16,n_pad,k,area.saida,area.escala_u8);
-            ladrilhar_densa_mxfp4_n16(area.saida.data(),area.escala_u8.data(),n_pad,k,area.permutada,area.escala_permutada_u8);
-            subir(d.banco,d.desl,area.permutada.data(),area.permutada.size());
-            subir(d.banco_escala,d.desl_escala,area.escala_permutada_u8.data(),area.escala_permutada_u8.size());
-            return;
-        }
-        case Transformacao::MXFP4_EXPERT_BF16: {
-            const uint64_t n=x.forma[0],k=x.forma[1];
-            quantizar_bf16_mxfp4_bloco32(reinterpret_cast<const uint16_t*>(cru),n,k,area.saida,area.escala_u8);
-            area.permutada.resize(area.saida.size());
-            area.escala_permutada_u8.resize(area.escala_u8.size());
-            ladrilhar_bloco(area.saida.data(),n,k,d.lanes,false,area.permutada.data());
-            ladrilhar_bloco(area.escala_u8.data(),n,k,d.lanes,true,area.escala_permutada_u8.data());
+            ladrilhar_densa_mxfp4_n16(area.saida.data(),area.escala_u8.data(),n_pad,k,d.passo,area.permutada,area.escala_permutada_u8);
             subir(d.banco,d.desl,area.permutada.data(),area.permutada.size());
             subir(d.banco_escala,d.desl_escala,area.escala_permutada_u8.data(),area.escala_permutada_u8.size());
             return;
@@ -952,7 +908,7 @@ void transformar_tensor(const TensorCru& x,const Destino& d,const uint8_t* cru,A
 }
 
 /**
- * Banco de um buffer de peso do emissor (runtime/emissor_w8a16_395.py), pelo nome.
+ * Banco de um buffer de peso dos kernels, pelo nome.
  *
  * @param nome nome do buffer no emissor (prefixo da camada + sufixo)
  * @return std::string nome do banco no plano

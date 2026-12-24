@@ -8,9 +8,7 @@
 //      no fluxo dado: pixels em BF16, posição interpolada, patch embed, os 27 blocos (LayerNorm, QKV, RoPE 2D,
 //      atenção bidirecional por imagem, proj, LayerNorm, fc1 com GELU tanh, fc2) e o merger (LayerNorm, junção 2×2,
 //      fc1 com GELU exata, fc2);
-//   3. avisar um observador opcional antes e depois de cada etapa e entregar-lhe o fluxo residual depois do embed e
-//      de cada bloco (cronometragem e prova por etapa na bancada);
-//   4. `ExecutorTorreVisao::reservar` e `cabe` (VISAO-PREFILL): alocar de antemão os buffers da maior chamada e
+//   3. `ExecutorTorreVisao::reservar` e `cabe` (VISAO-PREFILL): alocar de antemão os buffers da maior chamada e
 //      conferir no host, sem alocar, se uma chamada cabe neles, pela mesma conta (necessidades_buffers).
 // @package megakernel.host_win
 // @llmdoc Contrato de entrada e saída: pixel_values F32 [patches][1536] contíguo no dispositivo, exatamente como o
@@ -23,17 +21,14 @@
 //   começo o evento do próprio executor gravado no fim da chamada anterior (antes de trocar tabelas e buffers) e
 //   devolve com o trabalho enfileirado; quem consome a saída sincroniza o fluxo ou encadeia nele; o chamador pode
 //   destruir o fluxo de uma chamada depois dela. Paridade com a referência por tolerância, não por bits (divergências
-//   declaradas em torre_visao_device.h). Não toca o prefill nem o programa estático: é uma fase separada, e quem a
-//   chama antes do prefill é a integração que liga a imagem ao prompt. Prova do executor: a bancada de GPU da frente
-//   V1 (bancada_torre_visao.hip, modo `prova`, por etapa contra a referência do transformers); a parte sem HIP tem a
-//   prova de CPU prova_torre_visao_cpu.cpp com tests/test_torre_visao_cpu.py.
+//   declaradas em torre_visao_device.h). É uma fase separada do prefill, e quem a
+//   chama antes do prefill é a integração que liga a imagem ao prompt.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
-#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -96,25 +91,6 @@ inline PesosTorreVisaoGPU carregar_torre_visao(const PlanoTorreVisao& plano) {
     }
     return r;
 }
-
-/**
- * Libera o banco da torre.
- *
- * @param pesos banco carregado
- * @return void
- * @throws std::runtime_error: falha do hipFree
- */
-inline void liberar_torre_visao(PesosTorreVisaoGPU& pesos) {
-    if(pesos.banco) exigir_HIP_torre(hipFree(pesos.banco),"bank hipFree");
-    pesos.banco=nullptr;pesos.bytes=0;pesos.tensores.clear();
-}
-
-/** Observador opcional das etapas da torre (cronometragem e prova por etapa). */
-struct ObservadorTorre {
-    std::function<void(const char* etapa,int bloco)> antes;   ///< antes de enfileirar a etapa (bloco −1 fora dos blocos)
-    std::function<void(const char* etapa,int bloco)> depois;  ///< depois de enfileirar a etapa
-    std::function<void(const char* etapa,int bloco,const float* residuo,uint32_t patches)> residuo;  ///< fluxo residual F32
-};
 
 /** Executor da torre: buffers de trabalho e tabelas da chamada, reaproveitados entre chamadas. */
 class ExecutorTorreVisao {
@@ -195,7 +171,6 @@ public:
      * @param grade image_grid_thw (t, h, w) por imagem, no host
      * @param saida recebe os vetores de imagem BF16 [patches/4][OCULTO] no dispositivo (alocada pelo chamador)
      * @param fluxo fluxo HIP
-     * @param observador etapas e resíduo (nulo na produção)
      * @return void
      * @throws std::runtime_error: grade inválida (torre_visao.h), ponteiro nulo ou falha HIP
      * @llmdoc Antes de trocar tabelas e buffers, espera no host o evento do executor gravado no fim da chamada
@@ -205,11 +180,11 @@ public:
      *   enfileirar parte do trabalho.
      */
     void executar(const float* pixels,uint32_t patches,const std::vector<std::array<uint32_t,3>>& grade,uint16_t* saida,
-                  hipStream_t fluxo,const ObservadorTorre* observador=nullptr) {
+                  hipStream_t fluxo) {
         if(!pixels || !saida) throw std::runtime_error("vision tower without pixel_values or without output");
         exigir_HIP_torre(hipEventSynchronize(fim_chamada_),"wait for the previous call");
         try {
-            enfileirar(pixels,patches,grade,saida,fluxo,observador);
+            enfileirar(pixels,patches,grade,saida,fluxo);
         } catch(...) {
             (void)hipEventRecord(fim_chamada_,fluxo);
             throw;
@@ -226,83 +201,75 @@ private:
      * @param grade image_grid_thw (t, h, w) por imagem, no host
      * @param saida vetores de imagem BF16 [patches/4][OCULTO] no dispositivo
      * @param fluxo fluxo HIP
-     * @param observador etapas e resíduo (nulo na produção)
      * @return void
      * @throws std::runtime_error: grade inválida ou falha HIP
      */
     void enfileirar(const float* pixels,uint32_t patches,const std::vector<std::array<uint32_t,3>>& grade,uint16_t* saida,
-                    hipStream_t fluxo,const ObservadorTorre* observador) {
+                    hipStream_t fluxo) {
         tabelas_=montar_tabelas_torre(grade,patches);
         garantir_buffers();
         subir_tabelas(fluxo);
-        const auto etapa=[&](const char* nome,int bloco,auto&& lancar) {
-            if(observador && observador->antes) observador->antes(nome,bloco);
+        const auto etapa=[](const char* nome,auto&& lancar) {
             lancar();
             exigir_HIP_torre(hipGetLastError(),nome);
-            if(observador && observador->depois) observador->depois(nome,bloco);
-        };
-        const auto residuo=[&](const char* nome,int bloco) {
-            if(observador && observador->residuo) observador->residuo(nome,bloco,residuo_,patches);
         };
         const auto& t=pesos_.tensores;
         const uint64_t elementos=uint64_t(patches)*torre_visao::ENTRADA_PATCH;
-        etapa("pixels",-1,[&]{
+        etapa("pixels",[&]{
             const uint32_t grade_blocos=uint32_t(std::min<uint64_t>((elementos+255)/256,8192));
             torre_visao::converter_pixels_BF16<<<grade_blocos,256,0,fluxo>>>(pixels,pixels_BF16_,elementos);
         });
-        etapa("posicao",-1,[&]{
+        etapa("posicao",[&]{
             torre_visao::gravar_posicao_interpolada<<<patches,128,0,fluxo>>>(t[uint32_t(TensorGlobalTorre::POSICAO)],indices_,pesos_posicao_,
                                                                    residuo_,patches);
         });
-        etapa("patch",-1,[&]{
+        etapa("patch",[&]{
             gemm<torre_visao::EpilogoTorre::SOMA_F32>(pixels_BF16_,t[uint32_t(TensorGlobalTorre::PATCH_PESO)],
                                              t[uint32_t(TensorGlobalTorre::PATCH_VIES)],residuo_,nullptr,patches,
                                              torre_visao::OCULTO_TORRE,torre_visao::ENTRADA_PATCH,fluxo);
         });
-        residuo("embed",-1);
         for(int b=0;b<torre_visao::PROFUNDIDADE;++b) {
             const auto peso=[&](PecaBlocoTorre p){ return t[indice_tensor_bloco(b,p)]; };
-            etapa("norma1",b,[&]{ normar(residuo_,peso(PecaBlocoTorre::NORMA1_PESO),peso(PecaBlocoTorre::NORMA1_VIES),normado_,patches,fluxo); });
-            etapa("qkv",b,[&]{
+            etapa("norma1",[&]{ normar(residuo_,peso(PecaBlocoTorre::NORMA1_PESO),peso(PecaBlocoTorre::NORMA1_VIES),normado_,patches,fluxo); });
+            etapa("qkv",[&]{
                 gemm<torre_visao::EpilogoTorre::F32>(normado_,peso(PecaBlocoTorre::QKV_PESO),peso(PecaBlocoTorre::QKV_VIES),qkv_,nullptr,
                                             patches,torre_visao::LINHAS_QKV,torre_visao::OCULTO_TORRE,fluxo);
             });
-            etapa("rope",b,[&]{
+            etapa("rope",[&]{
                 for(const auto& im:tabelas_.imagens) {
                     const auto p=parametros_imagem(im);
                     torre_visao::preparar_QKV_torre<<<dim3(im.preenchidos/torre_visao::PREPARO_TOKENS,torre_visao::CABECAS),256,0,fluxo>>>(p);
                 }
             });
-            etapa("atencao",b,[&]{
+            etapa("atencao",[&]{
                 for(const auto& im:tabelas_.imagens) {
                     const auto p=parametros_imagem(im);
                     torre_visao::atencao_bidirecional_torre<<<dim3(im.preenchidos/torre_visao::ATENCAO_CONSULTAS,
                                                                    torre_visao::CABECAS),256,0,fluxo>>>(p);
                 }
             });
-            etapa("proj",b,[&]{
+            etapa("proj",[&]{
                 gemm<torre_visao::EpilogoTorre::SOMA_F32>(normado_,peso(PecaBlocoTorre::PROJ_PESO),peso(PecaBlocoTorre::PROJ_VIES),residuo_,
                                                  nullptr,patches,torre_visao::OCULTO_TORRE,torre_visao::OCULTO_TORRE,fluxo);
             });
-            etapa("norma2",b,[&]{ normar(residuo_,peso(PecaBlocoTorre::NORMA2_PESO),peso(PecaBlocoTorre::NORMA2_VIES),normado_,patches,fluxo); });
-            etapa("fc1",b,[&]{
+            etapa("norma2",[&]{ normar(residuo_,peso(PecaBlocoTorre::NORMA2_PESO),peso(PecaBlocoTorre::NORMA2_VIES),normado_,patches,fluxo); });
+            etapa("fc1",[&]{
                 gemm<torre_visao::EpilogoTorre::BF16_GELU_TANH>(normado_,peso(PecaBlocoTorre::FC1_PESO),peso(PecaBlocoTorre::FC1_VIES),nullptr,
                                                        intermediario_,patches,torre_visao::INTERMEDIARIO,torre_visao::OCULTO_TORRE,fluxo);
             });
-            etapa("fc2",b,[&]{
+            etapa("fc2",[&]{
                 gemm<torre_visao::EpilogoTorre::SOMA_F32>(intermediario_,peso(PecaBlocoTorre::FC2_PESO),peso(PecaBlocoTorre::FC2_VIES),residuo_,
                                                  nullptr,patches,torre_visao::OCULTO_TORRE,torre_visao::INTERMEDIARIO,fluxo);
             });
-            residuo("bloco",b);
         }
         const auto merger=[&](PecaMergerTorre p){ return t[indice_tensor_merger(p)]; };
         const uint32_t tokens=patches/torre_visao::PATCHES_POR_TOKEN;
-        etapa("merger_norma",-1,[&]{ normar(residuo_,merger(PecaMergerTorre::NORMA_PESO),merger(PecaMergerTorre::NORMA_VIES),normado_,patches,fluxo); });
-        etapa("merger_fc1",-1,[&]{
+        etapa("merger_norma",[&]{ normar(residuo_,merger(PecaMergerTorre::NORMA_PESO),merger(PecaMergerTorre::NORMA_VIES),normado_,patches,fluxo); });
+        etapa("merger_fc1",[&]{
             gemm<torre_visao::EpilogoTorre::BF16_GELU_EXATA>(normado_,merger(PecaMergerTorre::FC1_PESO),merger(PecaMergerTorre::FC1_VIES),nullptr,
                                                     intermediario_,tokens,torre_visao::LARGURA_JUNTADA,torre_visao::LARGURA_JUNTADA,fluxo);
         });
-        etapa("merger_fc2",-1,[&]{
+        etapa("merger_fc2",[&]{
             gemm<torre_visao::EpilogoTorre::BF16>(intermediario_,merger(PecaMergerTorre::FC2_PESO),merger(PecaMergerTorre::FC2_VIES),nullptr,saida,
                                          tokens,torre_visao::SAIDA,torre_visao::LARGURA_JUNTADA,fluxo);
         });

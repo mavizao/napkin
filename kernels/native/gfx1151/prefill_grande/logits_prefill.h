@@ -32,7 +32,7 @@ __global__ void __launch_bounds__(f3s::CAB_BLOCO) materializar_logits_prefill(
     const uint8_t* __restrict__ peso, const float* __restrict__ escala,
     const uint16_t* __restrict__ ultima, float* __restrict__ logits) {
     __shared__ uint32_t ativacao[f3s::CAB_K / 2];
-    f3s::carregar_ativacao<1, f3s::CAB_K, 16>(ultima, ativacao, nullptr, nullptr, nullptr);
+    f3s::carregar_ativacao<1, f3s::CAB_K, 16>(ultima, ativacao);
     const int via = threadIdx.x & 31;
     const int onda = blockIdx.x * f3s::CAB_ONDAS_BLOCO + (threadIdx.x >> 5);
     const int ondas = gridDim.x * f3s::CAB_ONDAS_BLOCO;

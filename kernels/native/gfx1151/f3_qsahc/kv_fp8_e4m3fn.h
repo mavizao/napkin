@@ -61,8 +61,6 @@ inline constexpr uint64_t kv_fp8_bytes_totais_banco(uint32_t totalPaginas) noexc
     return kv_fp8_offset_escala_banco(totalPaginas) + kv_fp8_bytes_escala_banco(totalPaginas);
 }
 
-#if defined(__HIPCC__)
-
 /**
  * Máximo absoluto das 32 lanes da wave32 (DPP row_xmask + permlanex16).
  * @param v valor não negativo da lane
@@ -131,16 +129,6 @@ __device__ __forceinline__ float fp8_e4m3fn_para_f32(uint8_t b) {
 }
 
 /**
- * Converte um byte OCP FP8 E4M3FN finito para BF16 exato (sem escala, sem desvios).
- * @param b byte FP8 E4M3FN
- * @return uint16_t bits BF16 exatos
- * @llmdoc Todo subnormal e normal E4M3FN finito tem os 16 bits baixos de FP32 zerados (menor bit = bit 20).
- */
-__device__ __forceinline__ uint16_t fp8_e4m3fn_para_bf16(uint8_t b) {
-    return uint16_t(fp8_e4m3fn_para_f32_bits(b) >> 16);
-}
-
-/**
  * Desempacota 8 bytes OCP FP8 E4M3FN (`uint2`) em 8 BF16 (`uint4`) para o operando A do WMMA de K (sem desvios).
  * @param pk 8 bytes FP8 empacotados em `(x, y)`
  * @return uint4 8 BF16 empacotados em `(x, y, z, w)`
@@ -174,7 +162,5 @@ __device__ __forceinline__ void fp8x8_para_f32_escalado(uint2 pk, float escala, 
     out[6] = fp8_e4m3fn_para_f32(uint8_t((pk.y >> 16) & 0xFFu)) * escala;
     out[7] = fp8_e4m3fn_para_f32(uint8_t((pk.y >> 24) & 0xFFu)) * escala;
 }
-
-#endif  // __HIPCC__
 
 }  // namespace megakernel::f3_qsahc

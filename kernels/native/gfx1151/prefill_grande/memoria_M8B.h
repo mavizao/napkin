@@ -41,7 +41,23 @@ struct ParticaoPrefillM8B {
     uint32_t subblocos = 0;     ///< K = ceil(tokens / 2048)
     uint32_t linhasUltimo = 0;  ///< linhas do último sub-bloco: 2048 ou a cauda de 65 a 2047
     uint32_t resto = 0;         ///< linhas que ficam fora do M8B, depois dele: 0 ou a cauda de 1 a 64
+    uint32_t corte = 0;         ///< linhas antes da guarda do prefixo no meio da chamada; 0 = chamada sem guarda
 };
+
+/**
+ * Parte uma chamada que guarda o prefixo no meio: uma fronteira de sub-bloco cai na guarda.
+ * @param linhas tokens da chamada
+ * @param corte linhas antes da guarda
+ * @return ParticaoPrefillM8B com sub-blocos cheios, a sobra até a guarda e a cauda depois dela
+ * @throws std::invalid_argument guarda a menos de 65 linhas do começo ou do fim, ou cauda acima de um sub-bloco
+ * @llmdoc Nenhum sub-bloco fica com menos de 65 linhas, porque abaixo de 33 a atenção usa outra divisão em partes: a
+ *   sobra curta toma 64 linhas do sub-bloco cheio anterior, que fica com 1984 (inicio_subbloco_M8B).
+ */
+inline ParticaoPrefillM8B particionar_na_guarda_M8B(uint32_t linhas, uint32_t corte) {
+    if (corte <= RESTO_MAXIMO_M8B || linhas <= corte + RESTO_MAXIMO_M8B || linhas - corte > LINHAS_SUBBLOCO_M8B)
+        throw std::invalid_argument("M8B prefix guard too close to an end of the call");
+    return {linhas, (corte + LINHAS_SUBBLOCO_M8B - 1) / LINHAS_SUBBLOCO_M8B + 1, linhas - corte, 0, corte};
+}
 
 /**
  * Parte o prefixo do prefill grande da requisição entre o executor M8B e a cauda pequena.
@@ -72,6 +88,13 @@ inline ParticaoPrefillM8B particionar_prefill_M8B(uint32_t prefixo) {
  * @llmdoc tokens = 2048·(K − 1) + linhasUltimo, linhasUltimo em 65..2048 e resto em 0..64.
  */
 inline void conferir_particao_M8B(const ParticaoPrefillM8B& particao) {
+    if (particao.corte) {
+        const auto esperada = particionar_na_guarda_M8B(particao.tokens, particao.corte);
+        if (particao.tokens > 32768 || particao.subblocos != esperada.subblocos || particao.resto ||
+            particao.linhasUltimo != esperada.linhasUltimo)
+            throw std::invalid_argument("M8B partition incoherent around the prefix guard");
+        return;
+    }
     if (particao.tokens <= LINHAS_SUBBLOCO_M8B || particao.tokens > 32768 || particao.subblocos < 2 ||
         particao.linhasUltimo <= RESTO_MAXIMO_M8B || particao.linhasUltimo > LINHAS_SUBBLOCO_M8B ||
         particao.resto > RESTO_MAXIMO_M8B ||
@@ -80,16 +103,32 @@ inline void conferir_particao_M8B(const ParticaoPrefillM8B& particao) {
 }
 
 /**
+ * Primeira linha do sub-bloco k em todos os bancos persistentes.
+ * @param particao partição conferida
+ * @param k índice do sub-bloco, de 0 a K (K dá o total de linhas)
+ * @return uint32_t 2048·k; com a guarda no meio, a linha dela no último, e 64 a menos no anterior quando a sobra até a
+ *   guarda teria menos de 65 linhas
+ * @throws std::invalid_argument k fora de 0..K
+ */
+inline uint32_t inicio_subbloco_M8B(const ParticaoPrefillM8B& particao, uint32_t k) {
+    if (k > particao.subblocos) throw std::invalid_argument("M8B sub-block outside the partition");
+    if (k == particao.subblocos) return particao.tokens;
+    if (particao.corte && k + 1 == particao.subblocos) return particao.corte;
+    const uint32_t sobra = particao.corte % LINHAS_SUBBLOCO_M8B;
+    const bool emprestar = particao.corte > LINHAS_SUBBLOCO_M8B && sobra && sobra <= RESTO_MAXIMO_M8B;
+    return k * LINHAS_SUBBLOCO_M8B - (emprestar && k + 2 == particao.subblocos ? RESTO_MAXIMO_M8B : 0u);
+}
+
+/**
  * Linhas do sub-bloco k.
  * @param particao partição conferida
  * @param k índice do sub-bloco, de 0 a K − 1
- * @return uint32_t 2048, ou linhasUltimo no último sub-bloco
+ * @return uint32_t linhas entre o começo dele e o do seguinte
  * @throws std::invalid_argument k fora de 0..K − 1
- * @llmdoc A primeira linha do sub-bloco k é 2048·k em todos os bancos persistentes.
  */
 inline uint32_t linhas_subbloco_M8B(const ParticaoPrefillM8B& particao, uint32_t k) {
     if (k >= particao.subblocos) throw std::invalid_argument("M8B sub-block outside the partition");
-    return k + 1 == particao.subblocos ? particao.linhasUltimo : LINHAS_SUBBLOCO_M8B;
+    return inicio_subbloco_M8B(particao, k + 1) - inicio_subbloco_M8B(particao, k);
 }
 
 /** @llmdoc Bancos do plano M8B: persistentes de N linhas, do passo (até 2048 linhas) e as duas partes da área MoE. */
@@ -184,9 +223,18 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
         return planejar_temporarios(prefill_recorrencias::montar_contrato_bloco(m, capacidadeTokens - m,
             capacidadeTokens, janela, partes, tilesPorParte), blocosCabeca);
     };
+    // Os bancos do passo têm 2048 linhas; os temporários cobrem também os sub-blocos menores da partição.
     const TemporariosPrefill cheio = temporarios(LINHAS_SUBBLOCO_M8B);
-    const TemporariosPrefill ultimo = particao.linhasUltimo == LINHAS_SUBBLOCO_M8B ? cheio :
-        temporarios(particao.linhasUltimo);
+    TemporariosPrefill ultimo = cheio;
+    for (uint32_t k = 0; k < particao.subblocos; ++k) {
+        const uint32_t linhas = linhas_subbloco_M8B(particao, k);
+        if (linhas == LINHAS_SUBBLOCO_M8B) continue;
+        const TemporariosPrefill parcial = temporarios(linhas);
+        ultimo.HC = std::max(ultimo.HC, parcial.HC);
+        ultimo.recorrencias = std::max(ultimo.recorrencias, parcial.recorrencias);
+        ultimo.PLE = std::max(ultimo.PLE, parcial.PLE);
+        ultimo.saida = std::max(ultimo.saida, parcial.saida);
+    }
     const uint64_t n = particao.tokens;
     const uint64_t m = LINHAS_SUBBLOCO_M8B;
     const auto o = orcar_MoE_M8B(particao.tokens);
@@ -208,7 +256,7 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
     registrar(BancoM8B::ENGRAM_IDS, "ENGRAM_IDS_N", multiplicar_bytes(n, 16 * 8), todas);
     registrar(BancoM8B::ENGRAM_SLOTS, "ENGRAM_SLOTS_N", multiplicar_bytes(n, 16 * 4), todas);
     registrar(BancoM8B::ERRO_MOE, "ERRO_MOE", 4, todas);
-    registrar(BancoM8B::NORMADO, "NORMADO", multiplicar_bytes(m, dimensoes_modelo::HC_LARGURA * 2),
+    registrar(BancoM8B::NORMADO, "NORMADO", multiplicar_bytes(m, dimensoes_modelo::PASSO_NORMADO * 2),
         fases({F::NORMA_ATENCAO, F::MISTURADOR_ATENCAO, F::ATUALIZAR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE,
                F::NORMA_FINAL, F::MISTURADOR_FINAL}));
     // A segunda metade da entrada GDN lê ENTRADA_DENSA na recorrência.
@@ -350,6 +398,12 @@ inline uint64_t bytes_arena_prefill_M8B(uint32_t maximo, uint32_t contexto, uint
     constexpr uint32_t PARTES = (129 + TILES - 1) / TILES;
     uint64_t maior = 0;
     uint32_t tokensAnterior = 0;
+    // Chamadas com a guarda no meio: ela cai no último múltiplo de 16 que deixa 65 linhas ou mais depois dela.
+    for (uint32_t linhas = 2 * RESTO_MAXIMO_M8B + 17; linhas <= maximo; ++linhas) {
+        const auto plano = planejar_memoria_M8B(particionar_na_guarda_M8B(linhas, (linhas - RESTO_MAXIMO_M8B - 1) / 16 * 16),
+            contexto, prefill_recorrencias::JANELA_QSA_PRODUCAO, PARTES, TILES, blocosCabeca);
+        maior = std::max(maior, plano.bytes);
+    }
     for (uint32_t prefixo = LINHAS_SUBBLOCO_M8B + 1; prefixo <= maximo; ++prefixo) {
         const auto particao = particionar_prefill_M8B(prefixo);
         if (particao.tokens <= LINHAS_SUBBLOCO_M8B || particao.tokens == tokensAnterior) continue;

@@ -108,9 +108,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         @return MotorReal
         @llmdoc A subpasta evita colisão do rótulo da troca (que só tem segundos) entre motores do mesmo teste.
         """
-        perfis = {"4": tl.gravar_perfil(self.pasta, 4, 65536, prefixo="vaga")}
-        motor = self.criar(tl.tmr.ARGV_SESSAO_KV_262K, vagas=4, perfis_vagas=perfis,
-                           configuracao={"preaquecer_engram": ligado})
+        motor = self.criar_lote(4, 65536, configuracao={"preaquecer_engram": ligado})
         motor.diretorio_trocas /= rotulo
         return motor
 
@@ -119,7 +117,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         """Três pedidos: um de 8040 tokens, a continuação dele e um sem relação.
 
         @return list[dict]
-        @llmdoc O primeiro tem o tamanho do P8 da prova de carga (guarda 6144); a continuação reaproveita 6144 na
+        @llmdoc O primeiro tem o tamanho do P8 da prova de carga (guarda 7968); a continuação reaproveita 7968 na
                 vaga 0; o terceiro vai à vaga 1 com base 0.
         """
         a = "a" * 8023
@@ -151,7 +149,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
                 antes = len(self.residente.trocas)
                 eventos = [list(motor.generate(p)) for p in self.pedidos()]
                 self.assertTrue(all(e[-1]["type"] == "end" for e in eventos), [e[-1] for e in eventos])
-                self.assertEqual([e[-1]["real_engine"]["reused_tokens"] for e in eventos], [0, 6144, 0])
+                self.assertEqual([e[-1]["real_engine"]["reused_tokens"] for e in eventos], [0, 7968, 0])
                 self.assertEqual([e[-1]["batch"]["slot"] for e in eventos], [0, 0, 1])
                 final = motor.shut_down()
                 self.assertEqual((final["codigo"], final["contaminado"]), (0, False))
@@ -169,7 +167,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         totais = [self.total(p) for p in self.pedidos()]
         self.assertEqual(totais[0], 8040)
         esperado = [(totais[0], plano_desde(totais[0], 0), 0, antes_B),
-                    (totais[1], plano_desde(totais[1], 6144), 6144, antes_B + 1),
+                    (totais[1], plano_desde(totais[1], 7968), 7968, antes_B + 1),
                     (totais[2], plano_desde(totais[2], 0), 0, antes_B + 1)]
         self.assertEqual([(c["total"], c["plano"], c["base"], c["trocas"]) for c in aquecedor.chamadas], esperado)
         self.assertEqual(esperado[0][1], [6144, 1896])
@@ -215,10 +213,8 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
 
     def test_configuracao_invalida_recusada_sem_trava(self):
         """Texto no lugar de booleano é recusado no construtor; ligado no lote não abre o mapa no construtor."""
-        perfis = {"4": tl.gravar_perfil(self.pasta, 4, 65536, prefixo="vaga")}
         with self.assertRaisesRegex(ValueError, "boolean"):
-            self.criar(tl.tmr.ARGV_SESSAO_KV_262K, vagas=4, perfis_vagas=perfis,
-                       configuracao={"preaquecer_engram": "true"})
+            self.criar_lote(4, 65536, configuracao={"preaquecer_engram": "true"})
         self.assertTrue(self.trava_livre())
         fabrica = mock.Mock()
         with mock.patch.object(real, "PreaquecimentoEngram", fabrica):
@@ -385,7 +381,7 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
         @return tuple (dublê do HOST, condutor, eventos).
         @llmdoc O condutor é parado no `tearDown` pela lista `condutores`.
         """
-        simulado = ResidenteLoteSimulado(2, self.FAIXA, prefixo_vaga=True)
+        simulado = ResidenteLoteSimulado(2, self.FAIXA)
         eventos = []
 
         def canal(linha: str) -> str:
@@ -398,7 +394,7 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
             eventos.append(("linha", linha))
             return simulado.comando(linha)
 
-        condutor = CondutorLote(canal, 2, {EOS_SIMULADO}, prefixo_por_vaga=True, capacidade_linha=PEDACO)
+        condutor = CondutorLote(canal, 2, {EOS_SIMULADO}, capacidade_linha=PEDACO, lugares_radix=6)
         self.condutores.append(condutor)
         return simulado, condutor, eventos
 
@@ -422,9 +418,8 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
     def test_aviso_antes_de_cada_bloco_e_linhas_iguais(self):
         """`preaquecer(0, [6144, 1896])` antes do `entrar`; aviso 0 antes do bloco 0 e 1 antes do bloco 1."""
         ids = tlp.ids_de(1, 8040)
-        plano0 = plano_desde(8040, 0)
         _simulado_sem, condutor_sem, eventos_sem = self.montar()
-        seq_sem = condutor_sem.admitir("s", ids, plano0, 50)
+        seq_sem = condutor_sem.admitir("s", ids, 50)
         tlp.ate_o_fim(seq_sem)
         _simulado, condutor, eventos = self.montar()
         recebidos = []
@@ -439,7 +434,7 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
             recebidos.append((base, plano, len(eventos)))
             return FaixaGravadora(eventos)
 
-        sequencia = condutor.admitir("c", ids, plano0, 50, preaquecer)
+        sequencia = condutor.admitir("c", ids, 50, preaquecer)
         itens = tlp.ate_o_fim(sequencia)
         self.assertEqual(itens[-1][0], "concluida")
         self.assertEqual(recebidos, [(0, [6144, 1896], 0)])
@@ -466,9 +461,9 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
             raise ValueError("plan refused by the test double")
 
         with self.assertRaisesRegex(ValueError, "test double"):
-            condutor.admitir("x", ids, plano_desde(5000, 0), 50, recusar)
+            condutor.admitir("x", ids, 50, recusar)
         self.assertEqual((condutor.ocupadas(), eventos), (0, []))
-        sequencia = condutor.admitir("y", ids, plano_desde(5000, 0), 50)
+        sequencia = condutor.admitir("y", ids, 50)
         self.assertEqual((sequencia.vaga, sequencia.base, sequencia.ordem), (0, 0, 1))
         self.assertEqual(tlp.ate_o_fim(sequencia)[-1][0], "concluida")
 

@@ -10,16 +10,16 @@
  *   cada linha e escolhe a linha de maior estimativa;
  * - `mistral5_cabeca_refino_m16<TM, BF16>`: calcula o logit exato dessa linha, que vira o corte, e refaz com a conta do caminho
  *   denso (`dot16_int8_f16_fast` ou `fmaf` BF16) só as linhas cuja cota alcança o corte, com redução inter-blocos por
- *   ticket atômico, reinício automático dos acumuladores para reuso em `hipGraph_t` e sentinela `-1` em qualquer entrada ou
- *   logit não-finito.
+ *   ticket atômico, reinício dos acumuladores para o passo seguinte e sentinela `-1` em qualquer entrada ou logit não-finito.
  *
  * @package megakernel.native.gfx1151.mistral5
  * @llmdoc A janela `z = 12` é uma poda estatística (não cota determinística de Cauchy-Schwarz). As 64 colunas de
  *   `CABECA_COLUNAS_EXATAS` concentram metade da energia do estado e entram exatas. Em 250 estados reais fora da calibração × 262.144
  *   linhas, um logit passou no máximo 5,4σ da estimativa, e o da linha vencedora, 2,6σ; com `z = 12` sobram 48 linhas na mediana e
- *   ~2.100 no percentil 99. `triagem=nao` ou `NAPKIN_M5_TRIAGEM=0` usam o argmax denso sem poda.
- *   Compatível com captura integral em `hipGraphExec_t` (M=1, M=2..4 e MTP) sem nenhuma cópia D2H intermediária e com
- *   `0 B/lane` de spill em `gfx1151`.
+ *   ~2.100 no percentil 99. Nenhuma cópia D2H intermediária, e `0 B/lane` de spill em `gfx1151`.
+ *   Com temperatura e sem `top_p` nem `top_k`, o que se compara é a pontuação do Gumbel-Max, `logit / T + ruído(semente, posição,
+ *   token)`: o ruído de cada token é exato já na triagem, e só o logit traz a janela. O token é o do sorteio sobre o vocabulário
+ *   inteiro, com a mesma garantia da janela.
  */
 #pragma once
 
@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "../amostragem_espalhada_m16.h"
 #include "../modelos/mistral5_nano.h"
 #include "auxiliares_m5.h"
 #include "moe_latente_m16.h"
@@ -245,7 +246,8 @@ void mistral5_empacotar_planos_cabeca_m16(
  * @param x ativação BF16 direta `[tokens, 3072]`
  * @param tokens quantidade efetiva de tokens (`1..TM`)
  * @param z largura estatística em desvios padrão (`M5_CABECA_Z_PADRAO`)
- * @param sup saída `[TM, 262144]` cota superior do logit de cada linha
+ * @param linhas donos dos tokens; com temperatura, estimativa e cota viram pontuação do sorteio (`logit / T` mais o ruído do token)
+ * @param sup saída `[TM, 262144]` cota superior da pontuação de cada linha
  * @param melhor saída `[TM]` linha de maior estimativa: chave ordenável nos 32 bits altos, `~linha` nos baixos (`0` antes do
  *   primeiro passo, reiniciada pelo refino)
  * @param nfin_flag saída `[TM]` `1` se qualquer elemento de `x[m]` for não-finito (reiniciado pelo refino)
@@ -264,6 +266,7 @@ void mistral5_cabeca_triagem_m16(
     const uint16_t* __restrict__ x,
     uint32_t tokens,
     float z,
+    amostragem::LinhasSorteio linhas,
     float* __restrict__ sup,
     unsigned long long* __restrict__ melhor,
     int32_t* __restrict__ nfin_flag,
@@ -380,6 +383,7 @@ void mistral5_cabeca_triagem_m16(
     uint4 xe[2];                                           // ativações das 16 colunas exatas desta via
     if constexpr (TM == 1) ler_exatas(0u, xe);
 
+    const amostragem::SorteioDaLinha sorteio = linhas.sorteio((m_via < tokens) ? m_via : 0u);
     float melhor_est = -INFINITY;
     uint32_t melhor_linha = 0u;
     auto processar = [&](uint32_t b, const BlocoPlano& f) __attribute__((always_inline)) {
@@ -433,8 +437,11 @@ void mistral5_cabeca_triagem_m16(
             const ParLinhaM5 pl = __builtin_bit_cast(ParLinhaM5, f.p);
             const uint32_t linha = b * LB + r_via;
             const float bruto = fmaf(pl.s_h, a, pl.s_mu * soma_x);
-            const float est = fmaf(f.s, exato, fmaf(pl.kappa, fmaxf(bruto, 0.0f), bruto));
-            sup[uint64_t(m_via) * uint32_t(dimensoes_mistral5::VOCABULARIO) + linha] = fmaf(z * pl.s_rho, norma_x, est);
+            const float logit = fmaf(f.s, exato, fmaf(pl.kappa, fmaxf(bruto, 0.0f), bruto));
+            const float ruido = amostragem::ruido_sorteio(sorteio, linha);
+            const float est = amostragem::pontos_sorteio(sorteio, logit, ruido);
+            sup[uint64_t(m_via) * uint32_t(dimensoes_mistral5::VOCABULARIO) + linha] =
+                amostragem::pontos_sorteio(sorteio, fmaf(z * pl.s_rho, norma_x, logit), ruido);
             const bool troca = est > melhor_est;
             melhor_est = troca ? est : melhor_est;
             melhor_linha = troca ? linha : melhor_linha;
@@ -484,13 +491,13 @@ void mistral5_cabeca_triagem_m16(
  * @param lm_esc escalas `float[262144]` (só com INT8)
  * @param x_dados ativação `[TM, 3072]`: em FP16, gravada por `mistral5_cabeca_triagem_m16`, com INT8; a original em BF16 com BF16
  * @param tokens quantidade efetiva de tokens (`1..TM`)
+ * @param linhas donos dos tokens, os mesmos da triagem
  * @param sup cotas superiores por linha `[TM, 262144]`
  * @param melhor linha de maior estimativa por token `[TM]` (reiniciada em `0` pelo último bloco)
  * @param nfin_flag detector de não-finito da entrada `[TM]` (reiniciado em `0` pelo último bloco)
  * @param parcial scratch `[M5_CABECA_BLOCOS * TM]`
  * @param ticket contador atômico `[1]` (reiniciado em `0` pelo último bloco)
  * @param token_out saída final `[TM]` int32 (`-1` em qualquer valor não-finito)
- * @param vivos_out opcional `[1]` linhas refinadas
  * @return void
  * @llmdoc Grid: `(80)`, Block: `(256)` (`8` waves32). Todo grupo refaz a linha de maior estimativa de cada token: o logit exato
  *   dela é um limite inferior verdadeiro do máximo e serve de corte. As linhas são repartidas intercaladas entre as ondas,
@@ -504,13 +511,13 @@ void mistral5_cabeca_refino_m16(
     const float* __restrict__ lm_esc,
     const void* __restrict__ x_dados,
     uint32_t tokens,
+    amostragem::LinhasSorteio linhas,
     const float* __restrict__ sup,
     unsigned long long* __restrict__ melhor,
     int32_t* __restrict__ nfin_flag,
     ParcialCabecaM5* __restrict__ parcial,
     unsigned int* __restrict__ ticket,
-    int32_t* __restrict__ token_out,
-    unsigned int* __restrict__ vivos_out = nullptr
+    int32_t* __restrict__ token_out
 ) {
     static_assert(TM == 1 || TM == 4, "mistral5_cabeca_refino_m16: TM must be 1 or 4");
     constexpr uint32_t K = uint32_t(dimensoes_mistral5::OCULTO);
@@ -558,8 +565,8 @@ void mistral5_cabeca_refino_m16(
         for (uint32_t i = tid; i < tokens * (K / 8u); i += 256u) lds_x[i] = xm[i];
         __syncthreads();
     }
-    // Logits INT8 exatos de uma linha, um por token (0 além de `tokens`).
-    auto refinar = [&](uint32_t linha) __attribute__((always_inline)) {
+    // Logits exatos de uma linha, um por token (0 além de `tokens`).
+    auto logits_exatos = [&](uint32_t linha) __attribute__((always_inline)) {
         float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if constexpr (BF16) {
             const uint4* wl = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(lm) + uint64_t(linha) * K) + lane;
@@ -602,8 +609,21 @@ void mistral5_cabeca_refino_m16(
         }
         return make_float4(a[0], a[1], a[2], a[3]);
     };
+    // Pontuação do sorteio de uma linha, um valor por token: cada via faz a do seu token e a onda junta as quatro.
+    const uint32_t m_via = lane & 3u;
+    const amostragem::SorteioDaLinha sorteio = linhas.sorteio((m_via < tokens) ? m_via : 0u);
+    auto refinar = [&](uint32_t linha) __attribute__((always_inline)) {
+        const float4 e = logits_exatos(linha);
+        if (linhas.pedidos == 0u) return e;
+        const float exatos[4] = {e.x, e.y, e.z, e.w};
+        const float p = amostragem::pontos_sorteio(sorteio, exatos[m_via], amostragem::ruido_sorteio(sorteio, linha));
+        auto da_via = [&](uint32_t v) __attribute__((always_inline)) {
+            return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(p), v));
+        };
+        return make_float4(da_via(0u), da_via(1u), da_via(2u), da_via(3u));
+    };
 
-    // Corte de cada token: logit exato da linha de maior estimativa, refeito por uma onda de cada grupo.
+    // Corte de cada token: pontuação exata da linha de maior estimativa, refeito por uma onda de cada grupo.
     if (onda_local < uint32_t(TM)) {
         const unsigned long long v = __hip_atomic_load(&melhor[(onda_local < tokens) ? onda_local : 0u], __ATOMIC_RELAXED,
                                                        __HIP_MEMORY_SCOPE_AGENT);
@@ -646,14 +666,12 @@ void mistral5_cabeca_refino_m16(
             mascaras[i] = uint32_t(__ballot(vivo && onda + i * (M5_CABECA_BLOCOS * 8u) < LINHAS_VIA));
         }
     }
-    unsigned int meus_vivos = 0u;
     #pragma unroll 1
     for (uint32_t i = 0u; i < VOLTAS; ++i) {
         uint32_t mascara = mascaras[i];
         while (mascara) {
             const uint32_t bit = uint32_t(__builtin_ctz(mascara));
             mascara &= (mascara - 1u);
-            ++meus_vivos;
             const uint32_t linha = bit * LINHAS_VIA + onda + i * (M5_CABECA_BLOCOS * 8u);
             const float4 e = refinar(linha);
             const float exatos[4] = {e.x, e.y, e.z, e.w};
@@ -667,8 +685,6 @@ void mistral5_cabeca_refino_m16(
             }
         }
     }
-
-    if (lane == 0u && meus_vivos > 0u && vivos_out != nullptr) atomicAdd(vivos_out, meus_vivos);
 
     if (lane == 0u) {
         #pragma unroll

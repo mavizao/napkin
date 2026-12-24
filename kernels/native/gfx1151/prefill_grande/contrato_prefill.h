@@ -124,7 +124,7 @@ inline void conferir_quantidade_prefill(uint64_t tokens) {
  * @param temporarios capacidades exatas dos planejadores dos operadores
  * @return PlanoMemoriaPrefill intervalos não sobrepostos e capacidade total
  * @throws std::runtime_error forma externa inválida ou overflow
- * @llmdoc Resíduos F32[M,10240] ping-pong; normado BF16[M,10240]; entrada
+ * @llmdoc Resíduos F32[M,10240] ping-pong; normado BF16[M,PASSO_NORMADO]; entrada
  *   BF16[M,2560]; HC baixo BF16[M,320] e injeção F32[M,4]; projeção
  *   F32[M,16480] atende GDN e QSA; atenção BF16[M,6144]; MoE F32[M,2560].
  *   Tokens I64[M], comprimentos I32[M], IDs I64[16M] e slots I32[16M] vivem
@@ -143,7 +143,8 @@ inline PlanoMemoriaPrefill planejar_memoria(uint32_t tokens, const TemporariosPr
     const std::array<uint64_t, static_cast<uint32_t>(BancoPrefill::TOTAL)> tamanhos = {
         multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4),
         multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 4),
-        multiplicar_bytes(tokens, dimensoes_modelo::HC_LARGURA * 2), multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 2),
+        multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2),
+        multiplicar_bytes(tokens, dimensoes_modelo::OCULTO * 2),
         multiplicar_bytes(tokens, dimensoes_modelo::HC_POSTO * 2), multiplicar_bytes(tokens, dimensoes_modelo::HC_RAMOS * 4),
         multiplicar_bytes((tokens + 15u) & ~15u, dimensoes_modelo::PROJECAO_ENTRADA_LINHAS * 4),
         multiplicar_bytes(tokens, dimensoes_modelo::SAIDA_MISTURADOR * 2),

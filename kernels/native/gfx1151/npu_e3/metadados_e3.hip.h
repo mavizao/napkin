@@ -28,7 +28,7 @@ namespace cadeia_NPU_E3 {
 /** Bytes e descrição do artefato, ainda sem recursos de dispositivo.
  * @llmdoc Vetores são os mesmos usados depois para construir XRT/instruções, sem
  *   reabrir os arquivos. A forma é a declarada nos metadados e é ela que dimensiona os
- *   BOs da instância (montador_moe_e3.hip.h); `fontes` é guardado como registro. */
+ *   BOs da instância (montador_e3.hip.h); `fontes` é guardado como registro. */
 struct ArtefatoE3 {
   Forma forma;
   std::string fontes;

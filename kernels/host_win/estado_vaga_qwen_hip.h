@@ -6,7 +6,7 @@
  * Responsabilidades:
  * - construir os vetores `std::vector<Ligacao>` das formas B1 (`decode-m1`, `verify-m4`, `draft-passo-m1`,
  *   `publicar-m4`, `draft-passo-m1x3-podada`, `draft-passo-m1x3-r{1..3}` e `redraft-m<M>`) e suas justaposições
- *   `J2`/`J3`/`J4` diretamente de `dimensoes_modelo.h`, `Plano` e `(contexto, S, cap, vocab_podado)`;
+ *   `J2`/`J3`/`J4` diretamente de `dimensoes_modelo.h`, `Plano` e `(contexto, S, cap)`;
  * - calcular sob demanda as 32 frequências NTK-by-parts e a escala de temperatura `mscale^2` do YaRN opt-in (para
  *   extensão 262k → 512k no `Qwen3.8-Flash-Next`, preservando `δ = 0` quando `yarn_fator == 1.0`);
  * - oferecer a mesma interface de `Ligacao` já consumida pelos executores nativos `hipGraph_t`
@@ -77,7 +77,8 @@ inline uint32_t largura_dtype(const std::string& dtype, uint32_t& tipo) {
  * @param m lista de buffers da forma
  * @return std::vector<Ligacao> na ordem dos ids
  * @throws std::runtime_error peso sem banco, tamanho ou dtype divergente, categoria desconhecida
- * @llmdoc Aceita automaticamente bancos densos MXFP4 (`U8_MXFP4_DENSA`/`E8M0_DENSA`) e MTP MoE MXFP4 quando ativos no plano.
+ * @llmdoc Aceita automaticamente bancos densos MXFP4 (`U8_MXFP4_DENSA`/`E8M0_DENSA`) quando ativos no plano. Elementos
+ *   e bytes do vínculo são os úteis, sem a folga entre linhas (`Banco::bytes_uteis`).
  */
 inline std::vector<Ligacao> ligar_programa(const Plano& p, const std::vector<BufferManifesto>& m) {
     std::vector<Ligacao> r;
@@ -95,11 +96,7 @@ inline std::vector<Ligacao> ligar_programa(const Plano& p, const std::vector<Buf
             const auto& x = p.bancos[i];
             const bool mxfp4_densa_peso = p.gdn_mxfp4 && b.dtype == "fp8" && x.dtype == "U8_MXFP4_DENSA";
             const bool mxfp4_densa_escala = p.gdn_mxfp4 && b.dtype == "f32" && x.dtype == "E8M0_DENSA";
-            const bool mxfp4_mtp_exp_peso = p.mtp_moe_mxfp4 && b.dtype == "fp8" && x.dtype == "U8_MXFP4" &&
-                                            x.nome.rfind("mtp.moe.", 0) == 0;
-            const bool mxfp4_mtp_exp_escala = p.mtp_moe_mxfp4 && b.dtype == "f32" && x.dtype == "E8M0" &&
-                                              x.nome.rfind("mtp.moe.", 0) == 0;
-            const bool dtype_ok = mxfp4_densa_peso || mxfp4_densa_escala || mxfp4_mtp_exp_peso || mxfp4_mtp_exp_escala ||
+            const bool dtype_ok = mxfp4_densa_peso || mxfp4_densa_escala ||
                 (b.dtype == "fp8" && (x.dtype == "I8" || x.dtype == "U8_MXFP4" || x.dtype == "E8M0")) ||
                 (b.dtype == "f32" && (x.dtype == "F32" || x.dtype == "F32_ESCALA")) || (b.dtype == "bf16" && x.dtype == "BF16") ||
                 (b.dtype == "i64" && x.dtype == "I64");
@@ -107,9 +104,9 @@ inline std::vector<Ligacao> ligar_programa(const Plano& p, const std::vector<Buf
             if (mxfp4_densa_peso) {
                 const uint64_t bytes_reais = l.bytes / 2u;
                 const uint64_t esperado = (bytes_reais + 255u) / 256u * 256u;
-                if ((l.bytes & 1u) != 0u || bytes_reais == 0u || esperado != x.bytes)
+                if ((l.bytes & 1u) != 0u || bytes_reais == 0u || esperado != x.bytes_uteis)
                     throw std::runtime_error("dense MXFP4 weight " + b.nome + " with " + std::to_string(l.bytes) +
-                                             " original B in bank " + x.nome + " of " + std::to_string(x.bytes) + " B");
+                                             " original B in bank " + x.nome + " of " + std::to_string(x.bytes_uteis) + " B");
                 l.elementos = bytes_reais;
                 l.bytes = bytes_reais;
             } else if (mxfp4_densa_escala) {
@@ -132,28 +129,8 @@ inline std::vector<Ligacao> ligar_programa(const Plano& p, const std::vector<Buf
                 l.tipo = 3;
                 l.elementos = bytes_reais;
                 l.bytes = bytes_reais;
-            } else if (mxfp4_mtp_exp_peso) {
-                const uint64_t bytes_reais = l.bytes / 2u;
-                const uint64_t esperado = (bytes_reais + 255u) / 256u * 256u;
-                if ((l.bytes & 1u) != 0u || bytes_reais == 0u || esperado != x.bytes)
-                    throw std::runtime_error("MTP MoE MXFP4 weight " + b.nome + " with " + std::to_string(l.bytes) +
-                                             " original B in bank " + x.nome + " of " + std::to_string(x.bytes) + " B");
-                l.elementos = bytes_reais;
-                l.bytes = bytes_reais;
-            } else if (mxfp4_mtp_exp_escala) {
-                const uint64_t k_exp = (x.nome.find(".down.") != std::string::npos)
-                    ? uint64_t(dimensoes_modelo::MOE_INTERMEDIARIO)
-                    : uint64_t(dimensoes_modelo::OCULTO);
-                const uint64_t bytes_reais = l.elementos * (k_exp / 32u);
-                const uint64_t esperado = (bytes_reais + 255u) / 256u * 256u;
-                if (esperado != x.bytes)
-                    throw std::runtime_error("MTP MoE MXFP4 scale " + b.nome + " expected " + std::to_string(esperado) +
-                                             " B in bank " + x.nome + " of " + std::to_string(x.bytes) + " B");
-                l.tipo = 3;
-                l.elementos = bytes_reais;
-                l.bytes = bytes_reais;
-            } else if ((l.bytes + 255) / 256 * 256 != x.bytes) {
-                throw std::runtime_error("weight " + b.nome + " with " + std::to_string(l.bytes) + " B in bank " + x.nome + " of " + std::to_string(x.bytes) + " B");
+            } else if ((l.bytes + 255) / 256 * 256 != x.bytes_uteis) {
+                throw std::runtime_error("weight " + b.nome + " with " + std::to_string(l.bytes) + " B in bank " + x.nome + " of " + std::to_string(x.bytes_uteis) + " B");
             }
             l.banco_plano = i; l.imutavel = true;
         } else if (b.categoria == "estado" || b.categoria == "temporario" || b.categoria == "entrada") {
@@ -465,14 +442,14 @@ inline void anexar_pesos_mtp_manifesto(std::vector<BufferManifesto>& man,
  * @param plano plano de pesos do residente
  * @param M `1` (`decode-m1`) ou `4` (`verify-m4`)
  * @param contexto capacidade lógica da vaga em tokens (múltiplo de 16)
- * @param S_engram slots do nível quente Engram
  * @param cap capacidade do anel ReplaySSM da GDN (`16`)
  * @return std::vector<Ligacao> ligações completas, zero buffers temporários mortos
+ * @llmdoc O nível quente do Engram entra com as linhas que um passo endereça: o banco dele é dimensionado pela memória
+ *   livre depois da síntese, e a forma só guarda o endereço.
  */
 inline std::vector<Ligacao> sintetizar_forma_alvo_qwen(const Plano& plano,
                                                        uint32_t M,
                                                        uint32_t contexto,
-                                                       uint64_t S_engram,
                                                        int32_t cap) {
     using namespace dimensoes_modelo;
     std::vector<BufferManifesto> man;
@@ -485,7 +462,8 @@ inline std::vector<Ligacao> sintetizar_forma_alvo_qwen(const Plano& plano,
     adicionar_buf_manifesto(man, "global.engram.inicios", "i32", "entrada", 2u);
     adicionar_buf_manifesto(man, "global.engram.ids", "i64", "entrada", uint64_t(ENGRAM_CABECAS) * M);
     adicionar_buf_manifesto(man, "global.engram.slots", "i32", "entrada", uint64_t(ENGRAM_CABECAS) * M);
-    adicionar_buf_manifesto(man, "global.engram.nivel_quente", "fp8", "entrada", S_engram * ENGRAM_LARGURA);
+    adicionar_buf_manifesto(man, "global.engram.nivel_quente", "fp8", "entrada",
+                            uint64_t(ENGRAM_CABECAS) * M * ENGRAM_LARGURA);
     adicionar_buf_manifesto(man, "global.engram.escala", "f32", "entrada", 1u);
     adicionar_buf_manifesto(man, "global.qsa.comprimentos", "i32", "entrada", M);
     adicionar_buf_manifesto(man, "global.qsa.tabela", "i32", "entrada", contexto / 16u);
@@ -616,13 +594,13 @@ inline std::vector<Ligacao> sintetizar_forma_draft_m1_qwen(const Plano& plano, u
  *
  * @param plano plano de pesos do residente
  * @param contexto capacidade lógica da vaga em tokens
- * @param vocab_podado linhas da cabeça podada (ex.: `69760` ou `36992`)
+ * @param linhas_cauda linhas da cauda privada da cabeça podada
  * @param R linhas de re-draft fundido (`0..3`)
  * @return std::vector<Ligacao>
  */
 inline std::vector<Ligacao> sintetizar_forma_draft_unido_qwen(const Plano& plano,
                                                               uint32_t contexto,
-                                                              uint64_t vocab_podado,
+                                                              uint64_t linhas_cauda,
                                                               uint32_t R) {
     using namespace dimensoes_modelo;
     std::vector<BufferManifesto> man;
@@ -637,11 +615,9 @@ inline std::vector<Ligacao> sintetizar_forma_draft_unido_qwen(const Plano& plano
         adicionar_buf_manifesto(man, "global.redraft.hyper_input", "f32", "entrada", uint64_t(R) * HC_LARGURA);
         adicionar_buf_manifesto(man, "global.redraft.qsa.comprimentos", "i32", "entrada", R);
     }
-    if (vocab_podado > 0u) {
-        adicionar_buf_manifesto(man, "global.draft.cabeca_podada.peso", "fp8", "entrada", vocab_podado * OCULTO);
-        adicionar_buf_manifesto(man, "global.draft.cabeca_podada.escala", "f32", "entrada", vocab_podado);
-        adicionar_buf_manifesto(man, "global.draft.cabeca_podada.mapa", "i32", "entrada", vocab_podado);
-    }
+    adicionar_buf_manifesto(man, "global.draft.cabeca_podada.peso", "fp8", "entrada", linhas_cauda * OCULTO);
+    adicionar_buf_manifesto(man, "global.draft.cabeca_podada.escala", "f32", "entrada", linhas_cauda);
+    adicionar_buf_manifesto(man, "global.draft.cabeca_podada.mapa", "i32", "entrada", linhas_cauda);
     anexar_estados_qsa_manifesto(man, "mtp.self_attn.w8a16.", contexto);
     adicionar_buf_manifesto(man, "global.draft.d1", "i32", "temporario", 1u);
     adicionar_buf_manifesto(man, "global.draft.d2", "i32", "temporario", 1u);
@@ -669,27 +645,6 @@ inline std::vector<Ligacao> sintetizar_forma_redraft_qwen(const Plano& plano, ui
     anexar_estados_qsa_manifesto(man, "mtp.self_attn.w8a16.", contexto);
     anexar_pesos_mtp_manifesto(man, plano, false);
     return ligar_programa(plano, man);
-}
-
-/**
- * Deduz o número de linhas da cabeça podada (`vocab_podado`) a partir do arquivo `draft_selecao` (`ids.i32le`).
- *
- * @param caminho_selecao caminho do arquivo `ids.i32le` (vazio = sem cabeça podada)
- * @param cauda_texto verdadeiro quando `draft_selecao_texto=sim` (`+ 4224` linhas)
- * @return uint64_t `N` da cabeça podada (`69760`, `65536`, `36992`, `32768`, etc.) ou `0` sem seleção
- * @throws std::runtime_error se o arquivo não existir ou não for múltiplo de 4 bytes
- */
-inline uint64_t inferir_vocab_podado_selecao(const std::string& caminho_selecao, bool cauda_texto) {
-    if (caminho_selecao.empty()) return 0u;
-    const auto arq = std::filesystem::path(caminho_selecao);
-    if (!std::filesystem::is_regular_file(arq)) {
-        throw std::runtime_error("draft_selecao file not found: " + caminho_selecao);
-    }
-    const uint64_t bytes = std::filesystem::file_size(arq);
-    if (bytes == 0u || (bytes % 4u) != 0u) {
-        throw std::runtime_error("invalid draft_selecao file size (not multiple of 4 B): " + caminho_selecao);
-    }
-    return (bytes / 4u) + (cauda_texto ? 4224ull : 0ull);
 }
 
 }  // namespace megakernel::host_win

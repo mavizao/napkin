@@ -1,4 +1,4 @@
-// PORTE-395 F6: leitor JSON mínimo do host Windows (cabeçalhos safetensors e config.json do checkpoint).
+// Leitor JSON mínimo do host Windows (cabeçalhos safetensors e config.json do checkpoint).
 // Responsabilidades:
 //   1. converter um texto JSON em árvore (objeto, lista, texto, número, booleano, nulo), com a ordem das chaves
 //      preservada;

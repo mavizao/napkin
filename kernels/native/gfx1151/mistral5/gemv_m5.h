@@ -32,6 +32,43 @@ constexpr uint32_t passos_gemv_m5(uint32_t k) {
     return (k <= 1024u) ? 1u : (k <= 2048u) ? 2u : (k % 4096u == 0u) ? 4u : 3u;
 }
 
+/**
+ * Formas de GEMV INT8 avulso que as matrizes do modelo pedem; só elas viram kernel.
+ *
+ * @param tm tokens por ladrilho
+ * @param rep linhas por onda (`1` até 1.024 linhas, `4` acima)
+ * @param passos resultado de `passos_gemv_m5`
+ * @param entrada `1` com `wide_pre + RMSNorm` fundido
+ * @param saida `1` com `wide_pos` fundido, `2` com `sqReLU`
+ * @return bool verdadeiro se o kernel existe
+ * @llmdoc Projeção estreita sai sempre em lançamento conjunto, menos a `w_beta_decay` do GDP sem MoE. O bloco do MTP roda um token por
+ *   vez e não escreve no residual do tronco.
+ */
+constexpr bool forma_gemv_int8_m5(int tm, int rep, uint32_t passos, int entrada, int saida) {
+    if (rep == 1) return passos == 3u && entrada == 1 && saida == 0;
+    if (entrada == 1) return passos == 3u && saida != 1;                  // `w_in` do GDP sem MoE; `w1`
+    if (passos == 1u) return saida == 0;                                  // `up_proj`
+    if (passos == 2u) return saida == 1;                                  // `wo` do GDP
+    if (passos == 3u) return saida == 0 || (saida == 2 && tm == 1);       // `wq`, `w_in`, `mtp_linear`; `w1` do MTP
+    return saida == 1 || (saida == 0 && tm == 1);                         // `wo` da DSA e `w2`; os do MTP
+}
+
+/**
+ * Formas de GEMV MXFP4 avulso que as matrizes do modelo pedem; só elas viram kernel.
+ *
+ * @param rep linhas por onda (`1` até 1.024 linhas, `4` acima)
+ * @param passos resultado de `passos_gemv_m5`
+ * @param entrada `1` com `wide_pre + RMSNorm` fundido
+ * @param saida `1` com `wide_pos` fundido, `2` com `sqReLU`
+ * @return bool verdadeiro se o kernel existe
+ * @llmdoc As demais projeções MXFP4 saem em lançamento conjunto ou, as `w2`, pelo kernel esparso.
+ */
+constexpr bool forma_gemv_mxfp4_m5(int rep, uint32_t passos, int entrada, int saida) {
+    if (rep == 1) return false;
+    if (entrada == 1) return passos == 3u && saida == 2;                  // `w1` das densas
+    return saida == 1 && (passos == 2u || passos == 4u);                  // `wo` do GDP e da DSA
+}
+
 /** @param tm tokens por ladrilho @param passos passos de 1.024 colunas @return uint32_t bytes de LDS de um corpo de GEMV */
 constexpr uint32_t bytes_lds_gemv_m5(int tm, uint32_t passos) { return uint32_t(tm) * (passos * 2048u + 32u); }
 

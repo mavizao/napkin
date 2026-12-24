@@ -2,7 +2,7 @@
 
 Responsabilidades:
 - Fixar os nomes/IDs reais dos modelos servidos (`Qwen3.8-Flash-Next` e `Qwen4-35B-A3B`, cada um também no modo
-  `-fast`, `gdn_mxfp4_modo` 1 ou 6 no Flash-Next e 3 no Qwen4), eliminando `mk395` como identificador de modelo em
+  `-fast`, `gdn_mxfp4_mode` 1 ou 6 no Flash-Next e 3 no Qwen4), eliminando `mk395` como identificador de modelo em
   `/v1/models`, `/api/state`, `/api/models` e respostas da API.
 - Recusar o id antigo `mk395` quando um cliente o pede em `model` (`recusa_modelo_legado`): os tradutores devolvem
   404 com a lista dos ids válidos, em inglês, sem mapeamento silencioso para o modelo ativo.
@@ -16,7 +16,7 @@ Responsabilidades:
 - Reservar a fila durante a troca (`ServerControl.reserve_switch`) e liberá-la quando a troca
   conclui, falha ou expira (`_liberar_fila_se_reservada`). A troca só conclui com o destino no ar e o motor vivo
   saudável (`motor_saudavel`, o mesmo predicado do `GET /health`), pela mesma reconciliação em todas as rotas
-  (`estado_troca`). As mensagens devolvidas ao cliente são em inglês.
+  (`switch_state`). As mensagens devolvidas ao cliente são em inglês.
 - Serializar solicitações de troca (`POST /api/model/switch`), recusar troca durante geração/fila ativa ou
   troca concorrente, registrar estado persistente em arquivo JSON e disparar a troca pelo `napkin serve`
   (`_disparar_troca_publica`).
@@ -51,18 +51,14 @@ from typing import Any, Callable
 
 from llm_http_server.contract import ServerControl, ModelSwitchError, profile_label
 
-from ..troca import CODIGO_SAIDA_TROCA, FORMATO_CATALOGO_PUBLICO, VARIAVEL_CATALOGO, VARIAVEL_LANCADOR
+from ..troca import (CAMINHO_ESTADO, CODIGO_SAIDA_TROCA, FORMATO_CATALOGO_PUBLICO, VARIAVEL_CATALOGO,
+                     VARIAVEL_LANCADOR)
 from .motor.base import MODELO_PADRAO, id_no_modo_gdn, interpretar_modo_gdn_mxfp4
 from .motor.real import CONTEXTO_MAXIMO_VARIAS_VAGAS
 
-CAMINHO_CATALOGO_LINUX = os.environ.get(VARIAVEL_CATALOGO, "")
+CAMINHO_CATALOGO = os.environ.get(VARIAVEL_CATALOGO, "")
 """Caminho do catálogo público da troca (`NAPKIN_CATALOG_PATH`, posto pelo `napkin serve`); vazio sem a variável, e o
 servidor é então de modelo único (`troca_de_modelo_configurada`)."""
-# Estado da troca de modelo: padrão em `dados\troca-modelo-estado.json` do próprio clone (o mesmo arquivo visto
-# do Windows e do WSL); as variáveis de ambiente apontam outro lugar.
-_ESTADO_TROCA_PADRAO = Path(__file__).resolve().parents[2] / "dados" / "troca-modelo-estado.json"
-CAMINHO_ESTADO_TROCA_WIN = os.environ.get("NAPKIN_SWITCH_STATE_WIN", str(_ESTADO_TROCA_PADRAO))
-CAMINHO_ESTADO_TROCA_LINUX = os.environ.get("NAPKIN_SWITCH_STATE_LINUX", str(_ESTADO_TROCA_PADRAO))
 EXPIRACAO_TROCA_S = 600.0
 VALIDADE_PERFIS_S = 30.0
 """Por quanto tempo a leitura dos perfis do catálogo vale sem reler o disco; o `/api/state` e o SSE consultam o
@@ -71,11 +67,6 @@ CHAVE_PRODUCAO_PADRAO = "producao_padrao_por_modelo"
 """Chave interna, na forma lida do catálogo público (`_unificada_do_catalogo_publico`), com a produção padrão de cada
 modelo: `{"<id do modelo>": "<produção>"}`, tirada dos `padroes` do catálogo. Um modelo de MODELOS_CATALOGO sem
 entrada aqui não pode ser trocado."""
-
-LADO_PUBLICO = "publico"
-"""Lado dos perfis do catálogo público (FORMATO_CATALOGO_PUBLICO, gravado pelo `napkin serve` em
-`dados\\motor\\catalogo-troca.json` e passado por `NAPKIN_CATALOG_PATH`): trocáveis pelo HTTP, pelo `napkin serve`
-(`_disparar_troca_publica`)."""
 
 _FASES_PUBLICAS = {"ocioso": "idle", "iniciando": "starting", "preparando": "preparing", "pausando_atual": "pausing_current",
                    "instalando_destino": "installing_target", "subindo_destino": "starting_target", "erro": "error"}
@@ -184,11 +175,11 @@ MODELO_LEGADO = "mk395"
 
 
 def _modo_pertence_a_entrada(modo: int, entrada: dict[str, Any]) -> bool:
-    """Verifica se o código `gdn_mxfp4_modo` vivo pertence à entrada catalogada.
+    """Verifica se o código `gdn_mxfp4_mode` vivo pertence à entrada catalogada.
 
-    @param modo Código numérico `gdn_mxfp4_modo` (0..6) reportado pelo estado do motor.
+    @param modo Código numérico `gdn_mxfp4_mode` (0..6) reportado pelo estado do motor.
     @param entrada Entrada de `MODELOS_CATALOGO`.
-    @return bool True quando `modo` está entre os modos admitidos pela entrada (`gdn_mxfp4_modos` ou `gdn_mxfp4_modo`).
+    @return bool True quando `modo` está entre os modos admitidos pela entrada (`gdn_mxfp4_modes` ou `gdn_mxfp4_mode`).
     @llmdoc Permite que tanto o modo 1 quanto o modo 6 (`qsa_sem_ab_moe_int8`) casem com `Qwen3.8-Flash-Next-fast`
             sem duplicar entradas no catálogo nem quebrar a reconciliação de troca.
     """
@@ -269,21 +260,10 @@ def recusa_modelo_nao_servido(modelo: Any, estado: dict,
 def _caminho_catalogo_padrao() -> Path:
     """Resolve o caminho do catálogo público da troca.
 
-    @return Path de CAMINHO_CATALOGO_LINUX (`NAPKIN_CATALOG_PATH`); sem a variável, o diretório corrente, que não é
+    @return Path de CAMINHO_CATALOGO (`NAPKIN_CATALOG_PATH`); sem a variável, o diretório corrente, que não é
             arquivo (servidor de modelo único).
     """
-    return Path(CAMINHO_CATALOGO_LINUX.strip())
-
-
-def _caminho_estado_padrao() -> Path:
-    """Resolve o caminho legível do arquivo persistente de estado da troca.
-
-    @return Path do arquivo `troca-modelo-estado.json`.
-    @llmdoc Compartilhado entre Windows e WSL; padrão em `dados\\troca-modelo-estado.json` do clone.
-    """
-    if os.name == "nt":
-        return Path(CAMINHO_ESTADO_TROCA_WIN)
-    return Path(CAMINHO_ESTADO_TROCA_LINUX)
+    return Path(CAMINHO_CATALOGO.strip())
 
 
 def id_perfil(vagas: int, contexto: int) -> str:
@@ -308,22 +288,17 @@ def _melhor_perfil(perfis: list[dict[str, Any]]) -> dict[str, Any] | None:
     return min(perfis, key=lambda p: (p["context"], -p["slots"])) if perfis else None
 
 
-def motivo_regra_contexto(vagas: int, contexto: int, limite_pesos: int | None = None) -> str:
-    """Texto em inglês da recusa de um perfil pela regra do contexto acima de 262.144.
+def motivo_regra_contexto(vagas: int, contexto: int) -> str:
+    """Texto em inglês da recusa de um perfil com mais de uma vaga e contexto acima de 262.144.
 
     @param vagas número de vagas do perfil recusado.
     @param contexto contexto por vaga do perfil recusado.
-    @param limite_pesos `max_position_embeddings` dos pesos quando é ele o motivo; None quando o motivo é ter mais
-           de uma vaga.
     @return str com o perfil e a regra.
     @llmdoc Texto do 400 da troca pedida com `slots` e `context` (ou `profile`) fora da regra. A regra é a de
             `motor.real.conferir_contexto_do_perfil`.
     """
-    if limite_pesos is None:
-        return (f"profile {profile_label(vagas, contexto)} is refused: contexts above "
-                f"{CONTEXTO_MAXIMO_VARIAS_VAGAS:,} tokens per slot are served only with 1 slot")
-    return (f"profile {profile_label(vagas, contexto)} is refused: the context is above the "
-            f"max_position_embeddings of the weights ({limite_pesos:,} tokens)")
+    return (f"profile {profile_label(vagas, contexto)} is refused: contexts above "
+            f"{CONTEXTO_MAXIMO_VARIAS_VAGAS:,} tokens per slot are served only with 1 slot")
 
 
 def chave_dll(motor_dll: str | None) -> tuple[str, str] | None:
@@ -331,7 +306,7 @@ def chave_dll(motor_dll: str | None) -> tuple[str, str] | None:
 
     @param motor_dll caminho Windows ou POSIX da DLL, ou None.
     @return tupla `(pasta, nome)` ou None sem caminho.
-    @llmdoc A mesma divisão do `active_model` do motor vivo (`dll_pasta` e `dll`, por `identificar_modelo_ativo`), que
+    @llmdoc A mesma divisão do `active_model` do motor vivo (`dll_dir` e `dll`, por `identificar_modelo_ativo`), que
             não publica o caminho inteiro. Pasta e nome distinguem as builds de produção (cada receita compila numa
             pasta nova).
     """
@@ -344,7 +319,7 @@ def chave_dll(motor_dll: str | None) -> tuple[str, str] | None:
 
 
 def chave_dll_viva(estado_motor: Any) -> tuple[str, str] | None:
-    """DLL do motor vivo, pela `active_model.dll_pasta` e `active_model.dll` do estado.
+    """DLL do motor vivo, pela `active_model.dll_dir` e `active_model.dll` do estado.
 
     @param estado_motor dict de `state()` (ou None).
     @return `chave_dll` da DLL viva, ou None quando o motor não a publica (motor simulado ou estado sem `active_model`).
@@ -375,11 +350,11 @@ def resolver_entrada_catalogo(identificador: str | None) -> dict[str, Any] | Non
 
 
 def modo_gdn_mxfp4_do_estado(estado_motor: Any) -> int:
-    """Extrai o código `gdn_mxfp4_modo` (0..6) do estado vivo do motor ou de uma instância de motor.
+    """Extrai o código `gdn_mxfp4_mode` (0..6) do estado vivo do motor ou de uma instância de motor.
 
     @param estado_motor Dicionário retornado por `motor.state()`, ou instância com `.state()`.
     @return int Código numérico 0..6 (0 quando ausente e modelo em modo padrão INT8).
-    @throws ValueError Se um campo `gdn_mxfp4_modo`/`gdn_mxfp4` explícito contiver valor inválido.
+    @throws ValueError Se um campo `gdn_mxfp4_mode`/`gdn_mxfp4` explícito contiver valor inválido.
     @llmdoc Usa `active_model.gdn_mxfp4_mode`, depois `gdn_mxfp4_mode` de topo e `gdn_mxfp4` booleano legado.
             Nunca engole erro de valor inválido (fail-loud). Quando nenhum campo explícito está presente mas
             o ID ativo já resolve para uma entrada `-fast` do catálogo, devolve o modo da entrada catalogada.
@@ -421,7 +396,7 @@ def motor_saudavel(estado_motor: Any) -> bool:
     @return bool False quando o motor está no estado `erro`; True nos demais.
     @throws TypeError estado que não é dicionário: a saúde nunca é presumida.
     @llmdoc Predicado único da saúde do motor: o `GET /health` responde 503 com ele falso, e a reconciliação da troca
-            de modelo ou de perfil (`ControladorTrocaModelo.estado_troca`) não conclui uma troca enquanto ele for
+            de modelo ou de perfil (`ControladorTrocaModelo.switch_state`) não conclui uma troca enquanto ele for
             falso, mesmo com o modelo, o perfil e a DLL do destino já no ar.
     """
     if not isinstance(estado_motor, dict):
@@ -495,8 +470,7 @@ def _unificada_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, Any]:
     @param dados Conteúdo do catálogo público (`formato` FORMATO_CATALOGO_PUBLICO): `producoes` com `familia`, `modo`,
            `vagas`, `contexto`, `motor_dll`, `cabe` e `motivo` de cada código, e `padroes` (`<familia>:<modo>` →
            código).
-    @return dict `{formato, producoes, producao_padrao_por_modelo}`; cada produção ganha `modelo` (id público) e
-            `lado` LADO_PUBLICO.
+    @return dict `{formato, producoes, producao_padrao_por_modelo}`; cada produção ganha `modelo` (id público).
     @throws ValueError produção com campo obrigatório ausente ou de tipo errado: o catálogo é gerado pela CLI, e um
             arquivo fora da forma é erro, não lista vazia.
     @llmdoc Produção de família ou modo sem entrada em MODELOS_CATALOGO fica de fora, com o motivo no stderr.
@@ -511,7 +485,7 @@ def _unificada_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, Any]:
         if modelo is None:
             print(f"catalogo_modelos: public production {codigo} has no model in the catalog", file=sys.stderr)
             continue
-        producoes[codigo] = dict(cfg, modelo=modelo, lado=LADO_PUBLICO)
+        producoes[codigo] = dict(cfg, modelo=modelo)
     padroes = {}
     for chave, codigo in (dados.get("padroes") or {}).items():
         familia, _, modo = str(chave).partition(":")
@@ -548,7 +522,7 @@ def _perfis_do_catalogo_publico(dados: dict[str, Any]) -> dict[str, dict[str, An
                 continue
             perfis.append({"id": id_perfil(cfg["vagas"], cfg["contexto"]), "slots": cfg["vagas"],
                            "context": cfg["contexto"], "label": profile_label(cfg["vagas"], cfg["contexto"]),
-                           "production": codigo, "side": LADO_PUBLICO, "switchable": True, "on_trial": False,
+                           "production": codigo, "switchable": True, "on_trial": False,
                            "default": codigo == padrao})
         if not perfis and not indisponiveis:
             indisponiveis.append({"production": None, "reason": f"not downloaded, or its engine is not installed: run "
@@ -573,15 +547,15 @@ class ControladorTrocaModelo:
         self,
         caminho_catalogo: Path | str | None = None,
         caminho_estado: Path | str | None = None,
-        executor: Callable[[dict[str, Any], str, str, Path], None] | None = None,
+        executor: Callable[[dict[str, Any], str], None] | None = None,
         habilitar_troca: bool | None = None,
     ) -> None:
         """Inicializa o controlador com caminhos e executor opcionais.
 
         @param caminho_catalogo Caminho do catálogo público da troca (None usa `NAPKIN_CATALOG_PATH`).
         @param caminho_estado Caminho para `troca-modelo-estado.json` (None usa o padrão do clone).
-        @param executor Callback `(entrada, rotulo, pasta_exec, caminho_estado) -> None` para lançar a troca; None
-               encerra o servidor para o `napkin serve` a fazer (`_disparar_troca_publica`).
+        @param executor Callback `(entrada, rotulo) -> None` para lançar a troca (parâmetro para teste); None encerra
+               o servidor para o `napkin serve` a fazer (`_disparar_troca_publica`).
         @param habilitar_troca Força habilitar/desabilitar a troca; None habilita no Windows, quando há executor ou sob
                o `napkin serve` (VARIAVEL_LANCADOR).
         @return None
@@ -590,7 +564,7 @@ class ControladorTrocaModelo:
                 a conclusão não voltar atrás se o motor entrar em erro antes de o `napkin serve` regravar o arquivo.
         """
         self._caminho_catalogo = Path(caminho_catalogo) if caminho_catalogo is not None else _caminho_catalogo_padrao()
-        self._caminho_estado = Path(caminho_estado) if caminho_estado is not None else _caminho_estado_padrao()
+        self._caminho_estado = Path(caminho_estado) if caminho_estado is not None else CAMINHO_ESTADO
         self._executor = executor
         if habilitar_troca is None:
             self.enabled = executor is not None or os.name == "nt" or os.environ.get(VARIAVEL_LANCADOR) == "1"
@@ -602,6 +576,7 @@ class ControladorTrocaModelo:
         self._fila_reservada = False
         self._cache_perfis: tuple[Any, float, dict[str, dict[str, Any]]] | None = None
         self._leitura_vazia: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._falha_catalogo: str | None = None
         self._troca_pedida: dict[str, Any] | None = None
         self._conclusao_vista: tuple[Any, Any] | None = None
         self._modelos_por_producao: dict[str, tuple[Any, str | None, tuple[str, str] | None,
@@ -622,14 +597,12 @@ class ControladorTrocaModelo:
         """
         return recusa_modelo_legado(model) or recusa_modelo_nao_servido(model, state, self)
 
-    def _disparar_troca_publica(self, entrada: dict[str, Any], rotulo: str, pasta_exec: str,
-                                caminho_estado: Path) -> None:
+    def _disparar_troca_publica(self, entrada: dict[str, Any], rotulo: str) -> None:
         """Encerra o servidor para o `napkin serve` trocar residente e configuração.
 
-        @param entrada Entrada validada do catálogo. @param rotulo Nome da troca.
-        @param pasta_exec Não usado (a troca pública registra no console do `napkin serve`).
-        @param caminho_estado Arquivo de estado já gravado pelo `solicitar` com o destino.
-        @throws ErroTrocaModelo 501 servidor que não roda sob o `napkin serve`.
+        @param entrada Entrada validada do catálogo (não usada: o destino já está no arquivo de estado).
+        @param rotulo Nome da troca (não usado, pelo mesmo motivo).
+        @throws ModelSwitchError 501 servidor que não roda sob o `napkin serve`.
         @llmdoc O `napkin serve` (o processo da CLI no console de quem o abriu) lê o destino do arquivo de estado, para e
                 sobe o residente quando o modelo ou o modo mudam, monta a configuração do perfil e sobe o servidor de novo
                 no mesmo console, gravando as fases no mesmo arquivo. A resposta 202 sai antes do encerramento, que passa
@@ -647,9 +620,9 @@ class ControladorTrocaModelo:
         @param somente_cache True devolve a última leitura boa sem tocar no disco; sem nenhuma, lê o disco no máximo
                uma vez a cada VALIDADE_PERFIS_S (entre as tentativas devolve a última leitura vazia); usado pelo
                `/api/state`, pelo SSE e pela reconciliação, que rodam a cada segundo.
-        @return dict `{id_modelo: {"perfis": [perfil...], "indisponiveis": [{"producao", "motivo"}...],
-                "producao_padrao": str | None}}`; cada perfil é `{id, vagas, contexto, rotulo, producao, lado, trocavel,
-                em_prova, padrao}`, em ordem de contexto crescente.
+        @return dict `{id_modelo: {"profiles": [perfil...], "unavailable": [{"production", "reason"}...],
+                "default_production": str | None}}`; cada perfil é `{id, slots, context, label, production, switchable,
+                on_trial, default}`, em ordem de contexto crescente.
         @llmdoc Os perfis saem do catálogo público (`_perfis_do_catalogo_publico`): cada produção do modelo é um
                 perfil, a que não cabe na memória livre fica em `indisponiveis` com o motivo, e a padrão é a dos
                 `padroes` do catálogo. Cache de VALIDADE_PERFIS_S, invalidado quando o `mtime` do arquivo do catálogo
@@ -707,7 +680,7 @@ class ControladorTrocaModelo:
         @llmdoc A verdade é o estado do motor, não o catálogo: um perfil que subiu fora do catálogo aparece como
                 está, para a interface mostrar e nunca esconder a mudança. A produção viva é a do modelo vivo (que já
                 distingue o `-fast` pelo `gdn_mxfp4`) com o mesmo perfil e, quando o motor publica a DLL em
-                `active_model` (`dll_pasta` e `dll`, o `MotorReal`), a mesma DLL (`chave_dll` do `motor_dll` da
+                `active_model` (`dll_dir` e `dll`, o `MotorReal`), a mesma DLL (`chave_dll` do `motor_dll` da
                 produção). É identificação, não recusa: sem casamento, `producao` sai None, e a troca pedida para o
                 modelo dispara em vez de responder "já ativo" para a produção errada. Motor sem DLL publicada
                 (simulado) casa só pelo perfil.
@@ -851,7 +824,7 @@ class ControladorTrocaModelo:
             return guardado[1], guardado[2], guardado[3]
         modelo = dll = perfil = None
         cfg = self._ler_producoes_unificada().get(producao)
-        if isinstance(cfg, dict) and cfg.get("lado") == LADO_PUBLICO:
+        if cfg is not None:
             modelo, dll = cfg["modelo"], chave_dll(cfg["motor_dll"])
             perfil = {"id": id_perfil(cfg["vagas"], cfg["contexto"]),
                       "label": profile_label(cfg["vagas"], cfg["contexto"])}
@@ -866,7 +839,7 @@ class ControladorTrocaModelo:
         @throws TypeError estado do motor que não é dicionário (`motor_saudavel`); OSError leitura do arquivo de
                 estado que falhou (`ler_estado_troca`).
         @llmdoc Ponto único da reconciliação para todas as rotas (`/api/state`, SSE `/api/metrics`,
-                `/api/model/switch`, `/api/models`) e para a conferência de troca concorrente do `solicitar`:
+                `/api/model/switch`, `/api/models`) e para a conferência de troca concorrente do `request_switch`:
                 a mesma troca nunca aparece concluída numa rota e em andamento noutra.
         """
         perfil_ativo_atual = self.active_profile(state)["id"]
@@ -878,17 +851,27 @@ class ControladorTrocaModelo:
 
         @return Dicionário do catálogo na forma interna (`_unificada_do_catalogo_publico`), ou `{}` se o arquivo não
                 existir, não ler ou não for do formato FORMATO_CATALOGO_PUBLICO.
-        @llmdoc Leitura somente-consulta; falha de leitura não derruba `/v1/models` nem `/api/models`. Uma leitura
-                só dá as produções e a produção padrão de cada modelo (CHAVE_PRODUCAO_PADRAO) do mesmo instante.
+        @llmdoc Leitura somente-consulta; falha de leitura não derruba `/v1/models` nem `/api/models`, mas sai no
+                `stderr` uma vez por motivo (as leituras se repetem a cada poucos segundos). Uma leitura só dá as
+                produções e a produção padrão de cada modelo (CHAVE_PRODUCAO_PADRAO) do mesmo instante.
         """
+        if not self._caminho_catalogo.is_file():
+            return {}
         try:
-            if self._caminho_catalogo.is_file():
-                dados = json.loads(self._caminho_catalogo.read_text(encoding="utf-8"))
-                if isinstance(dados, dict) and dados.get("formato") == FORMATO_CATALOGO_PUBLICO:
-                    return _unificada_do_catalogo_publico(dados)
-        except (OSError, ValueError, TypeError):
-            pass
-        return {}
+            dados = json.loads(self._caminho_catalogo.read_text(encoding="utf-8"))
+            if not isinstance(dados, dict) or dados.get("formato") != FORMATO_CATALOGO_PUBLICO:
+                raise ValueError(f"not in the {FORMATO_CATALOGO_PUBLICO} format")
+            unificada = _unificada_do_catalogo_publico(dados)
+        except (OSError, ValueError, TypeError) as erro:
+            falha = f"{type(erro).__name__}: {erro}"
+            if falha != self._falha_catalogo:
+                self._falha_catalogo = falha
+                print(f"napkin.server: cannot read the switch catalog {self._caminho_catalogo} ({falha}); "
+                      "live model and profile switching has no options until it is readable",
+                      file=sys.stderr, flush=True)
+            return {}
+        self._falha_catalogo = None
+        return unificada
 
     def _ler_producoes_unificada(self) -> dict[str, dict[str, Any]]:
         """Lê a seção `producoes` do catálogo da troca quando disponível no disco.
@@ -908,18 +891,18 @@ class ControladorTrocaModelo:
                conhece (a reconciliação então só compara o modelo).
         @param dll_viva DLL do motor vivo (`chave_dll_viva`), ou None quando o motor não a publica: com ela, a troca
                só conclui quando a DLL viva é a da produção do arquivo (`_modelo_e_dll_da_producao`), a mesma regra do
-               `perfil_ativo`.
+               `active_profile`.
         @param saudavel Saúde do motor vivo (`motor_saudavel`), obrigatória: sem valor padrão, a saúde nunca é
-               presumida. Falsa, a troca com o destino já no ar fica em `aguardando_saude`, salvo a troca que este
+               presumida. Falsa, a troca com o destino já no ar fica em `waiting_for_health`, salvo a troca que este
                processo já deu como concluída (`_conclusao_vista`), que não volta atrás.
         @return Dicionário `{em_andamento, fase, modelo, producao, perfil, perfil_rotulo, rotulo, erro,
                 atualizado_em}`.
         @throws OSError leitura do arquivo de estado que falhou: a reserva da fila fica como está.
         @llmdoc Protegida por `self._trava` (RLock) para nunca liberar a reserva da fila durante a janela entre
-                `reserve_switch` e `_gravar_estado_troca` em `solicitar`. As rotas chamam pelo
-                `estado_troca`, que dá os quatro dados vivos de uma vez. Se o arquivo indicar `em_andamento` e o
-                modelo, o perfil e a DLL ativos já forem o destino com o motor saudável, devolve `concluido`; com o
-                motor em erro, a troca segue em andamento na fase `aguardando_saude` até ele sair do erro, o
+                `reserve_switch` e `_gravar_estado_troca` em `request_switch`. As rotas chamam pelo
+                `switch_state`, que dá os quatro dados vivos de uma vez. Se o arquivo indicar `em_andamento` e o
+                modelo, o perfil e a DLL ativos já forem o destino com o motor saudável, devolve `done`; com o
+                motor em erro, a troca segue em andamento na fase `waiting_for_health` até ele sair do erro, o
                 `napkin serve` regravar o arquivo ou a marca expirar. A conclusão é conferida antes da expiração, para
                 uma troca concluída e lenta não aparecer como expirada. Arquivo cujo conteúdo não é um objeto JSON em
                 UTF-8, ou com troca em andamento sem `atualizado_em` ISO-8601 (que nunca expiraria), sai como
@@ -928,7 +911,7 @@ class ControladorTrocaModelo:
                 estragado, não gravação pela metade. O modelo e o perfil de destino vêm da `producao` do arquivo
                 (`_destino_da_producao`), a referência que o `napkin serve` mantém ao regravá-lo: numa troca de perfil
                 do mesmo modelo, o modelo vivo já é o destino antes da troca e só o perfil diz que ela concluiu. Se o
-                catálogo não resolver o perfil dessa produção, vale o perfil guardado em memória pelo `solicitar`
+                catálogo não resolver o perfil dessa produção, vale o perfil guardado em memória pelo `request_switch`
                 deste processo (o que segura a reserva da fila), para a reserva nunca cair só porque o modelo bate.
         """
         base = {
@@ -1012,7 +995,7 @@ class ControladorTrocaModelo:
         """Libera a reserva da fila de geração quando a troca termina, falha ou expira.
 
         @return None
-        @llmdoc Idempotente; usada no caminho de erro de `solicitar` e na reconciliação de `ler_estado_troca`.
+        @llmdoc Idempotente; usada no caminho de erro de `request_switch` e na reconciliação de `ler_estado_troca`.
         """
         reservada, self._fila_reservada = self._fila_reservada, False
         if reservada:
@@ -1023,7 +1006,7 @@ class ControladorTrocaModelo:
         """Lê o `atualizado_em` de uma troca em andamento.
 
         @param instante_iso Valor de `atualizado_em` do arquivo de estado.
-        @return datetime com fuso (sem fuso no texto, vale UTC, como o `isoformat` do servidor antigo gravava).
+        @return datetime com fuso (sem fuso no texto, vale UTC).
         @throws ValueError instante ausente ou fora do ISO-8601: sem ele a troca não poderia expirar.
         @llmdoc O servidor e o `napkin serve` gravam `datetime.isoformat()` em UTC, lido por
                 `datetime.fromisoformat`; um instante com outro fuso (`2026-12-10T15:28:14-03:00`) também é aceito.
@@ -1039,7 +1022,7 @@ class ControladorTrocaModelo:
         @param instante_iso `atualizado_em` da troca em andamento, já validado na leitura (`_instante_troca`).
         @return True se a marca estiver vencida.
         @throws ValueError instante ausente ou inválido (`_instante_troca`).
-        @llmdoc Evita travamento permanente se um processo externo for interrompido antes do trap EXIT.
+        @llmdoc Evita travamento permanente se um processo externo for interrompido.
         """
         idade = datetime.now(timezone.utc) - self._instante_troca(instante_iso).astimezone(timezone.utc)
         return idade.total_seconds() > EXPIRACAO_TROCA_S
@@ -1067,8 +1050,7 @@ class ControladorTrocaModelo:
                 `unavailable_profiles` (produções do modelo que não são oferecidas, com o motivo). `max_context` e
                 `slots` são os vivos no modelo ativo e, nos outros, os do perfil padrão do catálogo (os declarados
                 em MODELOS_CATALOGO sem ele). `production` é a produção padrão do modelo no catálogo
-                (CHAVE_PRODUCAO_PADRAO) e `cradle`, o berço dela quando a entrada o traz; sem produção padrão, os dois
-                saem None e o modelo só fica `available` se for o ativo.
+                (CHAVE_PRODUCAO_PADRAO); sem produção padrão, sai None e o modelo só fica `available` se for o ativo.
         """
         ativo_id = id_modelo_ativo(state)
         ativo_modo = modo_gdn_mxfp4_do_estado(state)
@@ -1086,8 +1068,7 @@ class ControladorTrocaModelo:
             dados_perfis = perfis_catalogo.get(base["id"],
                                                {"profiles": [], "unavailable": [], "default_production": None})
             producao_padrao = dados_perfis["default_production"]
-            prod_cfg = producoes.get(producao_padrao) if producao_padrao is not None else None
-            disponivel = bool(eh_ativo or prod_cfg is not None)
+            disponivel = eh_ativo or producao_padrao in producoes
             perfis = [dict(p, active=eh_ativo and p["id"] == perfil_vivo["id"]) for p in dados_perfis["profiles"]]
             padrao = next((p for p in perfis if p["default"]), None)
             contexto = (
@@ -1106,7 +1087,6 @@ class ControladorTrocaModelo:
                 "family": base["family"],
                 "owned_by": base["owned_by"],
                 "production": producao_padrao,
-                "cradle": prod_cfg.get("berco") if isinstance(prod_cfg, dict) else None,
                 "description": base["description"],
                 "active": eh_ativo,
                 "available": disponivel,
@@ -1133,7 +1113,6 @@ class ControladorTrocaModelo:
                 "family": ativo_id.lower().replace(" ", "-"),
                 "owned_by": "qwen",
                 "production": None,
-                "cradle": None,
                 "description": "Active model loaded in the engine",
                 "active": True,
                 "available": True,
@@ -1201,7 +1180,7 @@ class ControladorTrocaModelo:
                `context`.
         @return Tupla `(status_http, corpo_json)`: 200 se modelo e perfil já ativos, 202 se troca disparada; o corpo
                 traz `model`, `production`, `profile` e `profile_label` do destino.
-        @throws ErroTrocaModelo 400 (modelo, perfil ou produção inválidos, ou modelo sem produção padrão no
+        @throws ModelSwitchError 400 (modelo, perfil ou produção inválidos, ou modelo sem produção padrão no
                 catálogo, em qualquer perfil), 409 (motor ocupado ou troca em curso), 501 (troca desabilitada, ou
                 servidor fora do `napkin serve`), 500 (falha).
         @llmdoc Nunca executa troca se houver geração em curso (`in_flight > 0`), fila pendente ou troca concorrente.
@@ -1230,7 +1209,7 @@ class ControladorTrocaModelo:
             ativo_modo = modo_gdn_mxfp4_do_estado(estado_motor)
             perfil_vivo = self.active_profile(estado_motor, somente_cache=False)
             mesmo_modelo = ativo_id.lower() == entrada["id"].lower() and _modo_pertence_a_entrada(ativo_modo, entrada)
-            # Já ativo só com a mesma produção viva quando o motor publica a DLL (`casado_por_dll`): sem perfil pedido,
+            # Já ativo só com a mesma produção viva quando o motor publica a DLL (`matched_by_dll`): sem perfil pedido,
             # a viva tem de ser um perfil do catálogo do modelo; com perfil pedido, a produção dele. Sem DLL publicada
             # (motor simulado), vale só o perfil.
             por_dll = perfil_vivo["matched_by_dll"]
@@ -1289,7 +1268,6 @@ class ControladorTrocaModelo:
             perfil_rotulo = perfil_pedido["label"]
             carimbo = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
             rotulo = f"chat{producao_destino.lower()}{carimbo[-6:]}-volta"
-            pasta_exec = f"/tmp/troca-modelo-{rotulo}"
             registro_estado = {
                 "em_andamento": True,
                 "fase": "iniciando",
@@ -1312,7 +1290,7 @@ class ControladorTrocaModelo:
             executor = self._executor if self._executor is not None else self._disparar_troca_publica
 
         try:
-            executor(destino, rotulo, pasta_exec, self._caminho_estado)
+            executor(destino, rotulo)
         except Exception as erro:
             with self._trava:
                 try:
@@ -1370,7 +1348,7 @@ class ControladorTrocaModelo:
         @param corpo JSON do pedido: `model` (ou `id`), ou `production`; e, opcional, `profile` (`4x131072`) ou `slots`
                e/ou `context`.
         @return tupla `(entrada do catálogo, perfil ou None)`; perfil None quando o pedido não escolhe perfil.
-        @throws ErroTrocaModelo 400 modelo ou produção desconhecidos, produção que não é perfil oferecido do modelo
+        @throws ModelSwitchError 400 modelo ou produção desconhecidos, produção que não é perfil oferecido do modelo
                 dela, `production` junto de `model` ou de perfil (`profile`, `slots` ou `context`), perfil malformado,
                 perfil pedido com mais de uma vaga e contexto acima de 262.144 (`motivo_regra_contexto`), ou perfil
                 que o modelo não tem (a mensagem lista os perfis do modelo).
@@ -1426,15 +1404,12 @@ class ControladorTrocaModelo:
         if len(candidatos) == 1:
             return entrada, candidatos[0]
         if not candidatos and vagas_pedidas is not None and contexto_pedido is not None:
-            sufixo = f"-{vagas_pedidas}x{contexto_pedido}"
+            sufixo = f":{vagas_pedidas}x{contexto_pedido}"
             indisponiveis = self._perfis_catalogo().get(entrada["id"], {}).get("unavailable", [])
             for item in indisponiveis:
-                prod = item.get("production")
-                if ((isinstance(prod, str) and prod.endswith(sufixo))
-                        or (item.get("slots") == vagas_pedidas and item.get("context") == contexto_pedido)):
-                    motivo_indisp = item.get("reason") or "does not fit the free memory"
+                if (item["production"] or "").endswith(sufixo):
                     raise ModelSwitchError(400, f"Profile {vagas_pedidas}x{contexto_pedido} is not available for "
-                                               f"{entrada['id']}: {motivo_indisp}")
+                                               f"{entrada['id']}: {item['reason']}")
             if vagas_pedidas != 1 and contexto_pedido > CONTEXTO_MAXIMO_VARIAS_VAGAS:
                 raise ModelSwitchError(400, motivo_regra_contexto(vagas_pedidas, contexto_pedido) + ".")
         disponiveis = ", ".join(f"{p['id']} ({p['label']})" for p in perfis) or "none registered"

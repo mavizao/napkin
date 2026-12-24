@@ -6,9 +6,8 @@
  * reorganizar somente os leitores iniciais do estado no caminho blocado, reconstruindo os bits nas vias originais.
  * @package megakernel.native.gfx1151.prefill_recorrencias
  * @llmdoc recorrer_cabeca_lotes faz, elemento a elemento, as mesmas operações FP32
- *   na mesma ordem de f3_gdn::recorrencia_cabeca<T,4> (referência da bancada e das
- *   provas), com as contrações já fixadas na produção. Muda só onde cada conta
- *   roda: as 4 partes de k de uma coluna V ficam nas 4 lanes de uma quadra da mesma
+ *   na mesma ordem da recorrência do decode, com as contrações já fixadas. Muda só onde
+ *   cada conta roda: as 4 partes de k de uma coluna V ficam nas 4 lanes de uma quadra da mesma
  *   wave e somam por DPP na ordem das partes, sem LDS nem barreira por token; cada
  *   quadra leva COLUNAS_POR_VIA_GDN colunas, que dividem as leituras de q/k na LDS
  *   e o custo fixo por token; k fica em registradores entre Sᵀk e a atualização,
@@ -33,10 +32,9 @@
  *   produção qkv|z|b|a. Estado e históricos da conv ficam em registradores do
  *   primeiro ao último token do lançamento, o que equivale bit a bit a gravar e reler
  *   esses valores FP32. O estado plano e dois históricos são temporários privados;
- *   o estado de produção só muda na exportação final. Sem observação: três kernels
- *   por camada (importação, recorrência, exportação). Com a observação HOST opt-in,
- *   a recorrência é cortada nas fronteiras de janela do mapa de subetapas, que só
- *   notifica pontos predeterminados, sem instrumentar o corpo numérico.
+ *   o estado de produção só muda na exportação final: três kernels
+ *   por camada (importação, recorrência, exportação), com a recorrência em dois
+ *   lançamentos quando a projeção de saída se sobrepõe a ela.
  *   A projeção blocada mantém os canais lógicos qkv|z|b|a e todos os floats, no mesmo banco.
  *   Somente as cargas cruas usam a bijeção do produtor, com inicio somado ao token local
  *   antes do mapeamento; importação, conv, portas, estado, saída e exportação não mudam.
@@ -51,8 +49,7 @@
  *   shuffle inteiro os mesmos bits à posição privada e à via originais antes do primeiro uso FP.
  *   S_global e os escritores finais permanecem originais. Essa carga ocorre uma vez por
  *   lançamento/faixa, sem garantir emissão agrupada, custo exclusivo ou ganho; o caminho linear não muda.
- *   Nos despachos elegíveis (qualquerPosicao ativo nos executores de produção para m >= 256 com GDN_F3, ou bloco
- *   M2048 sem ela; falso restringe à posição 4096) blocado e sobreposto sem registros vivos,
+ *   Nos blocos com m >= 256, projeção blocada, saída sobreposta e sem registros vivos,
  *   a primeira faixa lê checkpoint/anel diretamente e a segunda faixa escreve o estado final nesses bancos.
  *   Entre as duas, o estado plano e o histórico privado mantêm os mesmos bits e a mesma fronteira de despacho.
  *   Nesse mesmo recorte as duas faixas rodam com 60 CTAs
@@ -66,14 +63,11 @@
  *   Nos extremos fundidos, a saída do lote anterior, as escalas L2 e as sigmoides
  *   de s_v do lote corrente saem num só trecho reto depois da barreira (fundir_pos_barreira_gdn), com uma guarda
  *   única para os quocientes; a saída do último lote sai depois do laço. As contas e os bits não mudam.
- *   Nos modelos com a propriedade propriedades_modelo::GDN_F3, as cargas de V dos extremos fundidos, a saída o, as
- *   somas e as sigmoides de s_v andam em pares float2, as portas a/b são lidas só pela onda das portas e o recorte
- *   dos extremos fundidos vale para toda metade sobreposta não nula; sem ela, as cargas e gravações são escalares e o
- *   recorte vale só em blocos de 2048 tokens. As contas são as mesmas nos dois casos.
+ *   As cargas de V dos extremos fundidos, a saída o, as somas e as sigmoides de s_v andam em pares float2, e as portas
+ *   a/b são lidas só pela onda das portas.
  */
 #pragma once
 #include "contrato_blocos.h"
-#include "../prefill_grande/observacao_subetapas_prefill.h"
 #include "../f3_gdn/gdn_w8a16.h"
 #include "../prefill_denso/gemm_denso.h"
 #include "../dimensoes_modelo.h"
@@ -260,7 +254,7 @@ struct EscalasLoteGDN {
  * Barreira de bloco que ordena só a LDS.
  * @return void
  * @throws Não lança.
- * @llmdoc s_waitcnt lgkmcnt(0) + s_barrier, como b_ativ_hc.h: as cargas globais
+ * @llmdoc s_waitcnt lgkmcnt(0) + s_barrier: as cargas globais
  *   do lote seguinte continuam em voo, ao contrário do __syncthreads, que drena
  *   vmcnt e invalida o GL0. A recorrência não lê dado global escrito por outra wave
  *   durante o kernel, então só a LDS precisa de ordem.
@@ -543,8 +537,7 @@ __device__ __forceinline__ constexpr int posicao_s_gdn(int coluna, int r) {
  *   src0 escalar (SGPR) nas duas metades do v_dual_mul, sem cópia em VGPR. Registradores
  *   fixos com restrição de operando: o compilador põe e lê os valores neles; s_delay_alu pela
  *   dependência mais próxima, como o compilador faria. O mapa termina em v239: com 240 VGPRs
- *   o kernel mantém a ocupação 6 (granularidade 24 no gfx1151). Texto gerado e conferido por
- *   gerar_asm_vopd.py da frente gdn-recorrencia-r10.
+ *   o kernel mantém a ocupação 6 (granularidade 24 no gfx1151).
  */
 __device__ __forceinline__ void avancar_fase1_gdn(Tupla8GDN (&blocoS)[BLOCOS_S_GDN], const Tupla4GDN (&k4)[FATIA_GDN / 4],
                                                    float decai, float& kv0, float& kv1) {
@@ -670,7 +663,7 @@ __device__ __forceinline__ void avancar_fase1_gdn(Tupla8GDN (&blocoS)[BLOCOS_S_G
  * @llmdoc As quatro operações da forma escalar, na mesma ordem, uma por par: kv·(−escala_k) (= −(kv·escala_k)
  *   bit a bit: o sinal do produto é o xor dos sinais), fmac com somaV·sigmoide (a fma de somaV, sigmoide e o
  *   acumulador), ·β e ·escala_k. erro0 em v104 e erro1 em v107 (paridades distintas, exigência do VOPD para o último
- *   par), onde a fase 2 os lê. Texto gerado e conferido por gerar_asm_vopd.py da frente gdn-recorrencia-r10.
+ *   par), onde a fase 2 os lê.
  */
 __device__ __forceinline__ void calcular_erro_gdn(float kv0, float kv1, const Tupla4GDN& quadra, float negEscalaK,
                                                   float beta, float escalaK, float& erro0, float& erro1) {
@@ -1073,22 +1066,16 @@ __device__ __forceinline__ void recorrer_cabeca_lotes(const float* __restrict__ 
                     // As vias da onda têm o mesmo papel; só ondas de q fazem a conv de V.
                     const bool ondaConvoluiV = int(__builtin_amdgcn_readfirstlane(x)) < DIM;
                     if (ondaConvoluiV) {
-                        if constexpr (propriedades_modelo::GDN_F3) {
 #pragma unroll
-                            for (int paridade = 0; paridade < 2; ++paridade) {
-                                float brutosVParidade[4];
-                                const uint32_t primeiroToken = inicioProjecao + t0 + uint32_t(paridade);
-                                const size_t posicaoCanalV = prefill_denso::posicao_projecao_GDN_blocada(
-                                    primeiroToken, uint32_t(canalV), uint32_t(f3_gdn::LINHAS_IN));
-                                __builtin_memcpy(brutosVParidade, proj + posicaoCanalV, sizeof(brutosVParidade));
+                        for (int paridade = 0; paridade < 2; ++paridade) {
+                            float brutosVParidade[4];
+                            const uint32_t primeiroToken = inicioProjecao + t0 + uint32_t(paridade);
+                            const size_t posicaoCanalV = prefill_denso::posicao_projecao_GDN_blocada(
+                                primeiroToken, uint32_t(canalV), uint32_t(f3_gdn::LINHAS_IN));
+                            __builtin_memcpy(brutosVParidade, proj + posicaoCanalV, sizeof(brutosVParidade));
 #pragma unroll
-                                for (int elemento = 0; elemento < 4; ++elemento)
-                                    c.brutoV[2 * elemento + paridade] = brutosVParidade[elemento];
-                            }
-                        } else {
-#pragma unroll
-                            for (int tt = 0; tt < LOTE_GDN; ++tt)
-                                c.brutoV[tt] = ler_canal(t0 + uint32_t(tt), uint32_t(canalV));
+                            for (int elemento = 0; elemento < 4; ++elemento)
+                                c.brutoV[2 * elemento + paridade] = brutosVParidade[elemento];
                         }
                     } else {
 #pragma unroll
@@ -1111,19 +1098,13 @@ __device__ __forceinline__ void recorrer_cabeca_lotes(const float* __restrict__ 
                     c.brutoV[tt] = ler_canal(token, uint32_t(canalV));
                 }
             }
-            if constexpr (propriedades_modelo::GDN_F3) {
-                if (__builtin_amdgcn_readfirstlane(onda) == PRIMEIRA_THREAD_PORTAS_GDN / ONDA) {
-                    const int linhaPortas = calculaPortas && tokenPortas < n ? tokenPortas : 0;
-                    c.a = ler_canal(t0 + uint32_t(linhaPortas), uint32_t(LINHA_A_PRODUCAO + h));
-                    c.b = ler_canal(t0 + uint32_t(linhaPortas), uint32_t(LINHA_B_PRODUCAO + h));
-                } else {
-                    c.a = 0.0f;
-                    c.b = 0.0f;
-                }
-            } else {
+            if (__builtin_amdgcn_readfirstlane(onda) == PRIMEIRA_THREAD_PORTAS_GDN / ONDA) {
                 const int linhaPortas = calculaPortas && tokenPortas < n ? tokenPortas : 0;
                 c.a = ler_canal(t0 + uint32_t(linhaPortas), uint32_t(LINHA_A_PRODUCAO + h));
                 c.b = ler_canal(t0 + uint32_t(linhaPortas), uint32_t(LINHA_B_PRODUCAO + h));
+            } else {
+                c.a = 0.0f;
+                c.b = 0.0f;
             }
             const uint32_t tokenZ = t0 + uint32_t(tokenSaida < n ? tokenSaida : n - 1);
 #pragma unroll
@@ -1435,30 +1416,18 @@ __device__ __forceinline__ void recorrer_cabeca_lotes(const float* __restrict__ 
                                              const float (&z)[SAIDAS_POR_VIA_GDN], float escalaQ, int slot)
         __attribute__((always_inline)) {
         constexpr int QUADRAS = ONDA / PARTES_GDN;
-        // Com GDN_F3 a saída o sai de dois pares float2 e serve à norma e à saída (oNorma); sem ela, oNorma e oSaida
-        // são lidos elemento a elemento. O vetor que o modelo não usa não gera código.
-        float oNorma[GRUPOS_NORMA_GDN], oSaida[SAIDAS_POR_VIA_GDN];
-        if constexpr (propriedades_modelo::GDN_F3) {
-            static_assert(ONDAS_SAIDA_POR_TOKEN_GDN == 1 && GRUPOS_NORMA_GDN == 4 && SAIDAS_POR_VIA_GDN == 4,
-                          "G2 optimization assumes 1 wave per output token (4 columns per lane)");
-            static_assert(SIGMOIDES_POR_VIA_GDN == 4 && C == 2, "G2 optimization assumes 4 sigmoids per lane and C == 2");
-            float2 parO0, parO1;
-            __builtin_memcpy(&parO0, &lds.quadraV[slotSaida][tokenSaida][via][C], sizeof(float2));
-            __builtin_memcpy(&parO1, &lds.quadraV[slotSaida][tokenSaida][via + ONDA][C], sizeof(float2));
-            oNorma[0] = parO0.x * escalaQ;
-            oNorma[1] = parO1.x * escalaQ;
-            oNorma[2] = parO0.y * escalaQ;
-            oNorma[3] = parO1.y * escalaQ;
-        } else {
-            const auto saida_o = [&](int coluna) __attribute__((always_inline)) {
-                return lds.quadraV[slotSaida][tokenSaida][coluna % METADE_COLUNAS_GDN][C + coluna / METADE_COLUNAS_GDN] *
-                       escalaQ;
-            };
-#pragma unroll
-            for (int i = 0; i < GRUPOS_NORMA_GDN; ++i) oNorma[i] = saida_o(i * ONDA + via);
-#pragma unroll
-            for (int m = 0; m < SAIDAS_POR_VIA_GDN; ++m) oSaida[m] = saida_o(primeiraColunaSaida + m * ONDA);
-        }
+        // A saída o sai de dois pares float2 e serve à norma e à saída.
+        static_assert(ONDAS_SAIDA_POR_TOKEN_GDN == 1 && GRUPOS_NORMA_GDN == 4 && SAIDAS_POR_VIA_GDN == 4,
+                      "one wave per output token (4 columns per lane)");
+        static_assert(SIGMOIDES_POR_VIA_GDN == 4 && C == 2, "4 sigmoids per lane and C == 2");
+        float oNorma[GRUPOS_NORMA_GDN];
+        float2 parO0, parO1;
+        __builtin_memcpy(&parO0, &lds.quadraV[slotSaida][tokenSaida][via][C], sizeof(float2));
+        __builtin_memcpy(&parO1, &lds.quadraV[slotSaida][tokenSaida][via + ONDA][C], sizeof(float2));
+        oNorma[0] = parO0.x * escalaQ;
+        oNorma[1] = parO1.x * escalaQ;
+        oNorma[2] = parO0.y * escalaQ;
+        oNorma[3] = parO1.y * escalaQ;
         const int tokenEscala = via % LOTE_GDN;
         const int ehQ = (via / LOTE_GDN) % 2;
         float norma = 0.f;
@@ -1468,24 +1437,15 @@ __device__ __forceinline__ void recorrer_cabeca_lotes(const float* __restrict__ 
         e.decai = lds.portas[slot][tokenEscala][0];
         e.beta = lds.portas[slot][tokenEscala][1];
         float somasV[SIGMOIDES_POR_VIA_GDN];
-        if constexpr (propriedades_modelo::GDN_F3) {
 #pragma unroll
-            for (int r = 0; r < SIGMOIDES_POR_VIA_GDN / 2; ++r) {
-                const int idx = via + ONDA * r;
-                const int tV = idx / QUADRAS;
-                const int qV = onda * QUADRAS + idx % QUADRAS;
-                float2 sv;
-                __builtin_memcpy(&sv, &lds.quadraV[slot][tV][qV][0], sizeof(float2));
-                somasV[2 * r] = sv.x;
-                somasV[2 * r + 1] = sv.y;
-            }
-        } else {
-#pragma unroll
-            for (int r = 0; r < SIGMOIDES_POR_VIA_GDN; ++r) {
-                const int indice = via + ONDA * r;
-                const int cl = indice % COLUNAS_POR_ONDA_GDN;
-                somasV[r] = lds.quadraV[slot][indice / COLUNAS_POR_ONDA_GDN][onda * QUADRAS + cl % QUADRAS][cl / QUADRAS];
-            }
+        for (int r = 0; r < SIGMOIDES_POR_VIA_GDN / 2; ++r) {
+            const int idx = via + ONDA * r;
+            const int tV = idx / QUADRAS;
+            const int qV = onda * QUADRAS + idx % QUADRAS;
+            float2 sv;
+            __builtin_memcpy(&sv, &lds.quadraV[slot][tV][qV][0], sizeof(float2));
+            somasV[2 * r] = sv.x;
+            somasV[2 * r + 1] = sv.y;
         }
         float soma = 0.f;
 #pragma unroll
@@ -1525,30 +1485,19 @@ __device__ __forceinline__ void recorrer_cabeca_lotes(const float* __restrict__ 
             e.escalaK = numerador / denominador;
         }
         e.escalaQ = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(e.escalaK), 0x160 + LOTE_GDN, 0xf, 0xf, false));
-        if constexpr (propriedades_modelo::GDN_F3) {
 #pragma unroll
-            for (int r = 0; r < SIGMOIDES_POR_VIA_GDN / 2; ++r) {
-                const int idx = via + ONDA * r;
-                const int tV = idx / QUADRAS;
-                const int qV = onda * QUADRAS + idx % QUADRAS;
-                const float2 iv = make_float2(inversoV[2 * r], inversoV[2 * r + 1]);
-                __builtin_memcpy(&lds.quadraV[slot][tV][qV][C], &iv, sizeof(float2));
-            }
-        } else {
-#pragma unroll
-            for (int r = 0; r < SIGMOIDES_POR_VIA_GDN; ++r) {
-                const int indice = via + ONDA * r;
-                const int cl = indice % COLUNAS_POR_ONDA_GDN;
-                lds.quadraV[slot][indice / COLUNAS_POR_ONDA_GDN][onda * QUADRAS + cl % QUADRAS][C + cl / QUADRAS] =
-                    inversoV[r];
-            }
+        for (int r = 0; r < SIGMOIDES_POR_VIA_GDN / 2; ++r) {
+            const int idx = via + ONDA * r;
+            const int tV = idx / QUADRAS;
+            const int qV = onda * QUADRAS + idx % QUADRAS;
+            const float2 iv = make_float2(inversoV[2 * r], inversoV[2 * r + 1]);
+            __builtin_memcpy(&lds.quadraV[slot][tV][qV][C], &iv, sizeof(float2));
         }
         if (tokenSaida < nSaida) {
 #pragma unroll
             for (int m = 0; m < SAIDAS_POR_VIA_GDN; ++m) {
                 const int coluna = primeiraColunaSaida + m * ONDA;
-                const float saida = (propriedades_modelo::GDN_F3 ? oNorma[m] : oSaida[m]) * fator * normwSaida[m] *
-                                    inversoZ[m];
+                const float saida = oNorma[m] * fator * normwSaida[m] * inversoZ[m];
                 y[size_t(t0Saida + uint32_t(tokenSaida)) * f3_gdn::DV + h * DIM + coluna] = f3_gdn::f32_para_bf16(saida);
             }
         }
@@ -1725,28 +1674,6 @@ recorrer_gdn_bloco_blocado(BuffersGDN buffers, const float* entrada, float* said
                                buffers.saida + size_t(inicio) * f3_gdn::DV, 1e-6f, rascunho, inicio);
 }
 
-/**
- * Executa uma das duas faixas com a origem ou o destino de estado direto na produção.
- * @param buffers bancos de produção e temporários da camada.
- * @param inicioHistorico posição do histórico antigo no anel.
- * @param inicio primeira linha local: zero na primeira faixa, 1024 na segunda.
- * @param tokens linhas da faixa (1024).
- * @return Nada.
- * @throws Nenhuma exceção no dispositivo; o executor confere o lançamento.
- * @llmdoc A primeira faixa lê checkpoint/anel e grava o plano e historico_b. A segunda lê esses
- *   temporários e grava checkpoint/anel. Os dois despachos usam a mesma instância do kernel.
- */
-static __global__ void __launch_bounds__(THREADS_GDN, ONDAS_POR_SIMD_GDN)
-recorrer_gdn_bloco_extremos_sobrepostos(BuffersGDN buffers, uint32_t inicioHistorico, uint32_t inicio, uint32_t tokens) {
-    __shared__ LDSRecorrenciaGDN rascunho;
-    const bool primeiraFaixa = inicio == 0;
-    recorrer_cabeca_lotes<true, true>(buffers.projecao, tokens, int(blockIdx.x), buffers.pesos,
-        primeiraFaixa ? buffers.historico_a : buffers.historico_b,
-        primeiraFaixa ? buffers.historico_b : buffers.historico_a,
-        buffers.estado_plano, buffers.saida + size_t(inicio) * f3_gdn::DV, 1e-6f, rascunho, inicio,
-        buffers.checkpoint, buffers.anel_conv, inicioHistorico);
-}
-
 /** CTAs do lançamento compactado: 5/4 das cabeças V (60 no Qwen3.8, 40 no Qwen4; R6 parametrizado). */
 inline constexpr uint32_t CTAS_COMPACTADAS_GDN = (uint32_t(dimensoes_modelo::GDN_CABECAS_V) * 5u) / 4u;
 /** WGP_ID (HW_ID1[13:10], dentro do SA) dos WGPs liberados: o último de cada um dos 4 SAs do gfx1151. */
@@ -1855,8 +1782,8 @@ __device__ __forceinline__ void recorrer_compactado_gdn(const BuffersGDN& buffer
  * @return Nada.
  * @throws Nenhuma exceção no dispositivo; o executor confere o lançamento.
  * @llmdoc Grade CTAS_COMPACTADAS_GDN, THREADS_GDN threads, ONDAS_POR_SIMD_GDN ondas por SIMD e a LDS do A. Cada
- *   cabeça roda recorrer_cabeca_lotes<true, true> com os mesmos argumentos do kernel dos extremos sobrepostos;
- *   só a origem do índice muda (bilhete em vez de blockIdx.x). Bilhete atômico só para escalonar dentro do kernel;
+ *   cabeça roda recorrer_cabeca_lotes<true, true>: a primeira faixa lê checkpoint/anel e grava o plano e
+ *   historico_b; a segunda lê esses temporários e grava checkpoint/anel. Bilhete atômico só para escalonar dentro do kernel;
  *   o programa continua estático (mesmos lançamentos, na mesma ordem, com grade fixa).
  */
 static __global__ void __launch_bounds__(THREADS_GDN, ONDAS_POR_SIMD_GDN)
@@ -1905,29 +1832,6 @@ inline void conferir_lancamento_gdn(hipError_t erro) {
 }
 
 /**
- * Janela do mapa de subetapas que tem marcas próprias de empacotamento e recorrência.
- * @param janela índice local da janela
- * @return verdadeiro para as janelas 0, 15 e 31
- * @throws Não lança.
- * @llmdoc As mesmas três janelas de FRONTEIRAS_SUBETAPAS_PREFILL.
- */
-inline bool janela_marcada_gdn(int32_t janela) {
-    return janela == 0 || janela == 15 || janela == 31;
-}
-
-/**
- * Primeira janela depois de `janela` antes da qual o mapa de subetapas tem uma marca.
- * @param janela índice local da janela corrente
- * @return início do próximo trecho observado, ou -1 se não há mais cortes
- * @throws Não lança.
- * @llmdoc Cortes antes das janelas 1, 15, 16, 31 e 32: os trechos ficam 0, 1–14,
- *   15, 16–30, 31 e o resto, os intervalos do mapa.
- */
-inline int32_t proximo_corte_gdn(int32_t janela) {
-    return janela < 1 ? 1 : janela < 15 ? 15 : janela < 16 ? 16 : janela < 31 ? 31 : janela < 32 ? 32 : -1;
-}
-
-/**
  * Lançador HOST da primeira metade da projeção de saída, chamado entre as duas metades da recorrência.
  * @llmdoc lancar recebe o contexto do executor, a
  *   primeira linha e a quantidade de linhas; deve enfileirar no mesmo fluxo um GEMM sem bit de
@@ -1949,28 +1853,11 @@ struct SobreposicaoSaidaGDN {
  * @return primeira linha da segunda metade (múltipla de 128), ou 0 quando o bloco não admite a sobreposição.
  * @throws Não lança.
  * @llmdoc Admite qualquer bloco com tokens >= 256: a primeira metade `((tokens / 2) / 128) * 128` fica múltipla
- *   de 128 (ladrilho do GEMM de saída sobreposto) e de 64 (janela do corte observado da recorrência), preservando
- *   1024 em M = 2048 e habilitando 896 em caudas como M = 1841 (segunda metade = 945). Bits iguais (δ = 0).
+ *   de 128 (ladrilho do GEMM de saída sobreposto): 1024 em M = 2048 e 896 em M = 1841 (segunda metade = 945).
  */
 inline uint32_t metade_sobreposicao_saida_gdn(uint32_t tokens) {
     const uint32_t metade = ((tokens / 2u) / 128u) * 128u;
     return (tokens >= 256u && metade >= 128u && tokens - metade >= 128u) ? metade : 0u;
-}
-
-/**
- * Forma de bloco que o recorte dos extremos fundidos aceita, a mesma no executor e na recorrência.
- * @param tokens tokens do bloco.
- * @return true quando o bloco admite o recorte fundido (e, com ele, a entrada GDN dividida).
- * @throws Não lança.
- * @llmdoc Nos modelos com propriedades_modelo::GDN_F3 (Flash-Next) vale qualquer bloco com
- *   metade_sobreposicao_saida_gdn não nula, inclusive a cauda M = 1841 (60a58d0d0); sem ela (Qwen4) só o bloco de
- *   2048 tokens, como na produção Qwen4. O executor (dividirEntradaGDN) e executar_gdn_bloco (recorteFundido) usam
- *   esta regra, para o executor nunca dividir a entrada de um bloco que a recorrência recusa (a K2b dividia a cauda
- *   no Qwen4 e o motor saía com código 2: "entrada GDN dividida fora do recorte dos extremos fundidos", 10/12/2026
- *   04:50).
- */
-inline bool forma_recorte_fundido_gdn(uint32_t tokens) {
-    return propriedades_modelo::GDN_F3 ? metade_sobreposicao_saida_gdn(tokens) != 0u : tokens == 2048u;
 }
 
 /**
@@ -1980,43 +1867,29 @@ inline bool forma_recorte_fundido_gdn(uint32_t tokens) {
  * @param controle controle somente dos registros aceitos
  * @param capacidade capacidade do anel ReplaySSM
  * @param fluxo stream exclusivo da camada
- * @param observacao vista HOST não possuidora das subfronteiras, vazia no default
  * @return quantidade de kernels enfileirados
  * @throws std::invalid_argument ligação ou controle inválidos antes do primeiro kernel
  * @throws std::runtime_error erro HIP imediato; não publicar controle
  * @llmdoc O executor enfileira o out_proj grande depois desta função no mesmo
- *   stream e publica controle_gdn_final somente após conclusão. Sem observação, a
- *   recorrência é um lançamento para o bloco inteiro. Com observação, ela é cortada
- *   nas janelas (de contrato.janela tokens) do mapa de subetapas, com as mesmas
- *   marcas e argumentos; "GDN_empacotamento_concluido" fica logo antes da
- *   recorrência da janela, sem kernel entre as duas. O corte só troca o histórico
- *   plano de lado e regrava/relê o estado F32 entre lançamentos: bits iguais.
+ *   stream e publica controle_gdn_final somente após conclusão. A
+ *   recorrência é um lançamento para o bloco inteiro.
  *   Não toca pesos densos, não aloca e não sincroniza a CPU.
- *   Com sobreposicao.lancar não nulo (só sem
- *   observação, na projeção blocada e com metade_sobreposicao_saida_gdn não nula), a recorrência vira
+ *   Com sobreposicao.lancar não nulo (metade_sobreposicao_saida_gdn não nula), a recorrência vira
  *   dois lançamentos [0, H) e [H, tokens) e sobreposicao.lancar(0, H) é chamado logo depois do segundo,
  *   antes da exportação. O segundo lançamento tem bit de barreira, então só começa depois do primeiro
  *   terminar; o GEMM sem barreira só é processado depois do segundo começar (despacho em ordem), logo
- *   depois de as linhas [0, H) da saída estarem completas. Na rota normal, a exportação com barreira espera os dois.
- *   No recorte com extremos fundidos, só a segunda faixa publica o estado e o K64 da segunda faixa assume
- *   a mesma espera pelos dois despachos anteriores. O primeiro K64 conserva o callback e não toca o estado.
+ *   depois de as linhas [0, H) da saída estarem completas. A exportação com barreira espera os dois.
  *   Com sobreposicao.lancarEntrada não nulo (o executor já lançou só a
  *   primeira metade da entrada), o recorte dos extremos fundidos vira: faixa 0 compactada (barreira), segunda
  *   metade da entrada sem barreira, faixa 1 compactada (barreira, espera as duas anteriores) e a primeira metade da
- *   saída sem barreira. Fora desse recorte, lancarEntrada não nulo é recusado por exceção antes de qualquer
+ *   saída sem barreira. O recorte exige projeção blocada, saída sobreposta e nenhum registro vivo; fora dele, lancarEntrada não nulo é recusado por exceção antes de qualquer
  *   lançamento, para nenhuma metade da entrada ficar sem lançar.
  * @param sobreposicao lançador da primeira metade da projeção de saída e, no recorte compactado, da segunda metade
  *   da entrada.
- * @param extremosFundidos autoriza os extremos diretos na camada elegível, sem alterar os demais chamadores.
- * @param qualquerPosicao habilita o recorte dos extremos fundidos em qualquer posição (sempre true nos executores de
- *   produção para m >= 256 com GDN_F3, ou M2048 sem ela); falso restringe à posição 4096 em testes focais.
  */
 inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buffers,
                                   ControleGDN controle, uint32_t capacidade, hipStream_t fluxo,
-                                  prefill_grande::ObservacaoSubetapasPrefill observacao = {}
-                                  , SobreposicaoSaidaGDN sobreposicao = {}, bool extremosFundidos = false,
-                                  bool qualquerPosicao = false
-                                  ) {
+                                  SobreposicaoSaidaGDN sobreposicao) {
     (void)controle_gdn_final(controle, capacidade);
     if (!contrato.tokens || contrato.tokens > 32768 || !contrato.janela || contrato.janela > JANELA_MAXIMA_BLOCO ||
         !buffers.projecao || !buffers.pesos.conv || !buffers.pesos.alog || !buffers.pesos.dtb ||
@@ -2026,63 +1899,33 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
         buffers.historico_a == buffers.historico_b || !buffers.saida ||
         buffers.estado_plano == buffers.checkpoint)
         throw std::invalid_argument("invalid large GDN binding");
-    // Forma do recorte dos extremos fundidos: a mesma regra do executor (forma_recorte_fundido_gdn).
-    const uint32_t metadeSobreposta = metade_sobreposicao_saida_gdn(contrato.tokens);
-    const bool recorteFundido = extremosFundidos && sobreposicao.lancar && !observacao.notificar &&
-        buffers.projecaoBlocada && (contrato.posicao == 4096 || qualquerPosicao) &&
-        forma_recorte_fundido_gdn(contrato.tokens) && controle.registros == 0;
+    const uint32_t metade = sobreposicao.lancar ? metade_sobreposicao_saida_gdn(contrato.tokens) : 0u;
+    if (sobreposicao.lancar && !metade)
+        throw std::invalid_argument("GDN output overlap requested outside the admitted shape");
     if (sobreposicao.lancarEntrada) {
-        if (!recorteFundido)
+        if (!metade || !buffers.projecaoBlocada || controle.registros != 0)
             throw std::invalid_argument("split GDN input outside the fused-ends cut");
-        const uint32_t metadeFundida = metadeSobreposta;
         const uint32_t inicioHistorico = uint32_t(controle.historico);
         hipLaunchKernelGGL(recorrer_gdn_bloco_extremos_compactados, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
-                          fluxo, buffers, inicioHistorico, 0u, metadeFundida);
+                          fluxo, buffers, inicioHistorico, 0u, metade);
         conferir_lancamento_gdn(hipGetLastError());
-        sobreposicao.lancarEntrada(sobreposicao.contextoEntrada, metadeFundida, contrato.tokens - metadeFundida);
+        sobreposicao.lancarEntrada(sobreposicao.contextoEntrada, metade, contrato.tokens - metade);
         hipLaunchKernelGGL(recorrer_gdn_bloco_extremos_compactados, dim3(CTAS_COMPACTADAS_GDN), dim3(THREADS_GDN), 0,
-                          fluxo, buffers, inicioHistorico, metadeFundida, contrato.tokens - metadeFundida);
+                          fluxo, buffers, inicioHistorico, metade, contrato.tokens - metade);
         conferir_lancamento_gdn(hipGetLastError());
-        sobreposicao.lancar(sobreposicao.contexto, 0, metadeFundida);
+        sobreposicao.lancar(sobreposicao.contexto, 0, metade);
         return 4;
-    }
-    if (recorteFundido) {
-        const uint32_t metadeFundida = metadeSobreposta;
-        const uint32_t inicioHistorico = uint32_t(controle.historico);
-        hipLaunchKernelGGL(recorrer_gdn_bloco_extremos_sobrepostos, dim3(f3_gdn::CABECAS_V), dim3(THREADS_GDN), 0, fluxo,
-                          buffers, inicioHistorico, 0u, metadeFundida);
-        conferir_lancamento_gdn(hipGetLastError());
-        hipLaunchKernelGGL(recorrer_gdn_bloco_extremos_sobrepostos, dim3(f3_gdn::CABECAS_V), dim3(THREADS_GDN), 0, fluxo,
-                          buffers, inicioHistorico, metadeFundida, contrato.tokens - metadeFundida);
-        conferir_lancamento_gdn(hipGetLastError());
-        sobreposicao.lancar(sobreposicao.contexto, 0, metadeFundida);
-        return 3;
     }
     const dim3 grade_estado(
         (dimensoes_modelo::GDN_CABECAS_V * dimensoes_modelo::GDN_DIM_CABECA * dimensoes_modelo::GDN_DIM_CABECA + 255) / 256);
     hipLaunchKernelGGL(importar_estado_gdn, grade_estado, dim3(256), 0, fluxo,
                       buffers, controle, capacidade);
     conferir_lancamento_gdn(hipGetLastError());
-    observacao.marcar("GDN_importacao_concluida");
-    const bool observada = observacao.notificar != nullptr;
     float* entrada = buffers.historico_a;
     float* saida = buffers.historico_b;
     uint32_t lancamentos = 1;
-    const uint32_t metade = sobreposicao.lancar && !observada ?
-        metade_sobreposicao_saida_gdn(contrato.tokens) : 0u;
-    if (sobreposicao.lancar && !metade)
-        throw std::invalid_argument("GDN output overlap requested outside the admitted shape without observation");
     for (uint32_t inicio = 0; inicio < contrato.tokens;) {
-        const int32_t janela = int32_t(inicio / contrato.janela);
-        uint32_t fim = contrato.tokens;
-        if (metade && inicio < metade) fim = metade;
-        if (observada) {
-            const int32_t corte = proximo_corte_gdn(janela);
-            if (corte >= 0 && uint64_t(corte) * contrato.janela < fim) fim = uint32_t(corte) * contrato.janela;
-            if (janela == 15) observacao.marcar("GDN_inicio_janela15", janela);
-            if (janela == 31) observacao.marcar("GDN_inicio_janela31", janela);
-            if (janela_marcada_gdn(janela)) observacao.marcar("GDN_empacotamento_concluido", janela);
-        }
+        const uint32_t fim = inicio < metade ? metade : contrato.tokens;
         if (buffers.projecaoBlocada)
             hipLaunchKernelGGL(recorrer_gdn_bloco_blocado, dim3(f3_gdn::CABECAS_V), dim3(THREADS_GDN), 0, fluxo,
                               buffers, entrada, saida, inicio, fim - inicio);
@@ -2090,7 +1933,6 @@ inline uint32_t executar_gdn_bloco(const ContratoBloco& contrato, BuffersGDN buf
             hipLaunchKernelGGL(recorrer_gdn_bloco, dim3(f3_gdn::CABECAS_V), dim3(THREADS_GDN), 0, fluxo,
                               buffers, entrada, saida, inicio, fim - inicio);
         conferir_lancamento_gdn(hipGetLastError());
-        if (observada && janela_marcada_gdn(janela)) observacao.marcar("GDN_recorrencia_concluida", janela);
         if (metade && inicio == metade) {
             sobreposicao.lancar(sobreposicao.contexto, 0, metade);
             ++lancamentos;

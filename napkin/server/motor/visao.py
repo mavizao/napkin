@@ -18,9 +18,8 @@ Responsabilidades:
   `<|vision_start|>` + N_patches/4 × `<|image_pad|>` + `<|vision_end|>`, e o texto do cliente que contém um token
   especial de visão escrito (`<|image_pad|>`, `<|vision_start|>`...) é tokenizado como texto comum, nunca como o token
   especial.
-- Calcular as posições M-RoPE de cada imagem e o deslocamento do RoPE do prompt (`posicoes_mrope`), pela regra do
-  `get_rope_index` do transformers, e a chave de identidade do prompt para o prefixo reaproveitado
-  (`chave_identidade`), em que a primeira posição de cada imagem carrega o hash dela.
+- Calcular o deslocamento do RoPE do prompt (`deslocamento_requisicao`) e a chave de identidade do prompt para o
+  prefixo reaproveitado (`chave_identidade`), em que a primeira posição de cada imagem carrega o hash dela.
 
 O processador oficial redimensiona pelo torchvision (`interpolate` bicúbico com antialias sobre uint8); aqui o mesmo
 kernel de ponto fixo (`_pesos_bicubico_aten_u8` + `reamostrar_bicubico`, filtro Keys `a = -0,5`, precisão `int16`) é
@@ -307,7 +306,7 @@ def _bf16_do_bloco(bloco: np.ndarray) -> bytes:
     @param bloco matriz float32 de `blocos_pixel_values`.
     @return bytes 2 bytes por valor.
     @llmdoc Arredondamento ao par mais próximo (o `.to(torch.bfloat16)` da referência); ponto único da conversão,
-            usado no envio (`bytes_bf16`) e no CRC-32 do hash (`_hash_conteudo`).
+            usado no envio (`bytes_bf16`) e no CRC-32 do hash (`_preparar_hash_e_bf16`).
     """
     import numpy as np
 
@@ -348,18 +347,6 @@ def _preparar_hash_e_bf16(imagem: ImagemPreparada) -> tuple[bytes, bytes | None]
             offset = fim
     hash_b = crc.to_bytes(4, "little") + resumo.digest()
     return hash_b, (bytes(buf) if buf is not None else None)
-
-
-def _hash_conteudo(imagem: ImagemPreparada) -> bytes:
-    """Hash de conteúdo da imagem: CRC-32 dos pixels BF16 enviados e BLAKE2b de 32 bits da grade e dos `pixel_values`.
-
-    @param imagem imagem preparada (o campo `hash` ainda vazio).
-    @return bytes 8 bytes (o uint64 little-endian de `ImagemPreparada.hash_inteiro`): os 4 primeiros são o CRC-32
-            (`zlib.crc32`) de `bytes_bf16`, os 32 bits baixos do inteiro; os 4 últimos, o BLAKE2b de 4 bytes da grade
-            e dos `pixel_values` float32, os 32 bits altos.
-    @llmdoc Delega a `_preparar_hash_e_bf16` para manter ponto único de cálculo e compatibilidade com testes diretos.
-    """
-    return _preparar_hash_e_bf16(imagem)[0]
 
 
 def preparar_rgb(rgb: np.ndarray, altura_original: int, largura_original: int) -> ImagemPreparada:
@@ -1067,12 +1054,11 @@ class ImagemNoPrompt:
 
     @llmdoc `inicio` é o índice, nos IDs do prompt, do primeiro token de imagem (`<|image_pad|>` no Qwen ou `[IMG]`
             no Pixtral); no Qwen ocupa `imagem.tokens` posições, no Pixtral ocupa `comprimento = h_m * (w_m + 1)`
-            posições incluindo `[IMG_BREAK]` e `[IMG_END]`. `rope` é a posição M-RoPE do eixo temporal (0 no Pixtral).
+            posições incluindo `[IMG_BREAK]` e `[IMG_END]`.
     """
 
     imagem: ImagemPreparada
     inicio: int
-    rope: int = 0
     comprimento: int | None = None
 
     @property
@@ -1089,63 +1075,11 @@ class ImagemNoPrompt:
 class PromptTokenizado:
     """IDs do prompt e as imagens que ele contém.
 
-    @llmdoc `imagens` na ordem do prompt, com `inicio` e `rope`; `deslocamento_rope` é a posição M-RoPE menos o
-            índice para o texto depois da última imagem e para todo o decode (o `rope_delta` do transformers); 0 sem
-            imagens.
+    @llmdoc `imagens` na ordem do prompt (`ImagemNoPrompt`).
     """
 
     ids: list
     imagens: tuple = ()
-    deslocamento_rope: int = 0
-
-
-def posicoes_mrope(imagens: list[ImagemNoPrompt]) -> tuple[list[ImagemNoPrompt], int]:
-    """Posição M-RoPE de cada imagem e o deslocamento do RoPE do prompt.
-
-    @param imagens imagens do prompt em ordem crescente de `inicio`, sem sobreposição.
-    @return tuple (imagens com `rope` preenchido, deslocamento do RoPE depois da última imagem).
-    @throws ValueError imagens fora de ordem ou sobrepostas.
-    @llmdoc Regra do `get_rope_index` do Qwen4Exp (transformers 5.19): o texto avança 1 por token nos três eixos; o
-            bloco de imagem que começa na posição p recebe T = p, H = p + linha e W = p + coluna do bloco de fusão;
-            depois dela a posição avança max(h, w)/2 e não o número de tokens. Com d o deslocamento acumulado antes
-            da imagem, p = inicio + d, e depois dela d += max(h, w)/2 − tokens. O texto entre duas imagens usa o d
-            da imagem seguinte; o texto depois da última e o decode usam o deslocamento devolvido.
-    """
-    deslocamento, saida, limite = 0, [], 0
-    for item in imagens:
-        if item.inicio < limite:
-            raise ValueError("prompt images out of order or overlapping")
-        _t, h, w = item.imagem.grade
-        saida.append(ImagemNoPrompt(item.imagem, item.inicio, item.inicio + deslocamento))
-        deslocamento += max(h, w) // FUSAO_ESPACIAL - item.imagem.tokens
-        limite = item.fim
-    return saida, deslocamento
-
-
-def posicoes_por_linha(total: int, imagens: tuple, deslocamento_rope: int) -> list[tuple[int, int, int]]:
-    """Posição (T, H, W) de cada linha do prompt, a partir das imagens e do deslocamento.
-
-    @param total número de IDs do prompt.
-    @param imagens imagens com `rope` preenchido (`posicoes_mrope`).
-    @param deslocamento_rope deslocamento depois da última imagem.
-    @return list[tuple[int, int, int]] uma posição por linha.
-    @llmdoc Referência em Python das posições do `get_rope_index`, conferida contra o oficial na prova; o servidor não
-            manda posições (o residente da V3 as calcula a partir das linhas `imagem` e soma a todas o d de
-            `deslocamento_requisicao`).
-    """
-    saida, proxima = [], 0
-    for linha in range(total):
-        while proxima < len(imagens) and imagens[proxima].fim <= linha:
-            proxima += 1
-        if proxima < len(imagens) and imagens[proxima].inicio <= linha:
-            item = imagens[proxima]
-            largura_blocos = item.imagem.grade[2] // FUSAO_ESPACIAL
-            indice = linha - item.inicio
-            saida.append((item.rope, item.rope + indice // largura_blocos, item.rope + indice % largura_blocos))
-        else:
-            d = imagens[proxima].rope - imagens[proxima].inicio if proxima < len(imagens) else deslocamento_rope
-            saida.append((linha + d,) * 3)
-    return saida
 
 
 @dataclass(frozen=True)
@@ -1181,7 +1115,7 @@ def deslocamento_requisicao(imagens: tuple) -> int:
     """O d da V3 de um prompt: Σ (h·w − max(h, w)) na grade do LLM.
 
     @param imagens imagens do prompt (`ImagemNoPrompt`).
-    @return int d (0 sem imagens), igual a −`deslocamento_rope` de `posicoes_mrope`.
+    @return int d (0 sem imagens), o oposto do `rope_delta` do transformers.
     @llmdoc O residente soma d a todas as posições M-RoPE da referência: o texto depois da última imagem fica com
             T = H = W = slot e o decode não muda.
     """
@@ -1331,7 +1265,7 @@ def montar_ids_prompt(mensagens: list[dict], renderizar: Callable[[list[dict], l
            lê do tokenizador, chamada só quando o prompt tem imagem (o checkpoint só de texto não precisa deles).
     @param ferramentas lista `tools` do template, ou None.
     @param prefixo_resposta começo forçado da resposta, acrescentado depois do prompt de geração.
-    @return PromptTokenizado IDs, imagens com `inicio` e `rope`, e o deslocamento do RoPE.
+    @return PromptTokenizado IDs e imagens com `inicio`.
     @throws ValueError template que não emitiu exatamente um trio por imagem, ou texto que sobrou com código de escape.
     @llmdoc Sem imagens e sem token de visão escrito em lugar nenhum, o caminho é o de sempre (`codificar` do texto
             inteiro): os IDs do texto puro não mudam. Senão: um código aleatório de 128 bits por chamada; cada token de
@@ -1370,5 +1304,4 @@ def montar_ids_prompt(mensagens: list[dict], renderizar: Callable[[list[dict], l
             no_prompt.append(ImagemNoPrompt(imagem, len(ids)))
             ids.extend([ids_visao.imagem] * imagem.tokens)
             ids.append(ids_visao.fim)
-    com_rope, deslocamento = posicoes_mrope(no_prompt)
-    return PromptTokenizado(ids, tuple(com_rope), deslocamento)
+    return PromptTokenizado(ids, tuple(no_prompt))

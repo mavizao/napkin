@@ -7,8 +7,7 @@
 //   3. rodar_motor_dll: põe as cópias dos HANDLE da troca como descritores padrão do processo, carrega a DLL, acha o
 //      símbolo do motor, roda o motor numa thread nova, descarrega a DLL e confere que ela saiu do processo.
 // @package megakernel.host_win
-// @llmdoc Usado pelo residente_pesos.hip e pelo lancador_motor.cpp. Nenhum teste desta árvore o exercita (não há
-//   pasta testes/troca_crt). Só Windows.
+// @llmdoc Usado pelo residente_pesos.hip. Só Windows.
 #pragma once
 #if !defined(_WIN32)
 #error "troca_win32.h: Windows only"
@@ -266,21 +265,16 @@ struct ResultadoDLL {
 };
 
 /**
- * Um ciclo completo do motor: descritores da troca, LoadLibrary, símbolo do motor, motor numa thread nova (ou na de
- * quem chama), FreeLibrary. Não confere versão nem fontes: residente e motor saem da mesma receita e do mesmo commit.
+ * Um ciclo completo do motor: descritores da troca, LoadLibrary, símbolo do motor, motor numa thread nova,
+ * FreeLibrary. Não confere versão nem fontes: residente e motor saem da mesma receita e do mesmo commit.
  *
  * @param dll caminho da DLL
  * @param copias cópias dos HANDLE de entrada, saída e erro da troca (passam a ser do motor quando ele carrega)
  * @param i interface da troca sem os HANDLE (preenchidos aqui com as cópias)
- * @param fio_novo true: o motor roda numa std::thread nova (padrão do residente); false: na thread de quem chama
- *   (braço (b) da rodada discriminante, PLANO §6.4)
  * @param marcar chamado nas fronteiras "antes_carregar_dll", "apos_motor" (motor retornou, DLL ainda carregada) e
  *   "apos_descarregar_dll" (só se a DLL carregou), para quem chama medir a memória em cada uma
- * @param carregado chamado com o módulo da DLL depois de achar o símbolo do motor e antes de ele rodar (o
- *   residente instala ali o rastreio HIP de diagnóstico; fora dele, função vazia)
  * @return ResultadoDLL códigos e tempos
- * @throws std::runtime_error: SetStdHandle recusado (as cópias são fechadas antes); exceções de `marcar`; exceção de
- *   `carregado` vira falha da troca (o motor não roda e a DLL é descarregada)
+ * @throws std::runtime_error: SetStdHandle recusado (as cópias são fechadas antes); exceções de `marcar`
  * @llmdoc A DLL não pode estar carregada antes (senão os estáticos não recomeçam). As cópias viram descritores
  *   padrão do processo antes do LoadLibrary e os originais voltam no fim (PadraoSalvo). Se a DLL não carrega, a CRT
  *   dela nunca viu as cópias e elas são fechadas aqui; se carrega, são do motor (fechar_CRT_da_troca). A thread nova
@@ -288,8 +282,7 @@ struct ResultadoDLL {
  *   dos tempos s_carregar/s_motor/s_descarregar.
  */
 inline ResultadoDLL rodar_motor_dll(const std::wstring& dll,const HANDLE copias[3],InterfaceMotor i,
-                                    bool fio_novo,const std::function<void(const char*)>& marcar,
-                                    const std::function<void(HMODULE)>& carregado) {
+                                    const std::function<void(const char*)>& marcar) {
     ResultadoDLL r;
     const auto fechar_copias=[&] { for(int k=0;k<3;++k) CloseHandle(copias[k]); };
     if(GetModuleHandleW(dll.c_str())) { fechar_copias();r.falha="engine already loaded in the process";return r; }
@@ -311,18 +304,12 @@ inline ResultadoDLL rodar_motor_dll(const std::wstring& dll,const HANDLE copias[
     const auto executar=reinterpret_cast<Executar>(reinterpret_cast<void*>(GetProcAddress(motor,SIMBOLO_EXECUTAR_MOTOR)));
     if(!executar) r.falha=std::string("symbol ")+SIMBOLO_EXECUTAR_MOTOR+" missing in the engine DLL";
     else {
-        try { carregado(motor); }
-        catch(const std::exception& e) { r.falha=std::string("loaded engine preparation: ")+e.what(); }
-    }
-    if(r.falha.empty()) {
         i.entrada=uint64_t(reinterpret_cast<uintptr_t>(copias[0]));
         i.saida=uint64_t(reinterpret_cast<uintptr_t>(copias[1]));
         i.erros=uint64_t(reinterpret_cast<uintptr_t>(copias[2]));
         r.executou=true;
-        if(fio_novo) {
-            std::thread fio([&] { r.codigo=executar(&i); });
-            fio.join();
-        } else r.codigo=executar(&i);
+        std::thread fio([&] { r.codigo=executar(&i); });
+        fio.join();
     }
     r.s_motor=std::chrono::duration<double>(std::chrono::steady_clock::now()-t1).count();
     marcar("apos_motor");

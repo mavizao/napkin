@@ -4,11 +4,7 @@
 // Responsabilidades:
 //   - dizer, pelo MODELO_ID do arquivo de bases escolhido em `dimensoes_modelo.h`, quais caminhos medidos e
 //     promovidos no Qwen3.8-Flash-Next valem no modelo compilado;
-//   - ser a única fonte dessas escolhas para os `if constexpr` do persistente e da DLL.
-//
-// As otimizações de recorrência GDN do prefill (GDN_F3) e de porta/redução MoE do prefill (MOE_M2_F3) valem nos dois
-// modelos (Qwen3.8-Flash-Next e Qwen4-35B-A3B, Onda 9B P9.4, δ = 0). MOE_M8C permanece restrita ao Flash-Next para
-// preservar a paridade composicional (δ = 0) com os segmentos de 2.048 tokens do Radix Prefix Cache no Qwen4.
+//   - ser a única fonte dessas escolhas para os `if constexpr` do motor.
 //
 // @package megakernel.native.gfx1151.modelos
 // @llmdoc Só constantes, sem código, e fora da gramática que o leitor Python de `dimensoes_modelo.h` lê (este arquivo
@@ -28,24 +24,14 @@ inline constexpr bool FLASH_NEXT = dimensoes_modelo::MODELO_ID == 1;
  *  Prefix Cache. */
 inline constexpr bool MOE_M8C = FLASH_NEXT;
 
-/** @llmdoc Recorrência GDN do prefill com as leituras e gravações da F3 (pares de tokens em float2 e portas lidas só
- *  pela onda das portas; ativa em Flash-Next e Qwen4 na Onda 9B P9.4, δ = 0). */
-inline constexpr bool GDN_F3 = true;
+/** @llmdoc Verify com 3 e 4 vagas: densas INT8 e HC por WMMA cooperativo. No Qwen4 ficam na rota VALU. */
+inline constexpr bool VERIFY_DENSAS_WMMA = FLASH_NEXT;
 
-/** @llmdoc Expansão e redução do MoE do prefill com o M2 da F3 (bilhete dinâmico da porta sobre o acumulador e zeroing
- *  uint4; ativa em Flash-Next e Qwen4 na Onda 9B P9.4, δ = 0). */
-inline constexpr bool MOE_M2_F3 = true;
+/** @llmdoc Modo `gdn_mxfp4` do `--fast` do modelo, o mesmo `fast_mode` de `models/catalog.json`: 6 requantiza a
+ *  entrada e a saída da GDN, a QSA e as densas do MTP; 3 requantiza só a saída da GDN. O outro modo aceito é 0. */
+inline constexpr int MODO_MXFP4_RAPIDO = FLASH_NEXT ? 6 : 3;
 
-/** @llmdoc Persistente: MoE em lote real (roteador com streaming de h e experts W4A16 por vagas, B7.1). */
-inline constexpr bool LOTE_REAL_MOE = FLASH_NEXT;
-
-/** @llmdoc Persistente: tabela unificada de vagas do MoE em lote real (só tem efeito com LOTE_REAL_MOE). */
-inline constexpr bool LOTE_REAL_MOE_UNIFICADO = FLASH_NEXT;
-
-/** @llmdoc Persistente: lm_head em lote real (M = 8, 12 ou 16) por WMMA cooperativo, B7.2. */
-inline constexpr bool LOTE_REAL_LMHEAD = FLASH_NEXT;
-
-/** @llmdoc Persistente: cabeça podada do draft em lote real (V até 4) por WMMA cooperativo, B7.4. */
-inline constexpr bool LOTE_REAL_DRAFT = FLASH_NEXT;
+/** @llmdoc O `--fast` do modelo requantiza a entrada da GDN e as densas da QSA. */
+inline constexpr bool ENTRADAS_MXFP4 = MODO_MXFP4_RAPIDO == 6;
 
 }  // namespace propriedades_modelo

@@ -1,6 +1,6 @@
 /**
  * Empacotamento GPU em dois planos de nibbles (alto + baixo) e integração de triagem estatística 2-planos (z = 6,0)
- * com refino INT8 exato nos tiles sobreviventes do lm_head no verify M = 4·V para V ∈ 1..4 (Frente Q2 + Onda 4B).
+ * com refino INT8 exato nos tiles sobreviventes do lm_head no verify M = 4·V para V ∈ 1..4.
  *
  * Responsabilidades:
  * - empacotar na GPU uma única vez (na subida do executor) os pesos lm_head INT8 [VOCAB][OCULTO] nos dois planos de
@@ -15,9 +15,8 @@
  *   mtp.tokens, mtp.num_bonus e mtp.proximo_token com a mesma lógica de executar_verificar_u6 (T = 4).
  *
  * @package megakernel.native.gfx1151.lote_real_m16
- * @llmdoc Ativo por padrão no verify da DLL para todos os V ∈ 1..4 (escape MK395_CABECA_TRIAGEM=0|nao; zero alteração
- *   em persistente.hsaco, prefill_grande ou residente_pesos). A poda da 1ª passagem é estatística (modelo A ± z·σ com
- *   z >= 3,0, padrão 6,0) via cabeca_triagem_wmma_lote_m16<V> (WMMA 16×16×16 BF16 com 0 B de LDS de ativação em todo
+ * @llmdoc É a cabeça da rota gulosa do verify em todos os V ∈ 1..4. A poda da 1ª passagem é estatística (modelo A ± z·σ com
+ *   z = 6,0) via cabeca_triagem_wmma_lote_m16<V> (WMMA 16×16×16 BF16 com 0 B de LDS de ativação em todo
  *   V ∈ 1..4) e apenas os tiles sobreviventes recebem produto INT8 completo: cabeca_refino_planos_sem_lds_lote_m16<V>
  *   em V = 1..2 sem WMMA e no verify_t8 (0 B de LDS de ativação, Occ >= 12 e δ = 0 bit a bit contra dot2 F16) ou
  *   cabeca_refino_wmma_lote_m16<V> em V = 2..4 com WMMA ativo (0 B de LDS de ativação e 0 B/lane de spill).
@@ -28,8 +27,8 @@
 #include <cstdint>
 #include "memoria_m16.h"
 #include "densas_hc_m16.h"
+#include "../amostragem_espalhada_m16.h"
 #include "../dimensoes_modelo.h"
-#include "../amostragem_estocastica_m16.h"
 #include "../f3_saida/cabeca_w8a16.h"
 
 namespace megakernel::lote_real_m16 {
@@ -38,8 +37,32 @@ namespace megakernel::lote_real_m16 {
 inline constexpr uint32_t CABECA_TRIAGEM_BLOCOS = 80u;
 /** Largura estatística padrão z (em desvios padrão) da janela de triagem 2-planos. */
 inline constexpr float CABECA_TRIAGEM_Z_PADRAO = 6.0f;
-/** Piso mínimo seguro de z admitido por MK395_CABECA_TRIAGEM_Z para impedir poda agressiva acidental. */
-inline constexpr float CABECA_TRIAGEM_Z_MINIMO = 3.0f;
+
+static_assert(f3s::CAB_TILE == 16, "the high plane uses the 16-row tile of the head matrices");
+
+/**
+ * Bytes do plano alto.
+ * @param vocab linhas do vocabulário
+ * @return ladrilhos de 16 linhas vezes PASSO_LADRILHO_CABECA
+ * @throws Não lança.
+ * @llmdoc Leiaute [vocab/16][K/32][16 linhas][16 B]: uma onda da triagem lê 512 bytes seguidos por passo de 64 colunas.
+ */
+__host__ __device__ constexpr size_t bytes_plano_alto(size_t vocab) {
+    return (vocab + size_t(f3s::CAB_TILE) - 1u) / size_t(f3s::CAB_TILE) * PASSO_LADRILHO_CABECA;
+}
+
+/**
+ * Deslocamento, em bytes, dos 16 B de um grupo de 32 colunas de uma linha no plano alto.
+ * @param linha linha do vocabulário
+ * @param grupo grupo de 32 colunas
+ * @return deslocamento a partir do início do plano
+ * @throws Não lança.
+ * @llmdoc Único ponto que conhece o leiaute, junto com bytes_plano_alto.
+ */
+__host__ __device__ __forceinline__ constexpr size_t deslocamento_plano_alto(int linha, int grupo) {
+    return size_t(linha / f3s::CAB_TILE) * PASSO_LADRILHO_CABECA +
+           (size_t(grupo) * size_t(f3s::CAB_TILE) + size_t(linha % f3s::CAB_TILE)) * 16u;
+}
 
 /**
  * Empacota 8 nibbles (e0..e7, cada um em 0..15) na palavra de 32 bits esperada por f3s::nibbles_par<0..3>.
@@ -64,12 +87,13 @@ __device__ __host__ __forceinline__ uint32_t empacotar_8_nibbles_planos(uint32_t
 }
 
 /**
- * Empacota lm_head INT8 [VOCAB][OCULTO] nos planos alto/baixo [VOCAB][OCULTO/2] e calcula ParLinha [VOCAB].
+ * Empacota lm_head INT8 [VOCAB][OCULTO] no plano alto ladrilhado e no plano baixo [VOCAB][OCULTO/2], e calcula
+ * ParLinha [VOCAB].
  *
  * @param peso_int8 peso original INT8 [VOCAB][OCULTO] (signed int8 armazenado como uint8_t)
  * @param escala_f32 escala por canal FP32 [VOCAB]
  * @param vocab número de linhas do vocabulário (dimensoes_modelo::VOCABULARIO)
- * @param alto destino plano alto U8 [VOCAB][OCULTO/2]
+ * @param alto destino plano alto, com bytes_plano_alto(vocab) bytes e o leiaute de deslocamento_plano_alto
  * @param baixo destino plano baixo U8 [VOCAB][OCULTO/2]
  * @param par destino ParLinha [VOCAB] ({s, s*mu, s*rho, kappa/(1-kappa)})
  * @return void
@@ -92,7 +116,6 @@ static __global__ void __launch_bounds__(128) empacotar_planos_cabeca_int8(const
     if (linha >= vocab) return;
 
     const int8_t* src = reinterpret_cast<const int8_t*>(peso_int8 + size_t(linha) * size_t(K));
-    uint4* dst_a = reinterpret_cast<uint4*>(alto + size_t(linha) * size_t(K / 2));
     uint4* dst_b = reinterpret_cast<uint4*>(baixo + size_t(linha) * size_t(K / 2));
 
     float soma_b = 0.0f;
@@ -128,7 +151,7 @@ static __global__ void __launch_bounds__(128) empacotar_planos_cabeca_int8(const
             wa[j] = empacotar_8_nibbles_planos(ea[0], ea[1], ea[2], ea[3], ea[4], ea[5], ea[6], ea[7]);
             wb[j] = empacotar_8_nibbles_planos(eb[0], eb[1], eb[2], eb[3], eb[4], eb[5], eb[6], eb[7]);
         }
-        dst_a[g] = make_uint4(wa[0], wa[1], wa[2], wa[3]);
+        *reinterpret_cast<uint4*>(alto + deslocamento_plano_alto(linha, g)) = make_uint4(wa[0], wa[1], wa[2], wa[3]);
         dst_b[g] = make_uint4(wb[0], wb[1], wb[2], wb[3]);
     }
 
@@ -184,20 +207,37 @@ __device__ __forceinline__ f3_gdn::v16i16 nibbles_alto_16_para_bf16(uint32_t w0,
 }
 
 /**
+ * Sorteio das linhas `2 i` e `2 i + 1`, que são sempre do mesmo pedido: a via da metade alta da onda cuida da segunda.
+ */
+struct SorteioDoParM16 {
+    megakernel::amostragem::SorteioDaLinha base;  ///< sorteio da linha `2 i`, igual em toda a onda
+
+    /** @param metade `0` = linha `2 i`, `1` = linha `2 i + 1` @param token token @return float ruído do token */
+    __device__ __forceinline__ float ruido(int metade, uint32_t token) const {
+        megakernel::amostragem::SorteioDaLinha s = base;
+        s.posicao += uint64_t(metade);
+        return megakernel::amostragem::ruido_sorteio(s, token);
+    }
+    /** @param z logit ou cota dele @param r saída de `ruido` @return float pontuação */
+    __device__ __forceinline__ float pontos(float z, float r) const { return megakernel::amostragem::pontos_sorteio(base, z, r); }
+};
+
+/**
  * Triagem 2-planos do lm_head por WMMA 16×16×16 BF16→FP32 para V = 1..4 (M = 4, 8, 12, 16) sem LDS de ativação.
  *
  * @tparam V número de vagas do conjunto (1, 2, 3 ou 4)
- * @param alto plano alto empacotado U8 [VOCAB][OCULTO/2]
+ * @param alto plano alto ladrilhado (deslocamento_plano_alto)
  * @param par parâmetros estatísticos ParLinha [VOCAB]
  * @param x ativação BF16 direta [4·V][OCULTO] (arena_.hc_mix)
  * @param v_linhas quantidade de linhas do vocabulário (múltiplo de 16)
  * @param z largura estatística em desvios padrão (>= 3,0)
+ * @param linhas donos das linhas; com temperatura, as cotas são da pontuação do sorteio (`logit / T` mais o ruído exato do token)
  * @param sup saída [4·V][VOCAB/16] (maior cota superior por tile de 16 linhas)
  * @param inf chave ordenada do maior limite inferior [4·V] (atomicMax; reiniciado pelo refino)
  * @param x_planos_f16_out destino opcional U32 [4·V][OCULTO/2] no leiaute SUB = 32 para refino VALU 0-LDS (nullptr omite)
  * @return void
  * @llmdoc Grid (80) × 256 (8 waves = 640 waves persistentes). Lê apenas o plano alto (metade da banda do INT8),
- *   com 0 B de LDS de ativação, pré-carga K64, redução intra-tile em 16 lanes via DPP e 0 B/lane de spill. Quando
+ *   com 0 B de LDS de ativação, quatro blocos K64 em voo por ladrilho, redução intra-tile em 16 lanes via DPP e 0 B/lane de spill. Quando
  *   x_planos_f16_out é fornecido, os blocos 0..M-1 já materializam x em pares F16 permutados (SUB = 32) no GL2 sem
  *   lançamento nem barreira adicional.
  */
@@ -207,6 +247,7 @@ __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_
                                                                     const uint16_t* __restrict__ x,
                                                                     int v_linhas,
                                                                     float z,
+                                                                    megakernel::amostragem::LinhasSorteio linhas,
                                                                     float* __restrict__ sup,
                                                                     int32_t* __restrict__ inf,
                                                                     uint32_t* __restrict__ x_planos_f16_out = nullptr) {
@@ -290,9 +331,11 @@ __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_
     float sm_reg[M_PARES];
     float nm_reg[M_PARES];
     float inf_reg[M_PARES];
+    SorteioDoParM16 sorteio[M_PARES];
 #pragma unroll
     for (int i = 0; i < M_PARES; ++i) {
         const int m = 2 * i + metade;
+        sorteio[i] = {megakernel::amostragem::sorteio_da_onda(linhas, uint32_t(2 * i))};
         sm_reg[i] = s_soma[m];
         nm_reg[i] = s_norma[m];
         inf_reg[i] = -INFINITY;
@@ -308,23 +351,31 @@ __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_
         const bool ativa[2] = {true, t0 + 1 < tiles};
         const int lin[2] = {t_idx[0] * f3s::CAB_TILE + l16,
                             min(t_idx[1], tiles - 1) * f3s::CAB_TILE + l16};
-        const uint4* ptr_a[2] = {
-            reinterpret_cast<const uint4*>(alto + size_t(lin[0]) * size_t(K / 2)) + metade,
-            reinterpret_cast<const uint4*>(alto + size_t(lin[1]) * size_t(K / 2)) + metade
-        };
-        uint4 w_prox[2] = {*ptr_a[0], *ptr_a[1]};
+        const uint8_t* const ptr_a[2] = {alto + deslocamento_plano_alto(lin[0], metade),
+                                         alto + deslocamento_plano_alto(lin[1], metade)};
+        constexpr int EM_VOO = 4;
+        static_assert(NBLOCOS64 % EM_VOO == 0, "the K64 blocks in flight must divide the vocabulary row");
+        uint4 w_fila[EM_VOO][2];
+#pragma unroll
+        for (int d = 0; d < EM_VOO; ++d) {
+            w_fila[d][0] = f3moe::carregar_peso<true>(ptr_a[0] + size_t(d) * 512u);
+            w_fila[d][1] = f3moe::carregar_peso<true>(ptr_a[1] + size_t(d) * 512u);
+        }
 
         f3_gdn::v8f32 acc[2] = {
             f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0},
             f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0}
         };
 #pragma unroll 1
-        for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
-            const uint4 wc[2] = {w_prox[0], w_prox[1]};
-            if (g64 + 1 < NBLOCOS64) {
-                const int off = (g64 + 1) * 2;
-                w_prox[0] = ptr_a[0][off];
-                w_prox[1] = ptr_a[1][off];
+        for (int g_lote = 0; g_lote < NBLOCOS64; g_lote += EM_VOO)
+#pragma unroll
+        for (int d = 0; d < EM_VOO; ++d) {
+            const int g64 = g_lote + d;
+            const uint4 wc[2] = {w_fila[d][0], w_fila[d][1]};
+            if (g_lote + EM_VOO < NBLOCOS64) {
+                const size_t off = size_t(g64 + EM_VOO) * 512u;
+                w_fila[d][0] = f3moe::carregar_peso<true>(ptr_a[0] + off);
+                w_fila[d][1] = f3moe::carregar_peso<true>(ptr_a[1] + off);
             }
             uint4 w0[2], w1[2];
 #pragma unroll
@@ -372,8 +423,9 @@ __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_
             for (int i = 0; i < M_PARES; ++i) {
                 const float a = fmaf(16.0f * p.s, acc[tv][i], p.s_mu * sm_reg[i]);
                 const float zs = z * p.s_rho * nm_reg[i];
-                float sup_v = a + zs + p.kappa * fmaxf(a, 0.0f);
-                inf_reg[i] = fmaxf(inf_reg[i], a - zs);
+                const float ruido = sorteio[i].ruido(metade, uint32_t(lin[tv]));
+                float sup_v = sorteio[i].pontos(a + zs + p.kappa * fmaxf(a, 0.0f), ruido);
+                inf_reg[i] = fmaxf(inf_reg[i], sorteio[i].pontos(a - zs, ruido));
                 sup_v = fmaxf(sup_v, f3s::trocar_xor<8>(sup_v));
                 sup_v = fmaxf(sup_v, f3s::trocar_xor<4>(sup_v));
                 sup_v = fmaxf(sup_v, f3s::trocar_xor<2>(sup_v));
@@ -403,19 +455,19 @@ __global__ void __launch_bounds__(256) cabeca_triagem_wmma_lote_m16(const uint8_
 }
 
 /**
- * Refino INT8 exato por WMMA 16×16×16 BF16→FP32 para tiles sobreviventes da triagem em V = 2..4 (Onda 4B + Onda 9A D9.5).
+ * Refino INT8 exato por WMMA 16×16×16 BF16→FP32 para tiles sobreviventes da triagem em V = 2..4.
  *
  * @tparam V número de vagas do conjunto (2, 3 ou 4)
  * @param peso_int8 global.lm_head.peso INT8 [VOCAB][OCULTO]
  * @param escala global.lm_head.escala FP32 [VOCAB]
  * @param x ativação BF16 direta [4·V][OCULTO]
  * @param v_linhas linhas do vocabulário (múltiplo de 16)
+ * @param linhas donos das linhas, os mesmos da triagem
  * @param sup cotas superiores por tile [4·V][VOCAB/16] gravadas por cabeca_triagem_wmma_lote_m16
  * @param inf maior limite inferior [4·V] (reiniciado em INT32_MIN pelo último bloco)
  * @param parcial scratch [gridDim.x * 4·V] para redução inter-blocos
  * @param ticket contador atômico de último bloco (auto-reiniciado em 0)
  * @param saida destino final ResultadoCabeca [4·V]
- * @param vivos contador global opcional de tiles refinados
  * @return void
  * @llmdoc Grid (80) × 256. Varre tiles em grupos de 32 com __ballot(vivo) e executa o exato produto WMMA INT8->BF16
  *   de cabeca_faixa_wmma_lote_m16 apenas nos tiles vivos (~1–3% do vocabulário), reproduzindo os mesmos bits do WMMA
@@ -426,12 +478,12 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
                                                                    const float* __restrict__ escala,
                                                                    const uint16_t* __restrict__ x,
                                                                    int v_linhas,
+                                                                   megakernel::amostragem::LinhasSorteio linhas,
                                                                    const float* __restrict__ sup,
                                                                    int32_t* __restrict__ inf,
                                                                    f3s::ResultadoCabeca* __restrict__ parcial,
                                                                    unsigned int* __restrict__ ticket,
-                                                                   f3s::ResultadoCabeca* __restrict__ saida,
-                                                                   unsigned int* __restrict__ vivos) {
+                                                                   f3s::ResultadoCabeca* __restrict__ saida) {
     static_assert(V >= 2 && V <= VAGAS_MAXIMAS, "cabeca_refino_wmma_lote_m16: V in 2..4");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int M_PARES = (M + 1) / 2;
@@ -460,10 +512,12 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
 
     int32_t bc[M_PARES];
     uint32_t bi[M_PARES];
+    SorteioDoParM16 sorteio[M_PARES];
 #pragma unroll
     for (int i = 0; i < M_PARES; ++i) {
         bc[i] = INT32_MIN;
         bi[i] = UINT32_MAX;
+        sorteio[i] = {megakernel::amostragem::sorteio_da_onda(linhas, uint32_t(2 * i))};
     }
 
     const int8_t* W = reinterpret_cast<const int8_t*>(peso_int8);
@@ -475,7 +529,6 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
         return o;
     };
 
-    unsigned int meus = 0u;
     for (int g = onda * 32; g < tiles; g += ondas * 32) {
         const int t_cand = g + lane;
         bool vivo = false;
@@ -488,7 +541,6 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
             const int b = __builtin_ctz(mascara);
             mascara &= mascara - 1u;
             const int tile = g + b;
-            ++meus;
 
             const uint32_t col_vocab = uint32_t(tile * f3s::CAB_TILE + l16);
             const int8_t* pl = W + size_t(col_vocab) * K + 32 * metade;
@@ -536,7 +588,7 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
             const float esc = escala[col_vocab];
 #pragma unroll
             for (int i = 0; i < M_PARES; ++i) {
-                const int32_t kv = u6_chave(acc[i] * esc);
+                const int32_t kv = u6_chave(sorteio[i].pontos(acc[i] * esc, sorteio[i].ruido(metade, col_vocab)));
                 if (u6_melhor(kv, col_vocab, bc[i], bi[i])) {
                     bc[i] = kv;
                     bi[i] = col_vocab;
@@ -544,7 +596,6 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
             }
         }
     }
-    if (lane == 0 && meus && vivos) atomicAdd(vivos, meus);
 
     // Redução intra-wave nas 16 lanes l16 e depois nas 8 waves do bloco.
 #pragma unroll
@@ -621,20 +672,20 @@ __global__ void __launch_bounds__(256) cabeca_refino_wmma_lote_m16(const uint8_t
 }
 
 /**
- * Refino INT8 2-planos VALU (dot2 F16->FP32) sem LDS de ativação para V = 1..2 (M = 4 ou 8, Onda 10A D1, δ = 0).
+ * Refino INT8 2-planos VALU (dot2 F16->FP32) sem LDS de ativação para V = 1..2 (M = 4 ou 8, δ = 0).
  *
  * @tparam V número de vagas do conjunto (1 ou 2 -> M = 4 ou 8)
- * @param alto plano alto empacotado U8 [VOCAB][OCULTO/2]
+ * @param alto plano alto ladrilhado (deslocamento_plano_alto)
  * @param baixo plano baixo empacotado U8 [VOCAB][OCULTO/2]
  * @param escala global.lm_head.escala FP32 [VOCAB]
  * @param x_planos_f16 ativação F16 permutada SUB = 32 [4·V][OCULTO/2] gravada por cabeca_triagem_wmma_lote_m16
  * @param v_linhas quantidade de linhas do vocabulário (múltiplo de 16)
+ * @param linhas donos das linhas, os mesmos da triagem
  * @param sup cotas superiores por tile [4·V][VOCAB/16]
  * @param inf maior limite inferior [4·V] (reiniciado em INT32_MIN pelo último bloco)
  * @param parcial scratch [gridDim.x * 4·V] para redução inter-blocos
  * @param ticket contador atômico de último bloco (auto-reiniciado em 0)
  * @param saida destino final ResultadoCabeca [4·V]
- * @param vivos contador global opcional de tiles refinados
  * @return void
  * @llmdoc Grid (80) × 256. Elimina os 20–40 KiB de LDS de ativação e a retenção simultânea de av[NL]+bv[NL] que
  *   prendiam f3s::cabeca_refino<8, false> em 228 VGPRs / Occ = 4: blocos sem tiles sobreviventes nem leem x_planos_f16,
@@ -647,12 +698,12 @@ __global__ void __launch_bounds__(256) cabeca_refino_planos_sem_lds_lote_m16(con
                                                                              const float* __restrict__ escala,
                                                                              const uint32_t* __restrict__ x_planos_f16,
                                                                              int v_linhas,
+                                                                             megakernel::amostragem::LinhasSorteio linhas,
                                                                              const float* __restrict__ sup,
                                                                              int32_t* __restrict__ inf,
                                                                              f3s::ResultadoCabeca* __restrict__ parcial,
                                                                              unsigned int* __restrict__ ticket,
-                                                                             f3s::ResultadoCabeca* __restrict__ saida,
-                                                                             unsigned int* __restrict__ vivos) {
+                                                                             f3s::ResultadoCabeca* __restrict__ saida) {
     static_assert(V >= 1 && V <= 2, "cabeca_refino_planos_sem_lds_lote_m16: V in 1..2");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int K = dimensoes_modelo::OCULTO;
@@ -669,6 +720,7 @@ __global__ void __launch_bounds__(256) cabeca_refino_planos_sem_lds_lote_m16(con
     const int idx = f3s::indice_borboleta<V_BORB>(lane);
     const int r = idx / M;
     const int m = idx - r * M;
+    const megakernel::amostragem::SorteioDaLinha sorteio = linhas.sorteio(uint32_t(m));
 
     int32_t chv[1] = {INT32_MIN};
     uint32_t ids[1] = {0xFFFFFFFFu};
@@ -682,7 +734,6 @@ __global__ void __launch_bounds__(256) cabeca_refino_planos_sem_lds_lote_m16(con
     const f3s::meio2 menos_b = {(_Float16)-1024.0f, (_Float16)-1024.0f};
     const f3s::meio2 dezesseis = {(_Float16)16.0f, (_Float16)16.0f};
 
-    unsigned int meus = 0u;
     for (int g = onda * f3s::ONDA; g < tiles; g += ondas * f3s::ONDA) {
         const int t = g + lane;
         bool vivo = false;
@@ -695,25 +746,27 @@ __global__ void __launch_bounds__(256) cabeca_refino_planos_sem_lds_lote_m16(con
             const int b = __builtin_ctz(mascara);
             mascara &= mascara - 1u;
             const int tile = g + b;
-            ++meus;
 
 #pragma unroll 1
             for (int u = 0; u < f3s::CAB_TILE / f3s::CAB_RU; ++u) {
                 const int base = tile * f3s::CAB_TILE + u * f3s::CAB_RU;
-                const uint4* ptr_a = reinterpret_cast<const uint4*>(alto + uint64_t(base) * uint64_t(K / 2));
+                // O índice c = linha relativa * FPL + grupo percorre as CAB_RU linhas da unidade.
+                const auto ler_alto = [&](int c) {
+                    return *reinterpret_cast<const uint4*>(alto + deslocamento_plano_alto(base + c / FPL, c % FPL));
+                };
                 const uint4* ptr_b = reinterpret_cast<const uint4*>(baixo + uint64_t(base) * uint64_t(K / 2));
                 float acc[V_BORB];
 #pragma unroll
                 for (int j = 0; j < V_BORB; ++j) acc[j] = 0.0f;
 
-                uint4 av_prox = ptr_a[lane];
+                uint4 av_prox = ler_alto(lane);
                 uint4 bv_prox = ptr_b[lane];
 #pragma unroll 1
                 for (int i = 0; i < NL; ++i) {
                     const uint4 av_i = av_prox;
                     const uint4 bv_i = bv_prox;
                     if (i + 1 < NL) {
-                        av_prox = ptr_a[lane + f3s::ONDA * (i + 1)];
+                        av_prox = ler_alto(lane + f3s::ONDA * (i + 1));
                         bv_prox = ptr_b[lane + f3s::ONDA * (i + 1)];
                     }
                     const int c = lane + f3s::ONDA * i;
@@ -763,11 +816,12 @@ __global__ void __launch_bounds__(256) cabeca_refino_planos_sem_lds_lote_m16(con
                 }
                 f3s::reduzir_borboleta<V_BORB>(acc, lane);
                 const int n = base + r;
-                f3s::inserir_topk<1>(chv, ids, u6_chave(acc[0] * escala[n]), uint32_t(n));
+                const float pontos = megakernel::amostragem::pontos_sorteio(sorteio, acc[0] * escala[n],
+                                                                            megakernel::amostragem::ruido_sorteio(sorteio, uint32_t(n)));
+                f3s::inserir_topk<1>(chv, ids, u6_chave(pontos), uint32_t(n));
             }
         }
     }
-    if (lane == 0 && meus && vivos) atomicAdd(vivos, meus);
 
     const bool unica = (lane & ((f3s::ONDA / V_BORB) - 1)) == 0;
     const bool fim = f3s::juntar_topk<M, 1>(chv, ids, m, unica, parcial, ticket, saida);
@@ -836,42 +890,12 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_lote_m16(
 }
 
 /**
- * Amostra e verifica por rejection sampling exato (`q_k = delta`) cada posição `(v, k)` do lote Qwen (`Grid(4*V) × 256`).
- *
- * @tparam V número de vagas do conjunto (`1..4`)
- * @param logits_lote ponteiro FP32 `[4*V, VOCAB]` materializado por `cabeca_faixa_*_lote_m16<V, true>`
- * @param banco ponteiros das vagas (para ler `token_entrada[k + 1]` como rascunho em `k = 0..2`)
- * @param params_vagas parâmetros de amostragem `[V]` atualizados por H2D antes de `hipGraphLaunch`
- * @param saida_tokens saída `[4*V]` int32 (`draft` se aceito, corretivo se rejeitado, ou `-1` em não-finito)
- * @return void
- * @llmdoc Suporta lotes mistos (`inv_temp == 0` executa `argmax` exato na vaga correspondente; `inv_temp > 0` executa
- *   rejection sampling exato no núcleo `top_k`/`top_p` com Philox-4x32-10 determinístico por `(seed, pos_abs)`).
- */
-template <int V>
-__global__ void __launch_bounds__(256) amostrar_verificar_mtp_qwen_m16(
-    const float* __restrict__ logits_lote,
-    BancoVagasVerifyM16<V> banco,
-    const megakernel::amostragem::ParamAmostragemDev* __restrict__ params_vagas,
-    int32_t* __restrict__ saida_tokens) {
-    const uint32_t m = blockIdx.x;
-    if (m >= uint32_t(TOKENS_POR_VAGA * V)) return;
-    const uint32_t v = m >> 2u;
-    const uint32_t k = m & 3u;
-    const megakernel::amostragem::ParamAmostragemDev p = params_vagas[v];
-    const int32_t draft_k = (k + 1u < uint32_t(TOKENS_POR_VAGA)) ? banco.vagas[v].token_entrada[k + 1u] : -1;
-    const int32_t tok = megakernel::amostragem::amostrar_linha_nucleo_m16(
-        logits_lote + size_t(m) * size_t(dimensoes_modelo::VOCABULARIO),
-        uint32_t(dimensoes_modelo::VOCABULARIO), p, p.pos_base + uint64_t(k), draft_k);
-    if (threadIdx.x == 0u) saida_tokens[m] = tok;
-}
-
-/**
  * Consolida os tokens amostrados/verificados `[4*V]` nas saídas padrão do verify (`argmax`, `mtp_tokens`,
  * `mtp_num_bonus`, `mtp_proximo_token` e `resumo_dev`), mantendo `CORPO64`, `publicar-m4` e rollback 100% compatíveis.
  *
  * @tparam V número de vagas do conjunto (`1..4`)
  * @param banco ponteiros das vagas
- * @param saida_tokens tokens `[4*V]` produzidos por `amostrar_verificar_mtp_qwen_m16<V>`
+ * @param saida_tokens tokens `[4*V]` produzidos por `sorteio_escolher_m16`
  * @param resumo_dev opcional `[V][9]` para leitura D2H única de 36 B por vaga
  * @return void
  * @llmdoc Grid `(V) × 32`. Preserva integralmente o contrato downstream de `argmax_verificar_mtp_triagem_lote_m16<V>`.

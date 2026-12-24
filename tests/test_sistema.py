@@ -11,7 +11,7 @@ Responsabilidades:
 
 @package testes
 @llmdoc Testes unitários (unittest, biblioteca padrão). A integração exige `sys.platform == "win32"` e é pulada no
-        WSL; no Windows ela abre o typeperf de verdade e o registrador ADL, se existir.
+        WSL; no Windows ela abre o typeperf e o ADL de verdade.
 """
 
 from __future__ import annotations
@@ -162,7 +162,7 @@ class TestParserTypeperf(unittest.TestCase):
                     self.assertNotIn(nome, metricas)
 
     def test_uso_e_o_maior_motor_somado_entre_processos(self):
-        """gpu_uso_pct = maior motor (eng_N somado entre pids) do LUID da GPU; idem NPU; 3D e Compute à parte.
+        """gpu_usage_pct = maior motor (eng_N somado entre pids) do LUID da GPU; idem NPU.
 
         @return None
         @llmdoc Conta independente feita sobre o nome cru da coluna, sem o descritor.
@@ -170,26 +170,19 @@ class TestParserTypeperf(unittest.TestCase):
         for linha in self.dados:
             metricas = sistema.interpretar_linha(self.descritores, self.adaptadores, linha)
             por_motor: dict = {}
-            tres_d = computacao = 0.0
             for c, v in zip(self.cabecalho, linha):
                 if "GPU Engine(" not in c or not v.strip():
                     continue
                 luid = c.split("_luid_")[1].split("_phys_")[0]
                 motor = int(c.split("_eng_")[1].split("_")[0])
                 por_motor[(luid, motor)] = por_motor.get((luid, motor), 0.0) + float(v)
-                if luid == LUID_GPU and c.endswith("_engtype_3D)\\Utilization Percentage"):
-                    tres_d += float(v)
-                if luid == LUID_GPU and "_engtype_Compute " in c:
-                    computacao += float(v)
             gpu = max(v for (l, _), v in por_motor.items() if l == LUID_GPU)
             npu = max(v for (l, _), v in por_motor.items() if l == LUID_NPU)
             self.assertAlmostEqual(metricas["gpu_usage_pct"], min(gpu, 100.0))
             self.assertAlmostEqual(metricas["npu_usage_pct"], min(npu, 100.0))
-            self.assertAlmostEqual(metricas["gpu_uso_3d_pct"], min(tres_d, 100.0))
-            self.assertAlmostEqual(metricas["gpu_uso_compute_pct"], min(computacao, 100.0))
 
     def test_campo_vazio_e_adaptador_ausente_nao_inventam_valor(self):
-        """Campo em branco some da saída; sem NPU classificada não sai npu_uso_pct.
+        """Campo em branco some da saída; sem NPU classificada não sai npu_usage_pct.
 
         @return None
         @llmdoc O typeperf grava espaço quando o contador não tem valor na amostra.
@@ -210,15 +203,6 @@ class TestParserTypeperf(unittest.TestCase):
         with self.assertRaises(ValueError):
             sistema.interpretar_linha(self.descritores, self.adaptadores, self.dados[0][:-1])
 
-    def test_luid_forcado_prevalece(self):
-        """LUID passado por parâmetro substitui a detecção.
-
-        @return None
-        @llmdoc Saída de emergência se a topologia mudar com o driver.
-        """
-        adaptadores = sistema.classificar_adaptadores(self.descritores, luid_gpu="0x00000000_0x00017201")
-        self.assertEqual(adaptadores["gpu"], "0x00000000_0x00017201")
-        self.assertEqual(adaptadores["npu"], LUID_NPU)
 
     def test_sem_motores_nao_classifica(self):
         """Cabeçalho sem GPU Engine deixa GPU e NPU ausentes com motivo.
@@ -302,7 +286,7 @@ class TestIntegracaoWindows(unittest.TestCase):
     """
 
     def test_coletor_publica_no_windows(self):
-        """Em até 15 s publica CPU, RAM e memória da GPU; temperatura e potência se o registrador ADL existir.
+        """Em até 15 s publica CPU, RAM, memória, temperatura e potência da GPU.
 
         @return None
         @llmdoc O prazo cabe uma reabertura do typeperf; termina assim que a CPU é publicada. Imprime sources() e a
@@ -324,9 +308,8 @@ class TestIntegracaoWindows(unittest.TestCase):
         print("latest", {n: v for n, v, _ in registro.publicados}, file=sys.stderr)
         for obrigatoria in ("cpu_pct", "ram_total_gb", "ram_used_gb", "gpu_mem_shared_gb", "gpu_usage_pct"):
             self.assertIn(obrigatoria, nomes)
-        if sistema.REGISTRADOR_ADL.exists():
-            self.assertIn("gpu_temp_c", nomes, fontes["gpu_temp_c"]["reason"])
-            self.assertIn("power_w", nomes, fontes["power_w"]["reason"])
+        self.assertIn("gpu_temp_c", nomes, fontes["gpu_temp_c"]["reason"])
+        self.assertIn("power_w", nomes, fontes["power_w"]["reason"])
 
 
 if __name__ == "__main__":

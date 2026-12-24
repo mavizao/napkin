@@ -34,20 +34,20 @@ struct BufferCompartilhado {
    * @param dispositivo dispositivo conservado pela base
    * @param grupo grupo do argumento no kernel
    * @param bytes tamanho útil positivo
-   * @param admissao capacidade privada do owner qualificado, nula por padrão
+   * @param admissao capacidade privada do owner qualificado
    * @return void
    * @throws std::exception falha XRT/HIP ou contrato inválido
    * @llmdoc Recusa sem capacidade antes de qualquer recurso. Uma falha parcial
    *   não chama unregister escondido nem destrói o armazenamento adquirido. */
   void montar(xrt::device &dispositivo, int grupo, size_t bytes,
-      const AdmissaoNormalEntradaE3 *admissao = nullptr) {
+      const AdmissaoNormalEntradaE3 *admissao) {
     exigir_admissao_normal_E3(admissao);
     if (buffer || !bytes || bytes > SIZE_MAX - 65535)
       throw std::invalid_argument("invalid E3 BO assembly");
     capacidade = ((bytes + 65535) / 65536) * 65536;
     buffer = std::make_unique<xrt::bo>(dispositivo, capacidade, xrt::bo::flags::host_only, grupo);
     host = buffer->map<void *>();
-    // A4.3: mantém registro fino (hipHostRegisterMapped sem CoarseGrained) para coerência NPU→GPU.
+    // Mantém registro fino (hipHostRegisterMapped sem CoarseGrained) para coerência NPU→GPU.
     verificar_orquestracao_HIP(hipHostRegister(host, capacidade, hipHostRegisterMapped));
     registrado = true;
     verificar_orquestracao_HIP(hipHostGetDevicePointer(&GPU, host, 0));

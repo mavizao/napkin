@@ -2,8 +2,7 @@
 //
 // Responsabilidades:
 //   - incluir o arquivo de bases do modelo pedido por `-DMK395_MODELO_<NOME DO ARQUIVO EM MAIÚSCULAS>`;
-//   - sem macro nenhuma, incluir o do Qwen3.8-Flash-Next, para a receita de hoje do HSACO, da DLL e do residente
-//     continuar compilando o mesmo modelo, byte a byte.
+//   - sem macro nenhuma, incluir o do Qwen3.8-Flash-Next.
 //
 // O leitor Python (`modelo/dimensoes_modelo.py`) não lê este arquivo nem avalia diretiva condicional: ele recebe o
 // modelo como parâmetro (ou pela variável MK395_MODELO) e lê direto `modelos/<modelo>.h` no lugar da inclusão deste

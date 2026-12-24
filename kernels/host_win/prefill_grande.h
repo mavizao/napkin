@@ -3,21 +3,17 @@
  *
  * Responsabilidades:
  * - admitir identidade, tokens e contexto físico de um bloco completo;
- * - consumir a antecipação CPU F9 somente para a identidade exata;
- * - ler as linhas Engram das faltas numa thread auxiliar enquanto a camada 0 é enfileirada ou,
- *   antecipada pelo dono, enquanto o draft-prefill do bloco anterior corre;
+ * - consumir a antecipação da CPU somente para a identidade exata;
+ * - ler as linhas Engram das faltas numa thread auxiliar enquanto a ligação corre e a camada 0 é enfileirada;
  * - vincular os destinos GPU da tabela do passo só ao bloco de mesma identidade;
  * - resolver e publicar TODOS os IDs Engram em uma única transação do dono;
  * - separar publicação de tabelas de publicação do contexto de sequência.
  *
  * @package megakernel.host_win
- * @llmdoc Não chama preparar_passo com M grande: essa API é limitada a64.
- *   Usa NivelQuente::preparar/efetivar, cujo contrato admite n<2^28. Uma resolução
+ * @llmdoc Usa NivelQuente::preparar/efetivar_no_fluxo, cujo contrato admite n<2^28. Uma resolução
  *   única protege todos os IDs distintos do bloco contra despejo. A thread
- *   auxiliar F9 só calcula hash; a thread de linhas só lê tabela e diretório e
+ *   auxiliar só calcula o hash; a thread de linhas só lê tabela e diretório e
  *   escreve o staging; LRU e HIP permanecem no consumidor dono.
- *   Observação HOST opt-in separa consumo do auxiliar e resolver sem inferir
- *   sobreposição GPU ou acrescentar uma cerca à transação existente.
  */
 #pragma once
 #include <array>
@@ -36,13 +32,6 @@
 #include "marca_sequencia.h"
 
 namespace megakernel::host_win {
-
-/** @llmdoc Recibo de preparação; seu contexto ainda não foi comprometido pela execução target. */
-struct EngramPrefillGrande {
-    engram::PassoEngram passo;
-    soma_cpu::TelemetriaAntecipacaoNgram telemetria;
-    std::array<int64_t, 2> contextoFinal;
-};
 
 /**
  * Confere o pedido completo antes de submeter hash ou alterar a GPU.
@@ -82,11 +71,11 @@ inline std::array<int64_t, 2> contexto_apos_prefill(const soma_cpu::PedidoAnteci
 
 /**
  * Submete exclusivamente o hash do bloco conhecido ao auxiliar limitado.
- * @param auxiliar worker F9 construído com constantes e EOS da tabela real
+ * @param auxiliar antecipador construído com constantes e EOS da tabela real
  * @param pedido identidade completa, inclusive requisição e contexto anterior
  * @param capacidadeTokens contexto físico reservado
  * @return void
- * @throws std::runtime_error pedido inválido, auxiliar ocupado ou orçamento recusado
+ * @throws std::runtime_error pedido inválido ou auxiliar ocupado
  * @throws std::bad_alloc impossibilidade de alocar o pacote limitado
  * @llmdoc O dono pode preparar descritores independentes enquanto o hash avança;
  *   não lança o consumidor PLE com slots incompletos. Não mede ganho por construção.
@@ -108,7 +97,6 @@ inline void antecipar_engram_prefill(soma_cpu::AntecipacaoNgram& auxiliar,
 struct PreparoEngramPrefillGrande {
     soma_cpu::PedidoAntecipacaoNgram pedido;                    ///< identidade completa do bloco do hash
     std::vector<int64_t> ids;                                   ///< hash do bloco, I64[M*16]
-    soma_cpu::TelemetriaAntecipacaoNgram telemetria;
     int64_t* idsGPU = nullptr;                                  ///< destino conferido da tabela do passo (ids)
     int32_t* slotsGPU = nullptr;                                ///< destino conferido da tabela do passo (slots)
     /// Instantes HOST (ns do steady_clock) de início e fim da fase 1 na thread auxiliar; compartilhado com ela.
@@ -118,7 +106,7 @@ struct PreparoEngramPrefillGrande {
 
 /**
  * Lê o relógio monotônico do HOST em nanossegundos.
- * @return uint64_t ns do steady_clock, a base dos carimbos do prefill (carimbos_abertura, perfil_HOST_E3)
+ * @return uint64_t ns do steady_clock, a base da linha engram_leitura_linhas
  * @throws Nenhuma
  * @llmdoc Só instrumentação da linha engram_leitura_linhas.
  */
@@ -153,14 +141,11 @@ inline PreparoEngramPrefillGrande iniciar_linhas_engram_prefill(soma_cpu::Anteci
     conferir_pedido_prefill(pedido, capacidadeTokens);
     const uint64_t n = prefill_grande::multiplicar_bytes(pedido.quantidade, engram::CABECAS);
     if (n >= (1ull << 28)) throw std::runtime_error("prefill block beyond the Engram u32 indices");
-    auto pacote = prefill_grande::medir_HOST_prefill("Engram_consumo_antecipacao", [&] {
-        return auxiliar.obter(pedido);
-    });
+    auto pacote = auxiliar.obter(pedido);
     if (!pacote || pacote->ids.size() != n)
         throw std::runtime_error("early prefill hash with a mismatched size");
     PreparoEngramPrefillGrande preparo;
     preparo.pedido = pedido;
-    preparo.telemetria = pacote->telemetria;
     preparo.ids = std::move(pacote->ids);
     quente.reservar_preparo(size_t(n), true);
     const int64_t* ids = preparo.ids.data();
@@ -220,35 +205,29 @@ inline void vincular_destinos_engram_prefill(PreparoEngramPrefillGrande& preparo
  * @param pedido identidade exata corrente
  * @param quente o mesmo nível quente do preparo
  * @param mutacaoIniciada recebe true antes da mutação do diretório
- * @param noFluxo false: efetivar com a GPU parada (caminho de sempre); true: efetivar_no_fluxo em fluxoPublicacao
- *   (opt-in prefill_publicacao_engram=fluxo), sem cerca do device e sem esperar a gravação
- * @param fluxoPublicacao stream do prefill onde a gravação entra quando noFluxo; o stream nulo é o do prefill de
- *   produção e é válido (a escolha é noFluxo, nunca o valor do stream); ignorado com noFluxo false
- * @return EngramPrefillGrande IDs, slots, contagens e contexto final ainda não comprometido
+ * @param fluxo stream do prefill onde a gravação entra, sem cerca do device (o stream nulo é o do prefill de produção)
+ * @return void
  * @throws std::runtime_error erro da fase 1 (id, capacidade, linha NaN), destinos não vinculados, identidade ou
  *   publicação
  * @throws std::bad_alloc slots não alocáveis
  * @llmdoc NivelQuente::preparar conferiu todos os IDs e a cardinalidade ANTES da
- *   mutação; efetivar impõe a GPU parada (espera também o trabalho já enfileirado
- *   pela thread dona), protege todos os acertos antes de admitir faltas e grava
+ *   mutação; efetivar_no_fluxo protege todos os acertos antes de admitir faltas e grava
  *   faltas, IDs e slots em uma transação. Não se resolve em fatias: uma fatia
  *   posterior poderia despejar uma linha ainda necessária pela primeira. Uma falha
  *   HIP envenena o cache; o erro propaga sem fallback. O contexto final só avança
- *   após o target concluir. Mesmos bytes publicados da transação única anterior. Com noFluxo, a
+ *   após o target concluir. A
  *   gravação entra no stream do prefill antes da PLE enfileirada a seguir e o LRU corre enquanto a camada 0
  *   ainda roda na GPU; o bloco anterior terminou com hipStreamSynchronize no concluir, então nenhum leitor do
  *   nível quente está em voo (contrato de NivelQuente::efetivar_no_fluxo).
  *   Depois da fase 1 publica no stderr a linha engram_leitura_linhas (janela da thread auxiliar, faltas e fatias),
  *   só instrumentação, sem efeito sobre bytes ou ordem.
  */
-inline EngramPrefillGrande publicar_engram_prefill(PreparoEngramPrefillGrande& preparo,
+inline void publicar_engram_prefill(PreparoEngramPrefillGrande& preparo,
     const soma_cpu::PedidoAntecipacaoNgram& pedido, engram::NivelQuente& quente, bool& mutacaoIniciada,
-    bool noFluxo, hipStream_t fluxoPublicacao) {
+    hipStream_t fluxo) {
     if (!preparo.linhas.valid()) throw std::runtime_error("prefill Engram without a preparation in progress");
     if (!preparo.idsGPU || !preparo.slotsGPU) throw std::runtime_error("prefill Engram without bound GPU destinations");
-    const auto planejado = prefill_grande::medir_HOST_prefill("Engram_espera_linhas_auxiliar", [&] {
-        return preparo.linhas.get();
-    });
+    const auto planejado = preparo.linhas.get();
     if (!preparo.instantesLeitura) throw std::runtime_error("prefill Engram without row read timestamps");
     const auto& leitura = *preparo.instantesLeitura;
     if (std::fprintf(stderr, "engram_leitura_linhas requisicao=%llu posicao=%lld inicio_preparar_HOST_ns=%llu "
@@ -257,23 +236,12 @@ inline EngramPrefillGrande publicar_engram_prefill(PreparoEngramPrefillGrande& p
             (unsigned long long)leitura[1], planejado.ids_faltas.size(),
             engram::TabelaPLE::fatias_leitura(planejado.ids_faltas.size()), marca_sequencia_stderr()) < 0)
         throw std::runtime_error("engram_leitura_linhas line cannot be published");
-    EngramPrefillGrande resultado;
-    resultado.telemetria = preparo.telemetria;
-    resultado.passo.ids = std::move(preparo.ids);
-    const size_t n = resultado.passo.ids.size();
+    const size_t n = preparo.ids.size();
     if (n != prefill_grande::multiplicar_bytes(pedido.quantidade, engram::CABECAS))
         throw std::runtime_error("Engram preparation of another prefill request");
-    resultado.passo.slots.resize(n);
+    std::vector<int32_t> slots(n);
     mutacaoIniciada = true;
-    resultado.passo.contagem = prefill_grande::medir_HOST_prefill("Engram_efetivar_integral", [&] {
-        return noFluxo ?
-            quente.efetivar_no_fluxo(planejado, resultado.passo.ids.data(), n, resultado.passo.slots.data(),
-                                     preparo.idsGPU, preparo.slotsGPU, fluxoPublicacao) :
-            quente.efetivar(planejado, resultado.passo.ids.data(), n, resultado.passo.slots.data(),
-                            preparo.idsGPU, preparo.slotsGPU);
-    });
-    resultado.contextoFinal = contexto_apos_prefill(pedido);
-    return resultado;
+    quente.efetivar_no_fluxo(planejado, preparo.ids.data(), n, slots.data(), preparo.idsGPU, preparo.slotsGPU, fluxo);
 }
 
 }  // namespace megakernel::host_win

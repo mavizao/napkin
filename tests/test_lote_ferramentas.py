@@ -15,7 +15,7 @@ Responsabilidades:
   contagem e geração sem chamada.
 
 @package testes
-@llmdoc Testes unittest rodados pelo pytest do servidor. O residente falso em lote (`test_lote.ResidenteFalsoLote`)
+@llmdoc Testes unittest rodados pelo pytest do servidor. O residente falso (`test_motor_real.ResidenteFalso`)
         recebe `respostas`, que fixa a resposta de cada sequência por um marcador no texto do prompt; a resposta segue
         função só do prompt, como no HOST. Nada aqui abre GPU, residente real ou pipe nomeado.
 """
@@ -30,6 +30,7 @@ import test_lote as tl
 from apoio_servidor import contexto_da_rota
 from llm_http_server.contract import InvalidRequest
 from napkin.server.motor.lote_simulado import MotorLoteSimulado
+from napkin.server.motor.prefixo_kv import guarda_do_prompt
 from llm_http_server.core.queue import MultiplexedQueue
 
 tmr = tl.tmr
@@ -104,19 +105,17 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         self.trocar_residente(respostas=responder_por_marcador(self.prompts), escala_tempo=0.05)
 
     def criar_producao_B4(self, **extra):
-        """MotorReal com o perfil "4" da produção adaptativa: 65536 por vaga e `lote_prefixo_reaproveitado: vaga`.
+        """MotorReal com o perfil de quatro vagas a 65536 por vaga.
 
         @param extra parâmetros do construtor (por exemplo `tokenizador`).
         @return MotorReal
-        @llmdoc Mesmo topo de configuração do `criar_lote`.
         """
-        perfis = {"4": tl.gravar_perfil(self.pasta, 4, 65536, prefixo="vaga")}
-        return self.criar(tmr.ARGV_SESSAO_KV_262K, vagas=4, perfis_vagas=perfis, **extra)
+        return self.criar_lote(4, 65536, **extra)
 
     def test_quatro_vagas_simultaneas_cada_uma_com_suas_ferramentas(self):
         """Quatro pedidos numa troca: cada vaga usa só as ferramentas e o `single_call` do próprio pedido."""
         motor = self.criar_producao_B4()
-        self.assertEqual((motor.capacidade, motor.contexto_max, motor.reaproveitar_prefixo), (4, 65536, True))
+        self.assertEqual((motor.capacidade, motor.contexto_max), (4, 65536))
         pedidos = {
             "a": tmr.pedido("[[A]] leia", id="a", max_tokens=2000, tools=tmr.FERRAMENTAS_REAL),
             "b": tmr.pedido("[[B]] procure", id="b", max_tokens=2000, tools=FERRAMENTA_BUSCAR),
@@ -213,8 +212,8 @@ class TestesFerramentasLoteReal(tl.TestesMotorRealLote):
         eventos1 = list(motor.generate(primeiro))
         self.assertEqual(eventos1[-1]["reason"], "tool_call", eventos1[-1])
         chamada, = [e for e in eventos1 if e["type"] == "tool_call"]
-        guarda = (eventos1[0]["prompt_tokens"] // 2048) * 2048
-        self.assertGreaterEqual(guarda, 4096)
+        guarda = guarda_do_prompt(eventos1[0]["prompt_tokens"], 0)
+        self.assertGreater(guarda, 4096)
         historico = [{"role": "user", "content": primeiro_texto},
                      {"role": "assistant", "content": PREENCHIMENTO.rstrip(), "tool_calls": [
                          {"id": chamada["id"], "name": chamada["name"], "arguments": chamada["arguments"]}]},

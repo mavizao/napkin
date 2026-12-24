@@ -4,14 +4,13 @@
  * Responsabilidades:
  * - executar o bloco PLE/Engram da camada 1 para as V vagas em δ = 0, gravando L01.ple.conv.entrada para o publicador
  *   e fundindo a convolução dilatada M = 4 com o resíduo BF16 RNE sem tocar em L01.ple.ple_conv_state;
- * - executar a recorrência GDN ReplaySSM (CONV-QK, COLUNAS caminho curto T = 4 e PORTA) para as V vagas em paralelo,
- *   atualizando os anéis e registros de cada vaga in-place em δ = 0;
+ * - executar a recorrência GDN ReplaySSM (conv curta de q, k e v, regra delta do caminho curto T = 4 e porta) das V
+ *   vagas em paralelo e num lançamento só, atualizando os anéis e registros de cada vaga in-place em δ = 0;
  * - executar a cadeia QSA multi-vaga (preparar, pontuar+selecionar fundido em LDS ou por janelas > 12288, atender com
  *   pré-carga em rajada de V e 4 tokens consecutivos da mesma vaga por CTA para reuso L2, e combinar em lote).
  *
  * @package megakernel.native.gfx1151.lote_real_m16
- * @llmdoc Todos os cálculos reproduzem exatamente a aritmética e a ordem de acumulação de operacoes_ple.h,
- *   gdn_recorrencia_w8a16.h e qsahc_w8a16.h (δ = 0). Compila exclusivamente na DLL, fora do persistente.hsaco.
+ * @llmdoc Os cálculos seguem a mesma aritmética e a mesma ordem de acumulação da rota de prefill.
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -30,9 +29,7 @@ namespace megakernel::lote_real_m16 {
  * @param item item entre 0 e 32
  * @param m linha de ativação da vaga
  * @return void
- * @llmdoc Candidata K11-DLL: chama preparar_item_QSA_representacao<false, true> no lugar de
- *   f3_qsahc::qsa_preparar_item, como a preparação agrupada do prefill já faz (ângulos do RoPE por onda). Só
- *   a DLL de lote muda; o persistente e o qsahc_device.h não. É a mesma preparação linear, com os ângulos do RoPE
+ * @llmdoc Chama preparar_item_QSA_representacao<false, true>, a preparação linear com os ângulos do RoPE
  *   calculados uma vez por onda (lane i faz cosf e sinf de float(posição)·frequencias[i], a mesma expressão do caminho
  *   por elemento, e ds_bpermute só move os bits), logo os mesmos bits. Exige as 32 lanes ativas com o mesmo (item, m): os três
  *   chamadores (qsa_preparar_lote_m16, qsa_preparar_adaptativo_b1 e draft_qsa_preparar_lote_m16) têm grade
@@ -42,7 +39,7 @@ __device__ __forceinline__ void preparar_item_QSA_lote(const f3_qsahc::ParamPrep
     f3_qsahc::preparar_item_QSA_representacao<false, true>(p, item, m);
 }
 
-/** Constantes do regime A16 da PLE (operacoes_ple.h). */
+/** Constantes do regime A16 da PLE. */
 inline constexpr float PLE_LOG2E = 0x1.715476p+0f;
 inline constexpr uint32_t PLE_EPS_BITS = 0x358637bdu;  // 1e-6f
 
@@ -93,20 +90,6 @@ __device__ __forceinline__ float ple_rne_f32(float x) {
 }
 
 /**
- * Converte byte FP8 E4M3FN em FP32 exato (idêntico a operacoes_ple.h / ple_prefill.h).
- *
- * @param bits byte FP8
- * @return float valor FP32
- */
-__device__ __forceinline__ float ple_fp8_para_f32(uint8_t bits) {
-    const int exp = (bits >> 3) & 15;
-    const int mant = bits & 7;
-    float val = (exp == 0) ? (mant * 0.001953125f) : ((1.0f + mant * 0.125f) * ldexpf(1.0f, exp - 7));
-    if (exp == 15 && mant == 7) val = __uint_as_float(0x7fc00000u);
-    return (bits & 128) ? -val : val;
-}
-
-/**
  * Gather Engram das V vagas (TOKENS_POR_VAGA tokens × ENGRAM_CABECAS cabeças × ENGRAM_LARGURA elementos por vaga) →
  * BF16 [TOKENS_POR_VAGA·V][OCULTO].
  *
@@ -137,7 +120,7 @@ __global__ void __launch_bounds__(256) ple_reunir_lote_m16(BancoVagasVerifyM16<V
     constexpr uint32_t ENGRAM_LARG = uint32_t(dimensoes_modelo::ENGRAM_LARGURA);
     for (uint32_t i = threadIdx.x; i < uint32_t(dimensoes_modelo::OCULTO); i += 256u) {
         const uint64_t slot = uint64_t(slots[i / ENGRAM_LARG]);
-        const float val = ple_mul(ple_fp8_para_f32(quente[slot * ENGRAM_LARG + (i % ENGRAM_LARG)]), esc);
+        const float val = ple_mul(f3_qsahc::fp8_e4m3fn_para_f32(quente[slot * ENGRAM_LARG + (i % ENGRAM_LARG)]), esc);
         dst[i] = f3_qsahc::f32_para_bf16(val);
     }
 }
@@ -382,76 +365,70 @@ __device__ __forceinline__ int gdn_pos_m16(int ini, int r, int cap) {
     return (s >= cap) ? (s - cap) : s;
 }
 
+/** Grupos de 32 colunas V por cabeça V; o bilhete da porta conta até ele. */
+inline constexpr uint32_t GDN_GRUPOS_POR_CABECA = 4;
+
 /**
- * CONV-QK multi-vaga da GDN (T = 4): conv curta dos canais q e k de cada cabeça K, atualizando anel e registros_k.
+ * Diz se este bloco foi o último dos GDN_GRUPOS_POR_CABECA da cabeça V a gravar o parcial.
  *
- * @tparam V número de vagas do conjunto (1..4)
- * @param banco ponteiros das vagas
- * @param camada_gdn índice compacto da camada GDN (0..35)
- * @param proj saída in_proj F32 [4·V][16480]
- * @param peso_conv L<LL>.gdn.conv_w F32 [10240][4]
- * @param qk_saida scratch F32 [V][16][4][256]
- * @return void
- * @llmdoc Grid (16, V) × 128. Reproduz bit a bit executar_gdn_rec_conv com T = 4.
+ * @param bilhete contador da cabeça, múltiplo de GDN_GRUPOS_POR_CABECA antes do lançamento
+ * @param marca_lds palavra livre na LDS
+ * @return bool verdadeiro só no último bloco, já com as escritas dos outros visíveis
+ * @llmdoc O contador nunca é zerado no kernel: a cada lançamento ele anda exatamente GDN_GRUPOS_POR_CABECA, e só o resto
+ *   da divisão importa. Quem interrompe um lançamento no meio o zera no HOST.
  */
-template <int V>
-__global__ void __launch_bounds__(128) gdn_conv_qk_lote_m16(BancoVagasVerifyM16<V> banco,
-                                                            int camada_gdn,
-                                                            const float* __restrict__ proj,
-                                                            const float* __restrict__ peso_conv,
-                                                            float* __restrict__ qk_saida) {
-    const int kh = int(blockIdx.x);
-    const int v = int(blockIdx.y);
+__device__ __forceinline__ bool gdn_ultimo_da_cabeca_m16(uint32_t* bilhete, uint32_t* marca_lds) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0)
+        *marca_lds = (atomicAdd(bilhete, 1u) % GDN_GRUPOS_POR_CABECA == GDN_GRUPOS_POR_CABECA - 1u) ? 1u : 0u;
+    __syncthreads();
+    const bool ultimo = *marca_lds != 0u;
+    if (ultimo) __threadfence();
+    return ultimo;
+}
+
+/**
+ * Porta de uma cabeça V da GDN: norma RMS da cabeça vezes sigmoid(z), em BF16.
+ *
+ * @tparam T tokens da vaga (4 ou 8)
+ * @param parcial parciais da cabeça F32 [4][T][GDN_PARCIAL_GRUPO]
+ * @param z linhas z da cabeça na saída do in_proj, passo GDN_LINHAS_ENTRADA por token
+ * @param normw_peso L<LL>.gdn.norma F32 [128]
+ * @param y destino BF16 da cabeça, passo GDN_DIM_V por token
+ * @return void
+ * @llmdoc Um bloco de 128 threads. A onda tem uma lane por (token, grupo): lane 4u + q lê a soma do grupo q no token u;
+ *   com T = 4 as lanes 16..31 repetem as primeiras. Soma dos grupos na ordem 0..3, eps = 1e-6f.
+ */
+template <int T>
+__device__ __forceinline__ void gdn_porta_cabeca_m16(const float* parcial, const float* z,
+                                                     const float* __restrict__ normw_peso, uint16_t* y) {
+    using namespace ::f3_gdn;
     const int j = int(threadIdx.x);
-    const int cap = banco.cap_gdn;
-    const auto& vaga = banco.vagas[v];
-    const int32_t* cv = vaga.gdn_controle[camada_gdn];
-    const int ini = cv[0], w = cv[1], modo = cv[2], p = cv[3];
-
-    const float* pv = proj + size_t(v * TOKENS_POR_VAGA) * GDN_LINHAS_ENTRADA;
-    const int canal[2] = {kh * 128 + j, dimensoes_modelo::GDN_DIM_QK + kh * 128 + j};
-    float* anel[2] = {vaga.gdn_anel[camada_gdn] + size_t(canal[0]) * GDN_ANEL,
-                      vaga.gdn_anel[camada_gdn] + size_t(canal[1]) * GDN_ANEL};
-    float* kreg = vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
-    float* qk = qk_saida + (size_t(v) * dimensoes_modelo::GDN_CABECAS_QK + kh) * TOKENS_POR_VAGA * 256;
-
-    float hist[2][3], wc[2][4];
+    const int g = j >> 5;
+    const int l = j & 31;
+    const float eps = 1e-6f;
+    const float normw = normw_peso[j];
+    const float soma = parcial[((l & 3) * T + ((l >> 2) & (T - 1))) * GDN_PARCIAL_GRUPO + 32];
+    float o_tok[T], z_tok[T];
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) hist[q][i] = anel[q][(p + i) & (GDN_ANEL - 1)];
-        const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal[q]) * 4);
-        wc[q][0] = w4.x;
-        wc[q][1] = w4.y;
-        wc[q][2] = w4.z;
-        wc[q][3] = w4.w;
-    }
-    const int pos_base = gdn_pos_m16(ini, w, cap);
-#pragma unroll 1
-    for (int u = 0; u < TOKENS_POR_VAGA; ++u) {
-        float val[2];
-#pragma unroll
-        for (int q = 0; q < 2; ++q)
-            val[q] = gdn_conv_m16(hist[q], wc[q], pv[size_t(u) * GDN_LINHAS_ENTRADA + canal[q]]);
-        qk[u * 256 + j] = val[0];
-        qk[u * 256 + 128 + j] = val[1];
-        if (modo != 2) kreg[gdn_pos_m16(pos_base, u, cap) * 128 + j] = val[1];
+    for (int u = 0; u < T; ++u) {
+        o_tok[u] = parcial[(g * T + u) * GDN_PARCIAL_GRUPO + l];
+        z_tok[u] = z[size_t(u) * GDN_LINHAS_ENTRADA + j];
     }
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        if (modo == 2) {
+    for (int u = 0; u < T; ++u) {
+        float media = 0.f;
 #pragma unroll
-            for (int i = 0; i < 3; ++i) anel[q][(p + 3 + i) & (GDN_ANEL - 1)] = hist[q][i];
-        } else {
-#pragma unroll
-            for (int u = 0; u < TOKENS_POR_VAGA; ++u)
-                anel[q][(p + 3 + u) & (GDN_ANEL - 1)] = pv[size_t(u) * GDN_LINHAS_ENTRADA + canal[q]];
-        }
+        for (int q = 0; q < 4; ++q) media += __shfl(soma, 4 * u + q, 32);
+        media *= 1.f / DIM;
+        const float val = o_tok[u] * rsqrtf(media + eps) * normw * sigmoide(z_tok[u]);
+        y[size_t(u) * dimensoes_modelo::GDN_DIM_V + j] = f32_para_bf16(val);
     }
 }
 
 /**
- * Rascunho LDS em fases disjuntas da tarefa COLUNAS da GDN (caminho curto T = 4).
+ * Rascunho LDS em fases disjuntas da recorrência GDN (caminho curto T = 4).
  *
  * @llmdoc A fase de replay (k_reg, erro_reg, decai_reg = 10.304 B) termina antes da fase dos 4 tokens novos
  *   (q_tok, k_tok, parciais, red_tok e v/a/b = 5.792 B). O union reduz a LDS de 16.096 B para 10.304 B (12 waves/SIMD).
@@ -478,7 +455,8 @@ struct alignas(16) GdnColunasLDSM16 {
 static_assert(sizeof(GdnColunasLDSM16) == 10304u, "GdnColunasLDSM16 must occupy 10,304 B aligned to 16 B");
 
 /**
- * COLUNAS multi-vaga da GDN (T = 4, caminho curto ReplaySSM): regra delta de 32 colunas V por bloco (δ = 0).
+ * Recorrência GDN multi-vaga (T = 4, caminho curto ReplaySSM) num lançamento: conv curta de q, k e v, regra delta de 32
+ * colunas V por bloco e porta da cabeça V (δ = 0).
  *
  * @tparam V número de vagas do conjunto (1..4)
  * @param banco ponteiros das vagas
@@ -487,21 +465,29 @@ static_assert(sizeof(GdnColunasLDSM16) == 10304u, "GdnColunasLDSM16 must occupy 
  * @param peso_conv L<LL>.gdn.conv_w F32 [10240][4]
  * @param a_log_peso L<LL>.gdn.a_log F32 [48]
  * @param dt_bias_peso L<LL>.gdn.dt_bias F32 [48]
- * @param qk_ent entrada F32 [V][16][4][256]
- * @param parcial_sai saída F32 [V][48][4][4][33]
+ * @param normw_peso L<LL>.gdn.norma F32 [128]
+ * @param parcial_sai rascunho F32 [V][48][4][4][33]
+ * @param bilhetes contadores [V][GDN_CABECAS_V] de gdn_ultimo_da_cabeca_m16, em alocação própria
+ * @param saida destino BF16 [4·V][GDN_DIM_V]
  * @return void
- * @llmdoc Grid (192, V) × 128 (48 cabeças V × 4 grupos de 32 colunas). Mesmas operações FP32 na mesma ordem de
- *   executar_gdn_rec_colunas caminho curto, com fases replay/passo em union na LDS (10.304 B).
+ * @llmdoc Grid (GDN_CABECAS_V · 4, V) × 128 (4 grupos de 32 colunas por cabeça V), LDS de 10.304 B com as fases replay
+ *   e passo em union. As 128 threads do bloco são os 128 canais da cabeça K, então cada bloco calcula os próprios q e
+ *   k; dos 4 · GDN_V_POR_QK blocos que dividem uma cabeça K, só o primeiro grava o anel de q e k e os registros de k.
+ *   Não há corrida com os outros: no anel eles leem p..p+2 e a escrita vai em p+3..p+6 (módulo 8), e nos registros leem as posições
+ *   ini..ini+w−1 e a escrita vai em ini+w..ini+w+3 (módulo CAP, com w + 4 <= CAP). O último bloco de cada cabeça V faz
+ *   a porta. Mesmas operações FP32, na mesma ordem, do caminho curto de três kernels da referência.
  */
 template <int V>
-__global__ void __launch_bounds__(128) gdn_colunas_lote_m16(BancoVagasVerifyM16<V> banco,
-                                                            int camada_gdn,
-                                                            const float* __restrict__ proj,
-                                                            const float* __restrict__ peso_conv,
-                                                            const float* __restrict__ a_log_peso,
-                                                            const float* __restrict__ dt_bias_peso,
-                                                            const float* __restrict__ qk_ent,
-                                                            float* __restrict__ parcial_sai) {
+__global__ void __launch_bounds__(128) gdn_recorrencia_lote_m16(BancoVagasVerifyM16<V> banco,
+                                                                int camada_gdn,
+                                                                const float* __restrict__ proj,
+                                                                const float* __restrict__ peso_conv,
+                                                                const float* __restrict__ a_log_peso,
+                                                                const float* __restrict__ dt_bias_peso,
+                                                                const float* __restrict__ normw_peso,
+                                                                float* parcial_sai,
+                                                                uint32_t* bilhetes,
+                                                                uint16_t* __restrict__ saida) {
     using namespace ::f3_gdn;
     __shared__ GdnColunasLDSM16 lds;
     const int hg = int(blockIdx.x);
@@ -519,8 +505,7 @@ __global__ void __launch_bounds__(128) gdn_colunas_lote_m16(BancoVagasVerifyM16<
 
     const int kh = h / dimensoes_modelo::GDN_V_POR_QK;
     const float* pv = proj + size_t(v * TOKENS_POR_VAGA) * GDN_LINHAS_ENTRADA;
-    const float* qk = qk_ent + (size_t(v) * CABECAS_K + kh) * TOKENS_POR_VAGA * 256;
-    const float* kreg = vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
+    float* kreg = vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
     const size_t rg = size_t(h) * 4 + g;
     float* ckpt = vaga.gdn_ckpt[camada_gdn] + rg * 128 * 32 + size_t(parte * 32) * 32 + l;
     float* ereg = vaga.gdn_erro[camada_gdn] + rg * cap * 32;
@@ -545,11 +530,37 @@ __global__ void __launch_bounds__(128) gdn_colunas_lote_m16(BancoVagasVerifyM16<
     const float a_ent = pw[GDN_LINHA_A + h];
     const float b_ent = pw[GDN_LINHA_B + h];
 
-    float q_tok_l[TOKENS_POR_VAGA], k_tok_l[TOKENS_POR_VAGA];
+    const int pos_base = gdn_pos_m16(ini, w, cap);
+    const bool grava_qk = hg % int(GDN_GRUPOS_POR_CABECA * dimensoes_modelo::GDN_V_POR_QK) == 0;
+    float qk_tok_l[2][TOKENS_POR_VAGA];
 #pragma unroll
-    for (int u = 0; u < TOKENS_POR_VAGA; ++u) {
-        q_tok_l[u] = qk[u * 256 + tid];
-        k_tok_l[u] = qk[u * 256 + 128 + tid];
+    for (int q = 0; q < 2; ++q) {
+        const int canal = q * DK + kh * DIM + tid;
+        float* anel_qk = vaga.gdn_anel[camada_gdn] + size_t(canal) * GDN_ANEL;
+        const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal) * 4);
+        const float wc_qk[4] = {w4.x, w4.y, w4.z, w4.w};
+        float hist_qk[3], ent_qk[TOKENS_POR_VAGA];
+#pragma unroll
+        for (int i = 0; i < 3; ++i) hist_qk[i] = anel_qk[(p + i) & (GDN_ANEL - 1)];
+#pragma unroll
+        for (int u = 0; u < TOKENS_POR_VAGA; ++u) ent_qk[u] = pv[size_t(u) * GDN_LINHAS_ENTRADA + canal];
+#pragma unroll
+        for (int u = 0; u < TOKENS_POR_VAGA; ++u) qk_tok_l[q][u] = gdn_conv_m16(hist_qk, wc_qk, ent_qk[u]);
+        if (grava_qk) {
+            if (modo == 2) {
+#pragma unroll
+                for (int i = 0; i < 3; ++i) anel_qk[(p + 3 + i) & (GDN_ANEL - 1)] = hist_qk[i];
+            } else {
+#pragma unroll
+                for (int u = 0; u < TOKENS_POR_VAGA; ++u) anel_qk[(p + 3 + u) & (GDN_ANEL - 1)] = ent_qk[u];
+            }
+        }
+    }
+    const float(&q_tok_l)[TOKENS_POR_VAGA] = qk_tok_l[0];
+    const float(&k_tok_l)[TOKENS_POR_VAGA] = qk_tok_l[1];
+    if (grava_qk && modo != 2) {
+#pragma unroll
+        for (int u = 0; u < TOKENS_POR_VAGA; ++u) kreg[gdn_pos_m16(pos_base, u, cap) * 128 + tid] = k_tok_l[u];
     }
     const float a_log = a_log_peso[h];
     const float dtb = dt_bias_peso[h];
@@ -613,7 +624,6 @@ __global__ void __launch_bounds__(128) gdn_colunas_lote_m16(BancoVagasVerifyM16<
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
     const float decaimento_base = -__expf(a_log);
-    const int pos_base = gdn_pos_m16(ini, w, cap);
 #pragma unroll 1
     for (int u = 0; u < TOKENS_POR_VAGA; ++u) {
         const float vv = gdn_conv_m16(hist, wc, lds.passo.v_tok[u][l]);
@@ -688,52 +698,12 @@ __global__ void __launch_bounds__(128) gdn_colunas_lote_m16(BancoVagasVerifyM16<
             for (int i = 0; i < 3; ++i) anel[(p + 3 + i) & (GDN_ANEL - 1)] = hist[i];
         }
     }
-}
-
-/**
- * PORTA multi-vaga da GDN (T = 4): norma RMS por cabeça + sigmoid(z) → BF16 [4·V][6144] (δ = 0).
- *
- * @tparam V número de vagas do conjunto (1..4)
- * @param parcial_ent parcial F32 [V][48][4][4][33]
- * @param proj saída in_proj F32 [4·V][16480]
- * @param normw_peso L<LL>.gdn.norma F32 [128]
- * @param saida destino BF16 [4·V][6144]
- * @return void
- * @llmdoc Grid (48, V) × 128. Reproduz bit a bit executar_gdn_rec_porta caminho curto (eps = 1e-6f).
- */
-template <int V>
-__global__ void __launch_bounds__(128) gdn_porta_lote_m16(const float* __restrict__ parcial_ent,
-                                                          const float* __restrict__ proj,
-                                                          const float* __restrict__ normw_peso,
-                                                          uint16_t* __restrict__ saida) {
-    using namespace ::f3_gdn;
-    const int h = int(blockIdx.x);
-    const int v = int(blockIdx.y);
-    const int j = int(threadIdx.x);
-    const int g = j >> 5;
-    const int l = j & 31;
-    const float eps = 1e-6f;
-    const float* parcial = parcial_ent + (size_t(v) * CABECAS_V + h) * 4 * TOKENS_POR_VAGA * GDN_PARCIAL_GRUPO;
-    const float* pv = proj + size_t(v * TOKENS_POR_VAGA) * GDN_LINHAS_ENTRADA;
-    const float normw = normw_peso[j];
-    uint16_t* y = saida + size_t(v * TOKENS_POR_VAGA) * dimensoes_modelo::GDN_DIM_V + h * DIM + j;
-
-    const float soma = parcial[((l & 3) * TOKENS_POR_VAGA + ((l >> 2) & 3)) * GDN_PARCIAL_GRUPO + 32];
-    float o_tok[TOKENS_POR_VAGA], z_tok[TOKENS_POR_VAGA];
-#pragma unroll
-    for (int u = 0; u < TOKENS_POR_VAGA; ++u) {
-        o_tok[u] = parcial[(g * TOKENS_POR_VAGA + u) * GDN_PARCIAL_GRUPO + l];
-        z_tok[u] = pv[size_t(u) * GDN_LINHAS_ENTRADA + GDN_LINHA_Z + h * DIM + j];
-    }
-#pragma unroll
-    for (int u = 0; u < TOKENS_POR_VAGA; ++u) {
-        float media = 0.f;
-#pragma unroll
-        for (int q = 0; q < 4; ++q) media += __shfl(soma, 4 * u + q, 32);
-        media *= 1.f / DIM;
-        const float val = o_tok[u] * rsqrtf(media + eps) * normw * sigmoide(z_tok[u]);
-        y[size_t(u) * dimensoes_modelo::GDN_DIM_V] = f32_para_bf16(val);
-    }
+    const size_t cabeca = size_t(v) * CABECAS_V + h;
+    if (gdn_ultimo_da_cabeca_m16(bilhetes + cabeca, reinterpret_cast<uint32_t*>(lds.passo.parcial_kv[0])))
+        gdn_porta_cabeca_m16<TOKENS_POR_VAGA>(
+            parcial_sai + cabeca * GDN_GRUPOS_POR_CABECA * TOKENS_POR_VAGA * GDN_PARCIAL_GRUPO,
+            pv + GDN_LINHA_Z + h * DIM, normw_peso,
+            saida + size_t(v * TOKENS_POR_VAGA) * dimensoes_modelo::GDN_DIM_V + h * DIM);
 }
 
 // ===== Cadeia QSA multi-vaga (δ = 0) =====
@@ -792,6 +762,83 @@ constexpr uint32_t qsa_blocos_pontuacao_m16() {
     return (40u + uint32_t(V) - 1u) / uint32_t(V);
 }
 
+/** Oito FP32 lidos por carga escalar. */
+typedef float oito_f32_m16 __attribute__((ext_vector_type(8)));
+
+/**
+ * Pede por `s_load` as 8 posições seguidas de IQ de cada cabeça que casam com um pedaço da chave.
+ *
+ * @param iq IQ F32 [NT][4][128] em memória global, igual para o grupo todo
+ * @param pedaco pedaço contado ao longo das linhas (linha · 16 + c)
+ * @param q destino em registradores escalares
+ * @return void
+ * @llmdoc O endereço passa por um `asm` opaco a cada pedido: sem isso o compilador iça todas as leituras para fora do laço
+ *   de grupos e derrama os escalares.
+ */
+__device__ __forceinline__ void qsa_pedir_iq_m16(const float* iq, int pedaco, oito_f32_m16 (&q)[f3_qsahc::CAB_IDX]) {
+    constexpr int PEDACOS = f3_qsahc::DIM_IDX / 8;
+    const float* base = iq + (pedaco / PEDACOS) * (f3_qsahc::CAB_IDX * f3_qsahc::DIM_IDX) + (pedaco % PEDACOS) * 8;
+    asm volatile("" : "+s"(base));
+    const auto* p = (const __attribute__((address_space(4))) oito_f32_m16*)(uintptr_t)base;
+#pragma unroll
+    for (int h = 0; h < f3_qsahc::CAB_IDX; ++h) q[h] = p[h * PEDACOS];
+}
+
+/**
+ * Escores do indexador QSA de um grupo de tokens para NT linhas de IQ, com a chave comprimida inteira em voo.
+ *
+ * @tparam NT linhas de IQ
+ * @tparam MARCADOR verdadeiro devolve -infinito quando a chave traz o par NaN que o rascunho grava em grupo incompleto
+ * @param tabela tabela de páginas da vaga
+ * @param cache_comp chaves comprimidas BF16 [páginas][4][128]
+ * @param iq IQ F32 [NT][4][128] em memória global, igual para o grupo todo
+ * @param g grupo da via
+ * @param escore saída F32 por linha
+ * @return void
+ * @llmdoc Os 16 pedaços da chave são pedidos de uma vez: há no máximo um grupo por via até 40 mil tokens, e o tempo é o da
+ *   corrente de idas à memória. O IQ é uniforme e vem por `s_load`, sem passar pela LDS. Mesmas FMAs, na mesma ordem
+ *   (c = 0..15, e = 0..7 por cabeça), de f3_qsahc::calcular_escores_grupo_QSA.
+ */
+template <int NT, bool MARCADOR>
+__device__ __forceinline__ void qsa_escores_grupo_m16(const int* tabela, const uint16_t* cache_comp, const float* iq, int g,
+                                                      float (&escore)[NT]) {
+    namespace q3 = ::megakernel::f3_qsahc;
+    constexpr int PEDACOS = q3::DIM_IDX / 8;
+    const int pagina = tabela[(g * q3::COMPRESSAO) / q3::PAGINA];
+    const int desl = ((g * q3::COMPRESSAO) % q3::PAGINA) / q3::COMPRESSAO;
+    const uint4* comprimida = reinterpret_cast<const uint4*>(
+        cache_comp + (size_t(pagina) * (q3::PAGINA / q3::COMPRESSAO) + desl) * q3::DIM_IDX);
+    uint4 chave[PEDACOS];
+#pragma unroll
+    for (int c = 0; c < PEDACOS; ++c) chave[c] = comprimida[c];
+    oito_f32_m16 q_prox[q3::CAB_IDX];
+    qsa_pedir_iq_m16(iq, 0, q_prox);
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll 1
+    for (int t = 0; t < NT; ++t) {
+        float prod[q3::CAB_IDX] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int c = 0; c < PEDACOS; ++c) {
+            oito_f32_m16 q[q3::CAB_IDX];
+#pragma unroll
+            for (int h = 0; h < q3::CAB_IDX; ++h) q[h] = q_prox[h];
+            const int seguinte = t * PEDACOS + c + 1;
+            qsa_pedir_iq_m16(iq, seguinte < NT * PEDACOS ? seguinte : 0, q_prox);
+            __builtin_amdgcn_sched_barrier(0);
+            float k[8];
+            q3::bf16x8_para_f32(chave[c], k);
+#pragma unroll
+            for (int h = 0; h < q3::CAB_IDX; ++h)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) prod[h] = fmaf(q[h][e], k[e], prod[h]);
+        }
+        float soma = 0.0f;
+#pragma unroll
+        for (int h = 0; h < q3::CAB_IDX; ++h) soma += fmaxf(prod[h], 0.0f);
+        escore[t] = (MARCADOR && chave[0].x == 0x7fc07fc0u) ? -INFINITY : soma;
+    }
+}
+
 /**
  * Pontuação paralela do indexador QSA multi-vaga saturando as 40 CUs, com leitura única de cache_comp para os 4 tokens
  * da vaga (δ = 0).
@@ -802,10 +849,9 @@ constexpr uint32_t qsa_blocos_pontuacao_m16() {
  * @param qsa_iq entrada IQ F32 [4·V][512]
  * @param qsa_escores destino F32 [4·V][grupos_max_qsa]
  * @return void
- * @llmdoc Grid (qsa_blocos_pontuacao_m16<V>(), V) × 256 (40–42 CTAs totais, 8 KiB de LDS para iq_lds[4][512]).
- *   Quando nenhum token da vaga excede GRUPOS_ORCAMENTO (512 grupos = 2048 tokens), retorna imediatamente sem tocar
- *   cache_comp. Caso contrário, cada grupo g lê comp[0..15] (256 B) e converte BF16->F32 uma única vez para os 4 tokens
- *   da vaga, mantendo a exata ordem de FMA (c=0..15, h=0..3, e=0..7) e ReLU de calcular_escore_grupo_IQ_alinhado.
+ * @llmdoc Grid (qsa_blocos_pontuacao_m16<V>(), V) × 256 (40–42 CTAs totais, sem LDS). Quando nenhum token da vaga excede
+ *   GRUPOS_ORCAMENTO (512 grupos = 2048 tokens), retorna imediatamente sem tocar cache_comp. Caso contrário, cada grupo g
+ *   lê a chave (256 B) uma única vez para os 4 tokens da vaga.
  */
 template <int V>
 __global__ void __launch_bounds__(256) qsa_pontuar_lote_m16(BancoVagasVerifyM16<V> banco,
@@ -813,8 +859,6 @@ __global__ void __launch_bounds__(256) qsa_pontuar_lote_m16(BancoVagasVerifyM16<
                                                             const float* __restrict__ qsa_iq,
                                                             float* __restrict__ qsa_escores) {
     namespace q3 = ::megakernel::f3_qsahc;
-    __shared__ __attribute__((aligned(16))) float iq_lds[TOKENS_POR_VAGA][q3::CAB_IDX * q3::DIM_IDX];
-
     const int v = int(blockIdx.y);
     const auto& vaga = banco.vagas[v];
 
@@ -827,147 +871,107 @@ __global__ void __launch_bounds__(256) qsa_pontuar_lote_m16(BancoVagasVerifyM16<
     }
     if (grupos_max_v <= q3::GRUPOS_ORCAMENTO) return;
 
-    const int tid = int(threadIdx.x);
-    constexpr int IQ_ELEM = q3::CAB_IDX * q3::DIM_IDX;
-    const float4* iq_base = reinterpret_cast<const float4*>(qsa_iq + size_t(v * TOKENS_POR_VAGA) * IQ_ELEM);
-    float4* iq_dst = reinterpret_cast<float4*>(iq_lds);
-    for (int idx = tid; idx < TOKENS_POR_VAGA * (IQ_ELEM / 4); idx += 256)
-        iq_dst[idx] = iq_base[idx];
-    __syncthreads();
-
-    const int* tabela = vaga.qsa_tabela;
-    const uint16_t* cache_comp = vaga.qsa_comp_cache[camada_qsa];
+    const float* iq_v = qsa_iq + size_t(v * TOKENS_POR_VAGA) * (q3::CAB_IDX * q3::DIM_IDX);
     const size_t passo_esc = size_t(banco.grupos_max_qsa);
     float* esc_v = qsa_escores + size_t(v * TOKENS_POR_VAGA) * passo_esc;
     const int stride = int(gridDim.x) * 256;
 
-    for (int g = int(blockIdx.x) * 256 + tid; g < grupos_max_v; g += stride) {
-        const int pagina = tabela[(g * q3::COMPRESSAO) / q3::PAGINA];
-        const int desl = ((g * q3::COMPRESSAO) % q3::PAGINA) / q3::COMPRESSAO;
-        const uint4* comprimida = reinterpret_cast<const uint4*>(
-            cache_comp + (size_t(pagina) * (q3::PAGINA / q3::COMPRESSAO) + desl) * q3::DIM_IDX);
-
-        float prod[TOKENS_POR_VAGA][q3::CAB_IDX];
+    for (int g = int(blockIdx.x) * 256 + int(threadIdx.x); g < grupos_max_v; g += stride) {
+        float escore[TOKENS_POR_VAGA];
+        qsa_escores_grupo_m16<TOKENS_POR_VAGA, false>(vaga.qsa_tabela, vaga.qsa_comp_cache[camada_qsa], iq_v, g, escore);
 #pragma unroll
         for (int t = 0; t < TOKENS_POR_VAGA; ++t)
-#pragma unroll
-            for (int h = 0; h < q3::CAB_IDX; ++h) prod[t][h] = 0.0f;
-
-#pragma unroll 2
-        for (int c = 0; c < q3::DIM_IDX / 8; ++c) {
-            float k[8];
-            q3::bf16x8_para_f32(comprimida[c], k);
-#pragma unroll
-            for (int t = 0; t < TOKENS_POR_VAGA; ++t) {
-                const float4* iqt = reinterpret_cast<const float4*>(iq_lds[t]);
-#pragma unroll
-                for (int h = 0; h < q3::CAB_IDX; ++h) {
-                    const float4 baixo = iqt[(h * q3::DIM_IDX + c * 8) / 4];
-                    const float4 alto = iqt[(h * q3::DIM_IDX + c * 8) / 4 + 1];
-                    const float q[8] = {baixo.x, baixo.y, baixo.z, baixo.w, alto.x, alto.y, alto.z, alto.w};
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) prod[t][h] = fmaf(q[e], k[e], prod[t][h]);
-                }
-            }
-        }
-
-#pragma unroll
-        for (int t = 0; t < TOKENS_POR_VAGA; ++t) {
-            if (grupos[t] > q3::GRUPOS_ORCAMENTO && g < grupos[t]) {
-                float soma = 0.0f;
-#pragma unroll
-                for (int h = 0; h < q3::CAB_IDX; ++h) soma += fmaxf(prod[t][h], 0.0f);
-                esc_v[size_t(t) * passo_esc + g] = soma;
-            }
-        }
+            if (grupos[t] > q3::GRUPOS_ORCAMENTO && g < grupos[t]) esc_v[size_t(t) * passo_esc + g] = escore[t];
     }
 }
 
-/** Janela de grupos em LDS por passada de seleção QSA em lote (4096 grupos = 16 KiB -> 7 CTAs/WGP = Occ 14, δ = 0). */
-inline constexpr int GRUPOS_SELECAO_LDS_M16 = 4096;
+/** Ondas do grupo de trabalho que escolhe os grupos de uma linha no decode (1.024 vias). */
+inline constexpr int ONDAS_SELECAO_M16 = 32;
+
+/** Chaves da seleção na LDS: 15.360 grupos (60 KiB), o contexto de 61 mil tokens sem reler os escores. */
+inline constexpr int GRUPOS_SELECAO_LDS_M16 = 15360;
+
+/** Escores que cada via pede de uma vez, para a leitura não esperar uma ida à memória por escore. */
+inline constexpr int ESCORES_EM_VOO_M16 = 8;
 
 /**
- * Seleção top-512 do indexador QSA multi-vaga consumindo os escores já pontuados em paralelo por qsa_pontuar_lote_m16:
- * radix em LDS até 4096 grupos (16k tokens) e por janelas de 4096 grupos acima disso até 65536 grupos (262k tokens), em δ = 0.
- *
- * @tparam V número de vagas do conjunto (1..4)
- * @param banco ponteiros das vagas
- * @param qsa_escores entrada F32 [4·V][grupos_max_qsa] preenchida por qsa_pontuar_lote_m16
- * @param qsa_ids destino ids I32 [4·V][2051]
- * @param qsa_contagem destino contagem I32 [4·V]
+ * Lê escores salteados com todas as cargas em voo e entrega as chaves do radix.
+ * @param escores escores F32 da linha
+ * @param i posição do primeiro escore da via
+ * @param fim posições válidas
+ * @param ch saída: chaves de i, i + PASSO, ...; 0 fora do intervalo
  * @return void
- * @llmdoc Grid (4, V) × 256 (blockIdx.x = token 0..3 da vaga blockIdx.y). Usa janela LDS de 16 KiB (GRUPOS_SELECAO_LDS_M16 = 4096)
- *   para elevar a ocupação de 4 para 14 ondas/SIMD (7 CTAs/WGP nos 128 KiB do WGP), consumindo os escores quentes no L2 (δ = 0).
+ * @throws Não lança.
  */
-template <int V>
-__global__ void __launch_bounds__(256) qsa_selecionar_lote_m16(BancoVagasVerifyM16<V> banco,
-                                                               const float* __restrict__ qsa_escores,
-                                                               int32_t* __restrict__ qsa_ids,
-                                                               int32_t* __restrict__ qsa_contagem) {
+template <int PASSO>
+__device__ __forceinline__ void ler_chaves_QSA(const float* escores, int i, int fim, uint32_t (&ch)[ESCORES_EM_VOO_M16]) {
+    float lidos[ESCORES_EM_VOO_M16];
+#pragma unroll
+    for (int k = 0; k < ESCORES_EM_VOO_M16; ++k) lidos[k] = (i + k * PASSO < fim) ? escores[i + k * PASSO] : 0.0f;
+#pragma unroll
+    for (int k = 0; k < ESCORES_EM_VOO_M16; ++k) ch[k] = f3_qsahc::chave_escore(lidos[k]);
+}
+
+/**
+ * Seleção top-512 do indexador QSA de uma linha no decode, a partir dos escores já pontuados.
+ *
+ * @param escores escores F32 da linha
+ * @param tamanho tokens visíveis pela linha, com o atual
+ * @param ids destino dos tokens escolhidos, em ordem crescente
+ * @param contagem destino da contagem da linha
+ * @param chaves GRUPOS_SELECAO_LDS_M16 chaves na LDS
+ * @param area trabalho do radix na LDS
+ * @return void
+ * @throws Não lança; o chamador garante um grupo de trabalho de ONDAS_SELECAO_M16 ondas por linha.
+ * @llmdoc Regra: os 512 primeiros grupos na ordem "chave decrescente, índice crescente", publicados em ordem crescente de
+ *   grupo com 4 tokens cada, e depois a cauda do grupo incompleto; com até 512 grupos, todos os tokens. O radix faz
+ *   quatro passadas de 8 bits. Até GRUPOS_SELECAO_LDS_M16 grupos as chaves ficam na LDS; acima, cada passada relê os
+ *   escores e a publicação anda em janelas desse tamanho. É a mesma função no verify, no passo adaptativo e no rascunho.
+ */
+__device__ __forceinline__ void selecionar_grupos_QSA_m16(const float* escores, int tamanho, int32_t* ids, int32_t* contagem,
+                                                          uint32_t* chaves, f3_qsahc::TrabalhoSelecaoQSA& area) {
     namespace q3 = ::megakernel::f3_qsahc;
-    __shared__ uint32_t chaves[GRUPOS_SELECAO_LDS_M16];
-    __shared__ q3::TrabalhoSelecaoQSA area;
-
-    const int t_tok = int(blockIdx.x);
-    const int v = int(blockIdx.y);
-    const int m = v * TOKENS_POR_VAGA + t_tok;
-    const auto& vaga = banco.vagas[v];
-
-    const int tamanho = vaga.qsa_comprimentos[t_tok] + 1;
-    const int grupos = tamanho / q3::COMPRESSAO;
-    if (grupos <= GRUPOS_SELECAO_LDS_M16) {
-        q3::ParamIndexador p{};
-        p.comprimentos = vaga.qsa_comprimentos;
-        p.escores = const_cast<float*>(qsa_escores) + size_t(v * TOKENS_POR_VAGA) * size_t(banco.grupos_max_qsa);
-        p.grupos_max = banco.grupos_max_qsa;
-        p.ids = qsa_ids + size_t(v * TOKENS_POR_VAGA) * q3::TOKENS_MAX;
-        p.contagem = qsa_contagem + size_t(v * TOKENS_POR_VAGA);
-        q3::selecionar_QSA_linha<false, 8, false>(p, chaves, area, nullptr);
+    constexpr int VIAS = 32 * ONDAS_SELECAO_M16, LOTE = ESCORES_EM_VOO_M16;
+    const int tid = int(threadIdx.x);
+    const int grupos = tamanho / q3::COMPRESSAO, cauda = tamanho - grupos * q3::COMPRESSAO;
+    if (grupos <= q3::GRUPOS_ORCAMENTO) {
+        for (int i = tid; i < tamanho; i += VIAS) ids[i] = i;
+        if (tid == 0) *contagem = tamanho;
         return;
     }
-
-    // Contexto > 16384 tokens (grupos > 4096): radix e janelas de 4096 grupos sobre os escores já pontuados no GL2.
-    const int tid = int(threadIdx.x);
-    const int cauda = tamanho - grupos * q3::COMPRESSAO;
-    const float* esc = qsa_escores + size_t(m) * size_t(banco.grupos_max_qsa);
-    int32_t* ids = qsa_ids + size_t(m) * q3::TOKENS_MAX;
-
-    if (tid == 0) {
-        area.prefixo = 0;
-        area.mascara = 0;
-        area.restante = q3::GRUPOS_ORCAMENTO;
-    }
+    auto carregar_janela = [&](int inicio, int n) __attribute__((always_inline)) {
+        for (int i = tid; i < n; i += LOTE * VIAS) {
+            uint32_t ch[LOTE];
+            ler_chaves_QSA<VIAS>(escores + inicio, i, n, ch);
+#pragma unroll
+            for (int k = 0; k < LOTE; ++k)
+                if (i + k * VIAS < n) chaves[i + k * VIAS] = ch[k];
+        }
+    };
+    const bool cabe = grupos <= GRUPOS_SELECAO_LDS_M16;
+    if (cabe) carregar_janela(0, grupos);
+    if (tid == 0) q3::iniciar_radix_QSA(area);
     __syncthreads();
     for (int desloc = 24; desloc >= 0; desloc -= 8) {
-        area.hist[tid] = 0;
+        if (tid < 256) area.hist[tid] = 0;
         __syncthreads();
         const uint32_t prefixo = area.prefixo, mascara = area.mascara;
-        for (int i = tid; i < grupos; i += 256) {
-            const uint32_t ch = q3::chave_escore(esc[i]);
+        auto contar = [&](uint32_t ch) __attribute__((always_inline)) {
             if ((ch & mascara) == prefixo) atomicAdd(&area.hist[(ch >> desloc) & 255u], 1);
-        }
-        __syncthreads();
-        if (tid < 32) {
-            int s = 0;
+        };
+        if (cabe) {
+            for (int i = tid; i < grupos; i += VIAS) contar(chaves[i]);
+        } else {
+            for (int i = tid; i < grupos; i += LOTE * VIAS) {
+                uint32_t ch[LOTE];
+                ler_chaves_QSA<VIAS>(escores, i, grupos, ch);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) s += area.hist[255 - 8 * tid - j];
-            const int inc = q3::prefixo_wave32(s);
-            const int exc = inc - s;
-            const int k = area.restante;
-            if (exc < k && k <= inc) {
-                int acum = exc;
-                for (int j = 0; j < 8; ++j) {
-                    const int b = 255 - 8 * tid - j;
-                    if (acum + area.hist[b] >= k) {
-                        area.prefixo = prefixo | (uint32_t(b) << desloc);
-                        area.mascara = mascara | (255u << desloc);
-                        area.restante = k - acum;
-                        break;
-                    }
-                    acum += area.hist[b];
-                }
+                for (int k = 0; k < LOTE; ++k)
+                    if (i + k * VIAS < grupos) contar(ch[k]);
             }
         }
+        __syncthreads();
+        if (tid < 32) q3::fechar_passada_radix_QSA(desloc, area);
         __syncthreads();
     }
     const uint32_t limiar = area.prefixo;
@@ -975,36 +979,59 @@ __global__ void __launch_bounds__(256) qsa_selecionar_lote_m16(BancoVagasVerifyM
     int base_iguais = 0, base_escolhidos = 0;
     for (int j0 = 0; j0 < grupos; j0 += GRUPOS_SELECAO_LDS_M16) {
         const int nj = min(GRUPOS_SELECAO_LDS_M16, grupos - j0);
-        for (int i = tid; i < nj; i += 256) chaves[i] = q3::chave_escore(esc[j0 + i]);
-        __syncthreads();
-        const int por = (nj + 255) / 256;
-        const int ini = min(nj, tid * por), fim = min(nj, ini + por);
-        int iguais = 0;
-        for (int i = ini; i < fim; ++i) iguais += (chaves[i] == limiar);
-        int total_ig = 0;
-        int rank = base_iguais + q3::prefixo_bloco<8>(iguais, area.trabalho, total_ig);
-        int marcados = 0;
-        int rk = rank;
-        for (int i = ini; i < fim; ++i) {
-            const uint32_t ch = chaves[i];
-            marcados += (ch > limiar) || (ch == limiar && rk++ < iguais_tomar);
+        if (!cabe) {
+            carregar_janela(j0, nj);
+            __syncthreads();
         }
-        int escolhidos_jan = 0;
-        int pos = base_escolhidos + q3::prefixo_bloco<8>(marcados, area.trabalho, escolhidos_jan);
+        const int por = (nj + VIAS - 1) / VIAS;
+        const int ini = min(nj, tid * por), fim = min(nj, ini + por);
+        int iguais = 0, maiores = 0;
+        for (int i = ini; i < fim; ++i) {
+            iguais += chaves[i] == limiar;
+            maiores += chaves[i] > limiar;
+        }
+        int total_iguais = 0, total_escolhidos = 0;
+        int rank = base_iguais + q3::prefixo_bloco<ONDAS_SELECAO_M16>(iguais, area.trabalho, total_iguais);
+        const int tomados = max(0, min(iguais, iguais_tomar - rank));
+        int pos = base_escolhidos + q3::prefixo_bloco<ONDAS_SELECAO_M16>(maiores + tomados, area.trabalho, total_escolhidos);
         for (int i = ini; i < fim; ++i) {
             const uint32_t ch = chaves[i];
             if (ch > limiar || (ch == limiar && rank++ < iguais_tomar)) {
-#pragma unroll
-                for (int e = 0; e < q3::COMPRESSAO; ++e) ids[pos * q3::COMPRESSAO + e] = (j0 + i) * q3::COMPRESSAO + e;
+                const int g = (j0 + i) * q3::COMPRESSAO;
+                reinterpret_cast<int4*>(ids)[pos] = make_int4(g, g + 1, g + 2, g + 3);
                 ++pos;
             }
         }
-        base_iguais += total_ig;
-        base_escolhidos += escolhidos_jan;
-        __syncthreads();
+        base_iguais += total_iguais;
+        base_escolhidos += total_escolhidos;
+        if (!cabe) __syncthreads();
     }
-    for (int i = tid; i < cauda; i += 256) ids[base_escolhidos * q3::COMPRESSAO + i] = grupos * q3::COMPRESSAO + i;
-    if (tid == 0) qsa_contagem[m] = base_escolhidos * q3::COMPRESSAO + cauda;
+    for (int i = tid; i < cauda; i += VIAS) ids[base_escolhidos * q3::COMPRESSAO + i] = grupos * q3::COMPRESSAO + i;
+    if (tid == 0) *contagem = base_escolhidos * q3::COMPRESSAO + cauda;
+}
+
+/**
+ * Seleção top-512 do indexador QSA multi-vaga, a partir dos escores de qsa_pontuar_lote_m16.
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @param banco ponteiros das vagas
+ * @param qsa_escores entrada F32 [4·V][grupos_max_qsa]
+ * @param qsa_ids destino ids I32 [4·V][2051]
+ * @param qsa_contagem destino contagem I32 [4·V]
+ * @return void
+ * @llmdoc Grade (4, V) × 1024: um grupo de trabalho por token, blockIdx.x na vaga blockIdx.y.
+ */
+template <int V>
+__global__ void __launch_bounds__(32 * ONDAS_SELECAO_M16) qsa_selecionar_lote_m16(BancoVagasVerifyM16<V> banco,
+                                                                               const float* __restrict__ qsa_escores,
+                                                                               int32_t* __restrict__ qsa_ids,
+                                                                               int32_t* __restrict__ qsa_contagem) {
+    __shared__ uint32_t chaves[GRUPOS_SELECAO_LDS_M16];
+    __shared__ f3_qsahc::TrabalhoSelecaoQSA area;
+    const int t = int(blockIdx.x), v = int(blockIdx.y), m = v * TOKENS_POR_VAGA + t;
+    selecionar_grupos_QSA_m16(qsa_escores + size_t(m) * size_t(banco.grupos_max_qsa),
+                              banco.vagas[v].qsa_comprimentos[t] + 1, qsa_ids + size_t(m) * f3_qsahc::TOKENS_MAX,
+                              qsa_contagem + m, chaves, area);
 }
 
 /** Passo em elementos BF16 entre linhas de Q na LDS da atenção QSA em lote (DIM + 8 elimina conflitos de 16 vias). */
@@ -1291,7 +1318,7 @@ __global__ void __launch_bounds__(128, 1) qsa_atender_lote_m16(BancoVagasVerifyM
 }
 
 /**
- * Combinação das parciais QSA e gate sigmoid multi-vaga com leitura em lote de partes (δ = 0).
+ * Combinação das parciais QSA e gate sigmoid multi-vaga (δ = 0).
  *
  * @param qsa_parc_o parciais O F32 [4·V][2][65][12][256]
  * @param qsa_parc_ml parciais ML F32 [4·V][2][65][12][2]
@@ -1299,8 +1326,11 @@ __global__ void __launch_bounds__(128, 1) qsa_atender_lote_m16(BancoVagasVerifyM
  * @param qsa_entrada entrada F32 [4·V][13952] (gate)
  * @param qsa_y saída BF16 [4·V][6144]
  * @return void
- * @llmdoc Grid (6, 4·V) × 128 (4 waves = 4 cabeças Q por bloco). Mesma conta de qsa_combinar_cabeca<32> com leitura em
- *   lote LOTE = 8 (idêntica ao ramo !MK395_MOTOR_DLL do persistente: δ = 0).
+ * @llmdoc Grid (6, 4·V) × 128 (4 waves = 4 cabeças Q por bloco). Mesma conta de qsa_combinar_cabeca<32>, elemento a elemento,
+ *   com as partes em ordem crescente. A via cuida de 8 elementos vizinhos, o que faz de cada parcial duas cargas de 16 B, e
+ *   dois lotes de 8 partes ficam em voo. Os pedidos não dependem da contagem: parte inativa é lida e descartada.
+ *   A primeira soma do denominador é uma FMA explícita e vale o resultado da lane 0: com a FMA, lanes pares e ímpares
+ *   arredondam diferente.
  */
 static __global__ void __launch_bounds__(128) qsa_combinar_lote_m16(const float* __restrict__ qsa_parc_o,
                                                              const float* __restrict__ qsa_parc_ml,
@@ -1308,75 +1338,95 @@ static __global__ void __launch_bounds__(128) qsa_combinar_lote_m16(const float*
                                                              const float* __restrict__ qsa_entrada,
                                                              uint16_t* __restrict__ qsa_y) {
     namespace q3 = ::megakernel::f3_qsahc;
-    constexpr int VV_PARTES = (QSA_PARTES_VERIFY + 31) / 32;  // 3 (cobre 0..95 >= 65)
-    __shared__ float peso_s[4][VV_PARTES * 32];
-    __shared__ float den_waves[4][VV_PARTES];
+    constexpr int FAIXAS_ML = (QSA_PARTES_VERIFY + 31) / 32;  // 3 (cobre 0..95 >= 65)
+    constexpr int LOTE = 8;
+    constexpr int PASSO_PARTE = q3::Q_POR_KV * q3::DIM / 4;
+    __shared__ float peso_s[4][FAIXAS_ML * 32];
 
     const int onda = int(threadIdx.x >> 5);
     const int lane = int(threadIdx.x & 31u);
     const int h = int(blockIdx.x) * 4 + onda;
     if (h >= q3::CAB_Q) return;
     const int m = int(blockIdx.y);
-    const int g = h / q3::Q_POR_KV;
     const int hl = h % q3::Q_POR_KV;
-    const size_t base = (size_t(m) * q3::CAB_KV + g) * QSA_PARTES_VERIFY;
-    const int tiles = (qsa_contagem[m] + q3::TILE - 1) / q3::TILE;
-    const int ativas = min(QSA_PARTES_VERIFY, (tiles + QSA_TILES_POR_PARTE_VERIFY - 1) / QSA_TILES_POR_PARTE_VERIFY);
+    const size_t base = (size_t(m) * q3::CAB_KV + h / q3::Q_POR_KV) * QSA_PARTES_VERIFY;
 
-    constexpr int VV = q3::DIM / 32;  // 8
-    float mp[VV_PARTES], lp[VV_PARTES];
-#pragma unroll
-    for (int j = 0; j < VV_PARTES; ++j) {
-        const int d = lane + 32 * j;
-        mp[j] = (d < ativas) ? qsa_parc_ml[((base + d) * q3::Q_POR_KV + hl) * 2] : -INFINITY;
-        lp[j] = (d < ativas) ? qsa_parc_ml[((base + d) * q3::Q_POR_KV + hl) * 2 + 1] : 0.0f;
-        peso_s[onda][d] = mp[j];
-    }
-    q3::sincronizar_onda_lds();
-    float mmax = -INFINITY;
-    for (int q = 0; q < ativas; ++q) mmax = fmaxf(mmax, peso_s[onda][q]);
-    q3::sincronizar_onda_lds();
-#pragma unroll
-    for (int j = 0; j < VV_PARTES; ++j) {
-        const int d = lane + 32 * j;
-        const float w = (d < ativas) ? exp2f(mp[j] - mmax) : 0.0f;
-        peso_s[onda][d] = w;
-        const float dw = q3::soma_wave32(w * lp[j]);
-        if ((d & 31) == 0) den_waves[onda][d >> 5] = dw;
-    }
-    q3::sincronizar_onda_lds();
-    float den = 0.0f;
-#pragma unroll
-    for (int i = 0; i < VV_PARTES; ++i) den += den_waves[onda][i];
-
-    constexpr int LOTE = 8;
-    const float* po = qsa_parc_o + (base * q3::Q_POR_KV + hl) * q3::DIM + lane;
-    float num[VV];
-#pragma unroll
-    for (int j = 0; j < VV; ++j) num[j] = 0.0f;
-    for (int q0 = 0; q0 < ativas; q0 += LOTE) {
-        float parcela[VV][LOTE];
-#pragma unroll
-        for (int u = 0; u < LOTE; ++u)
-#pragma unroll
-            for (int j = 0; j < VV; ++j)
-                parcela[j][u] = (q0 + u < ativas) ? po[size_t(q0 + u) * q3::Q_POR_KV * q3::DIM + 32 * j] : 0.0f;
+    const float4* po = reinterpret_cast<const float4*>(qsa_parc_o + (base * q3::Q_POR_KV + hl) * q3::DIM) + 2 * lane;
+    const auto pedir = [&](int q0, float4 (&lote)[LOTE][2]) {
 #pragma unroll
         for (int u = 0; u < LOTE; ++u) {
-            if (q0 + u < ativas) {
-                const float w = peso_s[onda][q0 + u];
+            const size_t desl = size_t(min(q0 + u, QSA_PARTES_VERIFY - 1)) * PASSO_PARTE;
+            lote[u][0] = po[desl];
+            lote[u][1] = po[desl + 1];
+        }
+    };
+    const float2* ml = reinterpret_cast<const float2*>(qsa_parc_ml) + base * q3::Q_POR_KV + hl;
+    float2 par[FAIXAS_ML];
 #pragma unroll
-                for (int j = 0; j < VV; ++j) num[j] = fmaf(w, parcela[j][u], num[j]);
-            }
+    for (int j = 0; j < FAIXAS_ML; ++j) par[j] = ml[size_t(min(lane + 32 * j, QSA_PARTES_VERIFY - 1)) * q3::Q_POR_KV];
+    const float4* gate_ent = reinterpret_cast<const float4*>(
+        qsa_entrada + size_t(m) * q3::LINHAS_ENTRADA + h * 2 * q3::DIM + q3::DIM) + 2 * lane;
+    const float4 gate[2] = {gate_ent[0], gate_ent[1]};
+    float4 prox[LOTE][2];
+    pedir(0, prox);
+
+    const int tiles = (qsa_contagem[m] + q3::TILE - 1) / q3::TILE;
+    const int ativas = min(QSA_PARTES_VERIFY, (tiles + QSA_TILES_POR_PARTE_VERIFY - 1) / QSA_TILES_POR_PARTE_VERIFY);
+    float mmax = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < FAIXAS_ML; ++j) mmax = fmaxf(mmax, (lane + 32 * j < ativas) ? par[j].x : -INFINITY);
+    mmax = fmaxf(mmax, q3::trocar_xor<1>(mmax));
+    mmax = fmaxf(mmax, q3::trocar_xor<2>(mmax));
+    mmax = fmaxf(mmax, q3::trocar_xor<4>(mmax));
+    mmax = fmaxf(mmax, q3::trocar_xor<8>(mmax));
+    mmax = fmaxf(mmax, q3::outra_linha16(mmax));
+    float den = 0.0f;
+#pragma unroll
+    for (int j = 0; j < FAIXAS_ML; ++j) {
+        const bool ativa = lane + 32 * j < ativas;
+        const float w = ativa ? exp2f(par[j].x - mmax) : 0.0f;
+        peso_s[onda][lane + 32 * j] = w;
+        const float l = ativa ? par[j].y : 0.0f;
+        float soma = fmaf(w, l, q3::trocar_xor<1>(w * l));
+        soma += q3::trocar_xor<2>(soma);
+        soma += q3::trocar_xor<4>(soma);
+        soma += q3::trocar_xor<8>(soma);
+        soma += q3::outra_linha16(soma);
+        den += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(soma), 0));
+    }
+    q3::sincronizar_onda_lds();
+
+    float num[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) num[e] = 0.0f;
+#pragma unroll 1
+    for (int q0 = 0; q0 < ativas; q0 += LOTE) {
+        float4 lote[LOTE][2];
+        float peso[LOTE];
+#pragma unroll
+        for (int u = 0; u < LOTE; ++u) {
+            lote[u][0] = prox[u][0];
+            lote[u][1] = prox[u][1];
+            peso[u] = peso_s[onda][q0 + u];
+        }
+        pedir(q0 + LOTE, prox);
+#pragma unroll
+        for (int u = 0; u < LOTE; ++u) {
+            if (q0 + u >= ativas) break;
+            const float x[8] = {lote[u][0].x, lote[u][0].y, lote[u][0].z, lote[u][0].w,
+                                lote[u][1].x, lote[u][1].y, lote[u][1].z, lote[u][1].w};
+#pragma unroll
+            for (int e = 0; e < 8; ++e) num[e] = fmaf(peso[u], x[e], num[e]);
         }
     }
+    const float gx[8] = {gate[0].x, gate[0].y, gate[0].z, gate[0].w, gate[1].x, gate[1].y, gate[1].z, gate[1].w};
+    uint32_t y[4];
 #pragma unroll
-    for (int j = 0; j < VV; ++j) {
-        const int d = lane + 32 * j;
-        const float gate = qsa_entrada[size_t(m) * q3::LINHAS_ENTRADA + h * 2 * q3::DIM + q3::DIM + d];
-        qsa_y[size_t(m) * q3::DIM_ATENCAO + h * q3::DIM + d] =
-            q3::f32_para_bf16((num[j] / den) * (1.0f / (1.0f + expf(-gate))));
+    for (int e = 0; e < 8; ++e) {
+        const uint32_t bits = q3::f32_para_bf16((num[e] / den) * (1.0f / (1.0f + expf(-gx[e]))));
+        y[e >> 1] = (e & 1) ? (y[e >> 1] | (bits << 16)) : bits;
     }
+    reinterpret_cast<uint4*>(qsa_y + size_t(m) * q3::DIM_ATENCAO + h * q3::DIM)[lane] = make_uint4(y[0], y[1], y[2], y[3]);
 }
 
 }  // namespace megakernel::lote_real_m16

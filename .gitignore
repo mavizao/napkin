@@ -3,11 +3,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
 .venv/
 
-# Compiled binaries & static programs
+# Compiled binaries
 *.dll
 *.exe
 *.lib
@@ -16,16 +14,11 @@ __pycache__/
 *.so
 *.o
 *.a
-*.hsaco
-*.bundle
-*.co
-*.fatbin
-*.mkg1
 *.xclbin
 build/
 dist/
 
-# Engine build output of `napkin build` (kernels\<model id>, kernels\<model id>.compilando-*): only sources are tracked
+# Engine build output of `napkin build` (kernels\<model id>, kernels\<model id>.compilando): only sources are tracked
 /kernels/*
 !/kernels/host_win/
 !/kernels/native/
@@ -38,7 +31,6 @@ weights/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
-*.dpapi
 *.log
 *.tmp
 .DS_Store

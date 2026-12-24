@@ -1,7 +1,7 @@
 """Conversor streaming de `amd/Qwen4-35B-A3B-Quark-MXFP4` para o formato do motor NAPKIN, sem PyTorch.
 
 Responsabilidades:
-- Ler o checkpoint Quark da AMD por HTTP Range (shard a shard, sem guardar o cru) ou de uma pasta local, validando
+- Ler o checkpoint Quark da AMD por HTTP Range (shard a shard, sem guardar o cru), validando
   `config.json`, `model.safetensors.index.json` e todos os cabeçalhos safetensors antes de escrever;
 - Gerar a pasta de pesos pronta para o motor NAPKIN (`weights/qwen4-35b-a3b`):
   - copiar byte a byte todos os tensores já no formato do motor (experts roteados MXFP4, camadas não-expert BF16,
@@ -13,25 +13,22 @@ Responsabilidades:
     primeira passada guarda cada parte BF16 num cache local (`PASTA_CACHE_NGRAM`), que a segunda passada lê no lugar
     da rede e apaga shard a shard, para a tabela (~38 GiB) ser baixada uma vez só;
   - manter os pesos de texto sem a torre visual (`model.visual.*`), com extração streaming opcional dos 333 tensores
-    `model.visual.*` em BF16 cru para `torre_visao.safetensors` + `torre_visao.json` (seja durante `convert` com
-    `--vision-output`, seja de forma independente no subcomando `vision` sem rebaixar os pesos de texto);
+    `model.visual.*` em BF16 cru para `torre_visao.safetensors` + `torre_visao.json` (durante a conversão ou sozinha,
+    sem rebaixar os pesos de texto);
   - copiar `config.json`, tokenizador e arquivos pequenos, promovendo `tokenizer-compat/` para a raiz e injetando
     `chat_template.jinja` em `tokenizer_config.json`;
 - Gravar estado de retomada atômico (`conversao-qwen4.estado.json`), recibo (`conversao-qwen4.json`) e o índice novo
   (`model.safetensors.index.json`), com checagem de disco livre antes de começar (pico simulado com o cache) e antes de
   cada shard, e barra de progresso dentro de cada parte n-gram e de cada shard;
-- Conferir uma pasta convertida contra o plano e amostras da fonte (`conferir`), gerar cabeçalhos-somente para
-  validação em CPU (`escrever_cabecalhos`) e extrair a torre de visão em streaming (`extrair_torre_visao`).
+- Extrair a torre de visão em streaming (`extrair_torre_visao`).
 
-@package napkin.conversor_qwen4
-@llmdoc Roda em Python 3.12 + NumPy puro (zero PyTorch). Integrado a `napkin pull qwen4-35b-a3b` e também executável
-        como CLI própria (`python conversor_qwen4.py convert|verify|headers|vision`). Mensagens para o usuário em inglês;
-        identificadores e documentação em português.
+@package napkin.converters.conversor_qwen4
+@llmdoc Roda em Python 3.12 + NumPy puro (zero PyTorch), chamado por `napkin pull qwen4-35b-a3b` e pela instalação do
+        pacote. Mensagens para o usuário em inglês; identificadores e documentação em português.
 """
 
 from __future__ import annotations
 
-import argparse
 import concurrent.futures
 import http.client
 import json
@@ -52,36 +49,18 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-try:
-    from .quantizacao_mx import (
-        bf16_para_f32,
-        bf16_tem_nao_finito,
-        construir_lut_fp8_bf16,
-        escala_fp8_por_tensor_u16,
-        quantizar_fp8_por_tensor_bf16,
-        quantizar_mxfp4_bf16,
-    )
-except ImportError:
-    from quantizacao_mx import (
-        bf16_para_f32,
-        bf16_tem_nao_finito,
-        construir_lut_fp8_bf16,
-        escala_fp8_por_tensor_u16,
-        quantizar_fp8_por_tensor_bf16,
-        quantizar_mxfp4_bf16,
-    )
+from .quantizacao_mx import (
+    bf16_para_f32,
+    bf16_tem_nao_finito,
+    construir_lut_fp8_bf16,
+    escala_fp8_por_tensor_u16,
+    quantizar_fp8_por_tensor_bf16,
+    quantizar_mxfp4_bf16,
+)
 
-REPOSITORIO_AMD = "amd/Qwen4-35B-A3B-Quark-MXFP4"
-"""Repositório de origem no Hugging Face."""
-
-REVISAO_AMD = "3a6923b99623cdad0d42ad68935a7fbc7d85cce5"
-"""Commit validado do repositório Quark da AMD."""
-
-FONTE_PADRAO = f"https://huggingface.co/{REPOSITORIO_AMD}/resolve/{REVISAO_AMD}"
-"""Raiz HTTP padrão da fonte."""
 
 VERSAO_CONVERSOR = "qwen4-35b-a3b/v1"
-"""Identidade da receita de conversão (idêntica byte a byte à da F4)."""
+"""Identidade da receita de conversão."""
 
 RE_NGRAM = re.compile(r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
 """Partes BF16 da tabela n-gram na fonte."""
@@ -299,53 +278,40 @@ class Plano:
     shards: list[ShardSaida]
     partes_ngram: list[TensorFonte]
     arquivos_pequenos: list[str]
-    fatia_linhas: int | None = None
     descartados: list[TensorFonte] = field(default_factory=list)
 
 
 class Fonte:
-    """Leitura por faixa de bytes de uma raiz HTTP do Hugging Face ou de uma pasta local."""
+    """Leitura por faixa de bytes de uma revisão fixa de um repositório do Hugging Face."""
 
-    def __init__(self, raiz: str | Path, *, tentativas: int = 8, tempo_limite: int = 120,
-                 conexoes: int = CONEXOES_PADRAO) -> None:
-        """Inicializa a fonte HTTP Range ou local.
+    def __init__(self, repositorio: str, revisao: str) -> None:
+        """Inicializa a fonte HTTP Range.
 
-        @param raiz `https://huggingface.co/<repo>/resolve/<commit 40 hex>` ou caminho de pasta local.
-        @param tentativas Tentativas por requisição transitória antes de falhar.
-        @param tempo_limite Timeout em segundos por requisição HTTP.
-        @param conexoes Teto de requisições HTTP em voo na fonte inteira (somando todos os shards em paralelo).
+        @param repositorio Repositório do Hugging Face (`<dono>/<nome>`).
+        @param revisao Commit de 40 dígitos hexadecimais.
         @return None
-        @throws ValueError Raiz HTTP fora do padrão, pasta inexistente ou `conexoes < 1`.
+        @throws ValueError Revisão que não é um commit completo.
         @llmdoc Envia `Authorization: Bearer <HF_TOKEN>` quando `HF_TOKEN` ou `HUGGING_FACE_HUB_TOKEN` existir. O teto
-                é um semáforo global em `ler`: vários shards lidos ao mesmo tempo dividem as mesmas `conexoes`.
+                de CONEXOES_PADRAO é um semáforo global em `ler`: vários shards lidos ao mesmo tempo dividem as mesmas
+                conexões.
         """
-        self.raiz = str(raiz).rstrip("/")
-        self.http = self.raiz.startswith("https://")
-        if conexoes < 1:
-            raise ValueError("connections must be at least 1")
-        self.tentativas = tentativas
-        self.tempo_limite = tempo_limite
-        self.conexoes = conexoes
+        if not re.fullmatch(r"[0-9a-f]{40}", revisao):
+            raise ValueError(f"source revision must be a 40-hex commit: {revisao}")
+        self.repositorio, self.revisao = repositorio, revisao
+        self.raiz = f"https://huggingface.co/{repositorio}/resolve/{revisao}"
+        self.tentativas = 8
+        self.tempo_limite = 120
+        self.conexoes = CONEXOES_PADRAO
         self.bytes_lidos = 0
         self._trava = threading.Lock()
-        self._vagas_http = threading.BoundedSemaphore(conexoes)
+        self._vagas_http = threading.BoundedSemaphore(self.conexoes)
         self._token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
         self._abridor = urllib.request.build_opener(_RedirecionadorSemAuth())
-        if self.http:
-            casado = re.match(r"^https://huggingface\.co/(.+)/resolve/([0-9a-f]{40})$", self.raiz)
-            if casado is None:
-                raise ValueError(
-                    f"HTTP source must be https://huggingface.co/<repo>/resolve/<40-hex commit>: {raiz}"
-                )
-            self.repositorio, self.revisao = casado.group(1), casado.group(2)
-        elif not Path(self.raiz).is_dir():
-            raise ValueError(f"source folder not found: {raiz}")
 
     def _abrir(
         self,
         url: str,
         cabecalhos: dict[str, str] | None = None,
-        corpo: bytes | None = None,
         *,
         status_esperado: int | None = None,
         prefixo_content_range: str | None = None,
@@ -356,7 +322,6 @@ class Fonte:
 
         @param url URL absoluta.
         @param cabecalhos Cabeçalhos extras opcionais.
-        @param corpo Corpo POST opcional.
         @param status_esperado Código HTTP exigido antes de ler o corpo (ex.: 206 para Range), ou None.
         @param prefixo_content_range Prefixo exigido no cabeçalho `Content-Range` antes de ler o corpo, ou None.
         @param limite_bytes Teto de bytes lidos do corpo (evita baixar shards inteiros em resposta sem Range), ou None.
@@ -379,7 +344,7 @@ class Fonte:
             if cancelar is not None and cancelar.is_set():
                 raise RuntimeError(f"HTTP request cancelled: {url}")
             try:
-                req = urllib.request.Request(url, data=corpo, headers=base_cab)
+                req = urllib.request.Request(url, headers=base_cab)
                 with self._abridor.open(req, timeout=self.tempo_limite) as resp:
                     status = resp.status
                     cab_resp = dict(resp.headers)
@@ -454,14 +419,6 @@ class Fonte:
             raise RuntimeError(f"read cancelled: {relativo}@{inicio}")
         if tamanho == 0:
             return b""
-        if not self.http:
-            with open(Path(self.raiz) / relativo, "rb") as arquivo:
-                arquivo.seek(inicio)
-                dados = arquivo.read(tamanho)
-            if len(dados) != tamanho:
-                raise RuntimeError(f"short read in {relativo}@{inicio}: got {len(dados)} of {tamanho} bytes")
-            self._contar(tamanho)
-            return dados
         url = f"{self.raiz}/{relativo}"
         with self._vagas_http:
             if cancelar is not None and cancelar.is_set():
@@ -482,13 +439,9 @@ class Fonte:
 
         @param relativo Caminho relativo à raiz.
         @return bytes Conteúdo completo.
-        @throws RuntimeError Status diferente de 200 no modo HTTP.
+        @throws RuntimeError Status diferente de 200.
         @llmdoc Conta os bytes lidos no total da execução.
         """
-        if not self.http:
-            dados = (Path(self.raiz) / relativo).read_bytes()
-            self._contar(len(dados))
-            return dados
         status, _, dados = self._abrir(f"{self.raiz}/{relativo}")
         if status != 200:
             raise RuntimeError(f"{relativo}: HTTP status {status}")
@@ -519,15 +472,12 @@ class Fonte:
                 yield atual
 
     def listar(self) -> list[str]:
-        """Lista os arquivos da fonte (pasta local ou revisão fixada na API do Hugging Face).
+        """Lista os arquivos da revisão fixada pela API do Hugging Face.
 
         @return list[str] Caminhos relativos ordenados.
         @throws RuntimeError Se a API do Hugging Face devolver revisão diferente da pedida.
         @llmdoc Sem consulta `paths-info`/LFS nem cálculo de SHA-256.
         """
-        if not self.http:
-            raiz = Path(self.raiz)
-            return sorted(p.relative_to(raiz).as_posix() for p in raiz.rglob("*") if p.is_file())
         api = f"https://huggingface.co/api/models/{self.repositorio}/revision/{self.revisao}"
         _, _, dados = self._abrir(api)
         info = json.loads(dados)
@@ -594,19 +544,15 @@ def conferir_config(config: dict) -> dict:
     return config["text_config"]
 
 
-def planejar(fonte: Fonte, *, fatia_linhas: int | None = None, filtro: str | None = None) -> Plano:
+def planejar(fonte: Fonte) -> Plano:
     """Monta e valida o plano completo de conversão a partir dos metadados da fonte.
 
     @param fonte Fonte de leitura.
-    @param fatia_linhas None (conversão completa) ou número de linhas por tensor (para testes por fatia).
-    @param filtro None ou regex sobre o nome do tensor (usado com `fatia_linhas`).
     @return Plano Plano validado.
     @throws ValueError Divergência entre índice e cabeçalhos, forma inesperada ou nomes duplicados.
-    @llmdoc Mesmas regras de mapeamento da F4: `shared_expert` BF16 -> MXFP4, 128 partes n-gram BF16 -> FP8,
-            `weight_scale` única no shard da `shard_0`, torre visual descartada.
+    @llmdoc `shared_expert` BF16 -> MXFP4, 128 partes n-gram BF16 -> FP8, `weight_scale` única no shard da `shard_0`,
+            torre visual descartada.
     """
-    if fatia_linhas is not None and fatia_linhas < 1:
-        raise ValueError("slice lines must be positive")
     config = json.loads(fonte.ler_arquivo("config.json"))
     texto = conferir_config(config)
     indice = json.loads(fonte.ler_arquivo("model.safetensors.index.json"))
@@ -623,7 +569,6 @@ def planejar(fonte: Fonte, *, fatia_linhas: int | None = None, filtro: str | Non
         "up": (intermediario, oculto),
         "down": (oculto, intermediario),
     }
-    regex = re.compile(filtro) if filtro else None
     shards: list[ShardSaida] = []
     partes: dict[int, TensorFonte] = {}
     vistos: set[str] = set()
@@ -676,8 +621,6 @@ def planejar(fonte: Fonte, *, fatia_linhas: int | None = None, filtro: str | Non
     for s in shards:
         if any(t.origem is partes[0] for t in s.tensores):
             s.tensores.append(TensorSaida(NOME_ESCALA_NGRAM, "BF16", (1,), "escala_ngram", None))
-    if fatia_linhas is not None:
-        shards = _recortar_fatia(shards, fatia_linhas, regex)
     nomes = [t.nome for s in shards for t in s.tensores]
     if len(nomes) != len(set(nomes)):
         raise ValueError("duplicate output tensor name")
@@ -685,49 +628,7 @@ def planejar(fonte: Fonte, *, fatia_linhas: int | None = None, filtro: str | Non
         a for a in arquivos
         if not a.endswith(".safetensors") and a != "model.safetensors.index.json" and not a.startswith(".")
     ]
-    return Plano(config, indice, shards, [partes[n] for n in numeros], pequenos, fatia_linhas, descartados)
-
-
-def _recortar_fatia(shards: list[ShardSaida], linhas: int, regex: re.Pattern | None) -> list[ShardSaida]:
-    """Reduz o plano às primeiras `linhas` de cada tensor filtrado (para testes em CPU).
-
-    @param shards Shards do plano completo.
-    @param linhas Máximo de linhas por tensor.
-    @param regex Regex opcional sobre o nome de origem.
-    @return list[ShardSaida] Shards recortados (nenhum intacto).
-    @throws ValueError Se o filtro não selecionar nenhum tensor.
-    @llmdoc Garante que `NOME_ESCALA_NGRAM` acompanhe a `shard_0`.
-    """
-    novos: list[ShardSaida] = []
-    for s in shards:
-        escolhidos: list[TensorSaida] = []
-        for t in s.tensores:
-            if t.transformacao == "escala_ngram":
-                continue
-            if regex is not None and not regex.search(t.origem.nome):
-                continue
-            forma = t.forma if not t.forma else (min(t.forma[0], linhas),) + tuple(t.forma[1:])
-            escolhidos.append(TensorSaida(t.nome, t.dtype, forma, t.transformacao, t.origem))
-        if any(t.transformacao == "fp8_ngram" and RE_NGRAM.match(t.nome).group(1) == "0" for t in escolhidos):
-            escolhidos.append(TensorSaida(NOME_ESCALA_NGRAM, "BF16", (1,), "escala_ngram", None))
-        if escolhidos:
-            novos.append(ShardSaida(s.arquivo, s.metadados, escolhidos, False, s.bytes_fonte))
-    if not novos:
-        raise ValueError("slice filter matched no tensors")
-    return novos
-
-
-def bytes_origem(t: TensorSaida) -> int:
-    """Bytes de origem lidos para produzir `t`.
-
-    @param t TensorSaida com `origem` não nula.
-    @return int Quantidade de bytes de origem.
-    @llmdoc Igual a `origem.bytes` na conversão completa; proporcional às linhas na fatia.
-    """
-    o = t.origem
-    if not o.forma:
-        return o.bytes
-    return t.forma[0] * (o.bytes // o.forma[0])
+    return Plano(config, indice, shards, [partes[n] for n in numeros], pequenos, descartados)
 
 
 @dataclass
@@ -755,10 +656,10 @@ def corridas_de_copia(tensores: list[TensorSaida]) -> list:
         anterior = itens[-1] if itens else None
         if (isinstance(anterior, CorridaCopia) and anterior.arquivo == t.origem.arquivo
                 and anterior.inicio + anterior.bytes == t.origem.inicio):
-            anterior.bytes += bytes_origem(t)
+            anterior.bytes += t.origem.bytes
             anterior.membros.append(t)
         else:
-            itens.append(CorridaCopia(t.origem.arquivo, t.origem.inicio, bytes_origem(t), [t]))
+            itens.append(CorridaCopia(t.origem.arquivo, t.origem.inicio, t.origem.bytes, [t]))
     return itens
 
 
@@ -885,7 +786,7 @@ def caminho_cache_ngram(pasta_cache: Path, nome: str) -> Path:
     @param nome Nome do tensor de origem (`...ngram_embedding.shard_<n>.weight`).
     @return Path `<pasta_cache>/shard_<n>.bf16`.
     @throws ValueError Se o nome não for de uma parte da tabela.
-    @llmdoc O conteúdo são os bytes de origem exatos (`bytes_origem`), sem cabeçalho.
+    @llmdoc O conteúdo são os bytes de origem exatos, sem cabeçalho.
     """
     casado = RE_NGRAM.match(nome)
     if casado is None:
@@ -936,15 +837,14 @@ def medir_amax_ngram(fonte: Fonte, plano: Plano, estado: dict, gravar_estado, bl
             da rede na segunda passada.
     """
     amax = estado.setdefault("amax_ngram", {})
-    escolhidas = {t.origem.nome: t for s in plano.shards for t in s.tensores if t.transformacao == "fp8_ngram"}
-    total_partes = len(escolhidas)
-    feitas = sum(1 for n in escolhidas if n in amax)
+    total_partes = len(plano.partes_ngram)
+    feitas = sum(1 for parte in plano.partes_ngram if parte.nome in amax)
     for parte in plano.partes_ngram:
-        if parte.nome not in escolhidas or parte.nome in amax:
+        if parte.nome in amax:
             continue
         maior_u16 = np.uint16(0)
         inicio = time.time()
-        tamanho = bytes_origem(escolhidas[parte.nome])
+        tamanho = parte.bytes
         progresso = Progresso(f"n-gram [{feitas + 1}/{total_partes}]", tamanho)
         destino = caminho_cache_ngram(pasta_cache, parte.nome) if pasta_cache is not None else None
         parcial = destino.with_suffix(".parcial") if destino is not None else None
@@ -975,7 +875,7 @@ def medir_amax_ngram(fonte: Fonte, plano: Plano, estado: dict, gravar_estado, bl
         gravar_estado()
         print(f"n-gram amax [{feitas}/{total_partes}] {parte.nome}: {maior!r} ({time.time() - inicio:.1f} s"
               f"{', cached' if destino is not None else ''})", flush=True)
-    return max(amax[n] for n in escolhidas)
+    return max(amax[parte.nome] for parte in plano.partes_ngram)
 
 
 def _livre(pasta: Path) -> int:
@@ -1046,11 +946,11 @@ def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int
                     largura = t.forma[1]
                     linhas_bloco = max(1, bloco // (2 * largura))
                     cache = caminho_cache_ngram(pasta_cache, t.origem.nome) if pasta_cache is not None else None
-                    if cache is not None and cache_completo(cache, bytes_origem(t)):
+                    if cache is not None and cache_completo(cache, t.origem.bytes):
                         blocos = ler_local_em_blocos(cache, linhas_bloco * 2 * largura)
                         usados_cache.append(cache)
                     else:
-                        blocos = fonte.ler_em_blocos(t.origem.arquivo, t.origem.inicio, bytes_origem(t),
+                        blocos = fonte.ler_em_blocos(t.origem.arquivo, t.origem.inicio, t.origem.bytes,
                                                      linhas_bloco * 2 * largura)
                     for dados in blocos:
                         u16 = np.frombuffer(dados, dtype="<u2")
@@ -1059,7 +959,7 @@ def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int
                     convertidos.append({"nome": t.nome, "transformacao": t.transformacao, "bytes": t.bytes})
                 else:
                     if t.origem.nome not in mxfp4:
-                        dados = fonte.ler(t.origem.arquivo, t.origem.inicio, bytes_origem(t))
+                        dados = fonte.ler(t.origem.arquivo, t.origem.inicio, t.origem.bytes)
                         u16 = np.frombuffer(dados, dtype="<u2").reshape(-1, t.origem.forma[1])
                         peso, escala = quantizar_mxfp4_bf16(u16)
                         maior = int(escala.max())
@@ -1257,7 +1157,7 @@ def validar_tensores_visao(config: dict, tensores: list[TensorFonte]) -> list[Te
 def planejar_torre_visao(fonte: Fonte) -> tuple[dict, list[TensorFonte]]:
     """Lê apenas `config.json`, o índice e os cabeçalhos dos shards com `model.visual.*` e valida a torre.
 
-    @param fonte Fonte HTTP Range ou local do checkpoint original.
+    @param fonte Fonte HTTP Range do checkpoint original.
     @return tuple[dict, list[TensorFonte]] `(config, tensores visuais validados em ordem alfabética)`.
     @throws ValueError Se o checkpoint não for `qwen4_moe` ou não tiver os 333 tensores BF16 esperados.
     @llmdoc Evita ler cabeçalhos dos demais shards de texto/n-gram quando só se quer extrair `torre_visao.safetensors`.
@@ -1332,7 +1232,7 @@ def extrair_torre_visao(
 ) -> dict:
     """Extrai em streaming os 333 tensores BF16 da torre de visão para `torre_visao.safetensors` + `torre_visao.json`.
 
-    @param fonte Fonte HTTP Range ou local do checkpoint original.
+    @param fonte Fonte HTTP Range do checkpoint original.
     @param pasta_saida Diretório onde `torre_visao.safetensors` e `torre_visao.json` serão gravados.
     @param bloco Tamanho máximo de cada pedaço lido por faixa Range (em bytes).
     @param piso_livre Espaço mínimo livre exigido no volume após a gravação (em bytes).
@@ -1435,9 +1335,8 @@ def extrair_torre_visao(
                 for t in tensores
             ],
         }
-        if fonte.http:
-            recibo["repositorio"] = fonte.repositorio
-            recibo["revisao"] = fonte.revisao
+        recibo["repositorio"] = fonte.repositorio
+        recibo["revisao"] = fonte.revisao
         caminho_recibo = pasta_saida / NOME_RECIBO_VISAO
         recibo_tmp = caminho_recibo.with_suffix(".tmp")
         recibo_tmp.write_text(json.dumps(recibo, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1453,50 +1352,32 @@ def extrair_torre_visao(
 def extrair_torre_visao_qwen4(
     pasta_saida: Path,
     *,
-    repositorio: str = REPOSITORIO_AMD,
-    revisao: str = REVISAO_AMD,
-    fonte_url: str | None = None,
-    piso_livre_gb: float = 2.0,
-    bloco_mib: int = 64,
-    conexoes: int = CONEXOES_PADRAO,
+    repositorio: str,
+    revisao: str,
 ) -> dict:
     """Ponto de entrada de alto nível para extrair apenas a torre de visão do Qwen4-35B-A3B.
 
     @param pasta_saida Pasta de destino onde `torre_visao.safetensors` e `torre_visao.json` serão gravados.
     @param repositorio Repositório Hugging Face de origem.
     @param revisao Commit SHA de 40 hex fixado no catálogo.
-    @param fonte_url URL ou pasta local explícita (sobrepõe `repositorio`/`revisao`).
-    @param piso_livre_gb Piso mínimo de espaço livre em GiB.
-    @param bloco_mib Tamanho do bloco de streaming em MiB.
-    @param conexoes Teto de requisições HTTP Range em voo.
     @return dict Recibo gravado em `torre_visao.json`.
     @llmdoc Baixa apenas os ~852 MiB da torre visual via HTTP Range, sem baixar os 42 GiB dos pesos de texto.
     """
-    raiz = fonte_url if fonte_url is not None else f"https://huggingface.co/{repositorio}/resolve/{revisao}"
-    fonte = Fonte(raiz, conexoes=conexoes)
-    return extrair_torre_visao(
-        fonte,
-        Path(pasta_saida),
-        bloco=bloco_mib * 1024**2,
-        piso_livre=int(piso_livre_gb * GIB),
-    )
+    return extrair_torre_visao(Fonte(repositorio, revisao), Path(pasta_saida))
 
 
-def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int,
-              fatia_linhas: int | None = None, filtro: str | None = None,
-              paralelo: int = SHARDS_EM_PARALELO, pasta_visao: Path | None = None) -> dict:
-    """Executa a conversão completa (ou por fatias) com retomada segura por shard.
+def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralelo: int = SHARDS_EM_PARALELO,
+              pasta_visao: Path | None = None) -> dict:
+    """Executa a conversão completa com retomada segura por shard.
 
-    @param fonte Fonte HTTP Range ou local.
+    @param fonte Fonte HTTP Range.
     @param pasta Pasta de saída.
     @param piso_livre Bytes livres mínimos exigidos no volume.
     @param bloco Tamanho do bloco de leitura em bytes.
-    @param fatia_linhas Linhas por tensor para prova por fatia, ou None para completo.
-    @param filtro Regex de filtro para prova por fatia, ou None.
     @param paralelo Shards gravados ao mesmo tempo.
     @param pasta_visao Pasta separada onde gravar `torre_visao.safetensors` (opcional; None mantém só os pesos de texto).
     @return dict Recibo gravado em `conversao-qwen4.json`.
-    @throws ValueError Se `pasta_visao` coincidir com `pasta` ou vier combinado com `fatia_linhas`.
+    @throws ValueError Se `pasta_visao` coincidir com `pasta`.
     @throws RuntimeError Estado conflitante ou espaço insuficiente em disco.
     @llmdoc Zero PyTorch: usa LUT 64 KiB para FP8 e NumPy vetorizado para MXFP4. Os shards da segunda passada rodam em
             `paralelo` threads (o NumPy solta o GIL na LUT e o disco e a rede trabalham em paralelo), dividindo as
@@ -1506,8 +1387,6 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int,
     """
     pasta = Path(pasta)
     if pasta_visao is not None:
-        if fatia_linhas is not None:
-            raise ValueError("--vision-output cannot be combined with --slice-rows")
         pasta_visao = Path(pasta_visao)
         if os.path.normcase(str(pasta_visao.resolve())) == os.path.normcase(str(pasta.resolve())):
             raise ValueError("vision output folder must be separate from the text weights folder")
@@ -1518,7 +1397,7 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int,
             raise ValueError("vision output folder must be separate from the text weights folder")
     with _trava_pasta(pasta):
         inicio = time.time()
-        plano = planejar(fonte, fatia_linhas=fatia_linhas, filtro=filtro)
+        plano = planejar(fonte)
         tensores_visao_validados: list[TensorFonte] | None = None
         extra_disco_mesmo_volume = 0
         if pasta_visao is not None:
@@ -1532,7 +1411,8 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int,
                     f"insufficient disk space in {pasta_visao}: {_livre(pasta_visao) / GIB:.2f} GiB free, "
                     f"{NOME_SHARD_VISAO} needs {bytes_arquivo_visao / GIB:.2f} GiB and floor is {piso_livre / GIB:.2f} GiB"
                 )
-        identidade = {"versao": VERSAO_CONVERSOR, "fonte": fonte.raiz, "fatia_linhas": fatia_linhas, "filtro": filtro}
+        # `fatia_linhas` e `filtro` vazios fazem parte do formato do estado: sem eles, uma conversão pela metade não retoma.
+        identidade = {"versao": VERSAO_CONVERSOR, "fonte": fonte.raiz, "fatia_linhas": None, "filtro": None}
         caminho_estado = pasta / NOME_ESTADO
         estado = json.loads(caminho_estado.read_text(encoding="utf-8")) if caminho_estado.exists() else {}
         if estado and estado.get("identidade") != identidade:
@@ -1551,7 +1431,7 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int,
 
         pasta_cache = pasta / PASTA_CACHE_NGRAM
         amax_feitos = estado.get("amax_ngram", {})
-        tamanhos_ngram = {t.origem.nome: bytes_origem(t) for s in plano.shards if not pronto(s)
+        tamanhos_ngram = {t.origem.nome: t.origem.bytes for s in plano.shards if not pronto(s)
                           for t in s.tensores if t.transformacao == "fp8_ngram"}
         ja_no_cache = {n: b for n, b in tamanhos_ngram.items()
                        if cache_completo(caminho_cache_ngram(pasta_cache, n), b)}
@@ -1633,8 +1513,8 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int,
         )
         recibo = {
             "identidade": identidade,
-            "repositorio": REPOSITORIO_AMD,
-            "revisao": REVISAO_AMD,
+            "repositorio": fonte.repositorio,
+            "revisao": fonte.revisao,
             "motor_conversao": "numpy-lut64k-sem-torch",
             "receita": {
                 "compartilhado": "MXFP4 OCP, block 32, E8M0 even (Quark even_round), element half_even, zero=+0, even low nibble",
@@ -1663,276 +1543,15 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int,
         return recibo
 
 
-def converter_qwen4(pasta_destino: Path, *, repositorio: str = REPOSITORIO_AMD, revisao: str = REVISAO_AMD,
-                    fonte_url: str | None = None, piso_livre_gb: float = 6.0, bloco_mib: int = 64,
-                    conexoes: int = CONEXOES_PADRAO, fatia_linhas: int | None = None, filtro: str | None = None,
-                    paralelo: int = SHARDS_EM_PARALELO, pasta_visao: Path | None = None) -> dict:
+def converter_qwen4(pasta_destino: Path, *, repositorio: str, revisao: str, pasta_visao: Path | None = None) -> dict:
     """Ponto de entrada de alto nível usado por `napkin pull qwen4-35b-a3b`.
 
     @param pasta_destino Pasta `weights/qwen4-35b-a3b` onde os pesos convertidos serão gravados.
     @param repositorio Repositório Hugging Face de origem.
     @param revisao Commit SHA de 40 hex fixado no catálogo.
-    @param fonte_url URL ou caminho local explícito (sobrepõe `repositorio`/`revisao`).
-    @param piso_livre_gb Piso mínimo de espaço livre em GiB.
-    @param bloco_mib Tamanho do bloco de streaming em MiB.
-    @param conexoes Teto de requisições HTTP Range em voo na fonte inteira.
-    @param fatia_linhas Opcional para testes por fatia.
-    @param filtro Opcional para testes por fatia.
-    @param paralelo Shards gravados ao mesmo tempo.
     @param pasta_visao Pasta separada opcional para gravar `torre_visao.safetensors` junto na conversão.
     @return dict Recibo gravado em `conversao-qwen4.json`.
-    @llmdoc Mantém a interface limpa para o `napkin.py` sem expor detalhes internos de `Fonte`.
+    @llmdoc Exige 6 GiB livres no volume depois da conversão e lê a fonte em blocos de 64 MiB.
     """
-    raiz = fonte_url if fonte_url is not None else f"https://huggingface.co/{repositorio}/resolve/{revisao}"
-    fonte = Fonte(raiz, conexoes=conexoes)
-    return converter(
-        fonte, Path(pasta_destino),
-        piso_livre=int(piso_livre_gb * GIB),
-        bloco=bloco_mib * 1024**2,
-        fatia_linhas=fatia_linhas,
-        filtro=filtro,
-        paralelo=paralelo,
-        pasta_visao=pasta_visao,
-    )
-
-
-def _ler_cabecalho_local(caminho: Path) -> tuple[dict, int]:
-    """Lê o cabeçalho JSON de um shard gravado localmente.
-
-    @param caminho Caminho do arquivo `.safetensors`.
-    @return tuple[dict, int] `(mapa de tensores, deslocamento base dos dados)`.
-    @llmdoc Usado por `conferir`.
-    """
-    with open(caminho, "rb") as arquivo:
-        tamanho = struct.unpack("<Q", arquivo.read(8))[0]
-        cabecalho = json.loads(arquivo.read(tamanho))
-    cabecalho.pop("__metadata__", None)
-    return cabecalho, 8 + tamanho
-
-
-def conferir(fonte: Fonte, pasta: Path, *, amostra: int = 65536, conexoes: int = 8) -> dict:
-    """Confere uma pasta convertida contra o plano e contra amostras relidas da fonte (em NumPy puro).
-
-    @param fonte Fonte original.
-    @param pasta Pasta convertida.
-    @param amostra Bytes de BF16 verificados por janela (início, meio e fim) de cada parte n-gram.
-    @param conexoes Threads de conferência paralela.
-    @return dict Resumo com contagens e lista de divergências (vazia quando aprovado).
-    @throws RuntimeError Se houver qualquer divergência.
-    @llmdoc Mesmo escopo de conferência da F4, sem PyTorch.
-    """
-    estado = json.loads((pasta / NOME_ESTADO).read_text(encoding="utf-8"))
-    identidade = estado["identidade"]
-    plano = planejar(fonte, fatia_linhas=identidade["fatia_linhas"], filtro=identidade["filtro"])
-    indice = json.loads((pasta / "model.safetensors.index.json").read_text(encoding="utf-8"))
-    divergencias: list[str] = []
-    tarefas: list = []
-    escala_u16: int | None = None
-    lut_fp8: np.ndarray | None = None
-    if "escala_ngram" in estado:
-        escala_u16 = int(estado["escala_ngram"]["bf16_hex"], 16)
-        lut_fp8 = construir_lut_fp8_bf16(escala_u16)
-    esperado_mapa = {t.nome: s.arquivo for s in plano.shards for t in s.tensores}
-    if indice["weight_map"] != esperado_mapa:
-        divergencias.append("index weight_map differs from plan")
-    for s in plano.shards:
-        caminho = pasta / s.arquivo
-        if not caminho.exists():
-            divergencias.append(f"{s.arquivo} missing")
-            continue
-        registro = estado["shards"].get(s.arquivo, {})
-        if registro.get("bytes") is not None and caminho.stat().st_size != registro["bytes"]:
-            divergencias.append(f"{s.arquivo}: size {caminho.stat().st_size} differs from state {registro['bytes']}")
-        cabecalho, base = _ler_cabecalho_local(caminho)
-        if list(cabecalho) != [t.nome for t in s.tensores] and not s.intacto:
-            divergencias.append(f"{s.arquivo}: header tensor order differs from plan")
-        fim, posicoes = base, {}
-        for t in s.tensores:
-            d = cabecalho.get(t.nome)
-            if d is None or d["dtype"] != t.dtype or tuple(d["shape"]) != t.forma:
-                divergencias.append(f"{t.nome}: header {d} differs from plan {t.dtype} {t.forma}")
-                continue
-            fim = max(fim, base + d["data_offsets"][1])
-            posicoes[t.nome] = base + d["data_offsets"][0]
-        if caminho.stat().st_size != fim:
-            divergencias.append(f"{s.arquivo}: file size {caminho.stat().st_size} differs from data end {fim}")
-        if s.intacto:
-            tarefas.append((caminho, 0, CorridaCopia(s.arquivo, 0, s.bytes_fonte, [])))
-            continue
-        for item in corridas_de_copia(s.tensores):
-            primeiro = item.membros[0] if isinstance(item, CorridaCopia) else item
-            if primeiro.nome in posicoes:
-                tarefas.append((caminho, posicoes[primeiro.nome], item))
-
-    def conferir_tensor(tarefa) -> list[str]:
-        caminho, inicio, t = tarefa
-        problemas: list[str] = []
-        with open(caminho, "rb") as arquivo:
-            def local(deslocamento: int, tamanho: int) -> bytes:
-                arquivo.seek(inicio + deslocamento)
-                return arquivo.read(tamanho)
-
-            if isinstance(t, CorridaCopia):
-                deslocamento = 0
-                for dados in fonte.ler_em_blocos(t.arquivo, t.inicio, t.bytes, 64 * 1024**2):
-                    if dados != local(deslocamento, len(dados)):
-                        alvo_nome = t.arquivo if not t.membros else t.membros[0].nome
-                        problemas.append(f"{alvo_nome}: copied bytes diverge from source at offset {deslocamento}")
-                        break
-                    deslocamento += len(dados)
-            elif t.transformacao == "escala_ngram":
-                if escala_u16 is None or local(0, 2) != struct.pack("<H", escala_u16):
-                    problemas.append(f"{t.nome}: scale differs from state")
-            elif t.transformacao == "fp8_ngram":
-                largura = t.forma[1]
-                linhas = max(1, min(t.forma[0], amostra // (2 * largura)))
-                for primeira in sorted({0, (t.forma[0] - linhas) // 2, t.forma[0] - linhas}):
-                    origem = fonte.ler(t.origem.arquivo, t.origem.inicio + primeira * 2 * largura, linhas * 2 * largura)
-                    u16 = np.frombuffer(origem, dtype="<u2")
-                    esperado = quantizar_fp8_por_tensor_bf16(u16, lut_fp8).tobytes()
-                    if local(primeira * largura, linhas * largura) != esperado:
-                        problemas.append(f"{t.nome}: FP8 diverges at rows {primeira}+{linhas}")
-            else:
-                origem = fonte.ler(t.origem.arquivo, t.origem.inicio, bytes_origem(t))
-                u16 = np.frombuffer(origem, dtype="<u2").reshape(-1, t.origem.forma[1])
-                peso, escala_mx = quantizar_mxfp4_bf16(u16)
-                esperado = (peso if t.transformacao == "mxfp4_peso" else escala_mx).tobytes()
-                gravado = local(0, t.bytes)
-                if gravado != esperado:
-                    problemas.append(f"{t.nome}: MXFP4 diverges from source quantization")
-                if t.transformacao == "mxfp4_escala" and max(gravado) > E8M0_MAXIMO_KERNEL:
-                    problemas.append(f"{t.nome}: E8M0 {max(gravado)} exceeds {E8M0_MAXIMO_KERNEL}")
-        return problemas
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=conexoes) as executor:
-        for problemas in executor.map(conferir_tensor, tarefas):
-            divergencias.extend(problemas)
-    resumo = {
-        "shards": len(plano.shards),
-        "tensores": sum(len(s.tensores) for s in plano.shards),
-        "conferencias_contra_a_fonte": len(tarefas),
-        "divergencias": divergencias,
-        "bytes_lidos_da_fonte": fonte.bytes_lidos,
-    }
-    (pasta / "conferencia-qwen4.json").write_text(json.dumps(resumo, indent=2), encoding="utf-8")
-    if divergencias:
-        raise RuntimeError(f"{len(divergencias)} mismatches; first: {divergencias[0]}")
-    print(f"verify ok: {resumo['shards']} shards, {resumo['tensores']} tensors, "
-          f"{len(tarefas)} source checks", flush=True)
-    return resumo
-
-
-def escrever_cabecalhos(fonte: Fonte, pasta: Path) -> dict:
-    """Grava apenas os cabeçalhos safetensors da saída convertida, índice e `config.json`.
-
-    @param fonte Fonte de leitura.
-    @param pasta Pasta de saída.
-    @return dict Resumo de shards, tensores e tamanhos esperados.
-    @throws RuntimeError Se a pasta já contiver uma conversão real (para evitar truncar shards).
-    @llmdoc Permite validar dimensões/leiaute em CPU sem baixar dezenas de GiB.
-    """
-    pasta.mkdir(parents=True, exist_ok=True)
-    with _trava_pasta(pasta):
-        plano = planejar(fonte)
-        cabecalhos = [(s, montar_cabecalho(s)) for s in plano.shards]
-        conversao = [n for n in (NOME_ESTADO, NOME_RECIBO) if (pasta / n).exists()] + sorted(
-            p.name for p in pasta.glob("*.parcial")
-        )
-        if conversao:
-            raise RuntimeError(f"{pasta} already holds a conversion ({conversao}); refusing to overwrite shards")
-        divergentes = [
-            s.arquivo for s, c in cabecalhos
-            if (pasta / s.arquivo).exists() and (pasta / s.arquivo).stat().st_size != len(c)
-        ]
-        if divergentes:
-            raise RuntimeError(f"{pasta} has shards whose sizes differ from headers: {divergentes}")
-        arquivo_total = 0
-        for s, cabecalho in cabecalhos:
-            (pasta / s.arquivo).write_bytes(cabecalho)
-            arquivo_total += s.bytes_fonte if s.intacto else len(cabecalho) + s.bytes_dados
-        gravar_indice(plano, pasta)
-        (pasta / "config.json").write_bytes(fonte.ler_arquivo("config.json"))
-        resumo = {
-            "shards": len(plano.shards),
-            "descartados_visual": len(plano.descartados),
-            "bytes_descartados_visual": sum(t.bytes for t in plano.descartados),
-            "tensores": sum(len(s.tensores) for s in plano.shards),
-            "bytes_dados": sum(s.bytes_dados for s in plano.shards),
-            "bytes_arquivos": arquivo_total,
-            "bytes_fonte": sum(s.bytes_fonte for s in plano.shards),
-            "shards_intactos": [s.arquivo for s in plano.shards if s.intacto],
-        }
-        (pasta / "resumo-cabecalhos.json").write_text(json.dumps(resumo, indent=2), encoding="utf-8")
-        return resumo
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI independente do conversor (`convert`, `verify`, `headers`, `vision`).
-
-    @param argv Argumentos opcionais (None = `sys.argv`).
-    @return int 0 em sucesso.
-    @llmdoc Também invocável diretamente fora de `napkin pull` para depuração, extração avulsa da torre visual ou fonte local.
-    """
-    analisador = argparse.ArgumentParser(
-        prog="napkin-qwen4-converter",
-        description="Streaming Qwen4-35B-A3B Quark converter (MXFP4 shared expert + FP8 n-gram LUT + BF16 vision tower, NumPy only).",
-    )
-    analisador.add_argument("command", choices=("convert", "verify", "headers", "vision"))
-    analisador.add_argument("--source", default=FONTE_PADRAO, help="HF resolve URL or local folder")
-    analisador.add_argument("--output", required=True, type=Path, help="output weights folder (or vision folder for 'vision')")
-    analisador.add_argument("--vision-output", type=Path, default=None,
-                            help="optional separate folder to also extract torre_visao.safetensors during 'convert'")
-    analisador.add_argument("--min-free-gb", type=float, default=None)
-    analisador.add_argument("--chunk-mib", type=int, default=64)
-    analisador.add_argument("--connections", type=int, default=CONEXOES_PADRAO,
-                            help="HTTP requests in flight across all shards")
-    analisador.add_argument("--parallel", type=int, default=None, help="shards converted at the same time (convert only)")
-    analisador.add_argument("--slice-rows", type=int)
-    analisador.add_argument("--filter")
-    analisador.add_argument("--sample-bytes", type=int, default=None)
-    args = analisador.parse_args(argv)
-    if args.filter and args.slice_rows is None:
-        analisador.error("--filter requires --slice-rows")
-    if args.vision_output is not None and args.command != "convert":
-        analisador.error("--vision-output is only valid with 'convert' (use 'vision --output <dir>' instead)")
-    if args.command == "vision":
-        invalidas = [
-            flag for flag, valor in (
-                ("--slice-rows", args.slice_rows),
-                ("--filter", args.filter),
-                ("--parallel", args.parallel),
-                ("--sample-bytes", args.sample_bytes),
-            )
-            if valor is not None
-        ]
-        if invalidas:
-            analisador.error(f"'vision' does not accept {', '.join(invalidas)}")
-    fonte = Fonte(args.source, conexoes=args.connections)
-    if args.command == "convert":
-        piso_gb = 6.0 if args.min_free_gb is None else args.min_free_gb
-        converter(
-            fonte, args.output,
-            piso_livre=int(piso_gb * GIB),
-            bloco=args.chunk_mib * 1024**2,
-            fatia_linhas=args.slice_rows,
-            filtro=args.filter,
-            paralelo=SHARDS_EM_PARALELO if args.parallel is None else args.parallel,
-            pasta_visao=args.vision_output,
-        )
-    elif args.command == "vision":
-        piso_gb = 2.0 if args.min_free_gb is None else args.min_free_gb
-        extrair_torre_visao(
-            fonte,
-            args.output,
-            bloco=args.chunk_mib * 1024**2,
-            piso_livre=int(piso_gb * GIB),
-        )
-    elif args.command == "verify":
-        conferir(fonte, args.output, amostra=65536 if args.sample_bytes is None else args.sample_bytes)
-    else:
-        print(json.dumps(escrever_cabecalhos(fonte, args.output), indent=2))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    return converter(Fonte(repositorio, revisao), Path(pasta_destino), piso_livre=6 * GIB, bloco=64 * 1024**2,
+                     pasta_visao=pasta_visao)

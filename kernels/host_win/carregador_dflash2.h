@@ -31,9 +31,7 @@
 #include "json_minimo.h"
 #include "../native/gfx1151/dflash2/contratos_dflash2.h"
 
-#if defined(__HIPCC__) || defined(__HIP__)
 #include <hip/hip_runtime.h>
-#endif
 
 namespace megakernel::host_win {
 
@@ -323,8 +321,6 @@ private:
     std::map<std::string, EntradaSafetensorsDF2> indice_;
 };
 
-#if defined(__HIPCC__) || defined(__HIP__)
-
 /**
  * Posse RAII dos pesos DFlash2 residentes na GPU (corpo MXFP4 + normas/codebooks BF16).
  *
@@ -355,25 +351,16 @@ public:
      * @param dir_checkpoint pasta contendo `config.json` e `model.safetensors`
      * @param embed_peso ponteiro residente `embed_tokens` INT8 do alvo
      * @param embed_escala ponteiro residente `embed_tokens` F32 do alvo
-     * @param cabeca_peso ponteiro residente da cabeça podada (ou cheia) INT8
-     * @param cabeca_escala ponteiro residente das escalas F32 da cabeça
-     * @param cabeca_mapa mapa I32 da cabeça podada (`nullptr` se cheia)
-     * @param cabeca_linhas número de linhas da cabeça (`N_cabeca`)
      * @return void
      * @throws std::runtime_error falha de validação, leitura safetensors ou HIP
      * @llmdoc `kv_ctx_mxfp4` aponta diretamente para a fatia `[K; V]` de `qkv_mxfp4` (0 bytes duplicados).
      */
     void carregar(const std::filesystem::path& dir_checkpoint,
                   const int8_t* embed_peso,
-                  const float* embed_escala,
-                  const int8_t* cabeca_peso,
-                  const float* cabeca_escala,
-                  const int32_t* cabeca_mapa,
-                  int32_t cabeca_linhas) {
+                  const float* embed_escala) {
         using namespace dflash2;
-        if (!embed_peso || !embed_escala || !cabeca_peso || !cabeca_escala || cabeca_linhas <= 0) {
-            throw std::runtime_error("DFlash2: resident embed/head pointers are null or cabeca_linhas <= 0");
-        }
+        if (!embed_peso || !embed_escala)
+            throw std::runtime_error("DFlash2: resident embed pointers are null");
         validar_config_dflash2(dir_checkpoint);
         LeitorSafetensorsDF2 leitor(dir_checkpoint / "model.safetensors");
 
@@ -414,8 +401,6 @@ public:
             return MatrizMXFP4DFlash2{
                 reinterpret_cast<const uint8_t*>(pu4),
                 reinterpret_cast<const uint8_t*>(pesc),
-                N,
-                K,
             };
         };
 
@@ -496,8 +481,6 @@ public:
                 dst.kv_ctx_mxfp4 = MatrizMXFP4DFlash2{
                     dst.qkv_mxfp4.dados_u4 + off_e * 16u,
                     dst.qkv_mxfp4.escalas_e8m0 + off_e,
-                    DIM_KV_CTX_DF2,
-                    OCULTO_DF2,
                 };
             }
             {
@@ -522,23 +505,19 @@ public:
 
         pesos_.embed_peso_int8 = embed_peso;
         pesos_.embed_escala_f32 = embed_escala;
-        pesos_.cabeca_peso_int8 = cabeca_peso;
-        pesos_.cabeca_escala_f32 = cabeca_escala;
-        pesos_.cabeca_mapa_ids = cabeca_mapa;
-        pesos_.cabeca_linhas = cabeca_linhas;
     }
 
     /**
      * Vincula ponteiros residentes da base comum MXFP4 (65.536 linhas) e da cauda privada INT8 guiada pelo prompt.
      *
-     * @param peso_mx pesos MXFP4 ladrilhados `[N_mx/16][H/32][16][16 B]` (`nullptr` desativa MXFP4 na cabeça)
+     * @param peso_mx pesos MXFP4 ladrilhados `[N_mx/16][H/32][16][16 B]` 
      * @param escala_e8m0 escalas E8M0 `[N_mx/16][H/32][16 B]`
      * @param mapa_mx mapa de IDs I32 `[N_mx]`
      * @param linhas_mx número de linhas MXFP4 (múltiplo de 16)
-     * @param cauda_peso pesos INT8 `[N_cauda, H]` da cauda privada do prompt (`nullptr` se sem cauda)
+     * @param cauda_peso pesos INT8 `[N_cauda, H]` da cauda privada do prompt
      * @param cauda_escala escalas F32 `[N_cauda]` da cauda privada
      * @param cauda_mapa mapa de IDs I32 `[N_cauda]` da cauda privada
-     * @param cauda_linhas número de linhas da cauda privada (`4224` ou `0`)
+     * @param cauda_linhas número de linhas da cauda privada (`4224`)
      * @return void
      * @throws std::runtime_error vínculo parcial ou dimensões inválidas (fail-loud)
      * @llmdoc Zero alocação: referencia diretamente `BaseCabecaDraftMXFP4HIP` e os bancos fixos da vaga 0.
@@ -551,23 +530,6 @@ public:
                                  const float* cauda_escala,
                                  const int32_t* cauda_mapa,
                                  int32_t cauda_linhas) {
-        const bool mx_vazio = (peso_mx == nullptr && escala_e8m0 == nullptr && mapa_mx == nullptr && linhas_mx == 0);
-        const bool cauda_vazia =
-            (cauda_peso == nullptr && cauda_escala == nullptr && cauda_mapa == nullptr && cauda_linhas == 0);
-        if (mx_vazio) {
-            if (!cauda_vazia) {
-                throw std::runtime_error("DFlash2: private INT8 tail given without a valid MXFP4 base");
-            }
-            pesos_.cabeca_peso_mxfp4 = nullptr;
-            pesos_.cabeca_escala_e8m0 = nullptr;
-            pesos_.cabeca_mapa_mxfp4 = nullptr;
-            pesos_.cabeca_linhas_mxfp4 = 0;
-            pesos_.cauda_peso_int8 = nullptr;
-            pesos_.cauda_escala_f32 = nullptr;
-            pesos_.cauda_mapa_ids = nullptr;
-            pesos_.cauda_linhas = 0;
-            return;
-        }
         if (!peso_mx || !escala_e8m0 || !mapa_mx || linhas_mx < 256 || (linhas_mx % 16) != 0) {
             throw std::runtime_error(
                 "DFlash2: partial or invalid MXFP4 head binding (requires non-null pointers, >= 256 and a multiple of 16)");
@@ -576,20 +538,13 @@ public:
         pesos_.cabeca_escala_e8m0 = escala_e8m0;
         pesos_.cabeca_mapa_mxfp4 = mapa_mx;
         pesos_.cabeca_linhas_mxfp4 = linhas_mx;
-        if (cauda_vazia) {
-            pesos_.cauda_peso_int8 = nullptr;
-            pesos_.cauda_escala_f32 = nullptr;
-            pesos_.cauda_mapa_ids = nullptr;
-            pesos_.cauda_linhas = 0;
-        } else {
-            if (!cauda_peso || !cauda_escala || !cauda_mapa || cauda_linhas <= 0) {
-                throw std::runtime_error("DFlash2: partial or invalid binding of the head's private INT8 tail");
-            }
-            pesos_.cauda_peso_int8 = cauda_peso;
-            pesos_.cauda_escala_f32 = cauda_escala;
-            pesos_.cauda_mapa_ids = cauda_mapa;
-            pesos_.cauda_linhas = cauda_linhas;
+        if (!cauda_peso || !cauda_escala || !cauda_mapa || cauda_linhas <= 0) {
+            throw std::runtime_error("DFlash2: partial or invalid binding of the head's private INT8 tail");
         }
+        pesos_.cauda_peso_int8 = cauda_peso;
+        pesos_.cauda_escala_f32 = cauda_escala;
+        pesos_.cauda_mapa_ids = cauda_mapa;
+        pesos_.cauda_linhas = cauda_linhas;
     }
 
     const dflash2::PesosDFlash2GPU& pesos() const noexcept { return pesos_; }
@@ -600,7 +555,5 @@ private:
     std::vector<void*> alocacoes_;
     size_t bytes_gpu_ = 0;
 };
-
-#endif
 
 }  // namespace megakernel::host_win

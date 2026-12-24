@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .plataforma import memoria_host_livre
+
 RAIZ = Path(__file__).resolve().parent.parent
 CODIGO_SAIDA_TROCA = 75
 """Código de saída do servidor que pede ao `napkin serve` a troca gravada no arquivo de estado."""
@@ -37,7 +39,7 @@ FORMATO_CATALOGO_PUBLICO = "napkin-troca-publica-1"
 CAMINHO_CATALOGO = RAIZ / "dados" / "motor" / "catalogo-troca.json"
 """Catálogo da troca, regravado a cada subida do servidor pelo `napkin serve`."""
 CAMINHO_ESTADO = RAIZ / "dados" / "troca-modelo-estado.json"
-"""Estado da troca: o servidor grava o pedido, o `napkin serve` grava as fases; o mesmo padrão do servidor."""
+"""Estado da troca: o servidor grava o pedido, o `napkin serve` grava as fases."""
 
 
 def codigo_producao(modelo_id: str, modo: str, vagas: int, contexto: int) -> str:
@@ -110,7 +112,7 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
     if not isinstance(livre_gpu, int):
         raise SystemExit("the resident registry has no free GPU memory (estado.pronto.livre_GPU): restart the "
                          "resident with this version")
-    livre_host = pacote.memoria_host_livre()
+    livre_host = memoria_host_livre()
     producoes: dict[str, dict[str, Any]] = {}
     padroes: dict[str, str] = {}
     raiz_pesos = cli.pasta_pesos_raiz()
@@ -240,31 +242,23 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
     argumentos.yarn = yarn_destino
 
 
-def _modo_origem_config(argumentos: argparse.Namespace) -> str:
+def _modo_origem_config(configuracao: Path) -> str:
     """Recupera o modo (`normal` ou `fast`) da configuração atual quando o residente morreu antes da troca.
 
-    @param argumentos Opções do `napkin serve` com `motor_configuracao`.
+    @param configuracao Configuração do servidor que acabou de sair (`pacote.montar_configuracao`).
     @return str `"fast"` ou `"normal"`.
-    @llmdoc Inspeciona o manifesto referenciado (`gdn_mxfp4=0` -> normal, `!= 0` -> fast) ou o nome do arquivo de
-            configuração (`-fast-` vs `-normal-`), caindo em `"normal"` apenas se indisponível.
+    @throws SystemExit Configuração ou manifesto ausente, ilegível ou sem `gdn_mxfp4=`.
+    @llmdoc Lê `gdn_mxfp4=` do manifesto referenciado (`0` é normal). Todo molde tem essa opção.
     """
-    cfg_raw = getattr(argumentos, "motor_configuracao", None)
-    if not cfg_raw:
-        return "normal"
-    cfg_path = Path(str(cfg_raw))
+    from .residente import opcoes_argv
     try:
-        if cfg_path.is_file():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            man_raw = cfg.get("manifesto_referencia")
-            if man_raw and Path(man_raw).is_file():
-                man = json.loads(Path(man_raw).read_text(encoding="utf-8"))
-                for arg in man.get("argumentos_HOST") or []:
-                    if isinstance(arg, str) and arg.startswith("gdn_mxfp4="):
-                        return "normal" if arg.partition("=")[2] == "0" else "fast"
-    except (OSError, ValueError, TypeError):
-        pass
-    nome = cfg_path.name.lower()
-    return "fast" if "-fast-" in nome else "normal"
+        manifesto = json.loads(configuracao.read_text(encoding="utf-8"))["manifesto_referencia"]
+        argv = json.loads(Path(manifesto).read_text(encoding="utf-8"))["argumentos_HOST"]
+        gdn = opcoes_argv(argv)["gdn_mxfp4"]
+    except (OSError, ValueError, KeyError) as erro:
+        raise SystemExit(f"cannot tell the mode of the model being replaced from {configuracao}: "
+                         f"{type(erro).__name__}: {erro}") from None
+    return "normal" if gdn == "0" else "fast"
 
 
 def executar_troca(argumentos: argparse.Namespace) -> None:
@@ -273,7 +267,8 @@ def executar_troca(argumentos: argparse.Namespace) -> None:
     @param argumentos Opções do `napkin serve`, atualizadas para subir o servidor de novo (destino, ou a origem
            quando a troca falha).
     @return None
-    @throws SystemExit Arquivo de estado sem troca em andamento; troca e volta à origem que falham as duas.
+    @throws SystemExit Arquivo de estado sem troca em andamento; residente morto e modo de origem ilegível; troca e volta
+            à origem que falham as duas.
     @llmdoc A troca que falha grava `fase="erro"` com o motivo e sem `em_andamento` (o modal mostra o erro quando o
             servidor volta) e põe de volta o modelo, o modo e o perfil de origem; só a volta que também falha encerra o
             `napkin serve`. O servidor de destino dá a troca por concluída quando o motor vivo é o destino
@@ -286,7 +281,7 @@ def executar_troca(argumentos: argparse.Namespace) -> None:
         raise SystemExit(f"the server stopped for a model switch, but {CAMINHO_ESTADO} has none in progress")
     modelo_id, modo, vagas, contexto = ler_codigo_producao(estado.get("producao"))
     carregado = modelo_carregado()
-    modo_origem = carregado[1] if carregado else _modo_origem_config(argumentos)
+    modo_origem = carregado[1] if carregado else _modo_origem_config(argumentos.motor_configuracao)
     origem = (argumentos.modelo_servido, modo_origem, argumentos.vagas, argumentos.contexto)
     print(f"Switching to {modelo_id} ({modo} mode, {vagas} slot{'s' if vagas > 1 else ''} of {contexto:,} tokens), "
           "requested from the chat ...", flush=True)

@@ -31,7 +31,7 @@ from pathlib import Path
 from unittest import mock
 
 from napkin.server.motor import preaquecimento_engram as pe
-from napkin.server.motor.real import PEDACO_M8B, plano_prefill
+from napkin.server.motor.prefixo_kv import plano_prefill_reaproveitado
 
 EOS_SINTETICO = 248044
 MULTIPLICADORES_SINTETICOS = [0x5851F42D4C957F2D, -0x61C8864680B583EB, 0x2545F4914F6CDD1D]
@@ -392,23 +392,24 @@ class TestesHashEMapa(unittest.TestCase):
             self.assertEqual(faixas_l, [(0, (desl_larga // 4096) * 4096, esperado_pags * 4096)])
 
     def test_fatias_e_pedacos_do_plano(self):
-        """Regra das fatias e pedaços derivados dos planos reais do plano_prefill."""
+        """Regra das fatias e pedaços derivados dos planos reais de linhas de até 8192."""
+        def pedacos(total: int) -> list[tuple[int, int]]:
+            """Pedaços do plano de um prompt desde a base 0.
+
+            @param total tokens do prompt.
+            @return list[tuple[int, int]] [inicio, fim) de cada linha `bloco`.
+            """
+            return pe.pedacos_do_plano([n for _posicao, n in plano_prefill_reaproveitado(total, 0, 8192)])
+
         self.assertEqual(pe.fatias_pedido(0), 0)
         self.assertEqual(pe.fatias_pedido(1), 1)
         self.assertEqual(pe.fatias_pedido(256), 1)
         self.assertEqual(pe.fatias_pedido(257), 2)
         self.assertEqual(pe.fatias_pedido(10 ** 6), 64)
-        self.assertEqual(pe.pedacos_do_plano(plano_prefill(30000, 2048, True)),
-                         [(0, 8192), (8192, 16384), (16384, 24576), (24576, 30000)])
-        self.assertEqual(pe.pedacos_do_plano(plano_prefill(24586, 2048, True)),
-                         [(0, 8192), (8192, 16384), (16384, 24586)])
-        self.assertEqual(pe.pedacos_do_plano(plano_prefill(19600, 2048, True)), [(0, 19600)])
-        self.assertEqual(pe.pedacos_do_plano(plano_prefill(18442, 2048, True)), [(0, 18442)])
-        self.assertEqual(pe.pedacos_do_plano(plano_prefill(8000, 2048, True)), [(0, 8000)])
-        self.assertEqual(pe.pedacos_do_plano(plano_prefill(10, 2048, True)), [])
-        planos_257000 = pe.pedacos_do_plano(plano_prefill(257000, 2048, True))
-        self.assertEqual(len(planos_257000), 32)
-        self.assertEqual(planos_257000[-1], (31 * PEDACO_M8B, 257000))
+        self.assertEqual(pedacos(30000), [(0, 8192), (8192, 16384), (16384, 24576), (24576, 28672), (28672, 30000)])
+        self.assertEqual(pedacos(24586), [(0, 8192), (8192, 16384), (16384, 24586)])
+        self.assertEqual(pedacos(8000), [(0, 6144), (6144, 8000)])
+        self.assertEqual(pedacos(10), [])
 
     def test_pedir_em_fatias_paralelo_e_erros(self):
         """pedir_em_fatias particiona em 2 e 64 fatias, conta recusas, propaga erro de f>=1 e junta em falha de start.
@@ -537,7 +538,7 @@ class TestesThreadDaRequisicao(unittest.TestCase):
         cls.mapa = pe.MapaTabelaPLE(cls.pasta)
         gerador = random.Random(30000)
         cls.tokens = [gerador.randrange(248320) for _ in range(30000)]
-        cls.plano = plano_prefill(30000, 2048, True)
+        cls.plano = [8192, 8192, 8192, 5424]
 
     @classmethod
     def tearDownClass(cls):

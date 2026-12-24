@@ -33,6 +33,7 @@
 #include <string>
 #include "modo_serve.h"
 #include "carregador_dflash2.h"
+#include "../native/gfx1151/prefill_denso/envio_fluxo.h"
 #include "../native/gfx1151/dflash2/contratos_dflash2.h"
 #include "../native/gfx1151/dflash2/kernels_dflash2.h"
 
@@ -52,7 +53,7 @@ inline void exigir_hip_dflash2(hipError_t err, const char* etapa) {
     }
 }
 
-/** Vínculos residentes opcionais da cabeça MXFP4 + cauda privada INT8 do prompt para o `ExecutorDFlash2HIP`. */
+/** Vínculos residentes da cabeça MXFP4 + cauda privada INT8 do prompt para o `ExecutorDFlash2HIP`. */
 struct VinculosCabecaMXFP4DFlash2 {
     const uint8_t* peso_mx = nullptr;
     const uint8_t* escala_e8m0 = nullptr;
@@ -68,7 +69,7 @@ struct VinculosCabecaMXFP4DFlash2 {
  * Executor HIP completo do proponente DFlash2 com grafos capturados e histerese `DFlash2 ↔ MTP3`.
  *
  * @llmdoc Todos os buffers de estado e scratch têm endereços fixos na subida; cada passo envia apenas
- *   `sizeof(ControlePassoDFlash2Dev)` = 32 bytes H2D e lê `7 * sizeof(int32_t)` = 28 bytes D2H.
+ *   `sizeof(ControlePassoDFlash2Dev)` = 28 bytes H2D e lê `7 * sizeof(int32_t)` = 28 bytes D2H.
  */
 class ExecutorDFlash2HIP final : public ExecutorDFlash2Serve {
 public:
@@ -78,27 +79,15 @@ public:
      * @param dir_checkpoint pasta com `config.json` e `model.safetensors`
      * @param embed_peso `embed_tokens` INT8 residente do alvo
      * @param embed_escala `embed_tokens` F32 residente do alvo
-     * @param cabeca_peso pesos INT8 da cabeça podada (ou cheia) residente
-     * @param cabeca_escala escalas F32 da cabeça
-     * @param cabeca_mapa mapa de IDs I32 da cabeça podada (`nullptr` se cheia)
-     * @param cabeca_linhas número de linhas ativas da cabeça
-     * @param cfg_hist parâmetros da histerese `DFlash2 ↔ MTP3`
-     * @param cab_mx vínculos opcionais da base comum MXFP4 (65.536 linhas) + cauda privada INT8 do prompt
+     * @param cab_mx vínculos da base MXFP4 (65.536 linhas) e da cauda privada INT8 do prompt
      * @throws std::runtime_error falha de checkpoint, alocação ou captura de grafo HIP
      */
     ExecutorDFlash2HIP(const std::filesystem::path& dir_checkpoint,
                        const int8_t* embed_peso,
                        const float* embed_escala,
-                       const int8_t* cabeca_peso,
-                       const float* cabeca_escala,
-                       const int32_t* cabeca_mapa,
-                       int32_t cabeca_linhas,
-                       dflash2::ConfigHistereseDFlash2 cfg_hist = {},
-                       VinculosCabecaMXFP4DFlash2 cab_mx = {})
-        : histerese_(cfg_hist) {
+                       const VinculosCabecaMXFP4DFlash2& cab_mx) {
         using namespace dflash2;
-        banco_pesos_.carregar(dir_checkpoint, embed_peso, embed_escala, cabeca_peso, cabeca_escala, cabeca_mapa,
-                              cabeca_linhas);
+        banco_pesos_.carregar(dir_checkpoint, embed_peso, embed_escala);
         banco_pesos_.configurar_cabeca_mxfp4(cab_mx.peso_mx, cab_mx.escala_e8m0, cab_mx.mapa_mx, cab_mx.linhas_mx,
                                              cab_mx.cauda_peso, cab_mx.cauda_escala, cab_mx.cauda_mapa,
                                              cab_mx.cauda_linhas);
@@ -142,14 +131,14 @@ public:
             alloc(reinterpret_cast<void**>(&sub_out_dev_), size_t(BLOCO_T_DF2) * size_t(OCULTO_DF2) * 2u, "sub_out");
             alloc(reinterpret_cast<void**>(&mlp_h_dev_), size_t(BLOCO_T_DF2) * size_t(INTERMEDIARIA_DF2) * 2u, "mlp_h");
 
-            // Cabeça podada Top-16 (base MXFP4 80 blocos + cauda privada INT8 6 blocos) + CandidateSelector.
+            // Cabeça podada Top-16 (base MXFP4 40 blocos + cauda privada INT8 3 blocos) + CandidateSelector.
             alloc(reinterpret_cast<void**>(&seletor_h_dev_), size_t(BLOCO_T_DF2) * size_t(SELETOR_RANK_DF2) * 2u,
                   "sel_h");
             alloc(reinterpret_cast<void**>(&parc_ids_dev_),
-                  size_t(DF2_CABECA_BLOCOS_MAX) * size_t(GAMMA_DF2) * size_t(SELETOR_TOPK_DF2) * sizeof(int32_t),
+                  size_t(DF2_CABECA_BLOCOS_MAX_MX) * size_t(GAMMA_DF2) * size_t(SELETOR_TOPK_DF2) * sizeof(int32_t),
                   "parc_ids");
             alloc(reinterpret_cast<void**>(&parc_vals_dev_),
-                  size_t(DF2_CABECA_BLOCOS_MAX) * size_t(GAMMA_DF2) * size_t(SELETOR_TOPK_DF2) * sizeof(float),
+                  size_t(DF2_CABECA_BLOCOS_MAX_MX) * size_t(GAMMA_DF2) * size_t(SELETOR_TOPK_DF2) * sizeof(float),
                   "parc_vals");
             alloc(reinterpret_cast<void**>(&propostas_dev_), size_t(GAMMA_DF2) * sizeof(int32_t), "propostas_dev");
             alloc(reinterpret_cast<void**>(&ctrl_ctx_dev_), sizeof(ControlePassoDFlash2Dev), "ctrl_ctx_dev");
@@ -163,13 +152,10 @@ public:
             exigir_hip_dflash2(
                 hipHostMalloc(reinterpret_cast<void**>(&propostas_host_), size_t(GAMMA_DF2) * sizeof(int32_t)),
                 "propostas_host");
-            exigir_hip_dflash2(hipEventCreate(&ev_ini_), "ev_ini");
-            exigir_hip_dflash2(hipEventCreate(&ev_fim_), "ev_fim");
 
             std::memset(ctrl_ctx_host_, 0, sizeof(ControlePassoDFlash2Dev));
             std::memset(ctrl_propor_host_, 0, sizeof(ControlePassoDFlash2Dev));
             cauda_linhas_ativas_ = banco_pesos_.pesos().cauda_linhas;
-            ctrl_propor_host_->cabeca_linhas = cabeca_linhas;
             ctrl_propor_host_->cauda_linhas = cauda_linhas_ativas_;
             exigir_hip_dflash2(hipMemcpy(ctrl_ctx_dev_, ctrl_ctx_host_, sizeof(ControlePassoDFlash2Dev),
                                          hipMemcpyHostToDevice),
@@ -188,7 +174,7 @@ public:
     ExecutorDFlash2HIP(const ExecutorDFlash2HIP&) = delete;
     ExecutorDFlash2HIP& operator=(const ExecutorDFlash2HIP&) = delete;
 
-    /** Libera grafos, eventos, memória fixada e VRAM dedicada do proponente. */
+    /** Libera grafos, memória fixada e VRAM dedicada do proponente. */
     ~ExecutorDFlash2HIP() override { liberar_recursos(); }
 
     /** Ponteiro device `[8, 5*H]` BF16 onde verify T=4 (MTP3) e verify T=8 (DFlash2) gravam os 5 taps HC. */
@@ -240,9 +226,6 @@ public:
     /** @copydoc ExecutorDFlash2Serve::usar_dflash2 */
     bool usar_dflash2() const override { return histerese_.usar_dflash2(); }
 
-    /** @copydoc ExecutorDFlash2Serve::pode_ativar_por_streak */
-    bool pode_ativar_por_streak() const override { return histerese_.pode_ativar_por_streak(); }
-
     /** @copydoc ExecutorDFlash2Serve::pode_ativar_passo */
     bool pode_ativar_passo(int32_t streak_alta) const override { return histerese_.pode_ativar_passo(streak_alta); }
 
@@ -251,11 +234,6 @@ public:
         if (!histerese_.pode_ativar_por_streak()) return;
         descarregar_taps_pendentes();
         histerese_.ativar_por_streak();
-    }
-
-    /** @copydoc ExecutorDFlash2Serve::tem_contexto */
-    bool tem_contexto() const override {
-        return histerese_.pos_ctx_valido() > 0 || pendentes_mtp3_ > 0;
     }
 
     /** @copydoc ExecutorDFlash2Serve::contexto_alinhado */
@@ -270,13 +248,6 @@ public:
 
     /** @copydoc ExecutorDFlash2Serve::sair_ativo_sem_penalidade */
     void sair_ativo_sem_penalidade() override { histerese_.sair_ativo_sem_penalidade(); }
-
-    /** @copydoc ExecutorDFlash2Serve::notificar_lacuna_contexto */
-    void notificar_lacuna_contexto(int32_t nova_pos) override {
-        pos_pendente_ini_ = 0;
-        pendentes_mtp3_ = 0;
-        histerese_.notificar_lacuna_contexto(nova_pos);
-    }
 
     /**
      * Descarrega em um único lote GEMM MXFP4 os taps brutos acumulados durante `MTP3_AGUARDANDO`.
@@ -294,9 +265,6 @@ public:
         pendentes_mtp3_ = 0;
         injetar_contexto_prefill(pos, n);
     }
-
-    /** @copydoc ExecutorDFlash2Serve::pos_ctx_valido */
-    int32_t pos_ctx_valido() const override { return histerese_.pos_ctx_valido(); }
 
     /**
      * Registra os `n_acc` tokens comprometidos após verify: injeta via HIP Graph quando `DFLASH2_ATIVO` ou
@@ -378,9 +346,9 @@ public:
     void registrar_passo_mtp3() override { (void)histerese_.registrar_passo_mtp3(); }
 
     /** @copydoc ExecutorDFlash2Serve::propor_bloco_t8 */
-    double propor_bloco_t8(int32_t ancora_id, int32_t pos_bloco, int32_t* propostas_out,
-                           const std::function<void()>& durante_gpu = {}) override {
-        return propor_bloco_t8_fluxo(ancora_id, pos_bloco, propostas_out, nullptr, durante_gpu);
+    void propor_bloco_t8(int32_t ancora_id, int32_t pos_bloco, int32_t* propostas_out,
+                         const std::function<void()>& durante_gpu = {}) override {
+        propor_bloco_t8_fluxo(ancora_id, pos_bloco, propostas_out, nullptr, durante_gpu);
     }
 
     /**
@@ -416,12 +384,13 @@ public:
      * @param pos_bloco posição absoluta da âncora
      * @param propostas_out saída de 7 IDs propostos `int32_t[7]`
      * @param fluxo stream HIP (nullptr = fluxo padrão)
-     * @return double duração medida na GPU em milissegundos via `hipEventElapsedTime`
+     * @param durante_gpu trabalho opcional de CPU executado entre o envio à GPU e a espera
+     * @return void
      * @throws std::runtime_error erro HIP
      * @llmdoc Usa `ctrl_host_->pos_ctx_validos` já sincronizado pelo controlador SWA-2048 (respeitando rewind).
      */
-    double propor_bloco_t8_fluxo(int32_t ancora_id, int32_t pos_bloco, int32_t* propostas_out,
-                                 hipStream_t fluxo = nullptr, const std::function<void()>& durante_gpu = {}) {
+    void propor_bloco_t8_fluxo(int32_t ancora_id, int32_t pos_bloco, int32_t* propostas_out,
+                               hipStream_t fluxo = nullptr, const std::function<void()>& durante_gpu = {}) {
         if (!propostas_out) throw std::runtime_error("DFlash2: null propostas_out buffer");
         if (pendentes_mtp3_ > 0) descarregar_taps_pendentes();
         if (histerese_.pos_ctx_valido() != pos_bloco || histerese_.pos_ctx_valido() <= histerese_.pos_ctx_base()) {
@@ -431,20 +400,18 @@ public:
         ctrl_propor_host_->pos_bloco = pos_bloco;
         ctrl_propor_host_->pos_ctx_validos = histerese_.pos_ctx_valido();
         ctrl_propor_host_->pos_ctx_base = histerese_.pos_ctx_base();
-        ctrl_propor_host_->cabeca_linhas = banco_pesos_.pesos().cabeca_linhas;
         ctrl_propor_host_->cauda_linhas = cauda_linhas_ativas_;
 
         exigir_hip_dflash2(hipMemcpyAsync(ctrl_propor_dev_, ctrl_propor_host_, sizeof(dflash2::ControlePassoDFlash2Dev),
                                           hipMemcpyHostToDevice, fluxo),
                            "propor ctrl H2D");
-        exigir_hip_dflash2(hipEventRecord(ev_ini_, fluxo), "propor ev_ini");
         exigir_hip_dflash2(hipGraphLaunch(grafo_propor_exec_, fluxo), "propor graph launch");
-        exigir_hip_dflash2(hipEventRecord(ev_fim_, fluxo), "propor ev_fim");
         exigir_hip_dflash2(hipMemcpyAsync(propostas_host_, propostas_dev_,
                                           size_t(dflash2::GAMMA_DF2) * sizeof(int32_t), hipMemcpyDeviceToHost, fluxo),
                            "propor saidas D2H");
         if (durante_gpu) {
             try {
+                prefill_denso::enviar_fluxo_sem_espera(fluxo);
                 durante_gpu();
             } catch (...) {
                 (void)hipStreamSynchronize(fluxo);
@@ -452,17 +419,14 @@ public:
             }
         }
         exigir_hip_dflash2(hipStreamSynchronize(fluxo), "propor sync");
-        float ms = 0.0f;
-        exigir_hip_dflash2(hipEventElapsedTime(&ms, ev_ini_, ev_fim_), "propor elapsed");
         std::memcpy(propostas_out, propostas_host_, size_t(dflash2::GAMMA_DF2) * sizeof(int32_t));
-        return double(ms);
     }
 
     size_t bytes_pesos_gpu() const noexcept { return banco_pesos_.bytes_gpu(); }
 
 private:
     /**
-     * Libera de forma idempotente todos os grafos, eventos, buffers fixados e alocações HIP do executor.
+     * Libera de forma idempotente todos os grafos, buffers fixados e alocações HIP do executor.
      *
      * @return void
      * @llmdoc Chamado tanto pelo destrutor quanto pelo rollback de exceção no construtor.
@@ -476,14 +440,6 @@ private:
         };
         destruir(grafo_ctx_, grafo_ctx_exec_);
         destruir(grafo_propor_, grafo_propor_exec_);
-        if (ev_ini_) {
-            (void)hipEventDestroy(ev_ini_);
-            ev_ini_ = nullptr;
-        }
-        if (ev_fim_) {
-            (void)hipEventDestroy(ev_fim_);
-            ev_fim_ = nullptr;
-        }
         if (ctrl_ctx_host_) {
             (void)hipHostFree(ctrl_ctx_host_);
             ctrl_ctx_host_ = nullptr;
@@ -643,31 +599,17 @@ private:
                                    residual_dev_, prox_norm, normado_dev_);
             }
 
-            // Cabeça podada (MXFP4 + cauda privada INT8 ou fallback INT8) fundida com seletor_h_proj + Fase2+Caminhada.
-            // Nota de ciclo de vida: em servir_lote_justaposto, draft_selecao_texto é imutável na sessão e
-            // montar_cauda_texto_podada preenche/compacta todas as 4.224 linhas a cada prompt (completando sobras com
-            // ID válido desduplicado por df2_inserir_topk16_lds); ainda assim ctrl_propor_dev_->cauda_linhas governa
-            // dinamicamente as linhas varridas dentro do hipGraph sem congelar n_cauda por valor.
-            int32_t n_blocos_cab = DF2_CABECA_BLOCOS;
-            if (p.cabeca_peso_mxfp4 != nullptr && p.cabeca_linhas_mxfp4 >= 256) {
-                n_blocos_cab = (p.cauda_peso_int8 != nullptr && p.cauda_linhas > 0)
-                    ? DF2_CABECA_BLOCOS_MAX_MX
-                    : DF2_CABECA_BLOCOS_MX;
-                hipLaunchKernelGGL(dflash2_cabeca_mxfp4_topk16_fase1_w32,
-                                   dim3(uint32_t(n_blocos_cab + DF2_SELETOR_H_BLOCOS_MX)), dim3(256), 0, cap,
-                                   normado_dev_, p.cabeca_peso_mxfp4, p.cabeca_escala_e8m0, p.cabeca_mapa_mxfp4,
-                                   p.cabeca_linhas_mxfp4, p.cauda_peso_int8, p.cauda_escala_f32, p.cauda_mapa_ids,
-                                   ctrl_propor_dev_, parc_ids_dev_, parc_vals_dev_, n_blocos_cab,
-                                   p.seletor_h_proj_mxfp4.dados_u4, p.seletor_h_proj_mxfp4.escalas_e8m0,
-                                   seletor_h_dev_);
-            } else {
-                hipLaunchKernelGGL(dflash2_cabeca_podada_topk16_fase1_w32,
-                                   dim3(uint32_t(DF2_CABECA_BLOCOS + DF2_SELETOR_H_BLOCOS)), dim3(128), 0, cap,
-                                   normado_dev_, p.cabeca_peso_int8, p.cabeca_escala_f32, p.cabeca_mapa_ids,
-                                   ctrl_propor_dev_, parc_ids_dev_, parc_vals_dev_,
-                                   p.seletor_h_proj_mxfp4.dados_u4, p.seletor_h_proj_mxfp4.escalas_e8m0,
-                                   seletor_h_dev_);
-            }
+            // Cabeça podada (base MXFP4 + cauda privada INT8 do prompt) fundida com seletor_h_proj, e depois Fase2+Caminhada.
+            // montar_cauda_texto_podada refaz as 4.224 linhas da cauda a cada prompt e completa as sobras repetindo um ID
+            // válido, que df2_inserir_topk16_lds desduplica.
+            constexpr int32_t n_blocos_cab = DF2_CABECA_BLOCOS_MAX_MX;
+            hipLaunchKernelGGL(dflash2_cabeca_mxfp4_topk16_fase1_w32,
+                               dim3(uint32_t(n_blocos_cab + DF2_SELETOR_H_BLOCOS_MX)), dim3(256), 0, cap,
+                               normado_dev_, p.cabeca_peso_mxfp4, p.cabeca_escala_e8m0, p.cabeca_mapa_mxfp4,
+                               p.cabeca_linhas_mxfp4, p.cauda_peso_int8, p.cauda_escala_f32, p.cauda_mapa_ids,
+                               ctrl_propor_dev_, parc_ids_dev_, parc_vals_dev_, n_blocos_cab,
+                               p.seletor_h_proj_mxfp4.dados_u4, p.seletor_h_proj_mxfp4.escalas_e8m0,
+                               seletor_h_dev_);
             hipLaunchKernelGGL(dflash2_seletor_caminhada_w32, dim3(1u), dim3(256), 0, cap,
                                ctrl_propor_dev_, parc_ids_dev_, parc_vals_dev_, n_blocos_cab, seletor_h_dev_,
                                p.seletor_pred_codebook, p.seletor_succ_codebook, propostas_dev_);
@@ -718,8 +660,6 @@ private:
     dflash2::ControlePassoDFlash2Dev* ctrl_ctx_host_ = nullptr;
     dflash2::ControlePassoDFlash2Dev* ctrl_propor_host_ = nullptr;
     int32_t* propostas_host_ = nullptr;
-    hipEvent_t ev_ini_ = nullptr;
-    hipEvent_t ev_fim_ = nullptr;
 
     hipGraph_t grafo_ctx_ = nullptr;
     hipGraphExec_t grafo_ctx_exec_ = nullptr;

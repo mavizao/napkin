@@ -23,10 +23,7 @@ constexpr uint32_t JANELA_MAXIMA_PARCIAIS = 128;
 constexpr uint32_t JANELA_QSA_PRODUCAO = JANELA_MAXIMA_BLOCO;
 /** Maior fim de bloco (posição + tokens) aceito pelos contratos GDN/QSA: o contexto de 1048576 tokens (1M). */
 constexpr uint32_t CONTEXTO_MAXIMO_BLOCOS = 1048576;
-/** Janela dos modos instrumentados (perfil, HC_camada3, produtores, fontes): mapas fixados em 64 linhas. */
-constexpr uint32_t JANELA_QSA_INSTRUMENTADA = 64;
-static_assert(JANELA_QSA_PRODUCAO <= JANELA_MAXIMA_BLOCO && JANELA_QSA_INSTRUMENTADA <= JANELA_MAXIMA_PARCIAIS,
-              "serve windows within the contract; the instrumented one observes global partials");
+static_assert(JANELA_QSA_PRODUCAO <= JANELA_MAXIMA_BLOCO, "production QSA window within the block limit");
 
 /** @llmdoc Contagens em elementos, não bytes; todos os buffers pertencem ao executor. */
 struct ContratoBloco {
@@ -36,8 +33,6 @@ struct ContratoBloco {
     uint32_t partes;
     uint32_t tiles_por_parte;
     uint32_t grupos;
-    size_t projecao_gdn;
-    size_t projecao_qsa;
     size_t saida;
     size_t q;
     size_t iq;
@@ -56,14 +51,13 @@ struct ContratoBloco {
  * @param posicao posição do primeiro token no contexto
  * @param capacidade_tokens capacidade lógica já alocada no cache
  * @param janela tokens por janela dos temporários QSA reutilizados, entre 1 e
- *   JANELA_MAXIMA_BLOCO; na GDN só delimita os trechos da observação de subetapas
+ *   JANELA_MAXIMA_BLOCO
  * @param partes partições da atenção, preservadas da referência numérica
  * @param tiles_por_parte tiles de 16 tokens por partição
  * @return contagens de elementos dos buffers
  * @throws std::invalid_argument forma, contexto ou cobertura da atenção inválidos
- * @llmdoc A QSA suporta até CONTEXTO_MAXIMO_BLOCOS / 4 = 262144 grupos completos de quatro tokens (acima de
- *   LIMIAR_LADRILHOS_SELECAO_QSA, pela seleção em ladrilhos de selecao_QSA_ladrilhos.h, até 32 ladrilhos). O consumidor
- *   deve preencher comprimentos[r]=posicao+r e usar uma tabela de páginas única.
+ * @llmdoc A QSA suporta até CONTEXTO_MAXIMO_BLOCOS / 4 = 262144 grupos completos de quatro tokens, com a
+ *   seleção em ladrilhos de selecao_QSA_ladrilhos.h. O consumidor deve preencher comprimentos[r]=posicao+r e usar uma tabela de páginas única.
  *   Partes/tiles não são escolhidos aqui: alterá-los muda a ordem da atenção.
  *   A janela só agrupa linhas M independentes por lançamento e dimensiona os
  *   temporários por janela; não entra na ordem de nenhuma redução. Parciais
@@ -86,7 +80,7 @@ inline ContratoBloco montar_contrato_bloco(uint32_t tokens, uint32_t posicao,
     // quando todos os tokens cabem no orçamento de atenção.
     const size_t g = grupos ? grupos : 1;
     return {tokens, posicao, uint32_t(j), partes, tiles_por_parte, uint32_t(g),
-            m * dimensoes_modelo::GDN_LINHAS_ENTRADA, m * dimensoes_modelo::ATENCAO_LINHAS_ENTRADA, m * dimensoes_modelo::SAIDA_MISTURADOR,
+            m * dimensoes_modelo::SAIDA_MISTURADOR,
             m * dimensoes_modelo::ATENCAO_DIM,
             m * (dimensoes_modelo::INDEXADOR_CABECAS * dimensoes_modelo::INDEXADOR_DIM_CABECA),
             j * g, j * 2051, j,

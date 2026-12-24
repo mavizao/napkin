@@ -123,8 +123,6 @@ constexpr int indice_tap_camada(int camada) noexcept {
 struct MatrizMXFP4DFlash2 {
     const uint8_t* dados_u4 = nullptr;
     const uint8_t* escalas_e8m0 = nullptr;
-    int32_t linhas_n = 0;
-    int32_t colunas_k = 0;
 };
 
 /**
@@ -153,7 +151,7 @@ struct PesosCamadaDFlash2GPU {
  * Conjunto completo de pesos residentes do proponente DFlash2 + referências compartilhadas ao alvo.
  *
  * @llmdoc Não duplica `embed_tokens` nem `lm_head`: referencia os bancos já residentes do modelo alvo e da
- *   cabeça podada do draft (`CabecaDraftHIP` / `BancoVagasDraftM16`).
+ *   cabeça podada do draft (`BaseCabecaDraftMXFP4HIP` e a cauda da vaga).
  */
 struct PesosDFlash2GPU {
     MatrizMXFP4DFlash2 fc_mxfp4{};                   ///< MXFP4 [H, 5*H]
@@ -167,12 +165,8 @@ struct PesosDFlash2GPU {
     // Referências somente-leitura aos bancos residentes do alvo/cabeça podada:
     const int8_t* embed_peso_int8 = nullptr;         ///< INT8 [VOCAB, H] do alvo
     const float* embed_escala_f32 = nullptr;         ///< F32 [VOCAB] do alvo
-    const int8_t* cabeca_peso_int8 = nullptr;        ///< INT8 [N_cabeca, H] (podada ou cheia, fallback sem MXFP4)
-    const float* cabeca_escala_f32 = nullptr;        ///< F32 [N_cabeca]
-    const int32_t* cabeca_mapa_ids = nullptr;        ///< I32 [N_cabeca] (nullptr quando cabeça cheia)
-    int32_t cabeca_linhas = 0;                       ///< N_cabeca INT8
     // Base comum MXFP4 65.536 linhas compartilhada com BaseCabecaDraftMXFP4HIP + cauda privada INT8 do prompt:
-    const uint8_t* cabeca_peso_mxfp4 = nullptr;      ///< U8_MXFP4_DENSA [N_mx/16][H/32][16][16 B]
+    const uint8_t* cabeca_peso_mxfp4 = nullptr;      ///< ladrilhos [H/32][16][16 B] a cada PASSO_LADRILHO_CABECA bytes
     const uint8_t* cabeca_escala_e8m0 = nullptr;     ///< E8M0_DENSA [N_mx/16][H/32][16 B]
     const int32_t* cabeca_mapa_mxfp4 = nullptr;      ///< I32 [N_mx]
     int32_t cabeca_linhas_mxfp4 = 0;                 ///< N_mx (ex.: 65536)
@@ -185,7 +179,7 @@ struct PesosDFlash2GPU {
 /**
  * Ponteiros de controle em memória de dispositivo para execução 100% capturável em HIP Graph.
  *
- * @llmdoc Atualizados por um único H2D compacto de 32 bytes antes do `hipGraphLaunch`, permitindo variar
+ * @llmdoc Atualizados por um único H2D compacto de 28 bytes antes do `hipGraphLaunch`, permitindo variar
  *   `pos_ctx`, `n_acc`, `pos_bloco`, `pos_ctx_validos` e `ancora` (inclusive após rewind SWA-2048) sem recapturar.
  */
 struct ControlePassoDFlash2Dev {
@@ -194,7 +188,6 @@ struct ControlePassoDFlash2Dev {
     int32_t pos_bloco = 0;        ///< Posição absoluta da âncora do bloco T=8 a propor
     int32_t pos_ctx_validos = 0;  ///< Comprimento lógico válido já presente no anel SWA (após injeção/rewind)
     int32_t ancora_id = 0;        ///< Token ID da âncora (posição 0 do bloco T=8)
-    int32_t cabeca_linhas = 0;    ///< Linhas ativas da cabeça (permite variar entre podada/cheia)
     int32_t pos_ctx_base = 0;     ///< Menor posição absoluta contígua válida no anel SWA-2048 (evita ler slots vazios)
     int32_t cauda_linhas = 0;     ///< Linhas ativas da cauda privada INT8 do prompt (`0` quando ausente/desligada)
 };
@@ -272,11 +265,6 @@ public:
         encerrar_requisicao();
         pos_ctx_valido_ = 0;
         pos_ctx_base_ = 0;
-        total_passos_df2_ = 0;
-        total_passos_mtp3_ = 0;
-        total_ativacoes_ = 0;
-        total_rebaixamentos_ = 0;
-        total_rewinds_ = 0;
     }
 
     /**
@@ -319,7 +307,6 @@ public:
             baixos_seguidos_ = 0;
             em_sonda_abertura_ = sonda_abertura_pendente_;
             sonda_abertura_pendente_ = false;
-            ++total_ativacoes_;
         }
     }
 
@@ -332,13 +319,6 @@ public:
     bool usar_dflash2() const noexcept {
         return modo_ == ModoEspeculacaoDF2::DFLASH2_ATIVO;
     }
-
-    /**
-     * Informa se a captura contínua dos 5 taps HC está ligada (acumulada de forma lazy em `MTP3_AGUARDANDO`).
-     *
-     * @return bool sempre true quando o controlador está ativo
-     */
-    bool capturar_taps_continuo() const noexcept { return true; }
 
     /**
      * Sai de `DFLASH2_ATIVO` para `MTP3_AGUARDANDO` sem consumir nível de backoff nem apagar o anel SWA-2048.
@@ -354,20 +334,6 @@ public:
             baixos_seguidos_ = 0;
             em_sonda_abertura_ = false;
         }
-    }
-
-    /**
-     * Registra uma lacuna de contexto sem captura dos 5 taps até `nova_pos`, saindo de `DFLASH2_ATIVO`.
-     *
-     * @param nova_pos posição absoluta após o trecho sem taps
-     * @return void
-     * @llmdoc Impede que `DFLASH2_ATIVO` proponha sobre um anel SWA defasado ou com buracos intermediários.
-     */
-    void notificar_lacuna_contexto(int32_t nova_pos) noexcept {
-        sair_ativo_sem_penalidade();
-        const int32_t p = std::max<int32_t>(0, nova_pos);
-        pos_ctx_base_ = p;
-        pos_ctx_valido_ = p;
     }
 
     /**
@@ -397,7 +363,6 @@ public:
      * @llmdoc Se `nova_pos >= pos_ctx_base_` e `nova_pos <= pos_ctx_valido_`, o rewind é O(1) sem recomputar K/V.
      */
     bool recuar_swa(int32_t nova_pos) noexcept {
-        ++total_rewinds_;
         encerrar_requisicao();
         if (nova_pos <= 0) {
             pos_ctx_base_ = 0;
@@ -423,7 +388,6 @@ public:
      *   (4) passos; acima de `al_min`, permanece em `DFLASH2_ATIVO` com janela deslizante.
      */
     ModoEspeculacaoDF2 registrar_passo_dflash2(int32_t tokens_comprometidos) noexcept {
-        ++total_passos_df2_;
         ++passos_janela_;
         tokens_janela_ += tokens_comprometidos;
         baixos_seguidos_ = (tokens_comprometidos <= 2) ? (baixos_seguidos_ + 1) : 0;
@@ -442,7 +406,6 @@ public:
                 const int32_t desloc = std::min<int32_t>(nivel_backoff_, 4);
                 cooldown_restante_ = std::min<int32_t>(cfg_.cooldown_max, cfg_.cooldown_base << desloc);
                 ++nivel_backoff_;
-                ++total_rebaixamentos_;
             } else {
                 if (janela_cheia) nivel_backoff_ = 0;
                 if (passos_janela_ >= cfg_.janela_min * 2) {
@@ -460,7 +423,6 @@ public:
      * @return ModoEspeculacaoDF2 estado atual (sem sondas cegas)
      */
     ModoEspeculacaoDF2 registrar_passo_mtp3() noexcept {
-        ++total_passos_mtp3_;
         if (cooldown_restante_ > 0) --cooldown_restante_;
         return modo_;
     }
@@ -468,11 +430,6 @@ public:
     ModoEspeculacaoDF2 modo() const noexcept { return modo_; }
     int32_t pos_ctx_valido() const noexcept { return pos_ctx_valido_; }
     int32_t pos_ctx_base() const noexcept { return pos_ctx_base_; }
-    uint64_t total_passos_df2() const noexcept { return total_passos_df2_; }
-    uint64_t total_passos_mtp3() const noexcept { return total_passos_mtp3_; }
-    uint64_t total_ativacoes() const noexcept { return total_ativacoes_; }
-    uint64_t total_rebaixamentos() const noexcept { return total_rebaixamentos_; }
-    uint64_t total_rewinds() const noexcept { return total_rewinds_; }
     const ConfigHistereseDFlash2& config() const noexcept { return cfg_; }
 
 private:
@@ -485,11 +442,6 @@ private:
     int32_t nivel_backoff_ = 0;
     int32_t pos_ctx_valido_ = 0;
     int32_t pos_ctx_base_ = 0;
-    uint64_t total_passos_df2_ = 0;
-    uint64_t total_passos_mtp3_ = 0;
-    uint64_t total_ativacoes_ = 0;
-    uint64_t total_rebaixamentos_ = 0;
-    uint64_t total_rewinds_ = 0;
     bool sonda_abertura_pendente_ = true;
     bool em_sonda_abertura_ = false;
 };

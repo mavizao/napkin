@@ -7,7 +7,7 @@
  * - garantir falha explícita caso alguma rota tente usar `CoordenadorPrefillE3` em binário compilado sem XRT.
  *
  * @package megakernel.host_win
- * @llmdoc Incluído apenas quando `!defined(_WIN32) && !defined(MK395_COM_NPU_E3)`. Na rota `GPU_declarada`
+ * @llmdoc Incluído apenas fora do Windows. Na rota `GPU_declarada`
  *   (`prefill_NPU` vazio), `criar_plug_prefill_E3` devolve `nullptr` e nenhum método de `CoordenadorPrefillE3`
  *   chega a ser invocado.
  */
@@ -15,7 +15,6 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -36,8 +35,6 @@ struct ResultadoHOSTPrefillE3 {
 /** Stub do coordenador NPU E3 (nunca instanciado em builds sem XRT; métodos falham alto). */
 class CoordenadorPrefillE3 final : public PlugPrefillE3 {
 public:
-    /** @return bool @llmdoc Sem sessão NPU neste build. */
-    bool possui_sessao() const noexcept { return false; }
     /** @return uint64_t @throws std::logic_error sempre @llmdoc Fail-loud sem XRT. */
     uint64_t requisicao_atual() const { throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU"); }
     /** @param r ordinal @param t total @param b base @throws std::logic_error sempre @llmdoc Fail-loud. */
@@ -55,33 +52,12 @@ public:
         (void)r;
         throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
     }
-    /** @param r ordinal @throws std::logic_error sempre @llmdoc Fail-loud. */
-    void concluir_requisicao_lote(uint64_t r) {
-        (void)r;
-        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
-    }
-    /** @throws std::logic_error sempre @llmdoc Fail-loud. */
-    void conferir_lote_consumido() const {
-        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
-    }
     /** @throws std::logic_error sempre @llmdoc Fail-loud. */
     void conferir_sessao_consumida() const {
         throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
     }
-    /** @throws std::logic_error sempre @llmdoc Fail-loud. */
-    void conferir_prefixo_consumido() const {
-        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
-    }
-    /** @param r ordinal @param t tokens @param p posicao @throws std::logic_error sempre @llmdoc Fail-loud. */
-    void validar_identidade_bloco(uint64_t r, uint32_t t, uint32_t p) {
-        (void)r; (void)t; (void)p;
-        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
-    }
-    /** @param operador operador do prefill @param camada índice 0..47 @return bool @llmdoc Nunca cede sem XRT. */
-    bool usa_NPU(OperadorPrefillE3 operador, uint32_t camada) const noexcept override {
-        (void)operador; (void)camada;
-        return false;
-    }
+    /** @param camada índice 0..47 @return bool @llmdoc Nunca cede sem XRT. */
+    bool usa_NPU(uint32_t camada) const noexcept override { (void)camada; return false; }
     /** @param linhas M @param posicao pos @throws std::logic_error sempre @llmdoc Fail-loud. */
     void validar_forma(uint32_t linhas, int64_t posicao) const override {
         (void)linhas; (void)posicao;
@@ -105,17 +81,9 @@ public:
     /** @return size_t sempre 0 sem XRT @llmdoc Sem capacidades retidas. */
     size_t capacidades_retidas() const noexcept override { return 0; }
     /** @throws std::logic_error sempre @llmdoc Fail-loud sem XRT. */
-    void executar_MoE(uint32_t camada, const moe_grande::Entrada& entrada,
-        const moe_grande::Agrupamento& agrupamento, const moe_grande::Bancos& bancos,
-        const moe_grande::Saidas& saidas, hipStream_t fluxo, uint32_t blocos) override {
-        (void)camada; (void)entrada; (void)agrupamento; (void)bancos; (void)saidas; (void)fluxo; (void)blocos;
-        throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
-    }
-    /** @throws std::logic_error sempre @llmdoc Fail-loud sem XRT. */
-    void executar_densa(OperadorPrefillE3 operador, uint32_t camada,
-        const prefill_denso::ParametrosDensos& dados, hipStream_t fluxo,
-        std::function<void()>* aposSubmissao = nullptr) override {
-        (void)operador; (void)camada; (void)dados; (void)fluxo; (void)aposSubmissao;
+    void executar_densa(uint32_t camada, const prefill_denso::ParametrosDensos& dados, hipStream_t fluxo,
+        std::function<void()>* aposSubmissao) override {
+        (void)camada; (void)dados; (void)fluxo; (void)aposSubmissao;
         throw std::logic_error("prefill_NPU unavailable: built without XRT/NPU");
     }
 };
@@ -126,10 +94,6 @@ public:
     DonoHOSTPrefillE3() = default;
     DonoHOSTPrefillE3(const DonoHOSTPrefillE3&) = delete;
     DonoHOSTPrefillE3& operator=(const DonoHOSTPrefillE3&) = delete;
-    /** @param c contexto @return void @llmdoc No-op sem NPU. */
-    void reter_prefill_pendente(const std::shared_ptr<void>& c) noexcept { (void)c; }
-    /** @return void @llmdoc No-op sem NPU. */
-    void coletar_sonda_GPU_normal() {}
     /** @return ResultadoHOSTPrefillE3 sempre sem impedimento @llmdoc No-op sem NPU. */
     ResultadoHOSTPrefillE3 encerrar_e_aguardar() noexcept { return {}; }
     /**
@@ -142,8 +106,6 @@ public:
         (void)prazo;
         return ResultadoHOSTPrefillE3{};
     }
-    /** @return ResultadoHOSTPrefillE3 estado vazio @llmdoc Compatível com `fronteira_prefill_E3.h`. */
-    ResultadoHOSTPrefillE3 consultar_estado() const noexcept { return {}; }
 };
 
 }  // namespace megakernel::prefill_grande::npu

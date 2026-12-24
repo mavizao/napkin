@@ -3,19 +3,16 @@
  *
  * Responsabilidades:
  * - consumir o contrato C++ puro do executor, sem alocar ou carregar pesos;
- * - zerar contadores S8 no mesmo stream (ou aceitar que o kernel anterior do stream já os zerou, no HC baixo do
- *   prefill grande) e lançar somente variantes de produção;
+ * - lançar somente variantes de produção, com os contadores S8 do HC baixo já zerados pelo kernel anterior do stream;
  * - devolver falhas HIP por exceção explícita, sem sincronização global implícita;
- * - inicializar na GPU os contadores do HC baixo M2048 selecionados pelo chamador;
- * - recusar por exceção o testemunho535, que observava a geometria 32x336 retirada;
  * - selecionar as representações privadas GDN/QSA pelo mesmo plano F32 integral;
  * - em lançamentos MXFP4 com cauda INT8 de portas GDN b|a (pesoAB), restringir a grade MXFP4 às colunas
  *   [0, inicioAB) e enfileirar sobrescrever_portas_ab_denso_w8a16 em [inicioAB, inicioAB + linhasAB) com
  *   hipExtAnyOrderLaunch (memória disjunta, preservando a sobreposição com a recorrência GDN);
- * - lançar a saída GDN K64 por faixa de linhas, com ou sem bit de barreira, para sobrepô-la à recorrência, na
- *   instância 128x128 ou, quando o chamador pede, no ladrilho 128x256 (instância F32 N256);
+ * - lançar a saída GDN K64 por faixa de linhas, com ou sem bit de barreira, para sobrepô-la à recorrência, no
+ *   ladrilho 128x256 (instância F32 N256);
  * - lançar a entrada GDN N256 blocada por faixa de linhas, com ou sem bit de barreira, na mesma instância da rota
- *   inteira, aceitando blocos de 256 a 2048 linhas e a última faixa com cauda não múltipla de 128 (candidata K2b);
+ *   inteira, aceitando blocos de 256 a 2048 linhas e a última faixa com cauda não múltipla de 128;
  * - lançar a última linha incompleta (resto de 1 a 64 tokens, como a cauda M1856) com ladrilho 64x128 logo depois
  *   do lançamento principal, no mesmo stream;
  * - lançar o HC baixo no ladrilho 128x336 S8 quando o plano o pede e, no M2048, como 15 linhas 128x336 mais a
@@ -29,14 +26,12 @@
  * @package megakernel.native.gfx1151.prefill_denso
  * @llmdoc O consumidor é o executor prefill_grande: reserva os bancos pelo PlanoDenso,
  *   chama lancar_densa em ordem no stream e só reutiliza scratch após a dependência
- *   de execução correspondente. O memset entra na captura junto do lançamento.
- *   O diagnóstico E3 opt-in empresta dois eventos temporizados exclusivos para
- *   um único F32 S1 K32; não cria cercas nem modifica o corpo do GEMM.
+ *   de execução correspondente.
  *   F32_GDN_BLOCADA é selecionado pelo executor somente em GDN integral M2048/N16480/K2560
  *   não cedida à NPU, junto do leitor correspondente; a faixa E3 permanece textual e nominalmente original.
  *   O GEMM de entrada GDN blocado usa o passo interno K64 (etapa dupla em LDS).
  *   F32_QSA_BLOCADA é selecionado conjuntamente com a preparação Q/K somente na
- *   QSA integral M2048/M1856/N13952/K2560, sem diagnóstico opt-in nem cessão NPU.
+ *   QSA integral M2048/M1856/N13952/K2560.
  */
 #pragma once
 #include <cstdio>
@@ -48,26 +43,10 @@
 #include "gemm_denso.h"
 #endif
 #include "../dimensoes_modelo.h"
+#include "envio_fluxo.h"
 #include <hip/hip_ext.h>
 
 namespace megakernel::prefill_denso {
-
-/** Vista emprestada do par temporizado exclusivo do primeiro GEMM E3.
- * @llmdoc Estado fixo pertencente ao owner E3, sem destrutor ou alocação local.
- *   Os handles nunca recebem hipEventRecord. Aceite significa apenas retorno
- *   hipSuccess da extensão, não conclusão, cerca ou validade física do tempo. */
-struct DiagnosticoLancamentoDenso {
-    hipEvent_t inicio = nullptr, fim = nullptr;
-    bool preparado = false, emprestado = false, tentativa = false;
-    bool retornou = false, aceita = false;
-    hipError_t retorno = hipSuccess;  ///< Só tem significado quando retornou=true.
-    hipStream_t fluxo = nullptr;
-    const void* funcao = nullptr;
-    const char* simbolo = nullptr;
-    int m = 0, n = 0, k = 0, canaisTotais = 0, inicioN = 0, passoX = 0, passoY = 0;
-    uint32_t blocos = 0, tamanhoBloco = 0;
-    uint64_t identidadeComando = 0;  ///< Capturada no incremento real do ordinal NPU, antes de start.
-};
 
 /**
  * Confere o retorno de uma chamada HIP sem esperar pela execução da GPU.
@@ -81,41 +60,16 @@ inline void exigir_densa_hip(hipError_t erro, const char* operacao) {
     if (erro != hipSuccess) throw std::runtime_error(std::string(operacao) + ": " + hipGetErrorString(erro));
 }
 
-
-/**
- * Força o envio à GPU do que já foi enfileirado no fluxo, sem esperar.
- * @param fluxo stream HIP cujo lote pendente deve sair do runtime
- * @return void
- * @throws std::runtime_error a consulta devolveu erro diferente de pronto/pendente
- * @llmdoc hipStreamQuery descarrega o lote de comandos retido pelo runtime HIP do
- *   Windows (sem isso os lançamentos só saem na próxima cerca ou no limite do
- *   lote); não cria cerca, não comprova término e não muda a ordem entre fluxos.
- *   O hipErrorNotReady esperado é consumido do erro corrente para não ser lido
- *   como falha pela próxima conferência hipGetLastError. Compartilhado pela faixa
- *   GPU da soma E3 e pelo executor do prefill grande antes de esperar no HOST.
- */
-inline void enviar_fluxo_sem_espera(hipStream_t fluxo) {
-    const hipError_t codigo = hipStreamQuery(fluxo);
-    if (codigo == hipSuccess) return;
-    if (codigo != hipErrorNotReady) exigir_densa_hip(codigo, "hipStreamQuery of the no-wait submission");
-    const hipError_t corrente = hipGetLastError();
-    if (corrente != hipSuccess && corrente != hipErrorNotReady)
-        exigir_densa_hip(corrente, "hipGetLastError of the no-wait submission");
-}
-
 #ifdef MK395_SO_DECLARAR_LANCADOR_DENSO
 
 void lancar_densa(const ParametrosDensos& entrada, ModoSaidaDensa modo,
-                  uint64_t capacidadeParciais, uint64_t capacidadeContadores, hipStream_t fluxo,
-                  bool contadoresJaZerados = false);
+                  uint64_t capacidadeParciais, uint64_t capacidadeContadores, hipStream_t fluxo);
 void lancar_densa_saida_QSA_N256(const ParametrosDensos& entrada, hipStream_t fluxo);
 void lancar_densa_saida_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
-                                   bool semBarreira, hipStream_t fluxo, bool ladrilhoN256 = false);
+                                   bool semBarreira, hipStream_t fluxo);
 void lancar_densa_entrada_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
                                      bool semBarreira, hipStream_t fluxo);
-void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int quantidadeN,
-                        int passoX, int passoY, hipStream_t fluxo,
-                        DiagnosticoLancamentoDenso* diagnostico = nullptr);
+void lancar_densa_faixa_INT8(const ParametrosDensos& entrada, int quantidadeN, hipStream_t fluxo);
 
 #else
 
@@ -124,23 +78,6 @@ void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int quanti
 #else
 #define MK395_LINK_LANCADOR_DENSO inline
 #endif
-
-/**
- * Inicializa na GPU os contadores do HC baixo após o memset aceito.
- * @param contadores banco real do mesmo lançamento HC baixo
- * @param quantidade contadores reservados pelo plano, de 1 a 64
- * @return void
- * @throws Não lança; o lançador confere erro HIP imediato e o executor conserva sua cerca.
- * @llmdoc Uma CTA de 64 threads e escritor único por contador executa atomic_store 0
- *   relaxado agent antes do GEMM no mesmo fluxo; threads além da quantidade não
- *   tocam memória. Conserva HIP memset, GEMM/S8, barreiras, cercas e eventos
- *   existentes; não cria sincronização adicional.
- */
-static __global__ void inicializar_contadores_HC(uint32_t* contadores, uint32_t quantidade) {
-    const uint32_t indice=threadIdx.x;
-    if (indice>=quantidade) return;
-    __hip_atomic_store(&contadores[indice],0u,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
-}
 
 /**
  * Devolve o total efetivo de colunas N calculadas pelo GEMM MXFP4 antes da cauda INT8 de portas GDN b|a.
@@ -191,8 +128,9 @@ static __global__ void __launch_bounds__(256, 12) sobrescrever_portas_ab_denso_w
         acc1[t] = 0.0f;
     }
 
-    const uint2* ptr_w0 = ativa0 ? reinterpret_cast<const uint2*>(p.pesoAB + size_t(ab0) * size_t(p.k)) : nullptr;
-    const uint2* ptr_w1 = ativa1 ? reinterpret_cast<const uint2*>(p.pesoAB + size_t(ab1) * size_t(p.k)) : ptr_w0;
+    const size_t passoLinha = leiaute_densas::passo_linha_int8(uint64_t(p.k));
+    const uint2* ptr_w0 = ativa0 ? reinterpret_cast<const uint2*>(p.pesoAB + size_t(ab0) * passoLinha) : nullptr;
+    const uint2* ptr_w1 = ativa1 ? reinterpret_cast<const uint2*>(p.pesoAB + size_t(ab1) * passoLinha) : ptr_w0;
 
 #pragma unroll 1
     for (int fi = 0; fi < fatias; ++fi) {
@@ -363,7 +301,7 @@ inline void lancar_cauda_densa(const ParametrosDensos& dados, ModoSaidaDensa mod
     case ModoSaidaDensa::HC_CIMA:
         if (cauda.pesoMXFP4) throw std::invalid_argument("HC_CIMA dense tail does not support MXFP4 weight");
         cauda.saidaBF16 += size_t(principais) * dimensoes_modelo::OCULTO;
-        cauda.normado += size_t(principais) * dimensoes_modelo::HC_LARGURA;
+        cauda.normado += size_t(principais) * dimensoes_modelo::PASSO_NORMADO;
         gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::HC_CIMA>
             <<<plano.blocos, plano.threads, 0, fluxo>>>(cauda);
         break;
@@ -371,12 +309,8 @@ inline void lancar_cauda_densa(const ParametrosDensos& dados, ModoSaidaDensa mod
         cauda.saidaF32 += size_t(principais) * size_t(dados.passoSaidaF32);
         if (cauda.pesoMXFP4) {
             const uint32_t blocosMX = uint32_t((colunas_efetivas_mxfp4(cauda) + 127) / 128);
-            if (plano.passoK == 64)
-                gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 64, 4, 1, ModoSaidaDensa::F32_GDN_BLOCADA, false, false, true>
-                    <<<blocosMX, plano.threads, 0, fluxo>>>(cauda);
-            else
-                gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::F32_GDN_BLOCADA, false, false, true>
-                    <<<blocosMX, plano.threads, 0, fluxo>>>(cauda);
+            gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::F32_GDN_BLOCADA, false, true>
+                <<<blocosMX, plano.threads, 0, fluxo>>>(cauda);
         } else {
             gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::F32_GDN_BLOCADA>
                 <<<plano.blocos, plano.threads, 0, fluxo>>>(cauda);
@@ -393,10 +327,10 @@ inline void lancar_cauda_densa(const ParametrosDensos& dados, ModoSaidaDensa mod
         if (cauda.pesoMXFP4) {
             const uint32_t blocosMX = uint32_t((colunas_efetivas_mxfp4(cauda) + 127) / 128);
             if (plano.passoK == 64)
-                gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 64, 4, 1, ModoSaidaDensa::F32, false, false, true>
+                gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 64, 4, 1, ModoSaidaDensa::F32, false, true>
                     <<<blocosMX, plano.threads, 0, fluxo>>>(cauda);
             else
-                gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::F32, false, false, true>
+                gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::F32, false, true>
                     <<<blocosMX, plano.threads, 0, fluxo>>>(cauda);
         } else {
             if (plano.passoK == 64)
@@ -406,16 +340,6 @@ inline void lancar_cauda_densa(const ParametrosDensos& dados, ModoSaidaDensa mod
                 gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::F32>
                     <<<plano.blocos, plano.threads, 0, fluxo>>>(cauda);
         }
-        break;
-    case ModoSaidaDensa::BF16:
-        if (cauda.pesoMXFP4) throw std::invalid_argument("BF16 dense tail does not support MXFP4 weight");
-        cauda.saidaBF16 += size_t(principais) * size_t(dados.n);
-        if (plano.passoK == 64)
-            gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 64, 4, 1, ModoSaidaDensa::BF16>
-                <<<plano.blocos, plano.threads, 0, fluxo>>>(cauda);
-        else
-            gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1, ModoSaidaDensa::BF16>
-                <<<plano.blocos, plano.threads, 0, fluxo>>>(cauda);
         break;
     default: throw std::invalid_argument("dense tail without a 64x128 instance for the epilogue");
     }
@@ -427,7 +351,7 @@ inline void lancar_cauda_densa(const ParametrosDensos& dados, ModoSaidaDensa mod
  * @param dados parâmetros completos já validados por lancar_densa (M2048, N320/N324, K10240, S8, ladrilho 128).
  * @param fluxo stream do lançamento; a 1ª etapa leva barreira padrão e a 2ª usa hipExtAnyOrderLaunch.
  * @return Nada; as saídas são publicadas pela GPU após a execução no stream.
- * @throws std::invalid_argument Forma fora de M2048 ou inicialização GPU dos contadores pedida.
+ * @throws std::invalid_argument Forma fora de M2048.
  * @throws std::runtime_error Falha HIP em um dos dois lançamentos.
  * @llmdoc O 128x336 tem 28 ondas por CTA e cabe uma CTA por WGP: 128 CTAs nos 20 WGPs dão 7 rodadas, a
  *   última com 8 CTAs. Aqui o principal cobre os tokens 0..1919 (120 CTAs, 6 rodadas cheias, parciais[0..14] e
@@ -441,8 +365,7 @@ inline void lancar_cauda_densa(const ParametrosDensos& dados, ModoSaidaDensa mod
  */
 inline void lancar_HC_baixo_ultima_linha_64(const ParametrosDensos& dados, hipStream_t fluxo) {
     constexpr int LINHAS_PRINCIPAL = 128, LINHAS_ULTIMA = 64, PARTES = 8, LINHAS_BLOCO = 2048;
-    if (dados.m != LINHAS_BLOCO || dados.inicializarContadoresHC)
-        throw std::invalid_argument("last 64x336 row of the low HC only applies in M2048 without GPU initialization of the counters");
+    if (dados.m != LINHAS_BLOCO) throw std::invalid_argument("last 64x336 row of the low HC only applies in M2048");
     const int principais = LINHAS_BLOCO - LINHAS_PRINCIPAL;
     constexpr int COLUNAS_HC_BAIXO = ((int(dimensoes_modelo::HC_LINHAS_BAIXO) + 47) / 48) * 48;
     constexpr int ONDAS_N_HC_BAIXO = COLUNAS_HC_BAIXO / 48;
@@ -455,7 +378,7 @@ inline void lancar_HC_baixo_ultima_linha_64(const ParametrosDensos& dados, hipSt
     principal.m = principais;
     ParametrosDensos ultima = dados;
     ultima.m = LINHAS_PRINCIPAL;
-    ultima.x += size_t(principais) * size_t(dados.k);
+    ultima.x += size_t(principais) * dimensoes_modelo::PASSO_NORMADO;
     ultima.saidaBF16 += size_t(principais) * dimensoes_modelo::HC_POSTO;
     if (dados.n == dimensoes_modelo::HC_LINHAS_BAIXO)
         ultima.saidaF32 += size_t(principais) * dimensoes_modelo::HC_RAMOS;
@@ -497,7 +420,7 @@ inline void lancar_HC_baixo_ultima_linha_64(const ParametrosDensos& dados, hipSt
  *   do grupoM do plano, como na GDN N256, cobrindo o bloco num lançamento único (22 rodadas exatas nas 40 vagas). Cada
  *   elemento recebe os mesmos WMMA na mesma ordem em K, o mesmo produto pela escala e a mesma posição blocada da
  *   128x128x32 (δ = 0). O chamador (lancar_densa) só pede esta rota com o modo F32_QSA_BLOCADA, que o executor escolhe
- *   fora da cessão NPU e dos diagnósticos.
+ *   fora da cessão NPU.
  */
 inline void lancar_entrada_QSA_N256(const ParametrosDensos& dados, const PlanoDenso& plano, hipStream_t fluxo) {
     if (!bloco_m_elegivel_mod256(dados.m) || dados.n != int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) ||
@@ -536,7 +459,7 @@ inline void lancar_HC_cima_N256(const ParametrosDensos& dados, const PlanoDenso&
     {
         // O epílogo com o normado antecipado lê o normado antes de gravar saidaBF16: os bancos têm de ser disjuntos.
         const uintptr_t inicioNormado = reinterpret_cast<uintptr_t>(dados.normado);
-        const uintptr_t fimNormado = inicioNormado + size_t(dados.m) * dimensoes_modelo::HC_LARGURA * sizeof(uint16_t);
+        const uintptr_t fimNormado = inicioNormado + size_t(dados.m) * dimensoes_modelo::PASSO_NORMADO * sizeof(uint16_t);
         const uintptr_t inicioSaida = reinterpret_cast<uintptr_t>(dados.saidaBF16);
         const uintptr_t fimSaida = inicioSaida + size_t(dados.m) * dimensoes_modelo::OCULTO * sizeof(uint16_t);
         if (inicioNormado < fimSaida && inicioSaida < fimNormado)
@@ -558,36 +481,27 @@ inline void lancar_HC_cima_N256(const ParametrosDensos& dados, const PlanoDenso&
  * @param capacidadeParciais bytes reservados para dados.parciais.
  * @param capacidadeContadores bytes reservados para dados.contadores.
  * @param fluxo stream de execução ou captura.
- * @param contadoresJaZerados verdadeiro quando o kernel anterior do mesmo stream já zerou dados.contadores (a norma
- *   HC do prefill, que precede todo HC baixo); aí o hipMemsetAsync dos contadores não é enfileirado.
  * @return Nada; saídas são publicadas pela GPU após a execução no stream.
- * @throws std::invalid_argument Violação do contrato de bancos/forma, ou contadoresJaZerados fora do HC baixo.
+ * @throws std::invalid_argument Violação do contrato de bancos/forma.
  * @throws std::runtime_error Falha na preparação ou lançamento HIP.
  * @llmdoc HC baixo S8 mantém a soma da produção, inclusive o final N320 sem inject,
- *   no ladrilho de linhas_ladrilho_HC_baixo(m): 128x336 com m >= 128 (no M2048, sem inicialização GPU dos
- *   contadores, por lancar_HC_baixo_ultima_linha_64) e 64x336 abaixo, com as mesmas partes e a mesma soma.
+ *   no ladrilho de linhas_ladrilho_HC_baixo(m): 128x336 com m >= 128 (no M2048, por
+ *   lancar_HC_baixo_ultima_linha_64) e 64x336 abaixo, com as mesmas partes e a mesma soma. Os contadores já chegam
+ *   zerados pelo kernel que grava o normado (norma HC, expansão normada ou combinação fundida), no mesmo stream.
  *   HC cima faz o quarteto na lane e usa a ordem natural de ladrilhos (grupoM1).
  *   F32 com m >= 128, n >= 256, k >= 128, k múltiplo de 64, S1 e sem contadores sai no ladrilho
- *   gemm_denso_blocos<128,256,64,4,1,F32> (MXFP4 ou não, pelo peso); o resto do F32 e o BF16 lançam a instância
+ *   gemm_denso_blocos<128,256,64,4,1,F32> (MXFP4 ou não, pelo peso); o resto do F32 lança a instância
  *   128x128 K64 quando o plano pede passoK 64 (K=6144) e K32 nas demais. Todos recebem em dados.grupoM a ordem da
  *   grade escolhida pelo plano (grupoM8 nos pesos acima do limiar de MALL).
  *   Não se usa esta rota de WMMA para substituir o verify/redraft M1..4 VALU existente.
- *   A seleção explícita inicializarContadoresHC, desligada por padrão no contrato,
- *   grava 0 por store atômico em cada um dos 16 contadores do HC baixo M2048 (ladrilho 128x336)
- *   após a zeragem anterior (HIP memset ou, com contadoresJaZerados, a norma HC) e
- *   antes do GEMM no mesmo fluxo, sem depender de diagnóstico.
- *   Os executores nunca a ligam (contadores_HC_atencao_sem_reinicio); este lançador recusa formas
- *   diferentes de HC baixo N324/K10240/S8 na geometria de linhas_ladrilho_HC_baixo(2048).
- *   O testemunho535 observava a instância 32x336, que não é mais lançada: qualquer
- *   campo dele preenchido é recusado por exceção, sem lançar variante diagnóstica.
  *   F32_GDN_BLOCADA reutiliza validar_densa no modo F32. O executor o seleciona apenas na entrada GDN
  *   integral não cedida e liga o leitor da mesma representação. Com m >= 128 na forma N16480/K2560 a entrada
  *   GDN sai no ladrilho N256 (gemm_denso_blocos<128,256,64,4,1,F32_GDN_BLOCADA>, etapa dupla K64, última volta do
  *   laço K sem recarga nem barreira final), com o agrupamento M, a publicação blocada e as formas de exceção do
- *   contrato; as demais formas usam a geometria K32/S1.
- *   F32_QSA_BLOCADA também reutiliza o contrato F32; o executor exclui cessão NPU, diagnóstico e formas fora de
+ *   contrato; as demais formas são recusadas.
+ *   F32_QSA_BLOCADA também reutiliza o contrato F32; o executor exclui cessão NPU e formas fora de
  *   M2048/M1856/N13952/K2560 e seleciona a mesma representação na preparação, sem lançamento extra.
- *   F32/BF16/HC cima/blocadas com resto de 1 a 64 tokens sobre pelo menos uma linha completa lançam o principal
+ *   F32/HC cima/blocadas com resto de 1 a 64 tokens sobre pelo menos uma linha completa lançam o principal
  *   até o múltiplo de 128 e, em seguida, a cauda por lancar_cauda_densa.
  *   A entrada QSA (F32_QSA_BLOCADA) e o HC cima com m elegível (bloco_m_elegivel_mod256, como M2048) saem inteiros por
  *   lancar_entrada_QSA_N256 e lancar_HC_cima_N256; os demais blocos (como o M1856, a cauda M1841 do 8k e o misturador
@@ -595,8 +509,7 @@ inline void lancar_HC_cima_N256(const ParametrosDensos& dados, const PlanoDenso&
  *   lancar_cauda_densa.
  */
 MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, ModoSaidaDensa modo,
-                         uint64_t capacidadeParciais, uint64_t capacidadeContadores, hipStream_t fluxo,
-                         bool contadoresJaZerados = false) {
+                         uint64_t capacidadeParciais, uint64_t capacidadeContadores, hipStream_t fluxo) {
     ParametrosDensos dados = entrada;
     dados.passoSaidaF32 = dados.n;
     const PlanoDenso p = validar_densa(dados,
@@ -606,30 +519,6 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, Mod
     if (dados.pesoMXFP4 && modo != ModoSaidaDensa::F32 && modo != ModoSaidaDensa::F32_GDN_BLOCADA)
         throw std::invalid_argument("dense MXFP4 weight accepts only modes F32 and F32_GDN_BLOCADA");
     dados.grupoM = p.grupoM;
-    // Geometria admitida do HC baixo M2048: ladrilho de linhas_ladrilho_HC_baixo(2048) = 128 linhas, S8.
-    constexpr int linhasHCM2048 = linhas_ladrilho_HC_baixo(2048);
-    constexpr int partesHCM2048 = 8;
-    constexpr uint32_t ladrilhosHCM2048 = uint32_t(2048 / linhasHCM2048);
-    constexpr int ondasNHC = (((int(dimensoes_modelo::HC_LINHAS_BAIXO) + 47) / 48) * 48) / 48;
-    if (dados.inicializarContadoresHC &&
-        (modo != ModoSaidaDensa::HC_BAIXO || dados.m != 2048 ||
-         dados.n != int(dimensoes_modelo::HC_LINHAS_BAIXO) || dados.k != int(dimensoes_modelo::HC_LARGURA) ||
-         p.linhasLadrilho != linhasHCM2048 || p.threads != uint32_t(ondasNHC * linhasHCM2048) ||
-         p.blocos != uint32_t(partesHCM2048) * ladrilhosHCM2048 || p.ladrilhos != ladrilhosHCM2048 ||
-         p.bytesContadores != uint64_t(ladrilhosHCM2048 + 1u) * sizeof(uint32_t)))
-        throw std::invalid_argument("GPU initialization of HC counters outside the supported shape");
-    if (dados.publicacaoHCAtencao || dados.bytesSaidaPublicacao || dados.identidadePublicacao.chamada)
-        throw std::invalid_argument("publicadorHCbaixo535 rejected: it observed the low HC 32x336, replaced by 64x336");
-    if (contadoresJaZerados && (modo != ModoSaidaDensa::HC_BAIXO || !p.bytesContadores))
-        throw std::invalid_argument("already-zeroed counters only apply to low HC with counters");
-    if (p.bytesContadores && !contadoresJaZerados)
-        exigir_densa_hip(hipMemsetAsync(dados.contadores, 0, size_t(p.bytesContadores), fluxo), "zero dense counters");
-    if (dados.inicializarContadoresHC) {
-        inicializar_contadores_HC<<<1, 64, 0, fluxo>>>(dados.contadores, uint32_t(p.bytesContadores / sizeof(uint32_t)));
-        exigir_densa_hip(hipGetLastError(), contadoresJaZerados ?
-            "initialize HC low counters on the GPU after zeroing by the HC norm before GEMM" :
-            "initialize HC low counters on the GPU after HIPmemset before GEMM");
-    }
     if (modo == ModoSaidaDensa::F32_QSA_BLOCADA && bloco_m_elegivel_mod256(dados.m)) {
         lancar_entrada_QSA_N256(dados, p, fluxo);
         return;
@@ -652,7 +541,7 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, Mod
             p.passoK != 32 || p.fragmentosN != 3 || p.partesK != 8)
             throw std::invalid_argument("HC low plan without 64x336x32 or 128x336x32 S8 instance");
         if (p.linhasLadrilho == 128) {
-            if (dados.m == 2048 && !dados.inicializarContadoresHC) {
+            if (dados.m == 2048) {
                 lancar_HC_baixo_ultima_linha_64(dados, fluxo);
                 break;
             }
@@ -673,34 +562,27 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, Mod
         gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::HC_CIMA>
             <<<planoPrincipal.blocos, planoPrincipal.threads, 0, fluxo>>>(principal);
         break;
-    case ModoSaidaDensa::F32_GDN_BLOCADA:
-        if (principal.m >= 128 && principal.n == int(dimensoes_modelo::GDN_LINHAS_ENTRADA) &&
-            principal.k == int(dimensoes_modelo::OCULTO)) {
+    case ModoSaidaDensa::F32_GDN_BLOCADA: {
+            if (principal.m < 128 || principal.n != int(dimensoes_modelo::GDN_LINHAS_ENTRADA) ||
+                principal.k != int(dimensoes_modelo::OCULTO))
+                throw std::invalid_argument("blocked GDN input outside the 128x256 tile shape");
             constexpr int LINHAS = 128, COLUNAS = 256, FRAGMENTOS_N = 4;
             constexpr int FIOS = 32 * (LINHAS / 32) * (COLUNAS / (16 * FRAGMENTOS_N));
             const int nLanc = colunas_efetivas_mxfp4(principal);
             const int blocos = ((principal.m + LINHAS - 1) / LINHAS) * ((nLanc + COLUNAS - 1) / COLUNAS);
             if (principal.pesoMXFP4)
                 gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32_GDN_BLOCADA,
-                                  false, false, true><<<blocos, FIOS, 0, fluxo>>>(principal);
+                                  false, true><<<blocos, FIOS, 0, fluxo>>>(principal);
             else
                 gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32_GDN_BLOCADA>
                     <<<blocos, FIOS, 0, fluxo>>>(principal);
             break;
         }
-        if (principal.pesoMXFP4) {
-            const uint32_t blocosMX = uint32_t(((principal.m + 127) / 128) *
-                                               ((colunas_efetivas_mxfp4(principal) + 127) / 128));
-            gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32_GDN_BLOCADA, false, false, true>
-                <<<blocosMX, planoPrincipal.threads, 0, fluxo>>>(principal);
-        } else
-            gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32_GDN_BLOCADA>
-                <<<planoPrincipal.blocos, planoPrincipal.threads, 0, fluxo>>>(principal);
-        break;
-    case ModoSaidaDensa::F32_QSA_BLOCADA:
-        if (principal.m >= 128 && principal.n == int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) &&
-            principal.k == int(dimensoes_modelo::OCULTO) && planoPrincipal.partesK == 1 &&
-            !planoPrincipal.bytesContadores && (principal.k % 64 == 0)) {
+    case ModoSaidaDensa::F32_QSA_BLOCADA: {
+            if (principal.m < 128 || principal.n != int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) ||
+                principal.k != int(dimensoes_modelo::OCULTO) || planoPrincipal.partesK != 1 ||
+                planoPrincipal.bytesContadores || principal.k % 64)
+                throw std::invalid_argument("blocked QSA input outside the 128x256 tile shape");
             constexpr int LINHAS = 128, COLUNAS = 256, FRAGMENTOS_N = 4;
             constexpr int FIOS = 32 * (LINHAS / 32) * (COLUNAS / (16 * FRAGMENTOS_N));
             const int blocos = ((principal.m + LINHAS - 1) / LINHAS) * ((principal.n + COLUNAS - 1) / COLUNAS);
@@ -708,9 +590,6 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, Mod
                 <<<blocos, FIOS, 0, fluxo>>>(principal);
             break;
         }
-        gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32_QSA_BLOCADA>
-            <<<planoPrincipal.blocos, planoPrincipal.threads, 0, fluxo>>>(principal);
-        break;
     case ModoSaidaDensa::F32:
         if (principal.m >= 128 && colunas_efetivas_mxfp4(principal) >= 256 && principal.k >= 128 &&
             (principal.k % 64 == 0) && planoPrincipal.partesK == 1 && !planoPrincipal.bytesContadores) {
@@ -719,7 +598,7 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, Mod
             const int nLanc = colunas_efetivas_mxfp4(principal);
             const int blocos = ((principal.m + LINHAS - 1) / LINHAS) * ((nLanc + COLUNAS - 1) / COLUNAS);
             if (principal.pesoMXFP4)
-                gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32, false, false, true>
+                gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32, false, true>
                     <<<blocos, FIOS, 0, fluxo>>>(principal);
             else
                 gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32>
@@ -730,10 +609,10 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, Mod
             const uint32_t blocosMX = uint32_t(((principal.m + 127) / 128) *
                                                ((colunas_efetivas_mxfp4(principal) + 127) / 128));
             if (p.passoK == 64)
-                gemm_denso_blocos<128, 128, 64, 4, 1, ModoSaidaDensa::F32, false, false, true>
+                gemm_denso_blocos<128, 128, 64, 4, 1, ModoSaidaDensa::F32, false, true>
                     <<<blocosMX, planoPrincipal.threads, 0, fluxo>>>(principal);
             else
-                gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32, false, false, true>
+                gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32, false, true>
                     <<<blocosMX, planoPrincipal.threads, 0, fluxo>>>(principal);
         } else {
             if (p.passoK == 64)
@@ -743,14 +622,6 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa(const ParametrosDensos& entrada, Mod
                 gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32>
                     <<<planoPrincipal.blocos, planoPrincipal.threads, 0, fluxo>>>(principal);
         }
-        break;
-    case ModoSaidaDensa::BF16:
-        if (p.passoK == 64)
-            gemm_denso_blocos<128, 128, 64, 4, 1, ModoSaidaDensa::BF16>
-                <<<planoPrincipal.blocos, planoPrincipal.threads, 0, fluxo>>>(principal);
-        else
-            gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::BF16>
-                <<<planoPrincipal.blocos, planoPrincipal.threads, 0, fluxo>>>(principal);
         break;
     default: throw std::invalid_argument("unknown dense epilogue");
     }
@@ -792,7 +663,7 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_saida_QSA_N256(const ParametrosDenso
                   "o_proj M2048/N2560 closes in 128x256 tiles");
     const int blocos = (dados.m / LINHAS) * (dados.n / COLUNAS);
     if (dados.pesoMXFP4)
-        gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32, false, false, true>
+        gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32, false, true>
             <<<blocos, FIOS, 0, fluxo>>>(dados);
     else
         gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32><<<blocos, FIOS, 0, fluxo>>>(dados);
@@ -806,23 +677,18 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_saida_QSA_N256(const ParametrosDenso
  * @param quantidadeM linhas da faixa, múltipla de 128.
  * @param semBarreira verdadeiro para enfileirar sem bit de barreira (hipExtAnyOrderLaunch).
  * @param fluxo stream de execução.
- * @param ladrilhoN256 verdadeiro para lançar a faixa na instância 128x256 (usada nas duas metades da saída GDN sobreposta).
  * @return Nada; não sincroniza.
  * @throws std::invalid_argument Forma fora do out_proj GDN, cauda pesoAB presente ou faixa fora do bloco.
  * @throws std::runtime_error Falha HIP no lançamento.
- * @llmdoc Saída GDN sobreposta à recorrência. Sem ladrilhoN256, a faixa sai na instância
- *   gemm_denso_blocos<128,128,64,4,1,F32> com o mesmo plano (grupoM1, S1) de lancar_densa, cuja rota inteira usa
- *   a 128x256 K64 com os mesmos WMMA na mesma ordem em K e o mesmo produto pela escala: x e saidaF32 avançam
+ * @llmdoc Saída GDN sobreposta à recorrência. A faixa sai na instância gemm_denso_blocos<128,256,64,4,1,F32>
+ *   da rota inteira, com o mesmo plano (grupoM1, S1): (quantidadeM/128)·(OCULTO/256) CTAs de 512 threads. x e saidaF32 avançam
  *   inicioM linhas, m vira quantidadeM. A soma em K de cada elemento não depende de M nem do ladrilho N, então os
  *   bits publicados são os da rota inteira. Sem barreira, o pacote só é processado depois de o pacote
  *   anterior do fluxo começar (despacho em ordem); quem chama garante que esse anterior tem barreira e que
  *   as linhas lidas já estavam completas quando ele começou, e que nada concorrente lê ou grava a faixa.
- *   Com ladrilhoN256, a mesma faixa e o mesmo plano conferido saem em
- *   gemm_denso_blocos<128,256,64,4,1,F32>: (quantidadeM/128)·(2560/256) CTAs de 512 threads, grupoM1. Cada elemento
- *   recebe os mesmos WMMA na mesma ordem em K e o mesmo produto pela escala, então os bits são os da 128x128.
  */
 MK395_LINK_LANCADOR_DENSO void lancar_densa_saida_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
-                                          bool semBarreira, hipStream_t fluxo, bool ladrilhoN256 = false) {
+                                          bool semBarreira, hipStream_t fluxo) {
     if (entrada.n != int(dimensoes_modelo::OCULTO) || entrada.k != int(dimensoes_modelo::GDN_DIM_V) ||
         inicioM < 0 || quantidadeM < 128 ||
         inicioM % 128 || quantidadeM % 128 || inicioM > entrada.m - quantidadeM)
@@ -839,34 +705,21 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_saida_GDN_linhas(const ParametrosDen
         throw std::invalid_argument("GDN output by rows plan without K64/S1/grupoM1");
     dados.grupoM = p.grupoM;
     void* argumentos[] = {&dados};
-    if (ladrilhoN256) {
-        constexpr int LINHAS = 128, COLUNAS = 256, FRAGMENTOS_N = 4;
-        constexpr int FIOS = 32 * (LINHAS / 32) * (COLUNAS / (16 * FRAGMENTOS_N));
-        static_assert(dimensoes_modelo::OCULTO % COLUNAS == 0, "the GDN N2560 output closes in tiles of 256 channels");
-        const int blocos = (dados.m / LINHAS) * (dados.n / COLUNAS);
-        const void* funcao = dados.pesoMXFP4 ?
-            reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1,
-                                                            ModoSaidaDensa::F32, false, false, true>) :
-            reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1,
-                                                            ModoSaidaDensa::F32>);
-        exigir_densa_hip(hipExtLaunchKernel(
-            funcao,
-            dim3(blocos), dim3(FIOS), argumentos, 0, fluxo, nullptr, nullptr,
-            semBarreira ? hipExtAnyOrderLaunch : 0), "launch GDN N256 output by rows");
-    } else {
-        const void* funcao = dados.pesoMXFP4 ?
-            reinterpret_cast<const void*>(gemm_denso_blocos<128, 128, 64, 4, 1, ModoSaidaDensa::F32, false, false, true>) :
-            reinterpret_cast<const void*>(gemm_denso_blocos<128, 128, 64, 4, 1, ModoSaidaDensa::F32>);
-        exigir_densa_hip(hipExtLaunchKernel(
-            funcao,
-            dim3(p.blocos), dim3(p.threads), argumentos, 0, fluxo, nullptr, nullptr,
-            semBarreira ? hipExtAnyOrderLaunch : 0), "launch GDN output by rows");
-    }
+    constexpr int LINHAS = 128, COLUNAS = 256, FRAGMENTOS_N = 4;
+    constexpr int FIOS = 32 * (LINHAS / 32) * (COLUNAS / (16 * FRAGMENTOS_N));
+    static_assert(dimensoes_modelo::OCULTO % COLUNAS == 0, "the GDN output closes in tiles of 256 channels");
+    const int blocos = (dados.m / LINHAS) * (dados.n / COLUNAS);
+    const void* funcao = dados.pesoMXFP4 ?
+        reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1,
+                                                        ModoSaidaDensa::F32, false, true>) :
+        reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32>);
+    exigir_densa_hip(hipExtLaunchKernel(funcao, dim3(blocos), dim3(FIOS), argumentos, 0, fluxo, nullptr, nullptr,
+                                        semBarreira ? hipExtAnyOrderLaunch : 0), "launch GDN output by rows");
     exigir_densa_hip(hipGetLastError(), "launch GDN output by rows");
 }
 
 /**
- * Lança a cauda de 1 a 64 linhas da última faixa da entrada GDN blocada, com ou sem bit de barreira (candidata K2b).
+ * Lança a cauda de 1 a 64 linhas da última faixa da entrada GDN blocada, com ou sem bit de barreira.
  * @param dados parâmetros da faixa já ajustados por lancar_densa_entrada_GDN_linhas (x e saidaF32 na primeira linha
  *   da faixa, m = linhas da faixa, passoSaidaF32 = N).
  * @param principais linhas da faixa já cobertas pelo lançamento principal, múltiplo de 128.
@@ -877,7 +730,7 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_saida_GDN_linhas(const ParametrosDen
  * @throws std::runtime_error Falha HIP no lançamento.
  * @llmdoc O caso F32_GDN_BLOCADA de lancar_cauda_densa (mesmo plano planejar_cauda_densa no contrato F32, mesmos
  *   deslocamentos de x e saidaF32 por principais linhas e a mesma instância gemm_denso_blocos<64,128,32,4,1,
- *   F32_GDN_BLOCADA>, ou a de peso MXFP4 com passo K do plano no modo -fast), lançado por hipExtLaunchKernel para
+ *   F32_GDN_BLOCADA>, ou a de peso MXFP4 no modo -fast), lançado por hipExtLaunchKernel para
  *   poder ir sem barreira. A cauda grava linhas disjuntas das do
  *   principal e só lê o x da faixa, completo antes do pacote anterior com barreira; o consumidor seguinte do fluxo (a
  *   faixa 1 compactada) tem barreira e espera os dois.
@@ -892,14 +745,13 @@ inline void lancar_cauda_entrada_GDN_linhas(const ParametrosDensos& dados, int p
     cauda.grupoM = plano.grupoM;
     void* argumentos[] = {&cauda};
     // Mesmas instâncias de lancar_cauda_densa no caso F32_GDN_BLOCADA, inclusive as do peso MXFP4 do modo -fast.
+    static_assert(dimensoes_modelo::OCULTO != dimensoes_modelo::GDN_DIM_V &&
+                  dimensoes_modelo::OCULTO != dimensoes_modelo::ATENCAO_DIM, "the GDN input always uses the K32 step");
     const void* funcao = !cauda.pesoMXFP4 ?
         reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1,
                                                         ModoSaidaDensa::F32_GDN_BLOCADA>) :
-        plano.passoK == 64 ?
-        reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 64, 4, 1,
-                                                        ModoSaidaDensa::F32_GDN_BLOCADA, false, false, true>) :
         reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS_CAUDA_DENSA, 128, 32, 4, 1,
-                                                        ModoSaidaDensa::F32_GDN_BLOCADA, false, false, true>);
+                                                        ModoSaidaDensa::F32_GDN_BLOCADA, false, true>);
     const uint32_t blocos = cauda.pesoMXFP4
         ? uint32_t((colunas_efetivas_mxfp4(cauda) + 127) / 128)
         : plano.blocos;
@@ -909,6 +761,7 @@ inline void lancar_cauda_entrada_GDN_linhas(const ParametrosDensos& dados, int p
         semBarreira ? hipExtAnyOrderLaunch : 0), "launch GDN input tail by rows");
     exigir_densa_hip(hipGetLastError(), "launch GDN input tail by rows");
 }
+
 /**
  * Lança a entrada GDN F32 blocada N256 só para uma faixa de linhas (tokens) do bloco.
  * @param entrada bancos e forma do bloco inteiro (entrada GDN: M de 256 a 2048, N16480, K2560).
@@ -926,11 +779,11 @@ inline void lancar_cauda_entrada_GDN_linhas(const ParametrosDensos& dados, int p
  *   depende de M nem da ordem da grade (grupoM do plano da faixa), então os bits publicados são os da rota
  *   inteira. Sem barreira, o pacote só é processado depois de o anterior do fluxo começar; quem chama garante que
  *   nada concorrente lê ou grava a faixa nem o x dela.
- *   Candidata K2b: o bloco pode ter de 256 a 2048 linhas e a
+ *   O bloco pode ter de 256 a 2048 linhas e a
  *   última faixa do bloco pode ter quantidade não múltipla de 128 (linhas_principais_entrada_GDN_faixa): o principal
  *   cobre ⌈principais/128⌉ linhas de ladrilho na mesma instância e, com resto de 1 a 64 linhas, a cauda vai a
  *   lancar_cauda_entrada_GDN_linhas com o mesmo bit de barreira. É a divisão que lancar_densa faz no bloco inteiro,
- *   então cada linha sai da mesma instância que a calcularia na rota inteira. Em M2048 os lançamentos são os de antes.
+ *   então cada linha sai da mesma instância que a calcularia na rota inteira.
  */
 MK395_LINK_LANCADOR_DENSO void lancar_densa_entrada_GDN_linhas(const ParametrosDensos& entrada, int inicioM, int quantidadeM,
                                             bool semBarreira, hipStream_t fluxo) {
@@ -955,7 +808,7 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_entrada_GDN_linhas(const ParametrosD
     void* argumentos[] = {&principal};
     const void* funcao = dados.pesoMXFP4 ?
         reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1,
-                                                        ModoSaidaDensa::F32_GDN_BLOCADA, false, false, true>) :
+                                                        ModoSaidaDensa::F32_GDN_BLOCADA, false, true>) :
         reinterpret_cast<const void*>(gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1,
                                                         ModoSaidaDensa::F32_GDN_BLOCADA>);
     exigir_densa_hip(hipExtLaunchKernel(
@@ -970,102 +823,29 @@ MK395_LINK_LANCADOR_DENSO void lancar_densa_entrada_GDN_linhas(const ParametrosD
 }
 
 /**
- * Produz somente uma faixa de canais FP32 da cadeia mista GPU/NPU.
+ * Produz os primeiros canais FP32 da cadeia mista GPU/NPU, com peso INT8.
  * @param entrada bancos completos; n é Ntotal e saidaF32 é a base de Y.
- * @param inicioN primeiro canal da faixa GPU.
- * @param quantidadeN número de canais da faixa GPU.
- * @param passoX elementos BF16 por linha de X, obrigatoriamente K.
- * @param passoY elementos FP32 por linha de Y, pelo menos Ntotal.
- * @param fluxo stream de execução ou captura.
- * @param diagnostico vista opcional do par exclusivo E3, nula na produção.
+ * @param quantidadeN canais [0, quantidadeN) calculados na GPU, abaixo de Ntotal.
+ * @param fluxo stream de execução.
  * @return Nada; não sincroniza a NPU nem as gravações da outra faixa.
- * @throws std::invalid_argument Forma, banco, intervalo ou passo inválidos.
+ * @throws std::invalid_argument Forma, banco ou intervalo inválidos.
  * @throws std::runtime_error Falha HIP no lançamento.
- * @llmdoc O consumidor NPU-E3 possui a faixa complementar e faz a dependência
- *   explícita antes de consumir Y completo. Este lançador não escolhe divisão,
- *   não copia Y e não executa fallback silencioso. Caudas de N são limitadas.
- *   Com diagnóstico exige GDN M2048/Ntotal16480/K2560/faixa[0,10336), F32 S1
- *   K32 e passos originais. O único argumento do kernel é ParametrosDensos por
- *   valor; o vetor void** aponta para essa cópia já ajustada pelos offsets.
- *   PROPRIO=true distingue a especialização fonte; não garante ISA diferente.
+ * @llmdoc O consumidor NPU possui a faixa complementar e faz a dependência explícita antes de consumir Y completo.
+ *   A saída conserva o passo Ntotal. Usa a instância F32 N256.
  */
-MK395_LINK_LANCADOR_DENSO void lancar_densa_faixa(const ParametrosDensos& entrada, int inicioN, int quantidadeN,
-                               int passoX, int passoY, hipStream_t fluxo,
-                               DiagnosticoLancamentoDenso* diagnostico = nullptr) {
+MK395_LINK_LANCADOR_DENSO void lancar_densa_faixa_INT8(const ParametrosDensos& entrada, int quantidadeN, hipStream_t fluxo) {
     validar_densa(entrada, ModoSaidaDensa::F32, 0, 0);
-    const PlanoDenso plano = planejar_faixa_densa(entrada.m, entrada.n, entrada.k, inicioN, quantidadeN);
-    if (passoX != entrada.k || passoY < entrada.n)
-        throw std::invalid_argument("dense range steps incompatible with the banks");
+    constexpr int LINHAS = 128, COLUNAS = 256, FRAGMENTOS_N = 4;
+    constexpr int FIOS = 32 * (LINHAS / 32) * (COLUNAS / (16 * FRAGMENTOS_N));
+    if (entrada.pesoMXFP4 || entrada.m < LINHAS || entrada.k % 64 || quantidadeN < COLUNAS || quantidadeN >= entrada.n)
+        throw std::invalid_argument("dense range outside the bank channels");
+    const PlanoDenso plano = planejar_densa(ModoSaidaDensa::F32, entrada.m, entrada.n, entrada.k);
     ParametrosDensos dados = entrada;
-    if (dados.pesoMXFP4) {
-        if (diagnostico || dados.pesoAB)
-            throw std::invalid_argument("MXFP4 dense range incompatible with E3 diagnostics or pesoAB tail");
-        if ((inicioN & 15) != 0 || (quantidadeN & 15) != 0)
-            throw std::invalid_argument("MXFP4 dense range requires inicioN and quantidadeN multiples of 16 (N16xK32 tile)");
-        dados.pesoMXFP4 += size_t(inicioN) * size_t(entrada.k / 2);
-        dados.escalaE8M0 += size_t(inicioN) * size_t(entrada.k / 32);
-    } else {
-        dados.peso += size_t(inicioN) * entrada.k;
-        dados.escala += inicioN;
-    }
-    dados.saidaF32 += inicioN;
     dados.n = quantidadeN;
-    dados.passoSaidaF32 = passoY;
+    dados.passoSaidaF32 = entrada.n;
     dados.grupoM = plano.grupoM;
-    if (diagnostico) {
-        auto& par = *diagnostico;
-        if (!par.inicio || !par.fim || par.inicio == par.fim || !par.preparado ||
-            !par.emprestado || par.tentativa || par.retornou || par.aceita || par.identidadeComando)
-            throw std::invalid_argument("E3 bound pair incomplete, repeated or outside the preparation");
-        constexpr int N_FAIXA_GPU_DIAG =
-            int(dimensoes_modelo::GDN_LINHAS_ENTRADA) - int(dimensoes_modelo::GDN_DIM_V);
-        const uint32_t blocosDiag = uint32_t((2048 / 128) * ((N_FAIXA_GPU_DIAG + 127) / 128));
-        if (entrada.m != 2048 || entrada.n != int(dimensoes_modelo::GDN_LINHAS_ENTRADA) ||
-            entrada.k != int(dimensoes_modelo::OCULTO) ||
-            inicioN != 0 || quantidadeN != N_FAIXA_GPU_DIAG ||
-            passoX != int(dimensoes_modelo::OCULTO) || passoY != int(dimensoes_modelo::GDN_LINHAS_ENTRADA) ||
-            plano.modo != ModoSaidaDensa::F32 || plano.passoK != 32 || plano.partesK != 1 ||
-            plano.linhasLadrilho != 128 || plano.colunasLadrilho != 128 || plano.fragmentosN != 4 ||
-            plano.blocos != blocosDiag || plano.threads != 256 || !fluxo || par.fluxo != fluxo)
-            throw std::invalid_argument("E3 diagnostic enabled outside the first contracted GDN range");
-        par.funcao = reinterpret_cast<const void*>(
-            gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32, true>);
-        par.simbolo = "void megakernel::prefill_denso::gemm_denso_blocos<128, 128, 32, 4, 1, (megakernel::prefill_denso::ModoSaidaDensa)0, true, false, false>(megakernel::prefill_denso::ParametrosDensos)";
-        par.m = dados.m; par.n = dados.n; par.k = dados.k; par.canaisTotais = entrada.n;
-        par.inicioN = inicioN; par.passoX = passoX; par.passoY = passoY;
-        par.blocos = plano.blocos; par.tamanhoBloco = plano.threads;
-        void* argumentos[] = {&dados};
-        par.tentativa = true;
-        par.retorno = hipExtLaunchKernel(par.funcao, dim3(plano.blocos), dim3(plano.threads),
-            argumentos, 0, fluxo, par.inicio, par.fim, 0);
-        par.retornou = true;
-        par.aceita = par.retorno == hipSuccess;
-        exigir_densa_hip(par.retorno, "hipExtLaunchKernel bound E3 dense range");
-    } else if (dados.m >= 128 && dados.n >= 256 && dados.k >= 128 && (dados.k % 64 == 0) &&
-               plano.partesK == 1 && !plano.bytesContadores) {
-        constexpr int LINHAS = 128, COLUNAS = 256, FRAGMENTOS_N = 4;
-        constexpr int FIOS = 32 * (LINHAS / 32) * (COLUNAS / (16 * FRAGMENTOS_N));
-        const int blocos = ((dados.m + LINHAS - 1) / LINHAS) * ((dados.n + COLUNAS - 1) / COLUNAS);
-        if (dados.pesoMXFP4)
-            gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32, false, false, true>
-                <<<blocos, FIOS, 0, fluxo>>>(dados);
-        else
-            gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32>
-                <<<blocos, FIOS, 0, fluxo>>>(dados);
-    } else if (dados.pesoMXFP4) {
-        if (plano.passoK == 64)
-            gemm_denso_blocos<128, 128, 64, 4, 1, ModoSaidaDensa::F32, false, false, true>
-                <<<plano.blocos, plano.threads, 0, fluxo>>>(dados);
-        else
-            gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32, false, false, true>
-                <<<plano.blocos, plano.threads, 0, fluxo>>>(dados);
-    } else if (plano.passoK == 64) {
-        gemm_denso_blocos<128, 128, 64, 4, 1, ModoSaidaDensa::F32>
-            <<<plano.blocos, plano.threads, 0, fluxo>>>(dados);
-    } else {
-        gemm_denso_blocos<128, 128, 32, 4, 1, ModoSaidaDensa::F32>
-            <<<plano.blocos, plano.threads, 0, fluxo>>>(dados);
-    }
+    const int blocos = ((dados.m + LINHAS - 1) / LINHAS) * ((dados.n + COLUNAS - 1) / COLUNAS);
+    gemm_denso_blocos<LINHAS, COLUNAS, 64, FRAGMENTOS_N, 1, ModoSaidaDensa::F32><<<blocos, FIOS, 0, fluxo>>>(dados);
     exigir_densa_hip(hipGetLastError(), "launch GPU dense range");
 }
 

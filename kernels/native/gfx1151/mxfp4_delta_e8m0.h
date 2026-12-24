@@ -26,7 +26,6 @@
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -38,7 +37,7 @@ namespace mxfp4_delta_e8m0 {
  * Converte um texto de configuração (`"1"`, `"sim"`, `"0"`, `"nao"`) para booleano `Delta-E8M0` com falha ruidosa.
  *
  * @param valor string não vazia a interpretar
- * @param origem nome da opção ou variável de ambiente para diagnóstico
+ * @param origem nome da opção para diagnóstico
  * @return bool verdadeiro para `"1"` ou `"sim"`, falso para `"0"` ou `"nao"`
  * @throws std::invalid_argument quando `valor` não casa com nenhum dos 4 literais canônicos
  * @llmdoc Impede desligamento silencioso por grafias como `"SIM"`, `"true"` ou `"on"`.
@@ -50,24 +49,6 @@ inline bool interpretar_delta_e8m0_texto(const char* valor, const char* origem) 
     if (std::strcmp(valor, "1") == 0 || std::strcmp(valor, "sim") == 0) return true;
     if (std::strcmp(valor, "0") == 0 || std::strcmp(valor, "nao") == 0) return false;
     throw std::invalid_argument(std::string(origem) + " accepts only sim|nao|1|0: " + valor);
-}
-
-/**
- * Lê e valida `MK395_DELTA_E8M0` do ambiente sem engolir valores inválidos.
- *
- * @param definido_out recebe `true` se a variável estiver presente e não vazia no ambiente
- * @return bool valor interpretado (`false` quando ausente/vazia)
- * @throws std::invalid_argument quando `MK395_DELTA_E8M0` contém valor fora de `sim|nao|1|0`
- * @llmdoc Sempre valida a sintaxe mesmo quando o chamador decide não ativar o modo fora de `serve_lote`.
- */
-inline bool ler_delta_e8m0_ambiente_opcional(bool& definido_out) {
-    const char* env = std::getenv("MK395_DELTA_E8M0");
-    if (!env || env[0] == '\0') {
-        definido_out = false;
-        return false;
-    }
-    definido_out = true;
-    return interpretar_delta_e8m0_texto(env, "MK395_DELTA_E8M0");
 }
 
 /**

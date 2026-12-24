@@ -10,7 +10,7 @@
  *   indexador QSA, MoE e cabeça lm_head.
  *
  * @package megakernel.native.gfx1151.lote_real_m16
- * @llmdoc Compila exclusivamente na DLL, fora do persistente.hsaco (0 impacto na pilha de 548 B).
+ * @llmdoc Só a unidade tu/tu_adaptativo_dflash2.hip lança estes kernels.
  */
 #pragma once
 #include <hip/hip_runtime.h>
@@ -22,7 +22,6 @@
 #include "moe_m16.h"
 #include "cabeca_triagem_m16.h"
 #include "draft_m16.h"
-#include "../amostragem_estocastica_m16.h"
 
 namespace megakernel::lote_real_m16 {
 
@@ -31,13 +30,18 @@ inline constexpr int ADAPT_T8 = 8;
 /** Quantidade de tokens na cauda do anel GDN salvos fora do anel de 8 até a publicação (u = 5, 6, 7). */
 inline constexpr int ADAPT_GDN_CAUDA_U = 3;
 
-/** Entradas por passo do verify adaptativo B1 (T = 8), gravadas no device antes do hipGraphLaunch. */
+/**
+ * Entradas por passo do verify adaptativo B1 (T = 8), gravadas no device antes do hipGraphLaunch.
+ *
+ * @llmdoc O que vem do HOST fica contíguo, de tokens a limite_n, e vai numa cópia só; engram_slots, que um kernel grava
+ *   direto no device, fica no fim e fora dela.
+ */
 struct EntradasVerifyAdaptativoB1 {
     int32_t tokens[ADAPT_T8];                   ///< âncora + 7 propostas
     int32_t comprimentos[ADAPT_T8];             ///< posicao + 0..7
-    int32_t engram_slots[ADAPT_T8 * 16];        ///< 8 × 16 slots Engram resolvidos
     int32_t gdn_controle[CAMADAS_GDN][4];       ///< {ini, w, modo, p} para cada uma das 36 camadas GDN
     int32_t limite_n;                           ///< máximo de tokens a comprometer neste passo (1..8)
+    int32_t engram_slots[ADAPT_T8 * 16];        ///< 8 × 16 slots Engram resolvidos
 };
 
 /** Saídas do verify adaptativo B1 (T = 8), lidas de volta ao HOST após a conclusão do grafo. */
@@ -112,67 +116,7 @@ __global__ void __launch_bounds__(256) ple_conv_residual_adaptativo_b1(BancoAdap
     }
 }
 
-/**
- * CONV-QK da GDN para T = 8 (V = 1, δ = 0): atualiza kreg para u = 0..7, grava u = 0..4 no anel de 8 sem sobrescrever
- * hist[0..2] e guarda u = 5..7 em gdn_cauda_anel para publicação pós-verify quando comprometidos >= 6.
- *
- * @param banco descritor da vaga e buffers dedicados T = 8
- * @param camada_gdn índice compacto da camada GDN (0..35)
- * @param proj saída in_proj F32 [8][16480]
- * @param peso_conv L<LL>.gdn.conv_w F32 [10240][4]
- * @param qk_saida scratch F32 [16][8][256] (cabe em arena_.gdn_qk)
- * @return void
- * @llmdoc Grid (16) × 128. Preserva exatamente hist[0..2] no anel de 8 para qualquer comprometidos ∈ 1..5.
- */
-__global__ void __launch_bounds__(128) gdn_conv_qk_adaptativo_b1(BancoAdaptativoB1 banco,
-                                                                 int camada_gdn,
-                                                                 const float* __restrict__ proj,
-                                                                 const float* __restrict__ peso_conv,
-                                                                 float* __restrict__ qk_saida) {
-    const int kh = int(blockIdx.x);
-    const int j = int(threadIdx.x);
-    const int cap = banco.cap_gdn;
-    const int32_t* cv = banco.ent->gdn_controle[camada_gdn];
-    const int ini = cv[0], w = cv[1], p = cv[3];
-
-    const int canal[2] = {kh * 128 + j, dimensoes_modelo::GDN_DIM_QK + kh * 128 + j};
-    float* anel[2] = {banco.vaga.gdn_anel[camada_gdn] + size_t(canal[0]) * GDN_ANEL,
-                      banco.vaga.gdn_anel[camada_gdn] + size_t(canal[1]) * GDN_ANEL};
-    float* kreg = banco.vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
-    float* qk = qk_saida + size_t(kh) * ADAPT_T8 * 256;
-    float* cauda = banco.gdn_cauda_anel + size_t(camada_gdn) * ADAPT_GDN_CAUDA_U * dimensoes_modelo::GDN_CANAIS_CONV;
-
-    float hist[2][3], wc[2][4];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) hist[q][i] = anel[q][(p + i) & (GDN_ANEL - 1)];
-        const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal[q]) * 4);
-        wc[q][0] = w4.x;
-        wc[q][1] = w4.y;
-        wc[q][2] = w4.z;
-        wc[q][3] = w4.w;
-    }
-#pragma unroll 1
-    for (int u = 0; u < ADAPT_T8; ++u) {
-        float val[2];
-#pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const float x_novo = proj[size_t(u) * GDN_LINHAS_ENTRADA + canal[q]];
-            val[q] = gdn_conv_m16(hist[q], wc[q], x_novo);
-            if (u < 5) {
-                anel[q][(p + 3 + u) & (GDN_ANEL - 1)] = x_novo;
-            } else {
-                cauda[size_t(u - 5) * dimensoes_modelo::GDN_CANAIS_CONV + canal[q]] = x_novo;
-            }
-        }
-        qk[u * 256 + j] = val[0];
-        qk[u * 256 + 128 + j] = val[1];
-        kreg[((ini + w + u) % cap) * 128 + j] = val[1];
-    }
-}
-
-/** Rascunho LDS da tarefa COLUNAS da GDN para T = 8 (22,8 KiB LDS -> >= 2 blocos/CU). */
+/** Rascunho LDS da recorrência GDN para T = 8 (22,8 KiB LDS -> >= 2 blocos/CU). */
 struct GdnColunasLDSAdaptT8 {
     float parcial_kv[4][32];
     float parcial_o[4][32];
@@ -188,7 +132,8 @@ struct GdnColunasLDSAdaptT8 {
 };
 
 /**
- * COLUNAS da GDN para T = 8 (V = 1, δ = 0): regra delta ReplaySSM sobre 8 tokens consecutivos com anel 16.
+ * Recorrência GDN para T = 8 (V = 1, δ = 0) num lançamento: conv curta de q, k e v, regra delta ReplaySSM sobre 8 tokens
+ * consecutivos com anel 16 e porta da cabeça V.
  *
  * @param banco descritor da vaga e buffers dedicados T = 8
  * @param camada_gdn índice compacto da camada GDN (0..35)
@@ -196,20 +141,27 @@ struct GdnColunasLDSAdaptT8 {
  * @param peso_conv L<LL>.gdn.conv_w F32 [10240][4]
  * @param a_log_peso L<LL>.gdn.a_log F32 [48]
  * @param dt_bias_peso L<LL>.gdn.dt_bias F32 [48]
- * @param qk_ent entrada F32 [16][8][256]
- * @param parcial_sai saída F32 [48][4][8][33] (cabe em arena_.gdn_parcial)
+ * @param normw_peso L<LL>.gdn.norma F32 [128]
+ * @param parcial_sai rascunho F32 [48][4][8][33] (cabe em arena_.gdn_parcial)
+ * @param bilhetes contadores [GDN_CABECAS_V] de gdn_ultimo_da_cabeca_m16, em alocação própria
+ * @param saida destino BF16 [8][GDN_DIM_V]
  * @return void
- * @llmdoc Grid (192) × 128. Mesma ordem exata FP32 de gdn_colunas_lote_m16; grava u = 0..4 no anel de 8 e u = 5..7
- *   em gdn_cauda_anel para publicação pós-verify (preserva hist[0..2] intacto para comprometidos ∈ 1..5).
+ * @llmdoc Grid (GDN_CABECAS_V · 4) × 128. Mesma ordem exata FP32 de gdn_recorrencia_lote_m16; grava u = 0..4 no anel de 8 e u = 5..7
+ *   em gdn_cauda_anel para publicação pós-verify quando comprometidos >= 6 (preserva hist[0..2] intacto para
+ *   comprometidos ∈ 1..5). Como lá, cada bloco calcula os próprios q e k, só o primeiro bloco da cabeça K grava
+ *   anel, cauda e registros de k (posições disjuntas das lidas, com w + 8 <= CAP), e o último bloco da cabeça V faz a
+ *   porta.
  */
-__global__ void __launch_bounds__(128) gdn_colunas_adaptativo_b1(BancoAdaptativoB1 banco,
-                                                                 int camada_gdn,
-                                                                 const float* __restrict__ proj,
-                                                                 const float* __restrict__ peso_conv,
-                                                                 const float* __restrict__ a_log_peso,
-                                                                 const float* __restrict__ dt_bias_peso,
-                                                                 const float* __restrict__ qk_ent,
-                                                                 float* __restrict__ parcial_sai) {
+__global__ void __launch_bounds__(128) gdn_recorrencia_adaptativo_b1(BancoAdaptativoB1 banco,
+                                                                     int camada_gdn,
+                                                                     const float* __restrict__ proj,
+                                                                     const float* __restrict__ peso_conv,
+                                                                     const float* __restrict__ a_log_peso,
+                                                                     const float* __restrict__ dt_bias_peso,
+                                                                     const float* __restrict__ normw_peso,
+                                                                     float* parcial_sai,
+                                                                     uint32_t* bilhetes,
+                                                                     uint16_t* __restrict__ saida) {
     using namespace ::f3_gdn;
     __shared__ GdnColunasLDSAdaptT8 lds;
     const int hg = int(blockIdx.x);
@@ -224,8 +176,7 @@ __global__ void __launch_bounds__(128) gdn_colunas_adaptativo_b1(BancoAdaptativo
     const int ini = cv[0], w = cv[1], modo = cv[2], p = cv[3];
 
     const int kh = h / dimensoes_modelo::GDN_V_POR_QK;
-    const float* qk = qk_ent + size_t(kh) * ADAPT_T8 * 256;
-    const float* kreg = banco.vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
+    float* kreg = banco.vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
     const size_t rg = size_t(h) * 4 + g;
     float* ckpt = banco.vaga.gdn_ckpt[camada_gdn] + rg * 128 * 32 + size_t(parte * 32) * 32 + l;
     float* ereg = banco.vaga.gdn_erro[camada_gdn] + rg * cap * 32;
@@ -266,11 +217,34 @@ __global__ void __launch_bounds__(128) gdn_colunas_adaptativo_b1(BancoAdaptativo
     const float v_ent0 = pw0[canal_v], a_ent0 = pw0[GDN_LINHA_A + h], b_ent0 = pw0[GDN_LINHA_B + h];
     const float v_ent1 = pw1[canal_v], a_ent1 = pw1[GDN_LINHA_A + h], b_ent1 = pw1[GDN_LINHA_B + h];
 
-    float q_tok_l[ADAPT_T8], k_tok_l[ADAPT_T8];
+    const bool grava_qk = hg % int(GDN_GRUPOS_POR_CABECA * dimensoes_modelo::GDN_V_POR_QK) == 0;
+    float qk_tok_l[2][ADAPT_T8];
 #pragma unroll
-    for (int u = 0; u < ADAPT_T8; ++u) {
-        q_tok_l[u] = qk[u * 256 + tid];
-        k_tok_l[u] = qk[u * 256 + 128 + tid];
+    for (int q = 0; q < 2; ++q) {
+        const int canal = q * DK + kh * DIM + tid;
+        float* anel_qk = banco.vaga.gdn_anel[camada_gdn] + size_t(canal) * GDN_ANEL;
+        const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal) * 4);
+        const float wc_qk[4] = {w4.x, w4.y, w4.z, w4.w};
+        float hist_qk[3], ent_qk[ADAPT_T8];
+#pragma unroll
+        for (int i = 0; i < 3; ++i) hist_qk[i] = anel_qk[(p + i) & (GDN_ANEL - 1)];
+#pragma unroll
+        for (int u = 0; u < ADAPT_T8; ++u) ent_qk[u] = proj[size_t(u) * GDN_LINHAS_ENTRADA + canal];
+#pragma unroll
+        for (int u = 0; u < ADAPT_T8; ++u) qk_tok_l[q][u] = gdn_conv_m16(hist_qk, wc_qk, ent_qk[u]);
+        if (grava_qk) {
+#pragma unroll
+            for (int u = 0; u < 5; ++u) anel_qk[(p + 3 + u) & (GDN_ANEL - 1)] = ent_qk[u];
+#pragma unroll
+            for (int u = 5; u < ADAPT_T8; ++u)
+                cauda[size_t(u - 5) * dimensoes_modelo::GDN_CANAIS_CONV + canal] = ent_qk[u];
+        }
+    }
+    const float(&q_tok_l)[ADAPT_T8] = qk_tok_l[0];
+    const float(&k_tok_l)[ADAPT_T8] = qk_tok_l[1];
+    if (grava_qk) {
+#pragma unroll
+        for (int u = 0; u < ADAPT_T8; ++u) kreg[((ini + w + u) % cap) * 128 + tid] = k_tok_l[u];
     }
     const float a_log = a_log_peso[h];
     const float dtb = dt_bias_peso[h];
@@ -382,54 +356,9 @@ __global__ void __launch_bounds__(128) gdn_colunas_adaptativo_b1(BancoAdaptativo
             if (!l) parcial[u * GDN_PARCIAL_GRUPO + 32] = s;
         }
     }
-}
-
-/**
- * PORTA da GDN para T = 8 (V = 1, δ = 0): norma RMS por cabeça + sigmoid(z) -> BF16 [8][6144].
- *
- * @param parcial_ent parcial F32 [48][4][8][33]
- * @param proj saída in_proj F32 [8][16480]
- * @param normw_peso L<LL>.gdn.norma F32 [128]
- * @param saida destino BF16 [8][6144]
- * @return void
- * @llmdoc Grid (48) × 128. Os 32 lanes da wave mapeiam exatamente 4 grupos × 8 tokens (l & 3 = grupo, l >> 2 = token).
- */
-__global__ void __launch_bounds__(128) gdn_porta_adaptativo_b1(const float* __restrict__ parcial_ent,
-                                                               const float* __restrict__ proj,
-                                                               const float* __restrict__ normw_peso,
-                                                               uint16_t* __restrict__ saida) {
-    using namespace ::f3_gdn;
-    const int h = int(blockIdx.x);
-    const int j = int(threadIdx.x);
-    const int g = j >> 5;
-    const int l = j & 31;
-    const float eps = 1e-6f;
-    const float* parcial = parcial_ent + size_t(h) * 4 * ADAPT_T8 * GDN_PARCIAL_GRUPO;
-    const float normw = normw_peso[j];
-    uint16_t* y = saida + h * DIM + j;
-
-    // 32 lanes = 4 grupos × 8 tokens: lane (4*u + q) lê a soma do grupo q no token u.
-    const float soma = parcial[((l & 3) * ADAPT_T8 + (l >> 2)) * GDN_PARCIAL_GRUPO + 32];
-    float o_tok[ADAPT_T8], z_tok[ADAPT_T8];
-#pragma unroll
-    for (int u = 0; u < ADAPT_T8; ++u) {
-        o_tok[u] = parcial[(g * ADAPT_T8 + u) * GDN_PARCIAL_GRUPO + l];
-        z_tok[u] = proj[size_t(u) * GDN_LINHAS_ENTRADA + GDN_LINHA_Z + h * DIM + j];
-    }
-#pragma unroll 1
-    for (int u = 0; u < ADAPT_T8; ++u) {
-        float media = 0.f;
-#pragma unroll
-        for (int q = 0; q < 4; ++q) media += __shfl(soma, 4 * u + q, 32);
-        media *= 1.f / DIM;
-        const float val = o_tok[0] * rsqrtf(media + eps) * normw * sigmoide(z_tok[0]);
-        y[size_t(u) * dimensoes_modelo::GDN_DIM_V] = f32_para_bf16(val);
-#pragma unroll
-        for (int z = 0; z + 1 < ADAPT_T8; ++z) {
-            o_tok[z] = o_tok[z + 1];
-            z_tok[z] = z_tok[z + 1];
-        }
-    }
+    if (gdn_ultimo_da_cabeca_m16(bilhetes + h, reinterpret_cast<uint32_t*>(lds.parcial_kv[0])))
+        gdn_porta_cabeca_m16<ADAPT_T8>(parcial_sai + size_t(h) * GDN_GRUPOS_POR_CABECA * ADAPT_T8 * GDN_PARCIAL_GRUPO,
+                                       proj + GDN_LINHA_Z + h * DIM, normw_peso, saida + h * DIM);
 }
 
 /**
@@ -535,77 +464,6 @@ __global__ void __launch_bounds__(128, 1) qsa_atender_adaptativo_b1(BancoAdaptat
 }
 
 /**
- * Argmax + verificação MTP de T = 8 tokens (âncora + 7 propostas, δ = 0).
- *
- * @param banco descritor com ent->tokens, ent->limite_n e sai
- * @param parcial_val parciais FP32 [8][320]
- * @param parcial_idx parciais I64 [8][320]
- * @return void
- * @llmdoc Grid (1) × 256 (8 waves = 8 tokens). Grava argmax[8], mtp_tokens[8], num_bonus (0..7) e comprometidos (1..8).
- */
-__global__ void __launch_bounds__(256) argmax_verificar_mtp_adaptativo_b1(BancoAdaptativoB1 banco,
-                                                                          const float* __restrict__ parcial_val,
-                                                                          const int64_t* __restrict__ parcial_idx) {
-    const uint32_t t = threadIdx.x >> 5;  // 0..7
-    const uint32_t lane = threadIdx.x & 31u;
-    __shared__ int32_t greedy_vaga[ADAPT_T8];
-
-    int32_t chave = INT32_MIN;
-    uint32_t indice = UINT32_MAX;
-    for (uint32_t j = lane; j < uint32_t(CABECA_FAIXAS_P4); j += 32u) {
-        const float x = parcial_val[size_t(t) * CABECA_FAIXAS_P4 + j];
-        const uint32_t id = uint32_t(parcial_idx[size_t(t) * CABECA_FAIXAS_P4 + j]);
-        const int32_t kv = u6_chave(x);
-        if (u6_melhor(kv, id, chave, indice)) {
-            chave = kv;
-            indice = id;
-        }
-    }
-    for (uint32_t d = 16u; d > 0u; d >>= 1) {
-        const int32_t ok = __shfl_down(chave, int(d), 32);
-        const uint32_t oi = __shfl_down(indice, int(d), 32);
-        if (lane + d < 32u && u6_melhor(ok, oi, chave, indice)) {
-            chave = ok;
-            indice = oi;
-        }
-    }
-    if (lane == 0u) {
-        const int32_t coluna = u6_coluna_finita(chave, indice);
-        banco.sai->argmax[t] = coluna;
-        greedy_vaga[t] = coluna;
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0u) {
-        const int32_t* entrada = banco.ent->tokens;
-        int32_t* out = banco.sai->mtp_tokens;
-        bool rejeitado = false;
-        int32_t bonus_idx = -1;
-        for (uint32_t pos = 0u; pos + 1u < uint32_t(ADAPT_T8); ++pos) {
-            int32_t alvo = -1;
-            if (!rejeitado) {
-                const int32_t draft = entrada[pos + 1u];
-                alvo = greedy_vaga[pos];
-                if (draft != alvo) rejeitado = true;
-                ++bonus_idx;
-            }
-            out[pos] = alvo;
-        }
-        int32_t bonus = -1;
-        if (!rejeitado) {
-            bonus = greedy_vaga[ADAPT_T8 - 1u];
-            ++bonus_idx;
-        }
-        out[ADAPT_T8 - 1u] = bonus;
-        banco.sai->num_bonus = bonus_idx;
-        int32_t comp = bonus_idx + 1;
-        if (comp > banco.ent->limite_n) comp = banco.ent->limite_n;
-        if (comp < 1) comp = 1;
-        banco.sai->comprometidos = comp;
-    }
-}
-
-/**
  * Grava argmax e verificação MTP de T = 8 tokens (âncora + 7 propostas) a partir da saída direta de cabeca_refino.
  *
  * @param banco descritor com ent->tokens, ent->limite_n e sai
@@ -654,39 +512,12 @@ __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_adaptativo_b1
 }
 
 /**
- * Amostra e verifica por rejection sampling exato (`q_k = delta`) cada uma das `T = 8` posições do verify adaptativo
- * B1 (`Grid(8) × 256`).
- *
- * @param logits_t8 ponteiro FP32 `[8, VOCAB]` materializado por `cabeca_faixa_wmma_lote_m16<2, true>`
- * @param banco descritor da vaga (para ler `ent->tokens[t + 1]` como rascunho em `t = 0..6`)
- * @param param_dev parâmetros de amostragem `[1]` atualizados por H2D antes de `hipGraphLaunch`
- * @param saida_tokens saída `[8]` int32 (`draft` se aceito, corretivo se rejeitado, ou `-1` em não-finito)
- * @return void
- * @llmdoc Executa rejection sampling exato no núcleo `top_k`/`top_p` com Philox-4x32-10 determinístico por
- *   `(seed, pos_base + t)`. Mantém `0 B/lane` de spill reutilizando `amostrar_linha_nucleo_m16`.
- */
-__global__ void __launch_bounds__(256) amostrar_verificar_mtp_adaptativo_b1(
-    const float* __restrict__ logits_t8,
-    BancoAdaptativoB1 banco,
-    const megakernel::amostragem::ParamAmostragemDev* __restrict__ param_dev,
-    int32_t* __restrict__ saida_tokens) {
-    const uint32_t t = blockIdx.x;
-    if (t >= uint32_t(ADAPT_T8)) return;
-    const megakernel::amostragem::ParamAmostragemDev p = *param_dev;
-    const int32_t draft_t = (t + 1u < uint32_t(ADAPT_T8)) ? banco.ent->tokens[t + 1u] : -1;
-    const int32_t tok = megakernel::amostragem::amostrar_linha_nucleo_m16(
-        logits_t8 + size_t(t) * size_t(dimensoes_modelo::VOCABULARIO),
-        uint32_t(dimensoes_modelo::VOCABULARIO), p, p.pos_base + uint64_t(t), draft_t);
-    if (threadIdx.x == 0u) saida_tokens[t] = tok;
-}
-
-/**
- * Consolida os 8 tokens verificados por rejection sampling nas saídas padrão do verify adaptativo B1 (`sai->argmax`,
+ * Consolida os 8 tokens sorteados com `top_p` ou `top_k` nas saídas padrão do verify adaptativo B1 (`sai->argmax`,
  * `sai->mtp_tokens`, `sai->num_bonus` e `sai->comprometidos`), mantendo `publicar_ple_adaptativo_b1`,
  * `publicar_gdn_anel_adaptativo_b1`, re-draft e `CORPO64` 100% compatíveis.
  *
  * @param banco descritor com `ent->tokens`, `ent->limite_n` e `sai`
- * @param saida_tokens tokens `[8]` produzidos por `amostrar_verificar_mtp_adaptativo_b1`
+ * @param saida_tokens tokens `[8]` produzidos por `sorteio_escolher_m16`
  * @return void
  * @llmdoc Grid `(1) × 32` (1 wave32). Qualquer sentinela `-1` (logit não-finito) é preservada em `sai->argmax` para
  *   fail-loud imediato no host, mantendo `comprometidos` em `1..limite_n` para que os kernels de publicação do grafo

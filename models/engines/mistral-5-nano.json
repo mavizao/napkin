@@ -20,15 +20,9 @@
   ],
   "visao": "vision/torre_visao.safetensors",
   "programas": {
-    "262144": {
-      "nativo": true
-    },
-    "131072": {
-      "nativo": true
-    },
-    "65536": {
-      "nativo": true
-    }
+    "262144": {},
+    "131072": {},
+    "65536": {}
   },
   "opcoes_por_vagas": {
     "1": [],
