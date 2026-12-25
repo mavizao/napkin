@@ -48,14 +48,14 @@ The three models in the same test, in **tokens per second**, measured on the cli
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 | :--- | ---: | ---: | ---: |
-| **Prefill**, 4k prompt | 1,527 | 3,140 | 2,256 |
-| **Prefill**, 32k prompt | 1,549 | 3,336 | 2,175 |
-| **Prefill**, 256k prompt | 1,367 | 2,648 | 1,699 |
-| **Decode**, JSON | 110.0 | 189.8 | 134.6 |
-| **Decode**, code | 76.0 | 180.1 | 102.9 |
-| **Decode**, prose | 51.5 | 103.7 | 85.4 |
-| **Decode**, after a 32k prompt | 47.9 | 103.0 | 82.5 |
-| **Four requests together**, total output | 102.9 | 226.0 | 145.2 |
+| **Prefill**, 4k prompt | 1,682 | 3,417 | 2,462 |
+| **Prefill**, 32k prompt | 1,749 | 3,507 | 2,363 |
+| **Prefill**, 256k prompt | 1,524 | 2,986 | 1,907 |
+| **Decode**, JSON | 113.5 | 196.8 | 133.6 |
+| **Decode**, code | 75.7 | 183.4 | 105.7 |
+| **Decode**, prose | 50.9 | 108.7 | 87.5 |
+| **Decode**, after a 32k prompt | 48.2 | 104.1 | 83.3 |
+| **Four requests together**, total output | 103.1 | 231.1 | 150.7 |
 
 <sub>NAPKIN v2.8.0 on a Ryzen AI Max+ 395 at 93 W, Windows 11, GPU only, <code>--fast</code>, <code>temperature 0</code>, thinking off. New text each time, with the
 files of the model out of the file cache at the start. Median of three requests; one request above 32k. The method, every number and what changed since the

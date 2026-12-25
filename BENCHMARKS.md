@@ -946,36 +946,35 @@ These are the numbers of the README, in **tokens per second**. Every model answe
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 | :--- | ---: | ---: | ---: |
-| Prefill, 4k prompt | 1,527 | 3,140 | 2,256 |
-| Prefill, 8k prompt | 1,570 | 3,298 | 2,263 |
-| Prefill, 32k prompt | 1,549 | 3,336 | 2,175 |
-| Prefill, 64k prompt | 1,504 | 3,221 | 2,131 |
-| Prefill, 128k prompt | 1,444 | 2,970 | 1,970 |
-| Prefill, 256k prompt | 1,367 | 2,648 | 1,699 |
-| Decode, JSON | 110.0 | 189.8 | 134.6 |
-| Decode, code | 76.0 | 180.1 | 102.9 |
-| Decode, math | 74.5 | 167.9 | 104.2 |
-| Decode, prose | 51.5 | 103.7 | 85.4 |
-| Decode, after a 4k prompt | 53.8 | 109.7 | 99.6 |
-| Decode, after an 8k prompt | 52.2 | 114.9 | 85.4 |
-| Decode, after a 32k prompt | 47.9 | 103.0 | 82.5 |
-| Decode, after a 64k prompt | 51.6 | 87.3 | 85.4 |
-| Decode, after a 128k prompt | 47.9 | 104.4 | 76.6 |
-| Decode, after a 256k prompt | 45.6 | 84.0 | 72.9 |
-| Four requests together, total | 102.9 | 226.0 | 145.2 |
+| Prefill, 4k prompt | 1,682 | 3,417 | 2,462 |
+| Prefill, 8k prompt | 1,726 | 3,500 | 2,414 |
+| Prefill, 32k prompt | 1,749 | 3,507 | 2,363 |
+| Prefill, 64k prompt | 1,691 | 3,427 | 2,322 |
+| Prefill, 128k prompt | 1,610 | 3,261 | 2,166 |
+| Prefill, 256k prompt | 1,524 | 2,986 | 1,907 |
+| Decode, JSON | 113.5 | 196.8 | 133.6 |
+| Decode, code | 75.7 | 183.4 | 105.7 |
+| Decode, math | 75.1 | 168.1 | 106.3 |
+| Decode, prose | 50.9 | 108.7 | 87.5 |
+| Decode, after a 4k prompt | 53.7 | 109.7 | 101.8 |
+| Decode, after an 8k prompt | 52.6 | 116.0 | 88.9 |
+| Decode, after a 32k prompt | 48.2 | 104.1 | 83.3 |
+| Decode, after a 64k prompt | 52.3 | 88.2 | 88.9 |
+| Decode, after a 128k prompt | 48.4 | 105.8 | 81.5 |
+| Decode, after a 256k prompt | 45.3 | 85.4 | 79.6 |
+| Four requests together, total | 103.1 | 231.1 | 150.7 |
 
 - **Conditions:** `--fast`, GPU only, `temperature 0`, thinking off. Power limits of `93 W` (SPL = sPPT = fPPT). Sections 1 to 12.6 are at `85 W`, so do not compare them directly with this table. One slot of `262,144` tokens for one request, and four slots of `65,536` for the four requests. Before each model, its files leave the file cache of Windows, so the Engram rows of the Qwen models come from the disk the first time.
 - **Prefill:** the tokens of the prompt divided by the time to the first token, with the HTTP server included. The text comes from the prose corpus of Section 10, and nothing comes from the prefix cache. Up to `32k`, median of three prompts with different text; above it, one prompt. The two longest prompts repeat a part of the text of the shorter ones.
-- **Decode:** the tokens after the first one divided by their time, in answers of up to `256` tokens. For JSON, code, math and prose, median of three requests with a short prompt. After a long prompt, the speed also depends on the text that the model writes: one of the three answers after `32k` reached `160.9` on Mistral 5 Nano and another `80.4`.
+- **Decode:** the tokens after the first one divided by their time, in answers of up to `256` tokens. For JSON, code, math and prose, median of three requests with a short prompt. After a long prompt, the speed also depends on the text that the model writes: one of the three answers after `32k` reached `165.7` on Mistral 5 Nano and another `72.0`.
 - **Four requests together:** JSON, code, math and prose at the same time. The tokens of the four answers divided by the time of the group, with the prefill included. Median of three groups.
-- **Why some prefill numbers are not higher than in Section 12.6, at `85 W`:** there, the engine is measured without the server, and the Engram rows are already in the file cache.
 - **Prompts that end 1 to 15 tokens after a multiple of 2,048** wait up to `0.34 s` more for the first token on Qwen4-35B-A3B, because the engine reads these last tokens one by one. The prompts of this test avoid that case.
 
 ### 12.8 v2.8.0, the new MTP weights of Qwen4-35B-A3B (Windows 11)
 
 Qwen published new MTP weights on December 7 and 8 (`Qwen/Qwen4-35B-A3B`, commit `c93e56b8`). Two tests compare them with the ones in the checkpoint of AMD. The engine is the same, and only the `mtp.*` tensors change.
 
-**The test of Section 12.7, at `93 W`.** One run with the new weights, and then one with the old ones, in **tokens per second**:
+**The test of Section 12.7, at `93 W`, in another session.** One run with the new weights, and then one with the old ones, in **tokens per second**:
 
 | | Old MTP | New MTP |
 | :--- | ---: | ---: |
