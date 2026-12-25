@@ -66,7 +66,7 @@ PYTHONPATH=. pytest -q tests/
 
 ```powershell
 pip install matplotlib
-python benchmarks\grafico_versoes.py                                                # the chart of the README
+python benchmarks\grafico_readme.py                                                 # the chart of the README
 python benchmarks\gerar_graficos.py                                                 # the charts of BENCHMARKS.md
 python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md  # sections 1 to 12.2 of BENCHMARKS.md
 ```

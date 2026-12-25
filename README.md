@@ -40,34 +40,26 @@ scheduler are its own.
 
 ## Speed
 
-NAPKIN v2.7.0 makes the two Qwen models faster. In **tokens per second**, v2.6.1 → **v2.7.0**:
-
-| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
-| :--- | ---: | ---: |
-| **Prefill**, 4k prompt | 1,345 → **1,602** | 2,717 → **3,306** |
-| **Prefill**, longer prompt | 1,443 → **1,637** (32k, with the NPU) | 2,881 → **3,334** (8k) |
-| **Decode**, new text | 46.6 → **54.3** | 76.7 → **101.8** |
-| **Decode**, text that repeats the prompt | 124.1 → **133.8** | 226.4 → **280.9** |
-
-<sub>Ryzen AI Max+ 395 at 85 W, Windows 11, <code>--fast</code>, 4 slots, <code>temperature 0</code>, one request, median of two alternated runs. Every case is in
-[BENCHMARKS.md](BENCHMARKS.md#126-v270-vs-v261-the-two-qwen-models-windows-11-85-w).</sub>
-
-**The three models in long conversations**, measured on v2.6.0 with other prompts and settings, so do not compare the two tables:
+The three models in the same test, in **tokens per second**, measured on the client side of the HTTP server:
 
 <p align="center">
-  <img src="assets/charts/00_v2.6.0_tok_s.png" alt="Tokens per second of NAPKIN v2.5.0 and v2.6.0 on the three models" width="100%">
+  <img src="assets/charts/00_tok_s.png" alt="Tokens per second of NAPKIN on the three models: prefill by prompt size, decode by kind of text, and four requests together" width="100%">
 </p>
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 | :--- | ---: | ---: | ---: |
-| **Prefill**, new 32k prompt | 1,495 | 2,852 | 2,042 |
-| **Prefill**, new 4k prompt (code) | not measured | 2,781 | 2,097 |
-| **Decode**, after a new 4k prompt (code) | not measured | 84.9 | 88.8 |
-| **Decode**, in a 35k conversation | 45.1 | 78.1 | 80.0 |
-| **Four requests together**, total output | 72.1 | 112.8 | 110.3 |
+| **Prefill**, 4k prompt | 1,458 | 2,985 | 2,220 |
+| **Prefill**, 32k prompt | 1,469 | 3,152 | 2,098 |
+| **Prefill**, 256k prompt | 1,344 | 2,444 | 1,713 |
+| **Decode**, JSON | 108.0 | 148.1 | 131.2 |
+| **Decode**, code | 74.9 | 141.7 | 100.9 |
+| **Decode**, prose | 48.7 | 96.2 | 83.9 |
+| **Decode**, after a 32k prompt | 47.4 | 95.6 | 79.7 |
+| **Four requests together**, total output | 100.7 | 192.3 | 143.3 |
 
-<sub>Ryzen AI Max+ 395 at 85 W, Windows 11, <code>--fast</code>, 4 slots, <code>temperature 0.7</code>, median of the valid runs. The conditions, the comparison with v2.5.0 and
-every other measurement are in [BENCHMARKS.md](BENCHMARKS.md#125-v260-vs-v250-windows-11-85-w).</sub>
+<sub>NAPKIN v2.7.0 on a Ryzen AI Max+ 395 at 85 W, Windows 11, GPU only, <code>--fast</code>, <code>temperature 0</code>, thinking off. New text each time, with the
+files of the model out of the file cache at the start. Median of three requests; one request above 32k. The method, every number and what changed since the
+last version are in [BENCHMARKS.md](BENCHMARKS.md#127-v270-the-three-models-in-the-same-test-windows-11-85-w).</sub>
 
 ## Quickstart
 

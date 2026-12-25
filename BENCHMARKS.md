@@ -4,8 +4,9 @@
 
 | Numbers | Version | Section |
 | :--- | :--- | :--- |
-| **The two Qwen models today, in tokens per second** | **v2.7.0** and v2.6.1 | [12.6](#126-v270-vs-v261-the-two-qwen-models-windows-11-85-w) |
-| The three models in long conversations, and Mistral 5 Nano today | v2.6.0 and v2.5.0 | [12.5](#125-v260-vs-v250-windows-11-85-w) |
+| **The three models today, in tokens per second** | **v2.7.0** | [12.7](#127-v270-the-three-models-in-the-same-test-windows-11-85-w) |
+| What v2.7.0 changed in the two Qwen models | v2.7.0 and v2.6.1 | [12.6](#126-v270-vs-v261-the-two-qwen-models-windows-11-85-w) |
+| What v2.6.0 changed in the three models, in long conversations | v2.6.0 and v2.5.0 | [12.5](#125-v260-vs-v250-windows-11-85-w) |
 | Mistral 5 Nano, one slot and several slots, `--fast` and Normal, images | v2.5.0 and v2.4.0 | [12.3](#123-mistral-5-nano-nemochonk-nano-95b-a7b-preview-at-85-w) |
 | Qwen3.8-Flash-Next in 144 combinations of mode, slots, context and workload | v1.0.0 | [2](#2-executive-summary--cold-prefill-throughput-avg-toks) to 9 |
 | Qwen4-35B-A3B, Normal and `--fast` | v1.0.0 | [12.1 and 12.2](#121-qwen4-35b-a3b-cold-prefill--resident-weights-reference) |
@@ -528,7 +529,7 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Quantization & Scale Compression** | **Normal `INT8` Dense** & **Opt-in `MK395_GDN_MXFP4=6` (`--fast`)** + **Lossless `Delta-E8M0` v2.2** SMEM MoE scale compression | Cuts dense & MoE DRAM reads while shrinking 144 MoE scale banks by **−2.88 GiB** (`δ = 0` bit-exact) via `address_space(4)` scalar K$ prefetch in SGPRs. |
 | **Heterogeneous NPU + iGPU Prefill** | **XDNA 2 NPU E3 Bridge (`NPU_entrada`)** + **`128×256×64` WMMA (`Occ=8`)** + **`f4_moe_grande` VOPD (`Occ=8..10`)** + **`hipExtAnyOrderLaunch` GDN overlap** | Runs NPU prefill projections concurrently with RDNA 3.5 CUs; `pularCabeca` skips `finalHC + lm_head` on intermediate chunks; adaptive `2,048`-token slicing protects concurrent decode latency. |
 | **3-Tier Speculative Decoding (`B=1`)** | **Counter-Aware `Prompt Lookup`** (`n`-gram suffix disambiguation) + **`DFlash2 T=8` (`γ=7`)** 5-layer MXFP4 Split-K4 block-diffusion drafter + **`MTP k=3`** | Fills `8`-token WMMA verification tiles (`verify_t8`) in a single target forward pass; fused 5-tap target capture inside `densa_hc_cima` feeds `DFlash2` with zero extra launches. |
-| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **1-Bit and 2-Bit `lm_head` Triage with Exact Refinement (`cabeca_triagem_m16.h`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `683` Flash-Next, `631` Qwen4, and `109` Mistral 5 Nano compiled `gfx1151` engine kernels on Windows (**`0 B/lane` spill**), computing exact logits only for the vocabulary rows that survive a statistical triage (greedy, or sampling without `top_p` and `top_k`) and amortizing MoE expert reads across concurrent slots. |
+| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **1-Bit and 2-Bit `lm_head` Triage with Exact Refinement (`cabeca_triagem_m16.h`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `644` Flash-Next, `589` Qwen4, and `109` Mistral 5 Nano compiled `gfx1151` engine kernels on Windows (**`0 B/lane` spill**), computing exact logits only for the vocabulary rows that survive a statistical triage (greedy, or sampling without `top_p` and `top_k`) and amortizing MoE expert reads across concurrent slots. |
 | **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (checkpoints at `2,048`-token boundaries and near the end of each prompt) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
 
 ---
@@ -553,7 +554,7 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 
 ### 12.3 `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B-Preview`) at `85 W`
 
-Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, `165` compiled `gfx1151` engine kernels + `4` resident kernels (`0 B/lane` spill audited on both Windows COFF and Linux ELF), decode optimizations (1-bit `lm_head` triage with `64` exact columns, sparse column-major `w2`, a ring of `4` GDP states, fused `wide_pre+RMSNorm` / `wide_pos+out_proj`, fused GDP `w_in_proj`/`qkv_conv1d`, high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs, 1-wave32 warp-parallel top-10 router, GPU MoE expert deduplication for `M=2..4` verify, and CPU `Prompt Lookup` + MTP with adaptive depth `1–3`), tiled WMMA `128×256×64` + per-expert WMMA MoE + batched sparse DSA prefill (`4,096`-token macro-blocks), and the 30-layer **Pixtral WMMA Vision Tower** (`imagem_linhas_max=2048`):
+Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows 11)** with `GPU_RESOURCE_CACHE_SIZE=0`, native `FP8` KV cache, lossless `Delta-E8M0` SMEM compression, `gfx1151` engine and resident kernels compiled ahead of time (`0 B/lane` spill audited on both Windows COFF and Linux ELF), decode optimizations (1-bit `lm_head` triage with `64` exact columns, sparse column-major `w2`, a ring of `4` GDP states, fused `wide_pre+RMSNorm` / `wide_pos+out_proj`, fused GDP `w_in_proj`/`qkv_conv1d`, high-occupancy Latent MoE `w1`/`w2` at `49`/`52` VGPRs with `480` expert-parallel CTAs, 1-wave32 warp-parallel top-10 router, GPU MoE expert deduplication for `M=2..4` verify, and CPU `Prompt Lookup` + MTP with adaptive depth `1–3`), tiled WMMA `128×256×64` + per-expert WMMA MoE + batched sparse DSA prefill (`4,096`-token macro-blocks), and the 30-layer **Pixtral WMMA Vision Tower** (`imagem_linhas_max=2048`):
 
 **Unified Memory Matrix (`DXCore` & Host Private RAM — Measured in `models/engines/mistral-5-nano.json`, Pixtral 30L active):**
 
@@ -818,6 +819,8 @@ Measured on the same **Ryzen AI Max+ 395 (`128 GB`, `64 GB` UMA, `85 W`, Windows
 
 ### 12.4 Native Linux (ROCm 10.2), Zero-`.mkg1` Dynamic KV Pool (`--kv-pool` / `--yarn`) & `--no-npu` Validation Summary
 
+This section records the validation of v2.5.0. Today the Linux engines use ROCm 10.3, and the kernel counts are in [ARCHITECTURE.md](ARCHITECTURE.md#1-design-philosophy).
+
 - **Native Linux (Phase 1A GPU-only, zero `.hsaco`, zero `.mkg1`):** **`1,603` Linux ELF `gfx1151` kernels** (`715+4` `qwen3.8-flash-next`, `711+4` `qwen4-35b-a3b`, and `165+4` `mistral-5-nano`) and **`1,643` Windows COFF kernels** (`735+4` + `731+4` + `165+4`) compiled natively and audited at **`0 B/lane` spill** (`0` spills across all 3 catalog models). Validated end-to-end on WSL2 ROCm 10.2 running both `Qwen4-35B-A3B` (text + vision) and `Mistral 5 Nano` (`--fast`, `331.1 s` parallel load) without PyTorch, plus POSIX `AF_UNIX`/`flock`/`SO_PEERCRED`/`/dev/shm`/`sysfs` harness.
 - **Zero-`.mkg1` In-Memory Synthesis (`−2.50 GB` Release Savings) & Dynamic Shared QSA KV Pool (`--kv-pool` / `--yarn`):**
   - Removed `programa_mkg1.h`, `napkin programs`, and all `435` `programs/*.mkg1/.tsv` release artifacts (`qwen4-35b-a3b`: `1,159.09 MB → 3.40 MB`; `qwen3.8-flash-next`: `2,547.19 MB → 1,206.80 MB` in 1 part), verified **`δ = 0` bit-exact** against legacy `.mkg1` on GPU in both Qwen models.
@@ -936,11 +939,42 @@ This model uses a part of the same kernels. The conditions are the same, but the
 
 On both models, the answers at `temperature 0` and at `temperature 0.7` with four seeds are the same as in v2.6.1.
 
+### 12.7 v2.7.0, the three models in the same test (Windows 11, `85 W`)
+
+These are the numbers of the README, in **tokens per second**. Every model answers the same prompts through the HTTP server, and the client measures the time. The raw measurements are in [benchmarks/results_v2.7.0_85w.json](benchmarks/results_v2.7.0_85w.json).
+
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
+| :--- | ---: | ---: | ---: |
+| Prefill, 4k prompt | 1,458 | 2,985 | 2,220 |
+| Prefill, 8k prompt | 1,507 | 3,044 | 2,146 |
+| Prefill, 32k prompt | 1,469 | 3,152 | 2,098 |
+| Prefill, 64k prompt | 1,383 | 3,077 | 2,083 |
+| Prefill, 128k prompt | 1,394 | 2,888 | 1,919 |
+| Prefill, 256k prompt | 1,344 | 2,444 | 1,713 |
+| Decode, JSON | 108.0 | 148.1 | 131.2 |
+| Decode, code | 74.9 | 141.7 | 100.9 |
+| Decode, math | 74.1 | 143.7 | 100.8 |
+| Decode, prose | 48.7 | 96.2 | 83.9 |
+| Decode, after a 4k prompt | 53.5 | 101.7 | 97.7 |
+| Decode, after an 8k prompt | 51.5 | 97.0 | 82.4 |
+| Decode, after a 32k prompt | 47.4 | 95.6 | 79.7 |
+| Decode, after a 64k prompt | 51.6 | 83.7 | 85.3 |
+| Decode, after a 128k prompt | 46.9 | 99.3 | 77.1 |
+| Decode, after a 256k prompt | 45.8 | 76.0 | 73.7 |
+| Four requests together, total | 100.7 | 192.3 | 143.3 |
+
+- **Conditions:** `--fast`, GPU only, `temperature 0`, thinking off. One slot of `262,144` tokens for one request, and four slots of `65,536` for the four requests. Before each model, its files leave the file cache of Windows, so the Engram rows of the Qwen models come from the disk the first time. The four requests of Qwen3.8-Flash-Next ran later, without this step.
+- **Prefill:** the tokens of the prompt divided by the time to the first token, with the HTTP server included. The text comes from the prose corpus of Section 10, and nothing comes from the prefix cache. Up to `32k`, median of three prompts with different text; above it, one prompt. The two longest prompts repeat a part of the text of the shorter ones.
+- **Decode:** the tokens after the first one divided by their time, in answers of up to `256` tokens. For JSON, code, math and prose, median of three requests with a short prompt. After a long prompt, the speed also depends on the text that the model writes: one of the three answers after `32k` reached `157.5` on Mistral 5 Nano and another `78.1`.
+- **Four requests together:** JSON, code, math and prose at the same time. The tokens of the four answers divided by the time of the group, with the prefill included. Median of three groups.
+- **Why the prefill is lower than in Section 12.6:** there, the engine is measured without the server, and the Engram rows are already in the file cache.
+- **Prompts that end 1 to 15 tokens after a multiple of 2,048** wait up to `0.34 s` more for the first token on Qwen4-35B-A3B, because the engine reads these last tokens one by one. The prompts of this test avoid that case.
+
 ---
 
 ## 13. Rendering This Report
 
-`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.6 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
+`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.7 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
 
 ```powershell
 python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md
