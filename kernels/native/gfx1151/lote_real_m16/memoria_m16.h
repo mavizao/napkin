@@ -38,10 +38,6 @@ inline constexpr int QSA_PARTES_VERIFY = 65;
 inline constexpr int QSA_TILES_POR_PARTE_VERIFY = 2;
 /** Quantidade de faixas P4 da cabeça lm_head (40 × 832 + 280 × 768 = 248320). */
 inline constexpr int CABECA_FAIXAS_P4 = 320;
-/** Comprimento do anel da conv curta da GDN. */
-inline constexpr int GDN_ANEL = 8;
-/** Elementos por token e grupo na saída parcial da GDN (32 valores + soma de quadrados). */
-inline constexpr int GDN_PARCIAL_GRUPO = 33;
 /** Deslocamentos do in_proj da GDN na ordem de produção (qkv | z | b | a). */
 inline constexpr int GDN_LINHA_Z = dimensoes_modelo::GDN_CANAIS_CONV;
 inline constexpr int GDN_LINHA_B = dimensoes_modelo::GDN_LINHA_PORTAS;
@@ -93,7 +89,7 @@ struct PonteirosVagaVerifyM16 {
     const int32_t* qsa_comprimentos;    ///< global.qsa.comprimentos I32 [4]
     const int32_t* qsa_tabela;          ///< global.qsa.tabela I32 [paginas]
     const int32_t* gdn_controle[CAMADAS_GDN];  ///< L<LL>.gdn.controle I32 [4]
-    float* gdn_anel[CAMADAS_GDN];       ///< L<LL>.linear_attn.rec.anel F32 [10240][8]
+    float* gdn_anel[CAMADAS_GDN];       ///< L<LL>.linear_attn.rec.anel F32 [8][10240] (f3_gdn::indice_anel_conv)
     float* gdn_kreg[CAMADAS_GDN];       ///< L<LL>.linear_attn.rec.registros_k F32 [16][CAP][128]
     float* gdn_ckpt[CAMADAS_GDN];       ///< L<LL>.linear_attn.rec.checkpoint F32 [48][4][128][32]
     float* gdn_erro[CAMADAS_GDN];       ///< L<LL>.linear_attn.rec.erro F32 [48][4][CAP][32]
@@ -144,6 +140,24 @@ struct alignas(16) CustosMoE {
 };
 
 /**
+ * Fila de trabalho do MoE fundido (gate+up e down num lançamento só), zerada no final de moe_roteador_topk_fundido_lote_m16.
+ *
+ * @llmdoc Ocupa o mesmo lugar de CustosMoE: cada modelo usa um dos dois. `bilhete` distribui os ladrilhos do gate+up, em
+ *   ordem de slot, e depois os do down; `prontos[s]` conta os ladrilhos do gate+up do slot s já gravados em h.
+ */
+struct alignas(16) FilaMoE {
+    uint32_t bilhete;
+    uint32_t reservado[3];
+    uint32_t prontos[ENTRADAS_CUSTO_MOE<VAGAS_MAXIMAS>];
+};
+
+/** Área da arena que serve a CustosMoE ou a FilaMoE. */
+union DivisaoMoE {
+    CustosMoE custos;
+    FilaMoE fila;
+};
+
+/**
  * Ponteiros dos buffers temporários fatiados dentro da ArenaM8B (0 B VRAM adicional).
  *
  * @llmdoc Todas as regiões são mutuamente disjuntas dentro do bloco contínuo [base, base + bytes_usados), com
@@ -159,7 +173,6 @@ struct ArenaVerifyM16 {
     float* bloco_saida;         ///< F32 [16][2560]
 
     float* gdn_qkvzba;          ///< F32 [16][16480]
-    float* gdn_parcial;         ///< F32 [4][48][4][4][33]
     uint16_t* gdn_norm_saida;   ///< BF16 [16][6144]
 
     float* qsa_entrada;         ///< F32 [16][13952]
@@ -238,7 +251,6 @@ inline ArenaVerifyM16 fatiar_arena_verify_m16(uint64_t base, uint64_t capacidade
     a.bloco_saida = reinterpret_cast<float*>(reservar(M * H, sizeof(float)));
 
     a.gdn_qkvzba = reinterpret_cast<float*>(reservar(M * uint64_t(GDN_LINHAS_ENTRADA), sizeof(float)));
-    a.gdn_parcial = reinterpret_cast<float*>(reservar(uint64_t(VAGAS_MAXIMAS) * dimensoes_modelo::GDN_CABECAS_V * 4u * TOKENS_POR_VAGA * GDN_PARCIAL_GRUPO, sizeof(float)));
     a.gdn_norm_saida = reinterpret_cast<uint16_t*>(reservar(M * uint64_t(dimensoes_modelo::GDN_DIM_V), sizeof(uint16_t)));
 
     a.qsa_entrada = reinterpret_cast<float*>(reservar(M * uint64_t(f3_qsahc::LINHAS_ENTRADA), sizeof(float)));
@@ -260,7 +272,7 @@ inline ArenaVerifyM16 fatiar_arena_verify_m16(uint64_t base, uint64_t capacidade
 
     a.moe_logits = reinterpret_cast<float*>(reservar(M * uint64_t(f3moe::LINHAS_ROUTER), sizeof(float)));
     a.moe_tabela = reinterpret_cast<f3moe::TabelaSlots*>(reservar(1u, sizeof(f3moe::TabelaSlots)));
-    a.moe_custos = reinterpret_cast<CustosMoE*>(reservar(1u, sizeof(CustosMoE)));
+    a.moe_custos = reinterpret_cast<CustosMoE*>(reservar(1u, sizeof(DivisaoMoE)));
     a.moe_x_fp16 = reinterpret_cast<uint4*>(reservar(M * (H / 8u), sizeof(uint4)));
     a.moe_h = reinterpret_cast<_Float16*>(reservar(M * uint64_t(f3moe::LINHAS_TOKEN) * uint64_t(f3moe::INTER), sizeof(_Float16)));
     a.moe_y_slot = reinterpret_cast<float*>(reservar(M * uint64_t(f3moe::LINHAS_TOKEN) * H, sizeof(float)));

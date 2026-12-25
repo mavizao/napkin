@@ -135,7 +135,7 @@ inline PlanoMemoriaPorFases planejar_memoria_por_fases(uint32_t tokens,const Tem
                F::NORMA_FINAL,F::MISTURADOR_FINAL}));
     // A segunda metade da entrada GDN lê o x de ENTRADA_DENSA enquanto a primeira faixa da recorrência roda.
     const uint32_t entradaNaRecorrencia=bit_fase(F::RECORRENCIA);
-    comum(BancoPrefill::ENTRADA_DENSA,"ENTRADA_DENSA",multiplicar_bytes(tokens,dimensoes_modelo::OCULTO*2),
+    comum(BancoPrefill::ENTRADA_DENSA,"ENTRADA_DENSA",multiplicar_bytes(tokens,dimensoes_modelo::PASSO_ENTRADA_DENSA*2),
         fases({F::MISTURADOR_ATENCAO,F::DENSA_ENTRADA,F::MISTURADOR_MOE,F::MOE,F::MISTURADOR_FINAL,F::CABECA})|
         entradaNaRecorrencia);
     comum(BancoPrefill::HC_BAIXO,"HC_BAIXO",multiplicar_bytes(tokens,dimensoes_modelo::HC_POSTO*2),

@@ -17,7 +17,9 @@
  *   de logits_podada) em δ = 0 exato.
  *
  * @package megakernel.native.gfx1151.lote_real_m16
- * @llmdoc Não é δ = 0 entre composições de lote: o `fc_hidden` troca de kernel conforme o número de linhas do
+ * @llmdoc Os kernels com vários KiB de código o leem no início (CodigoAquecido): a verificação e as densas do rascunho tiram o
+ *   código da L2 entre um lançamento e outro. As cargas cobrem o maior código entre uma e quatro vagas e os dois modelos.
+ *   Não é δ = 0 entre composições de lote: o `fc_hidden` troca de kernel conforme o número de linhas do
  *   lançamento (LDS com `dot2` até 4 linhas, WMMA Split-K4 de 5 a 16 linhas), e o HC varia por executor: no
  *   `ExecutorDraftLoteHIP` roda em VALU sem LDS nos passos `d1..d3` e no re-draft fundido, ambos com até 4 linhas
  *   (`HC_up` VALU sem LDS em Flash-Next `LOWRANK = 320` e WMMA em Qwen4 `LOWRANK = 256`); no `ExecutorRedraftAvulsoHIP`
@@ -32,6 +34,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include "aquecer_codigo.h"
 #include "memoria_m16.h"
 #include "densas_hc_m16.h"
 #include "recorrencias_m16.h"
@@ -49,17 +52,19 @@ namespace megakernel::lote_real_m16 {
 inline constexpr int DRAFT_PASSOS_MTP = 3;
 /** Largura de faixa estreita da cabeça podada. */
 inline constexpr int DRAFT_PODADA_ESTREITA = 384;
-/** Máximo de faixas da cabeça podada (256 da base MXFP4 + 40 da cauda VALU = 296 <= 304). */
-inline constexpr int DRAFT_PODADA_PARTES_MAX = 304;
+/** Grupos de 256 threads do refino da base da cabeça podada, cada um com uma parte do argmax. */
+inline constexpr int DRAFT_REFINO_GRUPOS = 40;
 /** Quantidade de CTAs por vaga usados pela cauda privada VALU sem LDS (40 em B=1 = 40 CUs; 160 em B=4 = 4×40). */
 inline constexpr int DRAFT_CAUDA_PARTES_VALU = 40;
+/** Máximo de partes do argmax da cabeça podada: as do refino da base e as da cauda. */
+inline constexpr int DRAFT_PODADA_PARTES_MAX = DRAFT_REFINO_GRUPOS + DRAFT_CAUDA_PARTES_VALU;
 using dimensoes_modelo::DRAFT_PODADA_BASE;
 using dimensoes_modelo::DRAFT_PODADA_CAUDA;
 /** Partes de DRAFT_PODADA_ESTREITA linhas da cauda no draft adaptativo. */
 inline constexpr int DRAFT_CAUDA_PARTES = DRAFT_PODADA_CAUDA / DRAFT_PODADA_ESTREITA;
 static_assert(DRAFT_CAUDA_PARTES * DRAFT_PODADA_ESTREITA == DRAFT_PODADA_CAUDA &&
                   DRAFT_PODADA_BASE % 256 == 0 &&
-                  DRAFT_PODADA_BASE / 256 + DRAFT_CAUDA_PARTES_VALU <= DRAFT_PODADA_PARTES_MAX,
+                  DRAFT_CAUDA_PARTES <= DRAFT_CAUDA_PARTES_VALU,
               "pruned head partition does not close");
 /** Partes da atenção QSA do draft (idêntico a draft-passo-m1x3-podada.tsv: 65 × 2 × 16 = 2080 >= 2051). */
 inline constexpr int QSA_PARTES_DRAFT = 65;
@@ -141,8 +146,8 @@ struct ArenaDraftM16 {
     uint16_t* moe_h;                    ///< BF16 [V * 11][640]
     float* moe_y_slot;                  ///< F32 [V * 11][2560]
     uint32_t* cabeca_x_f16;             ///< U32 [V][1280]
-    float* argmax_val;                  ///< F32 [V][171]
-    int64_t* argmax_idx;                ///< I64 [V][171]
+    float* argmax_val;                  ///< F32 [V][DRAFT_PODADA_PARTES_MAX]
+    int64_t* argmax_idx;                ///< I64 [V][DRAFT_PODADA_PARTES_MAX]
     uint64_t bytes_usados;              ///< total fatiado na ArenaM8B
 };
 
@@ -219,7 +224,7 @@ inline ArenaDraftM16 fatiar_arena_draft_m16(uint64_t base, uint64_t capacidade_b
  *
  * @tparam V número de vagas (1..4)
  * @tparam R linhas de re-draft (0..7)
- * @tparam PASSO -1 = re-draft (M = R·V), 0 = d1 (argmax_ent), 1 = d2 (draft_saida[0]), 2 = d3 (draft_saida[1])
+ * @tparam PASSO -1 = re-draft (M = R·V, redraft_argmax), 0 = passo do rascunho (argmax_ent)
  * @param banco ponteiros das vagas
  * @param peso global.embed_tokens.peso INT8 [VOCAB][OCULTO]
  * @param escala global.embed_tokens.escala F32 [VOCAB]
@@ -238,6 +243,7 @@ __global__ void __launch_bounds__(128) draft_embedding_normar_lote_m16(BancoVaga
                                                                        bool peso_f32,
                                                                        uint16_t* __restrict__ saida_norm) {
 #pragma clang fp contract(off)
+    const CodigoAquecido<1> codigo;
     __shared__ float parciais[4];
 
     const uint32_t linha = blockIdx.x;
@@ -246,10 +252,8 @@ __global__ void __launch_bounds__(128) draft_embedding_normar_lote_m16(BancoVaga
         const uint32_t v = linha / uint32_t(R);
         const uint32_t r = linha % uint32_t(R);
         id = uint64_t(banco.vagas[v].redraft_argmax[r]);
-    } else if constexpr (PASSO == 0) {
-        id = uint64_t(banco.vagas[linha].argmax_ent[0]);
     } else {
-        id = uint64_t(banco.vagas[linha].draft_saida[PASSO - 1][0]);
+        id = uint64_t(banco.vagas[linha].argmax_ent[0]);
     }
     constexpr uint32_t N = ::draft_a16::OCULTO;
     constexpr uint32_t POR = N / (4u * ::draft_a16::THREADS);
@@ -291,6 +295,7 @@ __global__ void __launch_bounds__(128) draft_embedding_normar_lote_m16(BancoVaga
         };
         y4[g] = make_uint2(um(vf.x, p.x) | (um(vf.y, p.y) << 16), um(vf.z, p.z) | (um(vf.w, p.w) << 16));
     }
+    codigo.soltar();
 }
 
 /**
@@ -298,9 +303,8 @@ __global__ void __launch_bounds__(128) draft_embedding_normar_lote_m16(BancoVaga
  *
  * @tparam V número de vagas (1..4)
  * @tparam R linhas de re-draft (0..3)
- * @tparam PASSO -1 = re-draft (lê redraft_hyper), 0 = d1 (lê hyper_ent), >0 = d2/d3 (lê res_anterior na arena)
+ * @tparam PASSO -1 = re-draft (lê redraft_hyper), 0 = passo do rascunho (lê hyper_ent)
  * @param banco ponteiros das vagas
- * @param res_anterior resíduo F32 [V][10240] do passo anterior (usado quando PASSO > 0)
  * @param peso peso Gemma BF16 ou F32 [10240]
  * @param peso_f32 true se peso é F32, false se BF16
  * @param saida BF16 [M][10240]
@@ -309,10 +313,10 @@ __global__ void __launch_bounds__(128) draft_embedding_normar_lote_m16(BancoVaga
  */
 template <int V, int R, int PASSO>
 __global__ void __launch_bounds__(128) draft_normar_hid_lote_m16(BancoVagasDraftM16<V> banco,
-                                                                 const float* __restrict__ res_anterior,
                                                                  const void* __restrict__ peso,
                                                                  bool peso_f32,
                                                                  uint16_t* __restrict__ saida) {
+    const CodigoAquecido<1> codigo;
     __shared__ float parciais[4];
     const uint32_t linha = blockIdx.x;
     const float* x = nullptr;
@@ -320,14 +324,13 @@ __global__ void __launch_bounds__(128) draft_normar_hid_lote_m16(BancoVagasDraft
         const uint32_t v = linha / uint32_t(R);
         const uint32_t r = linha % uint32_t(R);
         x = banco.vagas[v].redraft_hyper + uint64_t(r) * ::draft_a16::LARGURA_HIDDEN;
-    } else if constexpr (PASSO == 0) {
-        x = banco.vagas[linha].hyper_ent;
     } else {
-        x = res_anterior + uint64_t(linha) * ::draft_a16::LARGURA_HIDDEN;
+        x = banco.vagas[linha].hyper_ent;
     }
     ::draft_a16::norma_linha<::draft_a16::LARGURA_HIDDEN>(x, peso, peso_f32,
                                                           saida + uint64_t(linha) * ::draft_a16::LARGURA_HIDDEN,
                                                           parciais);
+    codigo.soltar();
 }
 
 /**
@@ -348,6 +351,7 @@ __global__ void __launch_bounds__(128) draft_fc_lds_lote_m16(const uint16_t* __r
                                                              const float* __restrict__ esc,
                                                              float* __restrict__ y) {
     static_assert(M >= 1 && M <= 4, "draft_fc_lds_lote_m16: M in 1..4");
+    const CodigoAquecido<(M == 1) ? 2 : 3> codigo;
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int PASSO = int(leiaute_densas::passo_linha_int8(K));
     constexpr int M_PAD = (M == 1) ? 1 : (M == 2) ? 2 : 4;
@@ -380,6 +384,7 @@ __global__ void __launch_bounds__(128) draft_fc_lds_lote_m16(const uint16_t* __r
         const uint32_t col = base + r;
         if (escreve) y[uint64_t(mm) * K + col] = acc[0] * esc[col];
     }
+    codigo.soltar();
 }
 
 /**
@@ -787,6 +792,7 @@ __global__ void __launch_bounds__(32) draft_qsa_preparar_lote_m16(BancoVagasDraf
                                                                   const float* __restrict__ qsa_entrada,
                                                                   uint16_t* __restrict__ qsa_q,
                                                                   float* __restrict__ qsa_iq) {
+    const CodigoAquecido<4> codigo;
     const int item = int(blockIdx.x);
     const int m = int(blockIdx.y);
     const int v = (PASSO == -1) ? (m / R) : m;
@@ -810,6 +816,7 @@ __global__ void __launch_bounds__(32) draft_qsa_preparar_lote_m16(BancoVagasDraf
     p.iq = qsa_iq + size_t(base_m) * (f3_qsahc::CAB_IDX * f3_qsahc::DIM_IDX);
     p.deslocamento_rope = 1;
     preparar_item_QSA_lote(p, item, t);
+    codigo.soltar();
 }
 
 /**
@@ -834,6 +841,7 @@ __global__ void __launch_bounds__(256) draft_qsa_pontuar_lote_m16(BancoVagasDraf
     const int tamanho = vaga.qsa_comp[PASSO][0] + 1;
     const int grupos = tamanho / q3::COMPRESSAO;
     if (grupos <= q3::GRUPOS_ORCAMENTO) return;
+    const CodigoAquecido<2> codigo;
 
     const float* iq_v = qsa_iq + size_t(v) * (q3::CAB_IDX * q3::DIM_IDX);
     float* esc = qsa_escores + size_t(v) * size_t(banco.grupos_max_qsa);
@@ -843,6 +851,7 @@ __global__ void __launch_bounds__(256) draft_qsa_pontuar_lote_m16(BancoVagasDraf
         qsa_escores_grupo_m16<1, true>(vaga.qsa_tabela, vaga.qsa_comp_cache, iq_v, g, escore);
         esc[g] = escore[0];
     }
+    codigo.soltar();
 }
 
 /**
@@ -862,11 +871,13 @@ __global__ void __launch_bounds__(32 * ONDAS_SELECAO_M16) draft_qsa_selecionar_l
                                                                                      const float* __restrict__ qsa_escores,
                                                                                      int32_t* __restrict__ qsa_ids,
                                                                                      int32_t* __restrict__ qsa_contagem) {
+    const CodigoAquecido<3> codigo;
     __shared__ uint32_t chaves[GRUPOS_SELECAO_LDS_M16];
     __shared__ f3_qsahc::TrabalhoSelecaoQSA area;
     const int v = int(blockIdx.x);
     selecionar_grupos_QSA_m16(qsa_escores + size_t(v) * size_t(banco.grupos_max_qsa), banco.vagas[v].qsa_comp[PASSO][0] + 1,
                               qsa_ids + size_t(v) * f3_qsahc::TOKENS_MAX, qsa_contagem + v, chaves, area);
+    codigo.soltar();
 }
 
 /**
@@ -901,6 +912,7 @@ __global__ void __launch_bounds__(128, 1) draft_qsa_atender_lote_m16(BancoVagasD
 
     const int tiles = (qsa_contagem[v] + q3::TILE - 1) / q3::TILE;
     if (pb * QSA_TILES_POR_PARTE_DRAFT >= tiles) return;
+    const CodigoAquecido<KV_FP8 ? 7 : 4> codigo;
 
     q3::ParamAtencao p{};
     p.q = qsa_q + size_t(v) * q3::DIM_ATENCAO;
@@ -920,6 +932,7 @@ __global__ void __launch_bounds__(128, 1) draft_qsa_atender_lote_m16(BancoVagasD
     qsa_copiar_q_lote_m16(p, q_lds, g, 0);
     __syncthreads();
     if (pb + onda < QSA_PARTES_DRAFT) qsa_atencao_onda_rajada<KV_FP8>(p, q_lds, pb + onda, g, 0);
+    codigo.soltar();
 }
 
 // ===== 4) MoE W8A16 do Draft MTP (M = V <= 4, δ = 0) =====
@@ -936,7 +949,7 @@ __global__ void __launch_bounds__(128, 1) draft_qsa_atender_lote_m16(BancoVagasD
  * @param tab destino TabelaSlots
  * @return void
  * @llmdoc Grid (N_EXPERTS / 8 + 1) × 256 (65 blocos em Flash-Next, 33 em Qwen4). Usa cargas NT no roteador BF16 para
- *   preservar o GL2 de 4 MiB nos 3 passos do draft, e f3moe::corpo_topk direto do GL2 no último bloco.
+ *   preservar o GL2 de 4 MiB nos 3 passos do draft, e moe_topk_tabela_custos direto do GL2 no último bloco.
  */
 template <int V>
 __global__ void __launch_bounds__(256) draft_moe_rotear_topk_fundido_lote_m16(const uint16_t* __restrict__ x,
@@ -945,6 +958,7 @@ __global__ void __launch_bounds__(256) draft_moe_rotear_topk_fundido_lote_m16(co
                                                                               float* __restrict__ logits,
                                                                               unsigned int* __restrict__ ticket,
                                                                               f3moe::TabelaSlots* __restrict__ tab) {
+    const CodigoAquecido<3> codigo;
     constexpr int H = f3moe::OCULTO;
     constexpr int KT = 256;
     constexpr int FATIAS = H / KT;
@@ -983,9 +997,28 @@ __global__ void __launch_bounds__(256) draft_moe_rotear_topk_fundido_lote_m16(co
         }
     }
 
+    codigo.soltar();
     if (!f3s::ultimo_bloco(ticket, &ultimo)) return;
 
-    f3moe::corpo_topk(logits, V, tab);
+    moe_topk_tabela_custos<V, 0>(logits, tab, nullptr);
+}
+
+/** Linhas de cada onda por item (slot, pedaço) do gate+up do draft. */
+inline constexpr uint32_t LINHAS_ONDA_GATE_UP_DRAFT = 8;
+
+/**
+ * Grupos de trabalho do gate+up do draft: quatro itens por grupo e por vaga, até 120.
+ *
+ * @tparam V número de vagas (1..4)
+ * @return uint32_t grupos (36 por vaga em Qwen4, 55 em Flash-Next)
+ * @llmdoc A leitura dos experts é o limite, e poucas ondas já a enchem: cada uma tem 3 KiB pedidos. Com uma vaga, 144 ondas
+ *   leem mais rápido que 480, e os itens se dividem por igual entre os grupos.
+ */
+template <int V>
+constexpr uint32_t grupos_gate_up_draft_m16() {
+    constexpr uint32_t ITENS_SLOT = (uint32_t(f3moe::INTER) + 4u * LINHAS_ONDA_GATE_UP_DRAFT - 1u) / (4u * LINHAS_ONDA_GATE_UP_DRAFT);
+    constexpr uint32_t GRUPOS = uint32_t(V) * uint32_t(f3moe::LINHAS_TOKEN) * ITENS_SLOT / 4u;
+    return GRUPOS < 120u ? GRUPOS : 120u;
 }
 
 /**
@@ -1000,7 +1033,8 @@ __global__ void __launch_bounds__(256) draft_moe_rotear_topk_fundido_lote_m16(co
  * @param us0 escala F32 do up [N_EXPERTS+1][INTER]
  * @param h destino BF16 [MC * (TOPK+1)][INTER]
  * @return void
- * @llmdoc Grid (120) × 128, tpw = 8 (bps = 20 itens/slot). Aloca apenas MC * OCULTO uint16_t em LDS quando MC <= 3
+ * @llmdoc Grid (grupos_gate_up_draft_m16) × 128, tpw = LINHAS_ONDA_GATE_UP_DRAFT (bps = 20 itens/slot em Flash-Next, 16
+ *   em Qwen4). Aloca apenas MC * OCULTO uint16_t em LDS quando MC <= 3
  *   (5 KiB / 4 KiB em B=1 -> Occ = 10..16 em vez de 6) e 3 * OCULTO + OCULTO (20 KiB / 16 KiB) quando MC == 4, passando
  *   cap_xl = MC a corpo_gate_up_w8 para que passadas nunca ultrapassem a LDS alocada mesmo se sl->n_tok > MC (δ = 0).
  */
@@ -1015,12 +1049,25 @@ __global__ void __launch_bounds__(128) draft_moe_gate_up_w8_lote_m16(const uint1
     static_assert(MC >= 1 && MC <= 4, "draft_moe_gate_up_w8_lote_m16: MC in 1..4");
     if constexpr (MC <= 3) {
         __shared__ __attribute__((aligned(16))) uint16_t xl[MC * f3moe::OCULTO];
-        ::f3moe::corpo_gate_up_w8(x, tab, gw0, gs0, uw0, us0, h, blockIdx.x, gridDim.x, 8u, xl, nullptr, MC);
+        ::f3moe::corpo_gate_up_w8(x, tab, gw0, gs0, uw0, us0, h, blockIdx.x, gridDim.x, LINHAS_ONDA_GATE_UP_DRAFT, xl, nullptr, MC);
     } else {
         __shared__ __attribute__((aligned(16))) uint16_t xl[3 * f3moe::OCULTO];
         __shared__ __attribute__((aligned(16))) uint16_t xl_folha[f3moe::OCULTO];
-        ::f3moe::corpo_gate_up_w8(x, tab, gw0, gs0, uw0, us0, h, blockIdx.x, gridDim.x, 8u, xl, xl_folha, 4);
+        ::f3moe::corpo_gate_up_w8(x, tab, gw0, gs0, uw0, us0, h, blockIdx.x, gridDim.x, LINHAS_ONDA_GATE_UP_DRAFT, xl, xl_folha, 4);
     }
+}
+
+/**
+ * Grupos de trabalho do down do draft.
+ *
+ * @tparam V número de vagas (1..4)
+ * @return uint32_t grupos: 55 em Flash-Next com uma vaga, 120 nos outros casos
+ * @llmdoc Com uma vaga, Flash-Next tem 440 itens (onda, slot). Em 120 grupos eles não se dividem por igual, e parte das ondas
+ *   fica sem trabalho no fim; 55 grupos de oito itens leem 12% mais rápido. Em Qwen4, de 36 a 144 grupos dão o mesmo tempo.
+ */
+template <int V>
+constexpr uint32_t grupos_down_draft_m16() {
+    return V == 1 && f3moe::OCULTO == 2560 ? 55u : 120u;
 }
 
 /**
@@ -1033,7 +1080,7 @@ __global__ void __launch_bounds__(128) draft_moe_gate_up_w8_lote_m16(const uint1
  * @param ds0 escala F32 do down [513][2560]
  * @param ys destino F32 [V * 11][2560]
  * @return void
- * @llmdoc Grid (120) × 128, tpw = 16 (bps = 40 itens/slot). Delega diretamente a f3moe::corpo_down_w8<MC> (δ = 0).
+ * @llmdoc Grid (grupos_down_draft_m16) × 128, tpw = 16 (bps = 40 itens/slot em Flash-Next, 32 em Qwen4). Delega diretamente a f3moe::corpo_down_w8<MC> (δ = 0).
  */
 template <int MC>
 __global__ void __launch_bounds__(128) draft_moe_down_w8_lote_m16(const f3moe::TabelaSlots* __restrict__ tab,
@@ -1070,6 +1117,7 @@ __global__ void __launch_bounds__(256) draft_hc_combinar_normar_pos_moe_m16(
     float* __restrict__ x_saida,
     const float* __restrict__ w_norma,
     uint16_t* __restrict__ normado) {
+    const CodigoAquecido<4> codigo;
     __shared__ float parciais[8];
     __shared__ uint32_t lin_tok[f3moe::LINHAS_TOKEN];
     __shared__ uint32_t n_lin_tok;
@@ -1115,6 +1163,7 @@ __global__ void __launch_bounds__(256) draft_hc_combinar_normar_pos_moe_m16(
         const int d = t + 256 * e;
         normado[base_m + d] = f3_qsahc::f32_para_bf16(val[e] * rr * (1.0f + w_reg[e]));
     }
+    codigo.soltar();
 }
 
 // ===== 5) Cabeça Podada (Base Comum 1× + Cauda Privada) + Argmax Final (δ = 0) =====
@@ -1146,7 +1195,16 @@ static __global__ void __launch_bounds__(256) draft_cabeca_converter_x_f16(const
 }
 
 /**
- * Faixas da cauda privada guiada pelo texto (ex.: 11 faixas de 384 colunas = 4224 linhas) por vaga (δ = 0).
+ * Diz se uma linha da cauda privada, e com ela todas as seguintes, só repete a anterior.
+ *
+ * @param mapa IDs da cauda: crescentes e distintos, completados com cópias do último
+ * @param linha linha da cauda
+ * @return bool true do começo das cópias em diante
+ */
+__device__ __forceinline__ bool cauda_repetida(const int32_t* mapa, uint32_t linha) { return linha > 0u && mapa[linha] == mapa[linha - 1u]; }
+
+/**
+ * Cauda privada guiada pelo texto, em DRAFT_CAUDA_PARTES partes por vaga (δ = 0).
  *
  * @tparam V número de vagas (1..4)
  * @param banco ponteiros das vagas (cada vaga lê sua própria cabeca_{peso,escala,mapa} na cauda)
@@ -1154,7 +1212,8 @@ static __global__ void __launch_bounds__(256) draft_cabeca_converter_x_f16(const
  * @param argmax_val saída parcial de valores F32 [V][partes_podadas]
  * @param argmax_idx saída parcial de IDs originais I64 [V][partes_podadas]
  * @return void
- * @llmdoc Grid (partes_cauda, V) × 128. Reproduz exatamente executar_head_faixa_w8a16_m<1> na cauda privada (δ = 0).
+ * @llmdoc Grid (DRAFT_CAUDA_PARTES, V) × 128. Reproduz exatamente executar_head_faixa_w8a16_m<1> na cauda privada (δ = 0). Os pares de
+ *   linhas vão intercalados entre as ondas, que param nas cópias do fim da cauda.
  */
 template <int V>
 __global__ void __launch_bounds__(128) draft_cabeca_cauda_privada_lote_m16(BancoVagasDraftM16<V> banco,
@@ -1176,7 +1235,6 @@ __global__ void __launch_bounds__(128) draft_cabeca_cauda_privada_lote_m16(Banco
     __syncthreads();
 
     const uint32_t* xs1[1] = {x_lds};
-    const uint32_t col_ini = faixa_cauda * uint32_t(DRAFT_PODADA_ESTREITA);
     const uint8_t* w = banco.vagas[v].cabeca_cauda_peso;
     const float* esc = banco.vagas[v].cabeca_cauda_escala;
     const int32_t* mapa = banco.vagas[v].cabeca_cauda_mapa;
@@ -1189,10 +1247,9 @@ __global__ void __launch_bounds__(128) draft_cabeca_cauda_privada_lote_m16(Banco
     uint32_t indice = UINT32_MAX;
     float valor = -INFINITY;
 
-    constexpr uint32_t UNIDADES = uint32_t(DRAFT_PODADA_ESTREITA) / 2u;
 #pragma unroll 1
-    for (uint32_t u = onda; u < UNIDADES; u += 4u) {
-        const uint32_t base = col_ini + 2u * u;
+    for (uint32_t base = 2u * (faixa_cauda + onda * gridDim.x); base < uint32_t(DRAFT_PODADA_CAUDA); base += 8u * gridDim.x) {
+        if (cauda_repetida(mapa, base)) break;
         float acc[2];
         ::f3s::unidade_int8_linhas<K, 2, 1>(w + uint64_t(base) * K, xs1, int(lane), acc);
         ::f3s::reduzir_borboleta<2>(acc, int(lane));
@@ -1237,7 +1294,7 @@ __global__ void __launch_bounds__(128) draft_cabeca_cauda_privada_lote_m16(Banco
         }
         const uint32_t pos_out = v * uint32_t(banco.partes_podadas) + faixa;
         argmax_val[pos_out] = bv;
-        argmax_idx[pos_out] = int64_t(mapa[bi]);
+        argmax_idx[pos_out] = (bi != UINT32_MAX) ? int64_t(mapa[bi]) : 0;   // grupo sem linha
     }
 }
 
@@ -1252,7 +1309,8 @@ __global__ void __launch_bounds__(128) draft_cabeca_cauda_privada_lote_m16(Banco
  * @param argmax_idx saída parcial de IDs originais I64 [V][partes_podadas]
  * @return void
  * @llmdoc Grid (DRAFT_CAUDA_PARTES_VALU = 40, V) × 128 (4 waves/CTA). Elimina draft_cabeca_converter_x_f16, x_lds e
- *   sub-ocupação 11/40 em B=1 (e tail 44/40 em B=4): 40 CTAs em B=1 e 160 CTAs em B=4 (= 4×40), 1 barreira no fim.
+ *   sub-ocupação 11/40 em B=1 (e tail 44/40 em B=4): 40 CTAs em B=1 e 160 CTAs em B=4 (= 4×40), 1 barreira no fim. As linhas vão
+ *   intercaladas entre as ondas, que param nas cópias do fim da cauda.
  */
 template <int V>
 __global__ void __launch_bounds__(128) draft_cabeca_cauda_valu_sem_lds_lote_m16(BancoVagasDraftM16<V> banco,
@@ -1276,17 +1334,6 @@ __global__ void __launch_bounds__(128) draft_cabeca_cauda_valu_sem_lds_lote_m16(
     const uint32_t faixa = uint32_t(banco.partes_comuns) + faixa_cauda;
     const uint32_t pos_out = v * uint32_t(banco.partes_podadas) + faixa;
 
-    const uint32_t total = uint32_t(n_cauda);
-    const uint32_t lin_ini = (faixa_cauda * total) / gridDim.x;
-    const uint32_t lin_fim = ((faixa_cauda + 1u) * total) / gridDim.x;
-    if (lin_ini >= lin_fim) {
-        if (tid == 0u) {
-            argmax_val[pos_out] = -INFINITY;
-            argmax_idx[pos_out] = 0;
-        }
-        return;
-    }
-
     const int8_t* w = reinterpret_cast<const int8_t*>(banco.vagas[v].cabeca_cauda_peso);
     const float* esc = banco.vagas[v].cabeca_cauda_escala;
     const int32_t* mapa = banco.vagas[v].cabeca_cauda_mapa;
@@ -1297,7 +1344,8 @@ __global__ void __launch_bounds__(128) draft_cabeca_cauda_valu_sem_lds_lote_m16(
     float valor = -INFINITY;
 
 #pragma unroll 1
-    for (uint32_t col = lin_ini + onda; col < lin_fim; col += 4u) {
+    for (uint32_t col = faixa_cauda + onda * gridDim.x; col < uint32_t(n_cauda); col += 4u * gridDim.x) {
+        if (cauda_repetida(mapa, col)) break;
         const f3_gdn::v4i32* ptr_w = reinterpret_cast<const f3_gdn::v4i32*>(w + size_t(col) * K) + lane;
         f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
         float acc = 0.0f;
@@ -1498,7 +1546,9 @@ __global__ void __launch_bounds__(256) draft_hc_cima_wmma_m16(const int8_t* __re
                                                               const uint16_t* __restrict__ normado,
                                                               uint16_t* __restrict__ misturado) {
     static_assert(M >= 1 && M <= 12, "draft_hc_cima_wmma_m16: M in 1..12");
+    const CodigoAquecido<2> codigo;
     corpo_hc_cima_wmma_m16<M>(W, escala, x, normado, misturado);
+    codigo.soltar();
 }
 
 /**
@@ -1583,6 +1633,7 @@ struct BancoVagasPublicarM16 {
     const float* conv_entrada[V];   ///< L01.ple.conv.entrada F32 [4][10240]
     uint16_t* ple_conv_state[V];    ///< L01.ple.ple_conv_state BF16 [10240][9]
     const int32_t* num_bonus[V];    ///< mtp.num_bonus I32 [1]
+    const uint32_t* anulado = nullptr;  ///< diferente de zero: o passo não vale e não publica; nulo = sempre vale
 };
 
 /**
@@ -1610,7 +1661,7 @@ __device__ __forceinline__ void publicar_ple_canal_m16(uint16_t* hist, const flo
  * Publica o histórico da convolução PLE para as V vagas ativas em lançamento único (δ = 0).
  *
  * @tparam V número de vagas do conjunto (1..4)
- * @param banco ponteiros de conv_entrada, ple_conv_state e num_bonus de cada vaga
+ * @param banco ponteiros de conv_entrada, ple_conv_state e num_bonus de cada vaga, e a marca de passo anulado
  * @return void
  * @throws Não lança; __builtin_trap() sem publicar nada se o num_bonus da vaga estiver fora de 0..3.
  * @llmdoc Grid (40, V) × 256 (10240 canais por vaga). O contrato do num_bonus é 0 <= bonus < M, M = 4: hoje os dois escritores (a publicação
@@ -1620,6 +1671,7 @@ template <int V>
 __global__ void __launch_bounds__(256) publicar_ple_lote_m16(BancoVagasPublicarM16<V> banco) {
     const uint32_t canal = blockIdx.x * 256u + threadIdx.x;
     if (canal >= uint32_t(dimensoes_modelo::HC_LARGURA)) return;
+    if (banco.anulado && *banco.anulado) return;
     const uint32_t v = blockIdx.y;
     const uint32_t p = uint32_t(banco.num_bonus[v][0]) + 1u;
     uint16_t* h = banco.ple_conv_state[v] + uint64_t(canal) * uint32_t(PLE_JANELA_HIST);

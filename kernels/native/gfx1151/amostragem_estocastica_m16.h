@@ -57,7 +57,7 @@ struct ParamAmostragemDev {
     float inv_temp = 0.0f;    ///< `0.0f` = greedy; `1.0f / temperatura` quando estocástico
     float top_p = 1.0f;       ///< núcleo em `(0, 1]`
     uint32_t top_k = 0u;      ///< `0` = desligado; `>= 1` = top-K
-    uint32_t reservado = 0u;  ///< alinhamento a 8 bytes
+    uint32_t logits_inteiros = 0u;  ///< `1` = o verify calcula os logits do vocabulário inteiro mesmo sem cortes; só o HOST lê
     uint64_t seed = 0ull;     ///< semente da requisição
     uint64_t pos_base = 0ull; ///< posição absoluta do 1º token da rodada (`posicao_atual`)
 };
@@ -77,7 +77,6 @@ inline ParamAmostragemDev montar_param_amostragem(const ConfigAmostragemReq& cfg
     p.inv_temp = std::isfinite(inv) ? inv : 0.0f;
     p.top_p = cfg.top_p;
     p.top_k = cfg.top_k;
-    p.reservado = 0u;
     p.seed = cfg.seed;
     p.pos_base = pos_base;
     return p;

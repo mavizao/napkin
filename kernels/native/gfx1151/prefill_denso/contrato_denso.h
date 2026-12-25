@@ -11,11 +11,12 @@
  *   da atenção percorrem as linhas de ladrilho do último token para o primeiro;
  * - separar a última linha incompleta de ladrilhos de 128 tokens (resto de 1 a 64 tokens, como a cauda M1856) para
  *   ladrilhos de 64 tokens num segundo lançamento;
- * - escolher o ladrilho de 128 tokens do HC baixo no lugar do de 64 quando o bloco tem pelo menos 128 tokens, com
- *   as mesmas partes S8;
+ * - escolher o ladrilho do HC baixo pelo tamanho do bloco (128, 64 ou 96 tokens), com as mesmas partes S8;
  * - admitir as projeções blocadas e o ladrilho N256 em todo bloco de m >= 256 múltiplo de 256;
  * - dizer quantas linhas de uma faixa da entrada GDN blocada vão ao ladrilho de 128 tokens, também nos blocos
- *   diferentes de 2048 linhas (linhas_principais_entrada_GDN_faixa).
+ *   diferentes de 2048 linhas (linhas_principais_entrada_GDN_faixa);
+ * - dividir as saídas de K grande (out_proj GDN e o_proj QSA) em rodadas cheias de 40 grupos 128x256 e uma sobra em
+ *   ladrilhos menores, para os 20 WGPs terminarem juntos (dividir_saida_densa).
  *
  * @package megakernel.native.gfx1151.prefill_denso
  * @llmdoc Cabeçalho C++ puro para o executor F2: não inclui HIP, carregador de pesos nem
@@ -55,6 +56,8 @@ struct ParametrosDensos {
     float* parciais = nullptr;          ///< F32 [ladrilho][S][threads * FM * FN * 8].
     uint32_t* contadores = nullptr;     ///< Um por ladrilho M,N; o kernel anterior do mesmo stream já os zerou.
     int passoSaidaF32 = 0;              ///< Preenchido pelo lançador: Ntotal.
+    int passoX = 0;                     ///< BF16 entre linhas de x fora do HC baixo; o lançador troca 0 por k (linhas seguidas).
+    int passoSaidaBF16 = 0;             ///< HC cima: BF16 entre linhas da saída; o lançador troca 0 por OCULTO (linhas seguidas).
     int grupoM = 1;                     ///< Preenchido pelo lançador: linhas de ladrilho por grupo da grade (PlanoDenso::grupoM).
     bool linhasInvertidas = false;  ///< HC baixo/cima: linha de ladrilho percorrida do último token ao primeiro (HC baixo do HC_MoE e do HC_atencao)
     const uint8_t* pesoMXFP4 = nullptr;   ///< U8_MXFP4_DENSA em ladrilhos [K/32][16][16 B] a cada passo_ladrilho_mxfp4(K) bytes, alinhado a 16 B (nulo no INT8).
@@ -64,6 +67,21 @@ struct ParametrosDensos {
     int inicioAB = 0;                     ///< Primeira coluna de saída (GDN_LINHA_PORTAS) sobrescrita por pesoAB.
     int linhasAB = 0;                     ///< Quantidade de colunas (2 * GDN_CABECAS_V) sobrescritas por pesoAB.
 };
+
+/**
+ * Completa os passos de linha que o chamador omitiu.
+ * @param dados parâmetros do lançamento.
+ * @return Os mesmos parâmetros, com passoX = k e passoSaidaBF16 = OCULTO onde vieram zero.
+ * @throws std::invalid_argument Passo menor que a linha ou fora do alinhamento de 16 bytes de x.
+ * @llmdoc Todo lançador público passa por aqui antes de deslocar x ou a saída. O HC baixo não usa nenhum dos dois.
+ */
+inline ParametrosDensos completar_passos_densa(ParametrosDensos dados) {
+    if (dados.passoX == 0) dados.passoX = dados.k;
+    if (dados.passoSaidaBF16 == 0) dados.passoSaidaBF16 = int(dimensoes_modelo::OCULTO);
+    if (dados.passoX < dados.k || dados.passoX % 8 || dados.passoSaidaBF16 < int(dimensoes_modelo::OCULTO))
+        throw std::invalid_argument("dense row stride shorter than the row or misaligned");
+    return dados;
+}
 
 /** Plano sem ponteiros, consumível pelo orçamento do executor antes de reservar bancos. */
 struct PlanoDenso {
@@ -123,10 +141,23 @@ constexpr int GRUPO_M_DENSO = 8;
  *   permanece no MALL entre linhas de M e a ordem natural relê a ativação menos vezes. */
 constexpr uint64_t LIMIAR_PESO_GRUPO_M_DENSO = 20ull << 20;
 
+/** Maior bloco atendido pelos ladrilhos de poucos tokens, com uma linha de ladrilhos só.
+ * @llmdoc Nesses blocos o tempo é o de ler o peso uma vez. O ladrilho de 128 tokens gasta LDS e ondas com linhas que
+ *   não existem, e as CTAs não cabem todas de uma vez na placa. */
+constexpr int LINHAS_POUCOS_TOKENS = 96;
+
+/** Maior bloco atendido pelos ladrilhos de uma onda de tokens (HC cima e saídas de passo K64). */
+constexpr int LINHAS_UMA_ONDA = 32;
+
+/** Linhas de peso acima das quais, até LINHAS_POUCOS_TOKENS tokens, o ladrilho 96x64 troca o 96x128.
+ * @llmdoc Cabem 80 CTAs de 28 KiB de LDS (96x128x32) nos 20 WGPs: acima de 80 ladrilhos sobra uma segunda rodada quase
+ *   vazia, e o 96x64, de 20 KiB, sai mais rápido (entrada GDN). Abaixo, o 96x128 lê a ativação metade das vezes. */
+constexpr int LIMIAR_COLUNAS_POUCOS_TOKENS = 80 * 128;
+
 /**
  * Escolhe as linhas de token do ladrilho do HC baixo para um bloco.
  * @param m tokens do bloco.
- * @return 128 quando m >= 128; 64 em blocos menores que 128 tokens.
+ * @return 128 quando m >= 128; 64 de 97 a 127 tokens; LINHAS_POUCOS_TOKENS até 96.
  * @throws Não lança; o planejador valida m antes.
  * @llmdoc O ladrilho de onda continua 32x48 (FM2, FN3), as fronteiras S8 de K128, a ordem dos
  *   WMMA em K e a soma p0+...+p7 também; só muda quantas ondas dividem o mesmo peso convertido
@@ -134,10 +165,27 @@ constexpr uint64_t LIMIAR_PESO_GRUPO_M_DENSO = 20ull << 20;
  *   corta pela metade as leituras e conversões do peso INT8 324x10240 preservando δ = 0.
  *   No M2048 o lançador separa a última linha de ladrilho (tokens 1920..2047) num lançamento 64x336
  *   (lancar_densa); as duas instâncias mantêm o ladrilho de onda, as fronteiras S8 e a soma p0+...+p7.
+ *   Até 96 tokens, uma linha de ladrilhos basta e o limite é a leitura do peso: colunas_ladrilho_HC_baixo parte N em
+ *   ladrilhos de 48, para as partes ocuparem os 20 WGPs em vez de 8.
  */
 constexpr int linhas_ladrilho_HC_baixo(int m) {
-    return m >= 128 ? 128 : 64;
+    return m >= 128 ? 128 : m > LINHAS_POUCOS_TOKENS ? 64 : LINHAS_POUCOS_TOKENS;
 }
+
+/**
+ * Escolhe as linhas de peso do ladrilho do HC baixo para um bloco.
+ * @param m tokens do bloco.
+ * @return uma onda (48) até LINHAS_POUCOS_TOKENS tokens; senão todas as linhas do HC baixo, em múltiplo de 48.
+ * @throws Não lança.
+ */
+constexpr int colunas_ladrilho_HC_baixo(int m) {
+    return m <= LINHAS_POUCOS_TOKENS ? 48 : ((int(dimensoes_modelo::HC_LINHAS_BAIXO) + 47) / 48) * 48;
+}
+
+/** Contadores reservados ao HC baixo em qualquer bloco.
+ * @llmdoc Cobre as três divisões do lançador: um por ladrilho; no M2048, 15 da parte principal e 2 da última linha em
+ *   64x336; e, com K inteiro por CTA, um por fragmento de 16 tokens da sobra de 20 (gemm_hc_baixo.h). */
+constexpr uint32_t CONTADORES_HC_BAIXO = 20;
 
 /**
  * Planeja um GEMM de bloco, inclusive seus bancos temporários exatos.
@@ -149,8 +197,8 @@ constexpr int linhas_ladrilho_HC_baixo(int m) {
  * @return Plano para as variantes instanciadas em lancador_denso.h.
  * @throws std::invalid_argument Forma, epílogo ou quantidade de tokens inválidos.
  * @llmdoc HC baixo conserva S8/U4 da primitiva de produção, com o ladrilho de tokens de
- *   linhas_ladrilho_HC_baixo (128x336 com m >= 128, 64x336 abaixo) e a mesma ordem FP32 por
- *   elemento (p0+...+p7). HC cima usa quarteto na lane, 128x128x32, S1 e grupoM1.
+ *   linhas_ladrilho_HC_baixo e colunas_ladrilho_HC_baixo (128x336 com m >= 128, 64x336 de 97 a 127, 96x48 até 96) e a
+ *   mesma ordem FP32 por elemento (p0+...+p7). HC cima usa quarteto na lane, 128x128x32, S1 e grupoM1.
  *   F32 usa K32, exceto K=6144 (out_proj GDN e o_proj QSA), que usa K64: o
  *   K32 desses dois rodou 3,2–3,8 ms por camada contra 2,4–3,0 ms com K64 no RGP do
  *   prefill (capturas 611 × 599), apesar das oito ondas por SIMD. A cadeia de WMMA de
@@ -161,8 +209,7 @@ constexpr int linhas_ladrilho_HC_baixo(int m) {
  *   e o peso sai da DRAM uma vez por grupo de oito linhas, em vez de uma vez por linha de M.
  *   Não há seleção adaptativa por tempo nem inferência de ganho pelo planejamento.
  *   No HC baixo M2048 o ladrilho 128x336 dá 896 threads, 16 ladrilhos e 128 blocos;
- *   bytesParciais sai da mesma fórmula abaixo e bytesContadores reserva 17 contadores (15 usados pelo principal
- *   128x336 e 2 usados pela última linha dividida em dois ladrilhos 64x336, disjuntos sem barreira intermediária).
+ *   bytesParciais sai da mesma fórmula abaixo e bytesContadores reserva pelo menos CONTADORES_HC_BAIXO contadores.
  */
 inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
     if (m < 1 || m > 32768) throw std::invalid_argument("dense block outside 1..32768 tokens");
@@ -179,7 +226,7 @@ inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
             k != int(dimensoes_modelo::HC_LARGURA))
             throw std::invalid_argument("HC down requires N = HC_LINHAS_BAIXO or HC_POSTO and K = HC_LARGURA");
         p.linhasLadrilho = linhas_ladrilho_HC_baixo(m);
-        p.colunasLadrilho = ((int(dimensoes_modelo::HC_LINHAS_BAIXO) + 47) / 48) * 48;
+        p.colunasLadrilho = colunas_ladrilho_HC_baixo(m);
         p.fragmentosN = 3;
         p.partesK = 8;
         break;
@@ -197,8 +244,7 @@ inline PlanoDenso planejar_densa(ModoSaidaDensa modo, int m, int n, int k) {
     if (p.partesK > 1) {
         const uint64_t valoresPorThread = uint64_t(2 * p.fragmentosN * 8);
         p.bytesParciais = uint64_t(p.ladrilhos) * uint64_t(p.partesK) * p.threads * valoresPorThread * sizeof(float);
-        const uint64_t contadoresExtrasHC = (modo == ModoSaidaDensa::HC_BAIXO && m == 2048) ? 1ull : 0ull;
-        p.bytesContadores = (uint64_t(p.ladrilhos) + contadoresExtrasHC) * sizeof(uint32_t);
+        p.bytesContadores = uint64_t(p.ladrilhos > CONTADORES_HC_BAIXO ? p.ladrilhos : CONTADORES_HC_BAIXO) * sizeof(uint32_t);
     }
     return p;
 }
@@ -273,6 +319,49 @@ inline PlanoDenso planejar_cauda_densa(ModoSaidaDensa modo, int linhas, int n, i
     p.ladrilhos = uint32_t((n + p.colunasLadrilho - 1) / p.colunasLadrilho);
     p.blocos = p.ladrilhos;
     return p;
+}
+
+/** Grupos 128x256x64 que rodam ao mesmo tempo: 20 WGPs com dois grupos de 64 KiB de LDS em cada um.
+ * @llmdoc Uma rodada incompleta deixa WGPs com um grupo só, que leva cerca de 61% do tempo de dois. */
+constexpr int VAGAS_N256_DENSO = 40;
+
+/** Tokens de uma saída densa que vão a cada ladrilho, nesta ordem a partir do primeiro token.
+ * @llmdoc `grandes` e `medias` são múltiplos de 128, salvo a peça que termina no fim do bloco. As peças cobrem o bloco
+ *   sem sobreposição, então cada elemento tem um só escritor. */
+struct DivisaoSaidaDensa {
+    int grandes = 0;  ///< 128x256 com passo K64.
+    int medias = 0;   ///< 128x128 com passo K64.
+    int finas = 0;    ///< 64x128, com passo K64 ou K32.
+    bool finasK32 = false;  ///< Passo K32 nas finas: cinco grupos por WGP em vez de dois.
+};
+
+/**
+ * Divide uma saída densa de K grande em rodadas cheias de 128x256 e uma sobra em ladrilhos menores.
+ * @param m tokens do lançamento, pelo menos 128.
+ * @param n canais da saída.
+ * @param mxfp4 verdadeiro quando o peso é MXFP4.
+ * @return tokens de cada peça; a soma é m.
+ * @throws Não lança.
+ * @llmdoc Com 2048 canais uma rodada tem cinco linhas de ladrilho, e com 2560, quatro. A sobra é contada em meias linhas
+ *   de 64 tokens, cada uma com 2n/256 grupos 64x128. Até duas meias linhas, vai toda a 64x128. Até 120 grupos finos,
+ *   vai em até duas linhas 128x128 mais o resto em 64x128. Acima disso a última rodada de 128x256 já ocupa os 20 WGPs,
+ *   e só a meia linha ímpar sai dela. No MXFP4, a sobra de 91 a 100 grupos finos enche de uma vez as cinco vagas por
+ *   WGP do 64x128 com passo K32. A forma que não fecha a rodada em linhas inteiras fica no 128x256. A cadeia de WMMA em
+ *   K de cada elemento é a mesma em todos os ladrilhos e passos.
+ */
+constexpr DivisaoSaidaDensa dividir_saida_densa(int m, int n, bool mxfp4) {
+    const int colunas = (n + 255) / 256;
+    const int tokensRodada = VAGAS_N256_DENSO % colunas ? m : VAGAS_N256_DENSO / colunas * 128;
+    const int cheias = m / tokensRodada * tokensRodada, sobra = m - cheias, meias = (sobra + 63) / 64;
+    const int gruposFinos = meias * 2 * colunas;
+    if (mxfp4 && gruposFinos > 90 && gruposFinos <= 100) return {cheias, 0, sobra, true};
+    if (meias <= 2) return {cheias, 0, sobra, false};
+    if (gruposFinos <= 120) {
+        const int linhas = (meias < 4 ? 1 : 2) * 128, medias = sobra < linhas ? sobra : linhas;
+        return {cheias, medias, sobra - medias, false};
+    }
+    const int largas = meias % 2 ? meias / 2 * 128 : sobra;
+    return {cheias + largas, 0, sobra - largas, false};
 }
 
 /**

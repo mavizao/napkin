@@ -97,7 +97,7 @@ inline std::vector<Ligacao> ligar_programa(const Plano& p, const std::vector<Buf
             const bool mxfp4_densa_peso = p.gdn_mxfp4 && b.dtype == "fp8" && x.dtype == "U8_MXFP4_DENSA";
             const bool mxfp4_densa_escala = p.gdn_mxfp4 && b.dtype == "f32" && x.dtype == "E8M0_DENSA";
             const bool dtype_ok = mxfp4_densa_peso || mxfp4_densa_escala ||
-                (b.dtype == "fp8" && (x.dtype == "I8" || x.dtype == "U8_MXFP4" || x.dtype == "E8M0")) ||
+                (b.dtype == "fp8" && (x.dtype == "I8" || x.dtype == TIPO_PESO_MOE || x.dtype == "E8M0")) ||
                 (b.dtype == "f32" && (x.dtype == "F32" || x.dtype == "F32_ESCALA")) || (b.dtype == "bf16" && x.dtype == "BF16") ||
                 (b.dtype == "i64" && x.dtype == "I64");
             if (!dtype_ok) throw std::runtime_error("weight " + b.nome + " (" + b.dtype + ") in bank " + x.nome + " (" + x.dtype + ")");

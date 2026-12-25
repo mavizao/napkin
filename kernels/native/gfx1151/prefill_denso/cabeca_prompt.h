@@ -4,6 +4,7 @@
  * Responsabilidades:
  * - reutilizar o GEMV/argmax INT8 existente, sem uma cabeça nova ou poda no alvo;
  * - selecionar x[(tokens-1)*2560] sem materializar logits das posições anteriores;
+ * - gravar os logits da última posição na mesma leitura da cabeça, quando pedidos;
  * - validar e zerar o contador no stream, sem alocação nem sincronização global.
  *
  * @package megakernel.native.gfx1151.prefill_denso
@@ -32,6 +33,7 @@ namespace megakernel::prefill_denso {
  * @param resultado banco de um f3s::ResultadoCabeca.
  * @param fluxo stream de execução ou captura.
  * @param sorteio como pontuar os tokens; `SEM_SORTEIO` dá o maior logit.
+ * @param logits destino F32 [248320] dos logits da última posição; nulo quando ninguém os lê.
  * @return Nada; resultado fica pronto após a execução no stream.
  * @throws std::invalid_argument Bancos, alinhamento ou capacidades inválidos.
  * @throws std::runtime_error Falha na preparação ou no lançamento HIP.
@@ -41,20 +43,26 @@ inline void lancar_cabeca_prompt(int tokens, uint32_t blocos, const int8_t* peso
                                  const uint16_t* ativacoes, f3s::ResultadoCabeca* parciais,
                                  uint64_t capacidadeParciais, uint32_t* contador,
                                  f3s::ResultadoCabeca* resultado, hipStream_t fluxo,
-                                 const megakernel::amostragem::SorteioDaLinha& sorteio) {
+                                 const megakernel::amostragem::SorteioDaLinha& sorteio, float* logits) {
     const PlanoCabecaPrompt plano = planejar_cabeca_prompt(tokens, blocos);
     static_assert(sizeof(f3s::ResultadoCabeca) == 8, "head result requires a 32-bit key and id");
     if (!peso || !escala || !ativacoes || !parciais || !contador || !resultado ||
         ((reinterpret_cast<uintptr_t>(peso) | reinterpret_cast<uintptr_t>(ativacoes)) & 15u) ||
         ((reinterpret_cast<uintptr_t>(escala) | reinterpret_cast<uintptr_t>(parciais) |
-          reinterpret_cast<uintptr_t>(contador) | reinterpret_cast<uintptr_t>(resultado)) & 3u) ||
+          reinterpret_cast<uintptr_t>(contador) | reinterpret_cast<uintptr_t>(resultado) |
+          reinterpret_cast<uintptr_t>(logits)) & 3u) ||
         capacidadeParciais < plano.bytesParciais)
         throw std::invalid_argument("final head banks missing, misaligned or insufficient");
     exigir_densa_hip(hipMemsetAsync(contador, 0, size_t(plano.bytesContador), fluxo), "zero the final head counter");
     const uint16_t* ultima = ativacoes + uint64_t(tokens - 1) * dimensoes_modelo::OCULTO;
-    f3s::cabeca_int8_topk<1, 1><<<blocos, f3s::CAB_BLOCO, 0, fluxo>>>(
-        reinterpret_cast<const uint8_t*>(peso), escala, ultima, dimensoes_modelo::VOCABULARIO, parciais, contador,
-        resultado, sorteio);
+    if (logits)
+        f3s::cabeca_int8_topk<1, 1, true><<<blocos, f3s::CAB_BLOCO, 0, fluxo>>>(
+            reinterpret_cast<const uint8_t*>(peso), escala, ultima, dimensoes_modelo::VOCABULARIO, parciais, contador,
+            resultado, sorteio, logits);
+    else
+        f3s::cabeca_int8_topk<1, 1><<<blocos, f3s::CAB_BLOCO, 0, fluxo>>>(
+            reinterpret_cast<const uint8_t*>(peso), escala, ultima, dimensoes_modelo::VOCABULARIO, parciais, contador,
+            resultado, sorteio, nullptr);
     exigir_densa_hip(hipGetLastError(), "launch prompt final head");
 }
 

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
+#include "aquecer_codigo.h"
 #include "memoria_m16.h"
 #include "../argmax_chave.h"
 #include "../leiaute_densas.h"
@@ -101,7 +102,7 @@ __global__ void __launch_bounds__(256) hc_normar_lote_m16(f3_qsahc::ParamHCNorma
  *   alocada) e a soma escolhe por seleção: acc = (k < n_lin) ? acc + parcela : acc. É o mesmo resultado do laço
  *   condicional anterior, parcela a parcela e na mesma ordem (bits iguais por construção); o que muda é que as cargas
  *   não ficam presas atrás de um desvio por parcela, que deixava cada uma em série com a soma da anterior. Usada pela
- *   fusão pós-MoE do verify (hc_combinar_normar_pos_moe_lote_m16) e do draft (draft_hc_combinar_normar_pos_moe_m16).
+ *   fusão pós-MoE do draft (draft_hc_combinar_normar_pos_moe_m16).
  */
 template <int POR>
 __device__ __forceinline__ void somar_parcelas_moe_m16(const float* __restrict__ y_slot,
@@ -139,9 +140,11 @@ __device__ __forceinline__ void somar_parcelas_moe_m16(const float* __restrict__
  * @param w_norma peso norma_hc F32 [10240] (usado em MODO 1 e 2)
  * @param normado saída normada BF16 [4·V][10240] (usado em MODO 1 e 2)
  * @return void
- * @llmdoc Grid (4, 4·V) × 256 (1 bloco por par (ramo r, token m)). Reduz VGPRs de 169 para ~56 (Occ 8 -> 16)
- *   e multiplica o paralelismo de blocos por 4× (16 CTAs em B=1, 64 CTAs em B=4), lendo y_slot quente no GL2/MALL e
- *   preservando a soma exata somar_parcelas_moe_m16 (δ = 0 bit a bit).
+ * @llmdoc Grid (4, 4·V) × 256 (1 bloco por par (ramo r, token m)), com y_slot quente no GL2/MALL e a mesma soma de
+ *   somar_parcelas_moe_m16: parcela a parcela, na ordem k = 0..n_lin-1 (δ = 0 bit a bit). As linhas do token na tabela
+ *   são iguais para o bloco inteiro e saem por carga escalar, sem LDS nem barreira. Cada parcela tem uma base escalar, e
+ *   todas dividem o deslocamento da via. A única barreira é a da soma dos quadrados. O próprio código entra na L2 no
+ *   início (CodigoAquecido): são de 3 a 5 KiB para poucos microssegundos de execução.
  */
 template <int V, int MODO>
 __global__ void __launch_bounds__(256) hc_combinar_normar_pos_moe_lote_m16(BancoVagasVerifyM16<V> banco,
@@ -153,57 +156,59 @@ __global__ void __launch_bounds__(256) hc_combinar_normar_pos_moe_lote_m16(Banco
                                                                            const float* __restrict__ w_norma,
                                                                            uint16_t* __restrict__ normado) {
     __shared__ float parciais[8];
-    __shared__ uint32_t lin_tok[f3moe::LINHAS_TOKEN];
-    __shared__ uint32_t n_lin_tok;
+    constexpr int POR = f3_qsahc::HIDDEN / 256;
+    const CodigoAquecido<(POR > 8) ? 2 : 1> codigo;
 
     const int r = int(blockIdx.x);
     const int m = int(blockIdx.y);
     const int t = int(threadIdx.x);
-    if (t == 0) n_lin_tok = tab->n_linhas[m];
-    if (t < int(f3moe::LINHAS_TOKEN)) lin_tok[t] = tab->linha[m][t];
-    __syncthreads();
-
-    const uint32_t n_lin = n_lin_tok;
-    constexpr int POR = f3_qsahc::HIDDEN / 256;  // 10
-
-    float w_reg[POR];
-    if constexpr (MODO != 0) {
-#pragma unroll
-        for (int e = 0; e < POR; ++e) w_reg[e] = w_norma[r * f3_qsahc::HIDDEN + t + 256 * e];
-    }
-
-    float soma_moe[POR];
-    somar_parcelas_moe_m16<POR>(y_slot, lin_tok, n_lin, t, soma_moe);
-
-    const float fator = 2.0f / (1.0f + expf(-inject[m * f3_qsahc::HC + r] * (1.0f / f3_qsahc::HC)));
     const size_t base_m = (size_t(m) * f3_qsahc::HC + r) * f3_qsahc::HIDDEN;
 
-    if constexpr (MODO == 0) {
+    // Deslocamento em bytes por via, um para cada oito colunas, no meio do alcance do imediato da carga (-4096 a 4095).
+    // Opaco para o compilador, que senão calcula um endereço escalar por parcela e coluna e derrama SGPRs.
+    uint32_t meio[2] = {uint32_t(t) * 4u + 4096u, uint32_t(t) * 4u + 4096u + 8192u};
+    asm volatile("" : "+v"(meio[0]));
+    if constexpr (POR > 8) asm volatile("" : "+v"(meio[1]));
+    const auto coluna = [&](const float* base, int e) {
+        return *reinterpret_cast<const float*>(reinterpret_cast<const char*>(base) + size_t(meio[e >> 3]) +
+                                               ((e & 7) * 1024 - 4096));
+    };
+
+    const uint32_t n_lin = tab->n_linhas[m];
+    const float porta = inject[m * f3_qsahc::HC + r];
+    float parcela[f3moe::LINHAS_TOKEN][POR];
 #pragma unroll
-        for (int e = 0; e < POR; ++e) {
-            const int d = t + 256 * e;
-            x_saida[base_m + d] = fmaf(soma_moe[e], fator, x[base_m + d]);
-        }
-    } else {
-        float* destino_vaga = nullptr;
-        size_t base_v = 0;
-        if constexpr (MODO == 2) {
-            const int v = m / TOKENS_POR_VAGA;
-            const int t_vaga = m % TOKENS_POR_VAGA;
-            destino_vaga = banco.vagas[v].hyper_input_saida;
-            base_v = (size_t(t_vaga) * f3_qsahc::HC + r) * f3_qsahc::HIDDEN;
-        }
-        float val[POR];
-        float s = 0.0f;
+    for (uint32_t k = 0; k < f3moe::LINHAS_TOKEN; ++k) {
+        const uint32_t linha = tab->linha[m][k];
+        const float* base = y_slot + size_t(k < n_lin ? linha : 0u) * f3_qsahc::HIDDEN;
 #pragma unroll
-        for (int e = 0; e < POR; ++e) {
-            const int d = t + 256 * e;
-            const float vm = fmaf(soma_moe[e], fator, x[base_m + d]);
-            val[e] = vm;
-            if constexpr (MODO == 2) destino_vaga[base_v + d] = vm;
-            else x_saida[base_m + d] = vm;
-            s += vm * vm;
-        }
+        for (int e = 0; e < POR; ++e) parcela[k][e] = coluna(base, e);
+    }
+    float w_reg[POR], x_reg[POR];
+#pragma unroll
+    for (int e = 0; e < POR; ++e) {
+        if constexpr (MODO != 0) w_reg[e] = coluna(w_norma + r * f3_qsahc::HIDDEN, e);
+        x_reg[e] = coluna(x + base_m, e);
+    }
+
+    const float fator = 2.0f / (1.0f + expf(-porta * (1.0f / f3_qsahc::HC)));
+    float* destino = x_saida + base_m;
+    if constexpr (MODO == 2) {
+        destino = banco.vagas[m / TOKENS_POR_VAGA].hyper_input_saida +
+                  (size_t(m % TOKENS_POR_VAGA) * f3_qsahc::HC + r) * f3_qsahc::HIDDEN;
+    }
+    float val[POR];
+    float s = 0.0f;
+#pragma unroll
+    for (int e = 0; e < POR; ++e) {
+        float acc = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0; k < f3moe::LINHAS_TOKEN; ++k) acc = (k < n_lin) ? acc + parcela[k][e] : acc;
+        val[e] = fmaf(acc, fator, x_reg[e]);
+        destino[t + 256 * e] = val[e];
+        if constexpr (MODO != 0) s += val[e] * val[e];
+    }
+    if constexpr (MODO != 0) {
         s = f3_qsahc::soma_wave32(s);
         if ((t & 31) == 0) parciais[t >> 5] = s;
         __syncthreads();
@@ -213,163 +218,209 @@ __global__ void __launch_bounds__(256) hc_combinar_normar_pos_moe_lote_m16(Banco
         for (int w = 0; w < 8; ++w) total += parciais[w];
         const float rr = rsqrtf(total / float(f3_qsahc::HIDDEN) + f3_qsahc::EPS);
 #pragma unroll
-        for (int e = 0; e < POR; ++e) {
-            const int d = t + 256 * e;
-            normado[base_m + d] = f3_qsahc::f32_para_bf16(val[e] * rr * (1.0f + w_reg[e]));
-        }
+        for (int e = 0; e < POR; ++e)
+            normado[base_m + t + 256 * e] = f3_qsahc::f32_para_bf16(val[e] * rr * (1.0f + w_reg[e]));
     }
+    codigo.soltar();
+}
+
+/** @llmdoc Grupos por lançamento de densa_w8a16_valu_lote_m16: dois por WGP, os que cabem com até 64 KiB de LDS cada. */
+inline constexpr int GRUPOS_DENSA_LOTE = 40;
+/** @llmdoc Linhas de peso que cada wave de densa_w8a16_valu_lote_m16 soma por rodada. */
+inline constexpr int LINHAS_ONDA_DENSA_LOTE = 2;
+
+/**
+ * Waves por grupo de densa_w8a16_valu_lote_m16.
+ *
+ * @param n linhas de saída
+ * @return int de 1 a 32: o bastante para uma rodada cobrir as n linhas, ou o máximo de um grupo
+ */
+constexpr int ondas_densa_lote(int n) {
+    constexpr int POR_ONDA = GRUPOS_DENSA_LOTE * LINHAS_ONDA_DENSA_LOTE;
+    const int ondas = (n + POR_ONDA - 1) / POR_ONDA;
+    return ondas < 32 ? ondas : 32;
 }
 
 /**
- * Projeção densa W8A16 VALU com leitura única de peso para M = 4·V tokens via streaming de KT = 512 na LDS (δ = 0).
+ * Passo D de uma redução conjunta: soma com a lane l ^ D e junta os valores de dois em dois.
  *
- * @tparam V número de vagas do conjunto (1..4)
- * @tparam K largura da entrada (múltiplo de 512: 2560, 6144 ou 10240)
- * @tparam MODO f3_qsahc::ModoGemv (GEMV_F32 ou GEMV_HC_BAIXO)
+ * @tparam D distância entre as lanes somadas (1, 2, 4, 8 ou 16)
+ * @tparam N valores ainda vivos em cada lane
+ * @param a valores; na saída, a[0 .. ceil(N / 2) - 1]
+ * @param lane posição na wave
+ * @return void
+ * @llmdoc O valor 2i segue nas lanes com o bit D zerado e o 2i + 1 nas outras; sem par, o valor segue em todas. Depois do
+ *   passo 16, a lane l tem em a[0] a soma do valor l. Cada soma é a de soma_wave32, v[l] + v[l ^ D], na mesma árvore: os
+ *   bits são os mesmos, com 31 somas para 32 valores em vez de 160.
+ */
+template <int D, int N>
+__device__ __forceinline__ void reduzir_juntos_wave32(float (&a)[32], int lane) {
+    const bool alto = (lane & D) != 0;
+#pragma unroll
+    for (int i = 0; i < N; i += 2) {
+        const float u = a[i], v = i + 1 < N ? a[i + 1] : a[i];
+        a[i / 2] = (alto ? v : u) + f3_qsahc::trocar_xor<D>(alto ? u : v);
+    }
+    if constexpr (D < 16) reduzir_juntos_wave32<2 * D, (N + 1) / 2>(a, lane);
+}
+
+/**
+ * Projeção densa W8A16 VALU com leitura única de peso para 3 ou 4 vagas (M = 12 ou 16 tokens, δ = 0).
+ *
+ * @tparam V número de vagas do conjunto (3 ou 4; com 1 e 2, densa_w8a16_valu_sem_lds_lote_m16)
+ * @tparam K largura da entrada (múltiplo de 2048)
+ * @tparam ONDAS_BLK waves por grupo, ondas_densa_lote(N)
  * @param W peso INT8 [N][K]
  * @param escala escala FP32 [N]
  * @param x ativação BF16 [4·V][K]
  * @param N linhas de saída
- * @param saida_f32 destino F32 ([4·V][N] no GEMV_F32 ou logits [4·V][4] no GEMV_HC_BAIXO)
- * @param saida_bf16 destino BF16 ([4·V][320] no GEMV_HC_BAIXO; nulo no GEMV_F32)
+ * @param saida destino F32 [4·V][N]
  * @return void
- * @llmdoc Grid (ceil(N / (4·R))) × 128. Carrega fatias KT = 512 BF16 das M linhas na LDS (até 16 KiB para M = 16);
- *   cada wave lê 16 B de peso por linha UMA única vez para todos os M tokens e acumula na exata ordem crescente de
- *   fatia e elemento (i = 0..K/512-1, j = 0..15) seguida de somar_onda (DPP 1,2,4,8 + permlanex16): bits idênticos ao
- *   gemv_w8a16_onda_escrita (GDN/PLE) e gemv_w8a16_onda (QSA/HC_baixo).
+ * @llmdoc Grid GRUPOS_DENSA_LOTE × (32·ONDAS_BLK). A ativação entra na LDS em blocos de 2048 colunas; com K = 2048 entra
+ *   uma vez só, e as waves percorrem as linhas em rodadas, sem barreira. A wave u, contada primeiro pelos grupos, soma as
+ *   linhas 2u e 2u + 1 e salta 2·waves a cada rodada, o que espalha a última rodada pela placa. O peso da fatia seguinte é
+ *   pedido antes da soma da atual. O limite aqui é a conta: duas linhas por wave dividem a conversão da ativação, e a
+ *   redução conjunta com uma gravação por lane encurta o fim da rodada. A ordem das somas é a de
+ *   densa_w8a16_valu_sem_lds_lote_m16 (fatia crescente, j = 0..15 e a árvore de soma_wave32): bits idênticos.
  */
-template <int V, int K, int MODO, int ONDAS_BLK = 4>
+template <int V, int K, int ONDAS_BLK>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_lote_m16(const int8_t* __restrict__ W,
                                                                             const float* __restrict__ escala,
                                                                             const uint16_t* __restrict__ x,
                                                                             int N,
-                                                                            float* __restrict__ saida_f32,
-                                                                            uint16_t* __restrict__ saida_bf16) {
-    static_assert(K % 512 == 0, "K must be a multiple of 512");
-    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "mode supported by KT=512 streaming");
+                                                                            float* __restrict__ saida) {
     constexpr int M = TOKENS_POR_VAGA * V;
-    constexpr int R = (M <= 8) ? 2 : 1;
-    constexpr int THREADS = ONDAS_BLK * 32;
+    constexpr int R = LINHAS_ONDA_DENSA_LOTE;
     constexpr int FATIAS = K / 512;
-    constexpr int U4_FATIA = 512 / 8;  // 64 uint4 por linha na fatia de 512 BF16
+    constexpr int FATIAS_BLOCO = 4;
+    constexpr int U4_BLOCO = FATIAS_BLOCO * 64;  // uint4 por token em um bloco da LDS
+    constexpr int THREADS = ONDAS_BLK * 32;
+    constexpr int CARGAS = (M * U4_BLOCO + THREADS - 1) / THREADS;
+    static_assert(V == 3 || V == 4, "1 and 2 slots use densa_w8a16_valu_sem_lds_lote_m16");
+    static_assert(FATIAS % FATIAS_BLOCO == 0, "K must be a multiple of 2048");
+    static_assert(M * R <= 32, "one joint reduction per round");
 
-    __shared__ uint4 x_lds[M][U4_FATIA];
+    __shared__ uint4 x_lds[M * U4_BLOCO];
     const int tid = int(threadIdx.x);
-    const int onda = tid >> 5;
     const int lane = tid & 31;
-    const int linha0 = (int(blockIdx.x) * ONDAS_BLK + onda) * R;
-    const bool ativa = linha0 < N;
+    const int ondas = int(gridDim.x) * ONDAS_BLK;
+    const int onda = (tid >> 5) * int(gridDim.x) + int(blockIdx.x);
+    const int rodadas = (N + ondas * R - 1) / (ondas * R);
 
-    float acc[R][M];
+    f3_gdn::v4i32 w_prox[R];
+    const auto pedir_peso = [&](int linha, int fi) {
 #pragma unroll
-    for (int r = 0; r < R; ++r)
+        for (int r = 0; r < R; ++r)
+            w_prox[r] = f3_gdn::carregar_peso<true>(
+                reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(min(linha + r, N - 1)) * leiaute_densas::passo_linha_int8(K)) + fi * 32 + lane);
+    };
+    const auto carregar_bloco = [&](int fi) {
+        uint4 lido[CARGAS];
 #pragma unroll
-        for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
+        for (int c = 0; c < CARGAS; ++c) {
+            const int i = min(tid + c * THREADS, M * U4_BLOCO - 1);
+            lido[c] = reinterpret_cast<const uint4*>(x + size_t(i / U4_BLOCO) * K)[fi * 64 + i % U4_BLOCO];
+        }
+#pragma unroll
+        for (int c = 0; c < CARGAS; ++c) x_lds[min(tid + c * THREADS, M * U4_BLOCO - 1)] = lido[c];
+        __syncthreads();
+    };
 
-    const f3_gdn::v4i32* ptr_w[R];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int ln = min(linha0 + r, N - 1);
-        ptr_w[r] = reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K));
-    }
+    if (onda * R < N) pedir_peso(onda * R, 0);
+    if constexpr (FATIAS == FATIAS_BLOCO) carregar_bloco(0);
 
 #pragma unroll 1
-    for (int fi = 0; fi < FATIAS; ++fi) {
-        const int col_u4 = fi * U4_FATIA;
-        for (int idx = tid; idx < M * U4_FATIA; idx += THREADS) {
-            const int m = idx / U4_FATIA;
-            const int q = idx - m * U4_FATIA;
-            x_lds[m][q] = reinterpret_cast<const uint4*>(x + size_t(m) * K)[col_u4 + q];
+    for (int rodada = 0; rodada < rodadas; ++rodada) {
+        const int linha0 = (onda + rodada * ondas) * R;
+        const bool ativa = linha0 < N;
+        if constexpr (FATIAS == FATIAS_BLOCO) {
+            if (!ativa) break;
         }
-        __syncthreads();
+        float acc[R][M];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
 
-        if (ativa) {
+#pragma unroll 1
+        for (int fi = 0; fi < FATIAS; ++fi) {
+            if constexpr (FATIAS != FATIAS_BLOCO) {
+                if (fi % FATIAS_BLOCO == 0) {
+                    if (rodada + fi > 0) __syncthreads();  // todas as waves terminaram de ler o bloco anterior
+                    carregar_bloco(fi);
+                }
+                if (!ativa) continue;
+            }
             f3_gdn::v4i32 wv[R];
 #pragma unroll
-            for (int r = 0; r < R; ++r)
-                wv[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + fi * 32 + lane);
+            for (int r = 0; r < R; ++r) wv[r] = w_prox[r];
+            const bool vira = fi + 1 == FATIAS;
+            const int linha_prox = vira ? linha0 + ondas * R : linha0;
+            if (linha_prox < N) pedir_peso(linha_prox, vira ? 0 : fi + 1);
 
-            float wf[R][16];
+            const uint4* x_fatia = x_lds + (fi % FATIAS_BLOCO) * 64 + 2 * lane;
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
+            for (int p = 0; p < 2; ++p) {
+                float wf[R][8];
 #pragma unroll
-                for (int j = 0; j < 16; ++j)
-                    wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
-            }
-
+                for (int r = 0; r < R; ++r)
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                const uint4 a = x_lds[m][2 * lane];
-                const uint4 b = x_lds[m][2 * lane + 1];
-                float xf[16];
-                f3_qsahc::bf16x8_para_f32(a, xf);
-                f3_qsahc::bf16x8_para_f32(b, xf + 8);
+                    for (int j = 0; j < 8; ++j)
+                        wf[r][j] = float(int32_t(uint32_t(wv[r][2 * p + (j >> 2)]) << (24 - 8 * (j & 3))) >> 24);
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
+                for (int m = 0; m < M; ++m) {
+                    float xf[8];
+                    f3_qsahc::bf16x8_para_f32(x_fatia[m * U4_BLOCO + p], xf);
 #pragma unroll
-                    for (int j = 0; j < 16; ++j) acc[r][m] = __builtin_fmaf(wf[r][j], xf[j], acc[r][m]);
+                    for (int r = 0; r < R; ++r)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[r][m] = __builtin_fmaf(wf[r][j], xf[j], acc[r][m]);
+                    if (m % 4 == 3) __builtin_amdgcn_sched_barrier(0);  // no máximo quatro tokens da LDS em registradores
                 }
             }
         }
-        __syncthreads();
-    }
+        if (!ativa) continue;
 
-    if (!ativa) return;
+        const int r = lane / M, m = lane % M, ln = linha0 + r;
+        const bool grava = r < R && ln < N;
+        const float esc = escala[min(ln, N - 1)];
+        float a[32];
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int ln = linha0 + r;
-        if (ln >= N) continue;
-        const float esc = escala[ln];
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const float s = f3_qsahc::soma_wave32(acc[r][m]);
-            if (lane == 0) {
-                const float v = s * esc;
-                if constexpr (MODO == f3_qsahc::GEMV_F32) {
-                    saida_f32[size_t(m) * N + ln] = v;
-                } else {
-                    if (ln < f3_qsahc::LOWRANK) {
-                        const float u = v * (1.0f / f3_qsahc::HC);
-                        saida_bf16[m * f3_qsahc::LOWRANK + ln] = f3_qsahc::f32_para_bf16(u / (1.0f + expf(-u)));
-                    } else {
-                        saida_f32[m * f3_qsahc::HC + (ln - f3_qsahc::LOWRANK)] = v;
-                    }
-                }
-            }
-        }
+        for (int i = 0; i < R * M; ++i) a[i] = acc[i / M][i % M];
+        reduzir_juntos_wave32<1, R * M>(a, lane);
+        if (grava) saida[size_t(m) * N + ln] = a[0] * esc;
     }
 }
 
 /**
  * Projeção densa W8A16 VALU sem LDS e sem barreiras com pré-carga de pesos da fatia fi+1 (V = 1..2, δ = 0).
  *
- * @tparam V número de vagas do conjunto (1..4; `V = 2` equivale a `M = 8` no `verify_t8` de `B=1`)
- * @tparam K largura da entrada (múltiplo de 512: 2560, 6144 ou 10240)
- * @tparam MODO f3_qsahc::ModoGemv (GEMV_F32 ou GEMV_HC_BAIXO)
- * @tparam R linhas de peso por wave (`1` em `HC_down` `V = 1` -> `162` CTAs; `2` em `HC_down` `V = 2` / `verify_t8` -> `81` CTAs e em `qsa_o_proj`)
- * @tparam ONDAS_BLK waves por CTA (`2` em `HC_down` -> `162` CTAs com `R = 1` ou `81` CTAs com `R = 2`; `4` em `qsa_o_proj`)
+ * @tparam V número de vagas do conjunto (1 ou 2; `V = 2` equivale a `M = 8` no `verify_t8` de `B=1`)
+ * @tparam K largura da entrada (múltiplo de 512: OCULTO, DIM_ATENCAO ou GDN_DIM_V)
+ * @tparam R linhas de peso por wave
+ * @tparam ONDAS_BLK waves por CTA
  * @param W peso INT8 [N][K]
  * @param escala escala FP32 [N]
- * @param x ativação BF16 [4·V][K] residente no L1/L2 (20–80 KiB em V = 1)
+ * @param x ativação BF16 [4·V][K]
  * @param N linhas de saída
- * @param saida_f32 destino F32 ([4·V][N] ou [4·V][4])
- * @param saida_bf16 destino BF16 ([4·V][320] no GEMV_HC_BAIXO; nulo no GEMV_F32)
+ * @param saida destino F32 [4·V][N]
  * @return void
  * @llmdoc Elimina 100% da LDS e todas as 2·(K/512) barreiras __syncthreads() por lançamento, antecipando a carga de
  *   pesos fi+1 antes dos FMAs da fatia fi. Mantém exatamente a mesma ordem crescente fi = 0..FATIAS-1, j = 0..15 e
- *   soma_wave32 de densa_w8a16_valu_lote_m16 (100% δ = 0 bit a bit).
+ *   soma_wave32 de densa_w8a16_valu_lote_m16 (100% δ = 0 bit a bit). Com V = 2 (ATIVACAO_ANTES), a escala sai antes do
+ *   laço e a ativação da fatia fi é pedida antes do peso fi+1: as cargas voltam em ordem, e esperar a ativação pedida
+ *   depois obrigaria a esperar também esse peso.
  */
-template <int V, int K, int MODO, int R = 1, int ONDAS_BLK = 4>
+template <int V, int K, int R, int ONDAS_BLK>
 __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_m16(const int8_t* __restrict__ W,
                                                                                     const float* __restrict__ escala,
                                                                                     const uint16_t* __restrict__ x,
                                                                                     int N,
-                                                                                    float* __restrict__ saida_f32,
-                                                                                    uint16_t* __restrict__ saida_bf16) {
+                                                                                    float* __restrict__ saida) {
     static_assert(K % 512 == 0, "K must be a multiple of 512");
-    static_assert(MODO == f3_qsahc::GEMV_F32 || MODO == f3_qsahc::GEMV_HC_BAIXO, "supported mode");
     constexpr int M = TOKENS_POR_VAGA * V;
     constexpr int FATIAS = K / 512;
+    constexpr bool ATIVACAO_ANTES = V == 2;
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -397,9 +448,28 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
     f3_gdn::v4i32 w_prox[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r]);
+    float esc_linha[R];
+    if constexpr (ATIVACAO_ANTES) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) esc_linha[r] = escala[min(linha0 + r, N - 1)];
+        __builtin_amdgcn_sched_barrier(0);
+    }
 
 #pragma unroll 1
     for (int fi = 0; fi < FATIAS; ++fi) {
+        const int desl_x = fi * 64;
+        uint4 x_fatia[M][2];
+        const auto pedir_ativacao = [&]() {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                x_fatia[m][0] = ptr_x[m][desl_x];
+                x_fatia[m][1] = ptr_x[m][desl_x + 1];
+            }
+        };
+        if constexpr (ATIVACAO_ANTES) {
+            pedir_ativacao();
+            __builtin_amdgcn_sched_barrier(0);
+        }
         f3_gdn::v4i32 wv[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) wv[r] = w_prox[r];
@@ -408,6 +478,8 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
 #pragma unroll
             for (int r = 0; r < R; ++r) w_prox[r] = f3_gdn::carregar_peso<true>(ptr_w[r] + desl_w);
         }
+        if constexpr (ATIVACAO_ANTES) __builtin_amdgcn_sched_barrier(0);
+        else pedir_ativacao();
         float wf[R][16];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -415,14 +487,11 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
             for (int j = 0; j < 16; ++j)
                 wf[r][j] = float(int32_t(uint32_t(wv[r][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
         }
-        const int desl_x = fi * 64;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const uint4 a = ptr_x[m][desl_x];
-            const uint4 b = ptr_x[m][desl_x + 1];
             float xf[16];
-            f3_qsahc::bf16x8_para_f32(a, xf);
-            f3_qsahc::bf16x8_para_f32(b, xf + 8);
+            f3_qsahc::bf16x8_para_f32(x_fatia[m][0], xf);
+            f3_qsahc::bf16x8_para_f32(x_fatia[m][1], xf + 8);
 #pragma unroll
             for (int r = 0; r < R; ++r) {
 #pragma unroll
@@ -435,71 +504,260 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w8a16_valu_sem_lds_lote_
     for (int r = 0; r < R; ++r) {
         const int ln = linha0 + r;
         if (ln >= N) continue;
-        const float esc = escala[ln];
+        const float esc = ATIVACAO_ANTES ? esc_linha[r] : escala[ln];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const float s = f3_qsahc::soma_wave32(acc[r][m]);
-            if (lane == 0) {
-                const float v = s * esc;
-                if constexpr (MODO == f3_qsahc::GEMV_F32) {
-                    saida_f32[size_t(m) * N + ln] = v;
-                } else {
-                    if (ln < f3_qsahc::LOWRANK) {
-                        const float u = v * (1.0f / f3_qsahc::HC);
-                        saida_bf16[m * f3_qsahc::LOWRANK + ln] = f3_qsahc::f32_para_bf16(u / (1.0f + expf(-u)));
-                    } else {
-                        saida_f32[m * f3_qsahc::HC + (ln - f3_qsahc::LOWRANK)] = v;
-                    }
-                }
-            }
+            if (lane == 0) saida[size_t(m) * N + ln] = s * esc;
         }
     }
 }
 
 /**
- * Projeção HC_up + mistura dos 4 ramos (10240 × 320) com leitura única de peso para M = 4·V tokens (δ = 0),
- * com captura opcional de tap DFlash2 no epílogo quando CAPTURAR_TAP = true.
+ * Soma cruzada de dois valores por linha de 16 vias: um passo da redução em árvore que serve a dois resultados.
+ *
+ * @tparam D distância em vias (1, 2, 4 ou 8)
+ * @param a parcela cujo resultado fica nas vias com o bit D em zero
+ * @param b parcela cujo resultado fica nas vias com o bit D em um
+ * @return a[l] + a[l ^ D] nas vias com o bit D em zero, b[l] + b[l ^ D] nas demais
+ * @llmdoc Encadeada com D = 1, 2, 4 e 8, reduz 16 valores com 15 somas e deixa um em cada via, no lugar de quatro somas
+ *   por valor. A soma de dois FP32 é comutativa: cada resultado tem os bits que f3_qsahc::soma_linha16 daria.
+ */
+template <int D>
+__device__ __forceinline__ float somar_cruzado_m16(float a, float b) {
+    static_assert(D == 1 || D == 2 || D == 4 || D == 8, "cross sum inside a 16-lane row");
+    constexpr uint32_t VIAS_B = D == 1 ? 0xaaaaaaaau : D == 2 ? 0xccccccccu : D == 4 ? 0xf0f0f0f0u : 0xff00ff00u;
+    const bool via_b = __builtin_amdgcn_inverse_ballot_w32(VIAS_B);
+    const float fica = via_b ? b : a;
+    const float vai = via_b ? a : b;
+    return fica + f3_qsahc::trocar_xor<D>(vai);
+}
+
+/** @llmdoc Linhas de peso por grupo de densa_hc_baixo_valu_lote_m16. */
+inline constexpr int LINHAS_GRUPO_HC_BAIXO = 2;
+static_assert(f3_qsahc::LINHAS_HC_BAIXO % LINHAS_GRUPO_HC_BAIXO == 0 && f3_qsahc::LOWRANK % LINHAS_GRUPO_HC_BAIXO == 0,
+              "the HC down groups must hold whole rows");
+
+/** @llmdoc Ocupa o lugar de CodigoAquecido nos lançamentos em que aquecer o código não compensa. */
+struct CodigoSemAquecer {
+    /** @return void @llmdoc Nada a esperar. */
+    __device__ __forceinline__ void soltar() const {}
+};
+
+/**
+ * Projeção HC_down + inject (HC_LINHAS_BAIXO × HC_LARGURA) com uma onda por linha e por vaga (δ = 0).
  *
  * @tparam V número de vagas do conjunto (1..4)
+ * @param W peso INT8 [N][HC_LARGURA], com o passo de leiaute_densas::passo_linha_int8
+ * @param escala escala FP32 [N]
+ * @param x ativação BF16 [4·V][HC_LARGURA] (hc_norm)
+ * @param N linhas de saída (HC_LINHAS_BAIXO, ou HC_POSTO no misturador final)
+ * @param saida_f32 logits do inject F32 [4·V][4] (só as linhas depois de HC_POSTO; nulo no misturador final)
+ * @param saida_bf16 hc_silu BF16 [4·V][HC_POSTO]
+ * @return void
+ * @llmdoc Grid (N / LINHAS_GRUPO_HC_BAIXO) × (LINHAS_GRUPO_HC_BAIXO·V·32). V ondas vizinhas leem a mesma linha de peso, e
+ *   cada uma acumula os quatro tokens da sua vaga: a conta de V vagas se espalha pela placa em vez de crescer dentro da
+ *   onda. Sem LDS nem barreira; o peso da fatia fi+1 é pedido antes dos FMAs da fatia fi. Ordem crescente de fatia e
+ *   elemento, seguida da redução de soma_wave32 feita com somar_cruzado_m16: uma só avaliação da sigmoide atende os quatro
+ *   tokens. A conta é a mesma para qualquer V. Com V = 1, o próprio código entra na L2 no início (CodigoAquecido); com
+ *   mais vagas, a conta domina e aquecer não ajuda.
+ */
+template <int V>
+__global__ void __launch_bounds__(LINHAS_GRUPO_HC_BAIXO * V * 32) densa_hc_baixo_valu_lote_m16(
+    const int8_t* __restrict__ W,
+    const float* __restrict__ escala,
+    const uint16_t* __restrict__ x,
+    int N,
+    float* __restrict__ saida_f32,
+    uint16_t* __restrict__ saida_bf16) {
+    constexpr int K = dimensoes_modelo::HC_LARGURA;
+    static_assert(K % 512 == 0, "K must be a multiple of 512");
+    constexpr int M = TOKENS_POR_VAGA;
+    constexpr int FATIAS = K / 512;
+    const std::conditional_t<V == 1, CodigoAquecido<1>, CodigoSemAquecer> codigo{};
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int onda = int(blockIdx.x) * LINHAS_GRUPO_HC_BAIXO * V + (tid >> 5);
+    const int ln = onda / V;
+    const int m0 = onda % V * M;
+    if (ln >= N) return;
+
+    float acc[M] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float esc = escala[ln];
+    const f3_gdn::v4i32* ptr_w =
+        reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane;
+    const uint4* ptr_x = reinterpret_cast<const uint4*>(x + size_t(m0) * K) + 2 * lane;
+    f3_gdn::v4i32 w_prox = f3_gdn::carregar_peso<true>(ptr_w);
+
+#pragma unroll 1
+    for (int fi = 0; fi < FATIAS; ++fi) {
+        const f3_gdn::v4i32 wv = w_prox;
+        if (fi + 1 < FATIAS) w_prox = f3_gdn::carregar_peso<true>(ptr_w + (fi + 1) * 32);
+        float wf[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const uint4* px = ptr_x + size_t(m) * (K / 8) + fi * 64;
+            float xf[16];
+            f3_qsahc::bf16x8_para_f32(px[0], xf);
+            f3_qsahc::bf16x8_para_f32(px[1], xf + 8);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) acc[m] = __builtin_fmaf(wf[j], xf[j], acc[m]);
+        }
+    }
+
+    // A soma do token m0 + i fica nas vias com lane % 4 == i.
+    float s = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc[0], acc[1]), somar_cruzado_m16<1>(acc[2], acc[3]));
+    s += f3_qsahc::trocar_xor<4>(s);
+    s += f3_qsahc::trocar_xor<8>(s);
+    const float v = (s + f3_qsahc::outra_linha16(s)) * esc;
+    if (lane < M) {
+        const int m = m0 + lane;
+        if (ln < f3_qsahc::LOWRANK) {
+            const float u = v * (1.0f / f3_qsahc::HC);
+            saida_bf16[m * f3_qsahc::LOWRANK + ln] = f3_qsahc::f32_para_bf16(u / (1.0f + expf(-u)));
+        } else {
+            saida_f32[m * f3_qsahc::HC + (ln - f3_qsahc::LOWRANK)] = v;
+        }
+    }
+    codigo.soltar();
+}
+
+/**
+ * Blocos de 256 threads de densa_hc_cima_valu_lote_m16.
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @return uint32_t blocos do lançamento
+ * @llmdoc HC_POSTO = 256: cada onda faz dois `d` de uma vaga. HC_POSTO = 320: cada onda faz um `d` de todas as vagas.
+ */
+template <int V>
+constexpr uint32_t blocos_hc_cima_valu_m16() {
+    return uint32_t(f3_qsahc::LOWRANK == 256 ? f3_qsahc::HIDDEN / 2 * V / 8 : f3_qsahc::HIDDEN / 8);
+}
+
+/**
+ * Projeção HC_up + mistura dos 4 ramos (HC_LARGURA × HC_POSTO) em VALU para M = 4·V tokens (δ = 0), com captura opcional
+ * de tap DFlash2 no epílogo quando CAPTURAR_TAP = true.
+ *
+ * @tparam V número de vagas do conjunto (1..4 com HC_POSTO = 256; 1..2 com 320)
  * @tparam CAPTURAR_TAP quando true, grava o tap DFlash2 (média FP32 dos 4 ramos de tap_res_hc ou cópia de misturado)
- * @param W peso INT8 [10240][320] permutado d*4 + r
- * @param escala escala FP32 [10240]
- * @param x ativação BF16 [4·V][320] (hc_silu)
- * @param normado entrada BF16 [4·V][10240] (hc_norm)
- * @param misturado saída BF16 [4·V][2560] (hc_mix)
- * @param tap_res_hc resíduo pós-MoE FP32 [M][4][2560] da camada anterior (Flash-Next; nullptr no Qwen4)
+ * @param W peso INT8 [HC_LARGURA][HC_POSTO] permutado d*4 + r
+ * @param escala escala FP32 [HC_LARGURA]
+ * @param x ativação BF16 [4·V][HC_POSTO] (hc_silu)
+ * @param normado entrada BF16 [4·V][HC_LARGURA] (hc_norm)
+ * @param misturado saída BF16 [4·V][OCULTO] (hc_mix)
+ * @param tap_res_hc resíduo pós-MoE FP32 [M][4][OCULTO] da camada anterior (Flash-Next; nullptr no Qwen4)
  * @param tap_dst destino BF16 da fatia do tap em taps_brutos + tap_idx * OCULTO (passo 5 * OCULTO por linha m)
  * @param tap_m_max número de linhas iniciais capturadas no tap (4 no verify M16 multi-vaga, 8 no verify_t8)
  * @return void
- * @llmdoc Em V = 1..2 (Flash-Next, K = 320), opera com 0 B de LDS e 0 barreiras, emitindo as 4 cargas NT de peso
- *   (r = 0..3) no topo antes das leituras L1 de escala/normado/x. Nos demais casos usa K inteiro na LDS (<= 10 KiB).
- *   Com CAPTURAR_TAP = false gera o mesmo código sem instruções extras; com CAPTURAR_TAP = true elimina os 5 kernels
- *   separados de tap DFlash2 por passo mantendo a exata ordem de FMA e arredondamento RNE BF16 (100% δ = 0).
+ * @llmdoc Grid blocos_hc_cima_valu_m16<V>() × 256, sem LDS nem barreira. Tudo o que vem da memória (os pesos dos quatro
+ *   ramos, a escala, o normado e as ativações) é pedido antes da primeira espera.
+ *   HC_POSTO = 256 (Qwen4): cada linha de 16 vias trata um `d`, com os quatro tokens de uma vaga. As ativações são abertas
+ *   em FP32 uma vez e servem aos quatro ramos; somar_cruzado_m16 deixa a soma do par (ramo r, token m) na via r*4 + m, e
+ *   uma só avaliação da sigmoide atende as 32 vias. A mistura passa de um ramo ao seguinte por DPP row_ror, na ordem
+ *   r = 0..3. V ondas vizinhas leem os mesmos pesos, uma por vaga. O laço dos ramos não é desenrolado: os pesos e as
+ *   somas andam uma posição por volta, e o código fica em 2 KB, que cada lançamento busca de novo na memória.
+ *   HC_POSTO = 320 (Flash-Next): cada onda trata um `d`, com V ≤ 2, no máximo 96 VGPRs e a ordem de FMA j = 0..15.
+ *   Com CAPTURAR_TAP = false não há instrução a mais; com true, dispensa os 5 kernels separados de tap por passo.
  */
 template <int V, bool CAPTURAR_TAP = false>
-__global__ void __launch_bounds__(256, (V <= 2) ? 16 : 1) densa_hc_cima_valu_lote_m16(const int8_t* __restrict__ W,
-                                                                                      const float* __restrict__ escala,
-                                                                                      const uint16_t* __restrict__ x,
-                                                                                      const uint16_t* __restrict__ normado,
-                                                                                      uint16_t* __restrict__ misturado,
-                                                                                      const float* __restrict__ tap_res_hc = nullptr,
-                                                                                      uint16_t* __restrict__ tap_dst = nullptr,
-                                                                                      int tap_m_max = 0) {
+__global__ void __launch_bounds__(256, (f3_qsahc::LOWRANK == 256) ? 1 : 16) densa_hc_cima_valu_lote_m16(
+    const int8_t* __restrict__ W,
+    const float* __restrict__ escala,
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ normado,
+    uint16_t* __restrict__ misturado,
+    const float* __restrict__ tap_res_hc = nullptr,
+    uint16_t* __restrict__ tap_dst = nullptr,
+    int tap_m_max = 0) {
     constexpr int M = TOKENS_POR_VAGA * V;
-    constexpr int K = f3_qsahc::LOWRANK;  // 320
-    constexpr int U4_K = K / 8;           // 40 uint4 por linha
-    constexpr int PEDACOS = K / 16;       // 20 pedaços de 16 elementos
-    static_assert(PEDACOS <= 32, "PEDACOS must fit in one wave32");
+    constexpr int K = f3_qsahc::LOWRANK;
+    constexpr int PEDACOS = K / 16;
+    static_assert(PEDACOS == 16 || (V <= 2 && PEDACOS <= 32), "rank 256 with up to 4 slots, or one wave32 row with up to 2");
 
     const int tid = int(threadIdx.x);
-    const int onda = tid >> 5;
     const int lane = tid & 31;
-    const int d = int(blockIdx.x) * 8 + onda;
+    const int onda = int(blockIdx.x) * 8 + (tid >> 5);
 
-    if constexpr (V <= 2 && PEDACOS != 16) {
-        // Caminho rápido V=1..2 (K=320, Flash-Next): zero LDS e zero __syncthreads() (hc_silu = 2,56–5,12 KiB em L1).
-        // Dispara primeiro as 4 cargas NT de peso (DRAM) para cobrir a latência atrás das leituras L1 de escala/normado/x,
-        // mantendo <= 96 VGPRs (Occ = 16 waves/SIMD) e a mesma ordem exata de FMA j = 0..15 (δ = 0).
+    if constexpr (PEDACOS == 16) {
+        const int l16 = lane & 15;
+        const int d = onda / V * 2 + (lane >> 4);
+        const int m0 = onda % V * TOKENS_POR_VAGA;
+        const int m_via = m0 + (l16 & 3);
+        const int r_via = l16 >> 2;
+
+        f3_gdn::v4i32 wv[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            wv[r] = f3_gdn::carregar_peso<true>(
+                reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(d * 4 + r) * leiaute_densas::passo_linha_int8(K)) + l16);
+        }
+        const float esc = escala[d * 4 + r_via];
+        const uint16_t norm = normado[size_t(m_via) * f3_qsahc::LINHAS_HC_CIMA + r_via * f3_qsahc::HIDDEN + d];
+        uint4 xa[TOKENS_POR_VAGA], xb[TOKENS_POR_VAGA];
+#pragma unroll
+        for (int m = 0; m < TOKENS_POR_VAGA; ++m) {
+            const uint4* px = reinterpret_cast<const uint4*>(x + size_t(m0 + m) * K) + 2 * l16;
+            xa[m] = px[0];
+            xb[m] = px[1];
+        }
+        __builtin_amdgcn_sched_barrier(0);
+
+        float xf[TOKENS_POR_VAGA][16];
+#pragma unroll
+        for (int m = 0; m < TOKENS_POR_VAGA; ++m) {
+            f3_qsahc::bf16x8_para_f32(xa[m], xf[m]);
+            f3_qsahc::bf16x8_para_f32(xb[m], xf[m] + 8);
+        }
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll 1
+        for (int r = 0; r < 4; ++r) {
+            float wf[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) wf[j] = float(int32_t(uint32_t(wv[0][j >> 2]) << (24 - 8 * (j & 3))) >> 24);
+            wv[0] = wv[1];
+            wv[1] = wv[2];
+            wv[2] = wv[3];
+            float acc[TOKENS_POR_VAGA] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+#pragma unroll
+                for (int m = 0; m < TOKENS_POR_VAGA; ++m) acc[m] = __builtin_fmaf(wf[j], xf[m][j], acc[m]);
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = somar_cruzado_m16<2>(somar_cruzado_m16<1>(acc[0], acc[1]), somar_cruzado_m16<1>(acc[2], acc[3]));
+        }
+        const float g = somar_cruzado_m16<8>(somar_cruzado_m16<4>(s0, s1), somar_cruzado_m16<4>(s2, s3)) * esc;
+        const float sig = 1.0f / (1.0f + expf(-g));
+        const float nb = f3_qsahc::bf16_para_f32(norm);
+        // Depois do passo r, as vias do ramo r têm a mistura dos ramos 0..r; row_ror:4 leva o valor ao ramo seguinte.
+        constexpr int ROW_ROR_4 = 0x124;
+        float soma = __builtin_fmaf(nb, sig, 0.0f);
+#pragma unroll
+        for (int r = 1; r < 4; ++r) {
+            const int anterior = __builtin_amdgcn_mov_dpp(__float_as_int(soma), ROW_ROR_4, 0xf, 0xf, true);
+            soma = __builtin_fmaf(nb, sig, __int_as_float(anterior));
+        }
+        if (r_via == 3) {
+            const uint16_t mix_bf16 = f3_qsahc::f32_para_bf16(soma * (1.0f / f3_qsahc::HC));
+            misturado[size_t(m_via) * f3_qsahc::HIDDEN + d] = mix_bf16;
+            if constexpr (CAPTURAR_TAP) {
+                if (tap_dst != nullptr && m_via < tap_m_max) {
+                    uint16_t tap = mix_bf16;
+                    if (tap_res_hc != nullptr) {
+                        const float* base = tap_res_hc + size_t(m_via) * size_t(f3_qsahc::HC * f3_qsahc::HIDDEN) + d;
+                        const float s_tap = base[0] + base[f3_qsahc::HIDDEN] + base[2 * f3_qsahc::HIDDEN] +
+                                            base[3 * f3_qsahc::HIDDEN];
+                        tap = f3_qsahc::f32_para_bf16(s_tap * 0.25f);
+                    }
+                    tap_dst[size_t(m_via) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = tap;
+                }
+            }
+        }
+    } else {
+        const int d = onda;
         if (d >= f3_qsahc::HIDDEN) return;
         f3_gdn::v4i32 wv[4];
         if (lane < PEDACOS) {
@@ -556,180 +814,6 @@ __global__ void __launch_bounds__(256, (V <= 2) ? 16 : 1) densa_hc_cima_valu_lot
                 }
             }
         }
-        if (lane == 0) {
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                const uint16_t mix_bf16 = f3_qsahc::f32_para_bf16(soma[m] * (1.0f / f3_qsahc::HC));
-                misturado[size_t(m) * f3_qsahc::HIDDEN + d] = mix_bf16;
-                if constexpr (CAPTURAR_TAP) {
-                    if (tap_dst != nullptr && tap_res_hc == nullptr && m < tap_m_max) {
-                        tap_dst[size_t(m) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] = mix_bf16;
-                    }
-                }
-            }
-        }
-        if constexpr (CAPTURAR_TAP) {
-            if (tap_dst != nullptr && tap_res_hc != nullptr && lane < tap_m_max) {
-                const float* base = tap_res_hc + size_t(lane) * size_t(f3_qsahc::HC * f3_qsahc::HIDDEN);
-                const float s_tap = base[d] + base[f3_qsahc::HIDDEN + d] +
-                                    base[2 * f3_qsahc::HIDDEN + d] + base[3 * f3_qsahc::HIDDEN + d];
-                tap_dst[size_t(lane) * size_t(5 * f3_qsahc::HIDDEN) + size_t(d)] =
-                    f3_qsahc::f32_para_bf16(s_tap * 0.25f);
-            }
-        }
-    } else {
-        __shared__ uint4 x_lds[M][U4_K];
-        for (int idx = tid; idx < M * U4_K; idx += 256) {
-            const int m = idx / U4_K;
-            const int q = idx - m * U4_K;
-            x_lds[m][q] = reinterpret_cast<const uint4*>(x + size_t(m) * K)[q];
-        }
-        __syncthreads();
-
-        if (d >= f3_qsahc::HIDDEN) return;
-
-    float soma[M];
-#pragma unroll
-    for (int m = 0; m < M; ++m) soma[m] = 0.0f;
-
-    if constexpr (PEDACOS == 16) {
-        // K = 256 (Qwen4-35B-A3B): empacota 2 ramos HC por wave32 (lanes 0..15 e 16..31),
-        // usando exatamente f3_qsahc::soma_linha16 e ordem r = 0..3 (100% δ = 0, 0 spill).
-        // Os pesos dos quatro ramos, as escalas e os 4·M valores de normado saem todos antes da primeira espera.
-        const int metade = lane >> 4;
-        const int lane16 = lane & 15;
-        f3_gdn::v4i32 w_ramos[2];
-        float esc_ramos[2];
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int ln = d * 4 + 2 * p + metade;
-            w_ramos[p] = f3_gdn::carregar_peso<true>(
-                reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln) * leiaute_densas::passo_linha_int8(K)) + lane16);
-            esc_ramos[p] = escala[ln];
-        }
-        constexpr int NORM_POR_VIA = (4 * M + 31) / 32;
-        static_assert(NORM_POR_VIA <= 2, "up to 16 tokens by four branches fit in two values per lane");
-        uint32_t norm_via[NORM_POR_VIA];
-#pragma unroll
-        for (int q = 0; q < NORM_POR_VIA; ++q) {
-            const int i = min(lane + 32 * q, 4 * M - 1), r_l = i / M, m_l = i % M;
-            norm_via[q] = normado[size_t(m_l) * f3_qsahc::LINHAS_HC_CIMA + r_l * f3_qsahc::HIDDEN + d];
-        }
-        const auto ler_normado = [&](int r_l, int m_l) {
-            const int i = r_l * M + m_l;
-            uint32_t bits = __builtin_amdgcn_readlane(norm_via[0], i & 31);
-            if constexpr (NORM_POR_VIA > 1) {
-                if (i >= 32) bits = __builtin_amdgcn_readlane(norm_via[1], i & 31);
-            }
-            return f3_qsahc::bf16_para_f32(uint16_t(bits));
-        };
-#pragma unroll 1
-        for (int p = 0; p < 2; ++p) {
-            const float esc_r = esc_ramos[p];
-            const f3_gdn::v4i32 wv = w_ramos[p];
-            float wf[16];
-#pragma unroll
-            for (int j = 0; j < 16; ++j)
-                wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
-            const float esc_outro = f3_qsahc::outra_linha16(esc_r);
-#pragma unroll 1
-            for (int m = 0; m < M; ++m) {
-                const uint4 a = x_lds[m][2 * lane16];
-                const uint4 b = x_lds[m][2 * lane16 + 1];
-                float xf[16];
-                f3_qsahc::bf16x8_para_f32(a, xf);
-                f3_qsahc::bf16x8_para_f32(b, xf + 8);
-                float acc = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 16; ++j) acc = __builtin_fmaf(wf[j], xf[j], acc);
-                const float sr = f3_qsahc::soma_linha16(acc);
-                const float sr_outro = f3_qsahc::outra_linha16(sr);
-                const float norm0 = ler_normado(2 * p, m);
-                const float norm1 = ler_normado(2 * p + 1, m);
-                if (lane == 0) {
-                    const float g0 = sr * esc_r;
-                    soma[m] += norm0 * (1.0f / (1.0f + expf(-g0)));
-                    const float g1 = sr_outro * esc_outro;
-                    soma[m] += norm1 * (1.0f / (1.0f + expf(-g1)));
-                }
-            }
-        }
-    } else {
-        float norm_meu = 0.0f;
-        if constexpr (M == 8) {
-            const int r_l = lane >> 3;
-            const int m_l = lane & 7;
-            norm_meu = f3_qsahc::bf16_para_f32(
-                normado[size_t(m_l) * f3_qsahc::LINHAS_HC_CIMA + r_l * f3_qsahc::HIDDEN + d]);
-        }
-        f3_gdn::v4i32 wv_prox = {0, 0, 0, 0};
-        if (lane < PEDACOS) {
-            wv_prox = f3_gdn::carregar_peso<true>(
-                reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(d * 4) * leiaute_densas::passo_linha_int8(K)) + lane);
-        }
-        float esc_prox = escala[d * 4];
-        auto passo_r = [&](int r, auto tem_prox) {
-            const f3_gdn::v4i32 wv = wv_prox;
-            const float esc_r = esc_prox;
-            uint16_t norm_bits[(M == 8) ? 1 : M];
-            if constexpr (M != 8) {
-                if (lane == 0) {
-#pragma unroll
-                    for (int m = 0; m < M; ++m)
-                        norm_bits[m] = normado[size_t(m) * f3_qsahc::LINHAS_HC_CIMA + r * f3_qsahc::HIDDEN + d];
-                }
-            }
-            if constexpr (decltype(tem_prox)::value) {
-                __builtin_amdgcn_sched_barrier(0);
-                const int ln_prox = d * 4 + (r + 1);
-                if (lane < PEDACOS) {
-                    wv_prox = f3_gdn::carregar_peso<true>(
-                        reinterpret_cast<const f3_gdn::v4i32*>(W + size_t(ln_prox) * leiaute_densas::passo_linha_int8(K)) + lane);
-                }
-                esc_prox = escala[ln_prox];
-            }
-            __builtin_amdgcn_sched_barrier(0);
-            float acc[M];
-#pragma unroll
-            for (int m = 0; m < M; ++m) acc[m] = 0.0f;
-            if (lane < PEDACOS) {
-                float wf[16];
-#pragma unroll
-                for (int j = 0; j < 16; ++j)
-                    wf[j] = float(int32_t(uint32_t(wv[j >> 2]) << (24 - 8 * (j & 3))) >> 24);
-#pragma unroll
-                for (int m = 0; m < M; ++m) {
-                    const uint4 a = x_lds[m][2 * lane];
-                    const uint4 b = x_lds[m][2 * lane + 1];
-                    float xf[16];
-                    f3_qsahc::bf16x8_para_f32(a, xf);
-                    f3_qsahc::bf16x8_para_f32(b, xf + 8);
-#pragma unroll
-                    for (int j = 0; j < 16; ++j) acc[m] = __builtin_fmaf(wf[j], xf[j], acc[m]);
-                }
-            }
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                const float sr = f3_qsahc::soma_wave32(acc[m]);
-                if constexpr (M == 8) {
-                    const float nb = __shfl(norm_meu, r * 8 + m, 32);
-                    if (lane == 0) {
-                        const float g = sr * esc_r;
-                        soma[m] += nb * (1.0f / (1.0f + expf(-g)));
-                    }
-                } else {
-                    if (lane == 0) {
-                        const float g = sr * esc_r;
-                        soma[m] += f3_qsahc::bf16_para_f32(norm_bits[m]) * (1.0f / (1.0f + expf(-g)));
-                    }
-                }
-            }
-        };
-#pragma unroll 1
-        for (int r = 0; r < 3; ++r) passo_r(r, std::true_type{});
-        passo_r(3, std::false_type{});
-    }
-
         if (lane == 0) {
 #pragma unroll
             for (int m = 0; m < M; ++m) {
@@ -1373,7 +1457,7 @@ __global__ void __launch_bounds__(128) densa_w8a16_wmma_splitk4_lote_m16(const i
     }
 }
 
-/** @llmdoc Bytes entre ladrilhos de 16 linhas de 4 bits das matrizes da cabeça: o plano alto da triagem e a base do draft. */
+/** @llmdoc Bytes entre ladrilhos de 16 linhas de 4 bits da base da cabeça podada do draft. */
 inline constexpr size_t PASSO_LADRILHO_CABECA = size_t(leiaute_densas::passo_ladrilho_mxfp4(dimensoes_modelo::OCULTO));
 
 /**
@@ -1615,7 +1699,7 @@ __global__ void __launch_bounds__(ONDAS_BLK * 32) densa_w4a16_wmma_lote_m16(cons
  * @return void
  * @llmdoc Grid (N/16) × 128 (4 waves = Split-K S = 4). Usa apenas 768–3.072 B de LDS para a redução final
  *   onda 0+1+2+3 (uma única barreira no kernel), streaming não temporal nos pesos MXFP4 (carregar_peso<true>) e escalas
- *   cacheáveis (carregar_escala<false>, δ = 0).
+ *   cacheáveis (carregar_escala<false>, δ = 0). O próprio código entra na L2 no início (CodigoAquecido).
  */
 template <int V, int K>
 __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const uint8_t* __restrict__ W,
@@ -1632,6 +1716,7 @@ __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const u
     constexpr size_t GRUPOS_K = size_t(K / 32);
 
     __shared__ float red[3 * M_PARES * 32];
+    const CodigoAquecido<1> codigo;
 
     const int lane = int(threadIdx.x & 31u);
     const int onda = int(threadIdx.x >> 5);
@@ -1701,6 +1786,7 @@ __global__ void __launch_bounds__(128) densa_w4a16_wmma_splitk4_lote_m16(const u
 #pragma unroll
         for (int i = 0; i < M_PARES; ++i) red[((onda - 1) * M_PARES + i) * 32 + lane] = acc[i];
     }
+    codigo.soltar();
     __syncthreads();
 
     if (onda == 0) {

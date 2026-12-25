@@ -24,11 +24,6 @@ constexpr int CAB_RU = 2;
 constexpr int CAB_BLOCO = 256;
 constexpr int CAB_ONDAS_BLOCO = CAB_BLOCO / ONDA;
 
-/** Parâmetros por linha da triagem: {s, s·μ, s·ρ, κ/(1 − κ)}. */
-struct ParLinha {
-    float s, s_mu, s_rho, kappa;
-};
-
 /** Saída do argmax/top-k: chave ordenada e coluna, [M][TOPK]. */
 struct ResultadoCabeca {
     int32_t chave;
@@ -228,6 +223,7 @@ __device__ __forceinline__ void calcular_unidade_int8(const uint4 (&qv)[cargas_u
  * @param ticket contador zerado
  * @param saida [M][TOPK] (chave ordenada, coluna)
  * @param sorteio como pontuar a linha; `SEM_SORTEIO` compara os próprios logits
+ * @param logits com LOGITS, destino FP32 [V] dos logits, na mesma leitura dos pesos; sem LOGITS, não é lido
  * @return void
  * @llmdoc Cada wave anda tiles de 16 linhas (8 unidades de 2) com passo do total de waves; logit = s·Σ q·x em FP32.
  *     As unidades andam aos pares em dois jogos de registradores: a escala da
@@ -235,13 +231,14 @@ __device__ __forceinline__ void calcular_unidade_int8(const uint4 (&qv)[cargas_u
  *     pedidos antes de calcular a corrente, e o laço não espera mais a memória a cada unidade. As unidades, as contas,
  *     a escala de cada logit e a ordem das inserções no top-K são as mesmas: bits iguais.
  */
-template <int M, int TOPK>
+template <int M, int TOPK, bool LOGITS = false>
 __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __restrict__ q,
                                                               const float* __restrict__ escala,
                                                               const uint16_t* __restrict__ x, int v_linhas,
                                                               ResultadoCabeca* __restrict__ parcial,
                                                               unsigned int* ticket, ResultadoCabeca* __restrict__ saida,
-                                                              megakernel::amostragem::SorteioDaLinha sorteio) {
+                                                              megakernel::amostragem::SorteioDaLinha sorteio,
+                                                              float* __restrict__ logits) {
     static_assert(M == 1, "the sampling position belongs to a single activation row");
     __shared__ uint32_t xs[M * CAB_K / 2];
     carregar_ativacao<M, CAB_K, 16>(x, xs);
@@ -255,10 +252,17 @@ __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __r
     constexpr int V = CAB_RU * M;
     const int idx = indice_borboleta<V>(lane);
     const int r = idx / M, m = idx - r * M;
+    const bool unica = (lane & ((ONDA / V) - 1)) == 0;
     int32_t chv[TOPK];
     uint32_t ids[TOPK];
 #pragma unroll
     for (int j = 0; j < TOPK; ++j) { chv[j] = INT32_MIN; ids[j] = 0xFFFFFFFFu; }
+    auto registrar = [&](float logit, uint32_t linha) __attribute__((always_inline)) {
+        if constexpr (LOGITS) {
+            if (unica) logits[linha] = logit;
+        }
+        inserir_topk<TOPK>(chv, ids, pontuar(logit, linha), linha);
+    };
     const int tiles = v_linhas / CAB_TILE;
     constexpr int NL = cargas_unidade_int8<CAB_K, CAB_RU>();
     constexpr int UNIDADES = CAB_TILE / CAB_RU;
@@ -275,7 +279,7 @@ __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __r
                 float accA[V];
                 calcular_unidade_int8<CAB_K, CAB_RU, M>(jogoA, xs, lane, accA);
                 reduzir_borboleta<V>(accA, lane);
-                inserir_topk<TOPK>(chv, ids, pontuar(accA[0] * escalaA, uint32_t(base + r)), uint32_t(base + r));
+                registrar(accA[0] * escalaA, uint32_t(base + r));
                 const float escalaB = escala[base + CAB_RU + r];
                 const bool mesmoLadrilho = u + 2 < UNIDADES;
                 if (mesmoLadrilho || t + ondas < tiles) {
@@ -285,11 +289,10 @@ __global__ void __launch_bounds__(CAB_BLOCO) cabeca_int8_topk(const uint8_t* __r
                 float accB[V];
                 calcular_unidade_int8<CAB_K, CAB_RU, M>(jogoB, xs, lane, accB);
                 reduzir_borboleta<V>(accB, lane);
-                inserir_topk<TOPK>(chv, ids, pontuar(accB[0] * escalaB, uint32_t(base + CAB_RU + r)), uint32_t(base + CAB_RU + r));
+                registrar(accB[0] * escalaB, uint32_t(base + CAB_RU + r));
             }
         }
     }
-    const bool unica = (lane & ((ONDA / V) - 1)) == 0;
     juntar_topk<M, TOPK>(chv, ids, m, unica, parcial, ticket, saida);
 }
 

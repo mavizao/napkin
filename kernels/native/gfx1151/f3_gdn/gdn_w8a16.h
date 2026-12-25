@@ -29,6 +29,20 @@ constexpr int LINHA_B = LINHA_A + CABECAS_V;       // 16432
 constexpr int LINHAS_IN = LINHA_B + CABECAS_V;     // 16480
 constexpr int HIST = 3;                            // kernel da conv − 1
 constexpr int ONDA = 32;                           // wave32 do gfx1151
+constexpr int ANEL_CONV = 8;                       // posições do anel da conv (potência de 2)
+
+/**
+ * Elemento do anel da conv curta que guarda a entrada de um canal numa posição.
+ *
+ * @param canal canal q, k ou v no leiaute de produção (0..CANAIS_CONV-1)
+ * @param posicao posição antes do módulo; basta não ser negativa
+ * @return uint32_t índice em F32 [ANEL_CONV][CANAIS_CONV]
+ * @llmdoc Os canais de uma posição são vizinhos: ler as três do histórico traz só essas três linhas da memória, e
+ *   gravar uma posição preenche linhas inteiras. É a única regra do leiaute, usada pelo prefill e pelo decode.
+ */
+__host__ __device__ constexpr uint32_t indice_anel_conv(int canal, int posicao) {
+    return uint32_t(posicao & (ANEL_CONV - 1)) * uint32_t(CANAIS_CONV) + uint32_t(canal);
+}
 
 /**
  * Converte BF16 (bits) em FP32, exato.

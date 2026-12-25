@@ -511,11 +511,11 @@ inline LigacaoPrefillGrande ligar_prefill_grande(const Plano& plano,
         camada.portaCompartilhada = peso_prefill_grande<uint16_t>(plano, indice, pre + ".moe.shared_gate", "BF16", 2,
             {dimensoes_modelo::OCULTO});
         auto& especialistas = camada.especialistas;
-        especialistas.porta = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.gw", "U8_MXFP4", 3,
+        especialistas.porta = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.gw", TIPO_PESO_MOE, 3,
             {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
-        especialistas.expansao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.uw", "U8_MXFP4", 3,
+        especialistas.expansao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.uw", TIPO_PESO_MOE, 3,
             {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
-        especialistas.reducao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.dw", "U8_MXFP4", 3,
+        especialistas.reducao = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.dw", TIPO_PESO_MOE, 3,
             {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 2});
         especialistas.escala_porta = peso_prefill_grande<uint8_t>(plano, indice, pre + ".moe.gs", "E8M0", 3,
             {dimensoes_modelo::MOE_LINHAS_ROTEADOR, dimensoes_modelo::MOE_INTERMEDIARIO * dimensoes_modelo::OCULTO / 32});

@@ -4,7 +4,7 @@
  * Responsabilidades:
  * - achar, no descritor ligado (estado_vaga_qwen_hip.h::Ligacao), os buffers que o host escreve ou lê por nome a cada
  *   passo (achar_buffers_serve) e os controles da GDN (ControlesGDN);
- * - prefill: cada linha `bloco` ou `passo` vai ao executor grande (ExecutorPrefillGrandeServe); o draft-prefill dos
+ * - prefill: cada linha `bloco` ou `passo` do prompt vai ao executor grande (ExecutorPrefillGrandeServe); o draft-prefill dos
  *   blocos intermediários fica estacionado e roda, em ordem causal, depois da resposta do último bloco
  *   (draft_prefill_bloco.h);
  * - a cada requisição nova (posição 0): páginas da QSA no pool, controle da GDN, contexto n-gram (EOS, EOS) e a zeragem
@@ -15,10 +15,11 @@
  *   entradas do verify que não dependem deles (ENTRADAS-VERIFY-ANTECIPADAS), e com uma vaga o re-draft vai no mesmo
  *   lançamento desses drafts (REDRAFT-FUNDIDO);
  * - com uma vaga sozinha, o passo de T = 8 (Prompt Lookup, DFlash2 ou drafts neurais K = 7);
+ * - geração por `passo` (log-probabilidades): o mesmo verify, sem drafts, com só a âncora comprometida;
  * - cauda guiada da cabeça podada (registrar_cabeca_texto): anotar os tokens do prompt e entregá-los ao host no primeiro
  *   `mtp`, antes de qualquer lançamento de drafts da requisição;
- * - KVPREFIXO: guardar, ao fim de uma linha do prompt que termina num múltiplo de 2048, os estados de sequência que não
- *   são indexados pela posição (GuardaPrefixoServe) e o estado HOST da posição, e abrir uma requisição seguinte a partir
+ * - KVPREFIXO: guardar, no último múltiplo de 2048 do prompt e perto do fim dele, os estados de sequência que não são
+ *   indexados pela posição (GuardaPrefixoServe) e o estado HOST da posição, e abrir uma requisição seguinte a partir
  *   dele ou de um nó da árvore Radix (retomar_prefixo, retomar_prefixo_externo);
  * - VISAO-PREFILL: publicar, antes da primeira linha de uma requisição com imagens, a origem dos vetores e as posições
  *   do M-RoPE por slot e os vetores (PublicadorMultimodalServe), ligados aos executores do prefill até o `fim`.
@@ -45,6 +46,7 @@
 #include <string>
 #include <vector>
 #include "laco_tokens.h"
+#include "logprobs_host.h"
 #include "estado_vaga_qwen_hip.h"
 #include "draft_prefill_bloco.h"
 #include "multimodal_requisicao.h"
@@ -196,17 +198,27 @@ struct GuardaPrefixoServe {
      */
     virtual void guardar()=0;
     /**
-     * Enfileira no fluxo nulo, sem esperar, a cópia dos estados vivos de uma camada para o banco do prefixo.
+     * Enfileira no fluxo nulo, sem esperar, a cópia de estados vivos de uma camada para o banco do prefixo.
      * @param camada índice da camada do alvo
+     * @param PLE verdadeiro copia o histórico da PLE da camada; falso, os estados da recorrência
+     * @param emEspera verdadeiro copia para o banco de espera, comum às vagas, que promover_espera leva ao da vaga
      * @return void
      * @throws std::runtime_error banco sem cópia por camada ou falha do dispositivo
-     * @llmdoc Guarda no meio de uma linha: o executor do prefill grande a chama uma vez por camada, entre o sub-bloco que
-     *   termina na guarda e o seguinte. As cópias terminam com a cerca do próprio executar.
+     * @llmdoc Guarda no meio de uma linha: o executor do prefill grande a chama quando os estados estão na guarda. As
+     *   cópias terminam com a cerca do próprio executar.
      */
-    virtual void guardar_camada(uint32_t camada) {
-        (void)camada;
+    virtual void guardar_camada(uint32_t camada,bool PLE,bool emEspera) {
+        (void)camada; (void)PLE; (void)emEspera;
         throw std::runtime_error("saved prefix bank without a per-layer copy");
     }
+    /**
+     * Copia o banco de espera para o banco da vaga e espera a cópia.
+     * @return void
+     * @throws std::runtime_error banco sem espera, espera sem estados desta vaga ou falha do dispositivo
+     * @llmdoc A linha que passa pela fronteira de 2048 e pela guarda perto do fim guarda dois prefixos: o primeiro vai ao
+     *   banco da vaga e à árvore Radix, e só então o segundo toma o lugar dele.
+     */
+    virtual void promover_espera() { throw std::runtime_error("saved prefix bank without a waiting copy"); }
     /**
      * Copia o banco do prefixo de volta para os estados vivos, antes do primeiro lançamento da requisição retomada.
      * @return void
@@ -216,15 +228,26 @@ struct GuardaPrefixoServe {
 };
 
 /**
- * Pedido e recibo da guarda do prefixo no meio de uma linha do prefill grande.
- * @llmdoc O laço preenche linhas e banco; o executar copia os estados de cada camada na passagem por G e devolve o que o
- *   HOST precisa para retomar dali: o contexto n-gram e os controles GDN depois de `linhas` tokens.
+ * Recibo de uma guarda do prefixo no meio de uma linha do prefill grande.
+ * @llmdoc O laço preenche `linhas`; o executar devolve o resto, e guardar_prefixo o consome junto com o hidden da linha
+ *   G − 1.
  */
 struct GuardaNoBlocoServe {
     uint32_t linhas=0;                                          ///< tokens da linha antes de G; 0 = sem guarda
-    GuardaPrefixoServe* banco=nullptr;                          ///< banco que recebe os estados
     std::array<int64_t,2> contexto{};                           ///< contexto n-gram depois da linha G − 1
     std::vector<std::vector<std::array<int32_t,3>>> controles;  ///< ControlesGDN::Camada::estado em G
+};
+
+/**
+ * Pedido das guardas do prefixo no meio de uma linha do prefill grande.
+ * @llmdoc O laço preenche o banco e as linhas; o executar copia os estados de cada camada na passagem por cada guarda e
+ *   devolve o que o HOST precisa para retomar dali: o contexto n-gram e os controles GDN depois de `linhas` tokens. Sem a
+ *   fronteira, os estados do fim vão direto ao banco da vaga; com ela, ao de espera.
+ */
+struct GuardasNoBlocoServe {
+    GuardaPrefixoServe* banco=nullptr;  ///< banco que recebe os estados
+    GuardaNoBlocoServe fronteira;       ///< último múltiplo de 2048 do prompt, começo do último sub-bloco; opcional
+    GuardaNoBlocoServe fim;             ///< guarda fina, perto do fim do prompt; obrigatória com a fronteira
 };
 
 /**
@@ -582,6 +605,19 @@ struct ExecutorServe {
         (void)params; (void)n;
     }
     /**
+     * Lê os logits da âncora do último verify lançado com `ParamAmostragemDev::logits_inteiros`.
+     *
+     * @param destino `[elementos]` FP32 no HOST
+     * @param elementos tokens do vocabulário
+     * @return void
+     * @throws std::runtime_error executor sem esse grafo, tamanho fora do contrato ou falha HIP na cópia
+     * @llmdoc Só com o lote do verify concluído e antes de outro lançamento, que pode reusar a arena.
+     */
+    virtual void ler_logits_verify(float* destino,uint64_t elementos) {
+        (void)destino;(void)elementos;
+        throw std::runtime_error("executor without verify logits");
+    }
+    /**
      * Enfileira leitura D2H compacta de 36 B (`verify_argmax[4]`, `verify_bonus`, `verify_saidas[4]`) em uma cópia só.
      *
      * @param destino_36b ponteiro para `AreaFixadaDecodeMTP::verify_argmax` (9 int32 contíguos)
@@ -593,6 +629,86 @@ struct ExecutorServe {
         (void)destino_36b;
         return false;
     }
+    /**
+     * ABERTURA-ANTECIPADA: lança, atrás dos drafts já enfileirados, a parte do próximo verify que não lê o Engram (o
+     * embedding e as camadas antes do PLE).
+     *
+     * @param ancora token da âncora
+     * @param propostas endereço GPU I32 da proposta de cada draft, gravada por lançamentos que já estão na fila
+     * @return bool true se a abertura foi para a fila; false se o executor não a separa do verify
+     * @throws std::runtime_error abertura já na fila ou lançamento recusado
+     * @llmdoc Contrato do chamador: comprimentos e controles GDN do verify já estão na fila, e o próximo lançamento do
+     *   verify leva os mesmos tokens, ou a abertura é descartada (descartar_abertura_verify). A abertura grava o estado
+     *   das camadas GDN antes do PLE como o verify gravaria.
+     */
+    virtual bool antecipar_abertura_verify(int32_t ancora,const std::array<uint64_t,3>& propostas) {
+        (void)ancora;(void)propostas;
+        return false;
+    }
+    /**
+     * VERIFY-ADIANTADO: lança o resto do verify atrás da abertura, antes de o HOST conhecer as propostas.
+     *
+     * @param ancora token da âncora
+     * @param propostas endereço GPU I32 de cada proposta, os mesmos da abertura
+     * @param espelho_i64 endereço GPU de global.token_entrada.i64
+     * @param amostragem sorteio do passo
+     * @param resumo_36b memória fixada que recebe o resumo do verify
+     * @return bool true se o verify foi para a fila; false se o executor não o adianta (nada foi lançado)
+     * @throws std::runtime_error lançamento recusado
+     * @llmdoc Só o Engram depende das propostas no HOST: a gravação dele vai na fila antes do PLE e espera, na GPU, a entrega
+     *   (entregar_engram_adiado). Contrato do chamador: abertura do mesmo passo na fila, publicação do PLE no próprio verify,
+     *   enviar a fila à GPU logo depois (LoteDecodeMTP::marcar_fim), e entregar ou desistir (desistir_engram_adiado) antes de
+     *   esperar por qualquer coisa atrás dele, inclusive cópias do runtime a partir de memória não fixada.
+     */
+    virtual bool adiantar_verify(int32_t ancora,const std::array<uint64_t,3>& propostas,uint64_t espelho_i64,
+                                 const megakernel::amostragem::ParamAmostragemDev& amostragem,void* resumo_36b) {
+        (void)ancora;(void)propostas;(void)espelho_i64;(void)amostragem;(void)resumo_36b;
+        return false;
+    }
+    /**
+     * Lança a gravação do Engram de um bloco cujos tokens o HOST ainda não conhece.
+     * @param tokens quantidade de tokens do bloco
+     * @return void
+     * @throws std::runtime_error executor sem Engram ou os de NivelQuente::abrir_adiada
+     */
+    virtual void abrir_engram_adiado(uint32_t tokens) {
+        (void)tokens;
+        throw std::runtime_error("executor without a deferred Engram write");
+    }
+    /**
+     * Entrega os tokens do bloco à gravação adiada do Engram, e a GPU segue.
+     * @param tokens tokens do bloco, na ordem da requisição
+     * @param contexto dois tokens anteriores ao bloco
+     * @return void
+     * @throws std::runtime_error executor sem Engram ou os de engram::entregar_passo_adiado
+     */
+    virtual void entregar_engram_adiado(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) {
+        (void)tokens;(void)contexto;
+        throw std::runtime_error("executor without a deferred Engram write");
+    }
+    /** Solta a GPU de uma gravação adiada que não vai ter entrega; sem gravação aberta não faz nada. @return void */
+    virtual void desistir_engram_adiado() noexcept {}
+    /**
+     * Diz, com o verify concluído, se a GPU desistiu de esperar a entrega do Engram.
+     * @return bool verdadeiro quando o verify não vale: o PLE não foi publicado, e o passo tem de ser refeito
+     */
+    virtual bool engram_adiado_vencido() const noexcept { return false; }
+    /**
+     * Grava no fluxo do lote as linhas entregues depois do prazo, antes do verify refeito.
+     * @return void
+     * @throws std::runtime_error executor sem Engram ou falha HIP
+     */
+    virtual void regravar_engram_adiado() {
+        throw std::runtime_error("executor without a deferred Engram write");
+    }
+    /** @return const uint32_t* marca de passo anulado na GPU, ou nullptr sem gravação adiada */
+    virtual const uint32_t* engram_anulado_gpu() const noexcept { return nullptr; }
+    /**
+     * Esquece a abertura antecipada: o próximo verify lança a cadeia inteira.
+     * @return int32_t camadas da abertura, a partir da 0: são as que o chamador acerta no controle da GDN
+     * @llmdoc Só estado HOST; a abertura já lançada termina na fila.
+     */
+    virtual int32_t descartar_abertura_verify() noexcept { return 0; }
 };
 
 /** Buffers do programa que o laço escreve ou lê por nome. */
@@ -830,13 +946,13 @@ struct ExecutorPrefillGrandeServe {
     }
     /**
      * Pede que o próximo executar guarde o prefixo no meio da linha.
-     * @param guarda pedido vivo até o retorno do executar, que o preenche
+     * @param guardas pedido vivo até o retorno do executar, que o preenche
      * @return void
      * @throws std::runtime_error executor sem a guarda no meio da linha
      * @llmdoc Vale para um executar só. O padrão recusa, porque a linha teria de terminar na guarda.
      */
-    virtual void definir_guarda_no_bloco(GuardaNoBlocoServe* guarda) {
-        (void)guarda;
+    virtual void definir_guarda_no_bloco(GuardasNoBlocoServe* guardas) {
+        (void)guardas;
         throw std::runtime_error("prefix guard inside a line not implemented in this large prefill executor");
     }
     /**
@@ -991,6 +1107,24 @@ struct LoteDecodeMTP {
      */
     virtual void iniciar()=0;
     /**
+     * Informa o que foi lançado no lote aberto, antes de concluí-lo.
+     * @param assinatura número que só depende das formas lançadas e de quantas vagas foram em cada uma
+     * @return void
+     * @llmdoc Só serve à previsão da espera: lotes de mesma assinatura duram quase o mesmo. O padrão ignora.
+     */
+    virtual void definir_trabalho(uint64_t assinatura) noexcept { (void)assinatura; }
+    /**
+     * Enfileira a marca do fim atrás do que já está na fila e envia tudo ao dispositivo.
+     * @return void
+     * @throws std::runtime_error lançamento ou envio recusado
+     * @llmdoc VERIFY-ADIANTADO: o trabalho do próximo lote já está na fila antes de ele abrir, e a marca vai no mesmo envio. O
+     *   próximo lote concluído ainda aberto a espera, no lugar de lançar outra. Contrato do chamador: nada mais entra na
+     *   fila até essa conclusão, e um passo que sai por exceção antes dela chama esquecer_marca.
+     */
+    virtual void marcar_fim()=0;
+    /** Esquece a marca de marcar_fim que nenhum lote esperou; sem marca não faz nada. @return void */
+    virtual void esquecer_marca() noexcept=0;
+    /**
      * Uma cerca e a auditoria do lote inteiro.
      * @return void
      * @throws std::runtime_error erro de qualquer lançamento do lote ou cerca
@@ -1128,14 +1262,16 @@ class LacoServeMTP {
      * não há linha pendente na GPU: com a requisição aberta, o anterior_ do HOST vale; depois do `fim`, que descarta
      * a linha sem lê-la, o anterior_ fica obsoleto e só volta a valer quando o abrir o zera ou uma retomada
      * (retomar_prefixo, retomar_prefixo_externo) o sobrescreve.
-     * @llmdoc Ligam a linha o mtp_em_lote com drafts unidos (n − 1, no lugar da leitura das quatro linhas para o HOST)
-     *   e o executar_passo_adaptativo_t8 (linha 0, onde o verify T = 8 copia a âncora seguinte). Leem a linha direto
+     * @llmdoc Ligam a linha o mtp_em_lote com drafts unidos (n − 1, no lugar da leitura das quatro linhas para o HOST),
+     *   o atender_passo_decode (linha 0) e o executar_passo_adaptativo_t8 (linha 0, onde o verify T = 8 copia a âncora
+     *   seguinte). Leem a linha direto
      *   na GPU os drafts unidos do passo seguinte, o draft K = 7 do T = 8 neural e o slot da âncora do Prompt Lookup
      *   (gravar_slot_ancora_lookup); com −1 esses mesmos caminhos usam o anterior_, o que vale porque todos rodam
      *   numa linha `mtp`, que exige a requisição aberta. Qualquer outro consumidor do anterior_ chama antes
      *   materializar_anterior, que a lê da GPU com o lote fechado. O buffer só é reescrito pelo verify seguinte.
      */
     int32_t linhaAnteriorNaGPU_=-1;
+    std::vector<float> logitsAncora_;  ///< logits da âncora do último `passo` da geração com log-probabilidades
     /**
      * CABECA-PODADA-DRAFT (conjunto guiado pelo texto): refaz a cauda da cabeça podada dos drafts unidos com os IDs do
      * prompt da requisição.
@@ -1177,6 +1313,8 @@ class LacoServeMTP {
         bool ativos=false;
         int32_t ancora=0;        ///< âncora prevista (último id da resposta)
         int32_t posicao=0;       ///< posição prevista da âncora (proxima_ depois do passo)
+        bool abertura=false;     ///< a abertura do verify também foi para a fila (ABERTURA-ANTECIPADA)
+        std::array<uint64_t,3> propostas{};  ///< endereço GPU de cada proposta, com a abertura na fila
     } antecipados_;
     uint64_t requisicoes_=0;  ///< requisições abertas nesta troca; a última é a identidade passada ao prefill grande
     /**
@@ -1193,7 +1331,7 @@ class LacoServeMTP {
     uint32_t alcanceProximo_=0;
     uint32_t alcanceAberto_=0;
     /**
-     * KVPREFIXO: estado HOST do prefixo guardado na posição G (fim de uma linha do prompt, múltiplo de 2048).
+     * KVPREFIXO: estado HOST do prefixo guardado na posição G (fim ou meio de uma linha do prompt).
      * @llmdoc Junto com o banco do GuardaPrefixoServe, é tudo o que difere entre o estado vivo em G e o de uma
      *   requisição nova que calculasse os mesmos G ids com a mesma partição: controles GDN do alvo M1 (o executor grande
      *   os usa e o verify os copia), contexto n-gram do Engram, hidden alvo da linha G − 1 (anterior do draft-prefill do
@@ -1213,7 +1351,8 @@ public:
 private:
     PrefixoGuardado prefixo_;
     GuardaPrefixoServe* guardaPrefixo_=nullptr;
-    GuardaNoBlocoServe guardaNoBloco_;           ///< guarda no meio da linha atendida, até o guardar_prefixo que a consome
+    GuardasNoBlocoServe guardasNoBloco_;         ///< guardas no meio da linha atendida, até o guardar_prefixo de cada uma
+    bool fimEmEspera_=false;                     ///< os estados da guarda do fim estão no banco de espera
     PoolPaginasQSAServe* poolPaginas_=nullptr;   ///< pool paginado dos caches KV da QSA, comum às vagas
     uint32_t vagaPool_=0;                        ///< índice desta vaga no pool compartilhado
     /**
@@ -1327,7 +1466,7 @@ private:
     /**
      * Confere que o maior índice que um passo vai tocar fica abaixo do alcance declarado no `entrar`.
      * @param maiorPosicao maior posição que o passo grava ou lê nos caches da QSA
-     * @param origem nome do passo, para a mensagem
+     * @param origem nome do passo em inglês, para a mensagem
      * @return void
      * @throws std::runtime_error índice no alcance ou acima dele (o servidor passou do total + máximo declarados)
      * @llmdoc O pool só reserva as páginas do alcance. Com alcance 0 a vaga tem o contexto inteiro e nada se confere.
@@ -1519,6 +1658,21 @@ private:
         });
     }
     /**
+     * Endereço GPU da proposta de cada draft no programa que os lançou.
+     *
+     * @param redraft linhas do re-draft que foram no mesmo lançamento (0 = drafts unidos sem re-draft)
+     * @return std::array<uint64_t,3> endereços I32, na ordem dos drafts
+     * @throws std::runtime_error executor dos drafts sem endereços de dispositivo
+     */
+    std::array<uint64_t,3> enderecos_das_propostas(int32_t redraft) const {
+        const auto ler=[](const auto& programa) {
+            std::array<uint64_t,3> r{};
+            for(size_t j=0;j<3;++j) r[j]=programa.ex.endereco_dispositivo(programa.saidas[j]->buffer);
+            return r;
+        };
+        return redraft ? ler(*unidosRedraft_.at(uint32_t(redraft))) : ler(*unidos_);
+    }
+    /**
      * Conclui o lote com os drafts e confere as propostas.
      *
      * @return std::vector<int32_t> as três propostas, conferidas depois da cerca
@@ -1544,7 +1698,7 @@ private:
      */
     int32_t passo(int32_t token,int32_t posicao) {
         concluir_lote_decode();
-        conferir_alcance(posicao,"passo M1");
+        conferir_alcance(posicao,"single-token step");
         const int32_t id=bloco_prefill_grande({int64_t(token)},posicao);
         concluir_draft_prefill_pendente();
         return id;
@@ -1566,7 +1720,7 @@ private:
      */
     int32_t bloco_prefill_grande(const std::vector<int64_t>& tokens,int32_t posicao,bool pularCabeca=false) {
         if (draftPendente_.ativo) throw std::runtime_error("large MTP block with a previous draft-prefill pending");
-        const size_t primeira = guardaNoBloco_.linhas ? tokens.size()
+        const size_t primeira = guardasNoBloco_.fim.linhas ? tokens.size()
                                                       : prefillGrande_->linhas_primeira_chamada(uint32_t(tokens.size()));
         if (!primeira || primeira > tokens.size()) throw std::runtime_error("invalid large MTP prefill line split");
         const auto paginas = poolPaginas_->tabela_vaga(vagaPool_);
@@ -1579,9 +1733,9 @@ private:
             const int32_t posicaoParte = posicao + int32_t(inicioParte);
             auto subblocos = planejar_subblocos_draft_prefill(parte,posicaoParte,contexto_maximo_,vocab_);
             if (dflash2B1_) dflash2B1_->descarregar_taps_pendentes();
-            if (guardaNoBloco_.linhas) {
+            if (guardasNoBloco_.fim.linhas) {
                 if (parte.size() != tokens.size()) throw std::runtime_error("prefix guard inside a line split in two calls");
-                prefillGrande_->definir_guarda_no_bloco(&guardaNoBloco_);
+                prefillGrande_->definir_guarda_no_bloco(&guardasNoBloco_);
             }
             const auto resultado = prefillGrande_->executar(requisicoes_ - 1,parte,posicaoParte,
                 a1_.gdn,paginas,contexto_,proxima_,pularCabecaParte);
@@ -1756,7 +1910,7 @@ private:
         if(posicao<1 || limite<1 || limite>4 || posicao>=contexto_maximo_)
             throw std::runtime_error("MTP request outside the context/limit");
         validar_token(ancora);
-        conferir_alcance(int64_t(posicao)+ZERAGEM_FOLGA_MTP,"passo MTP");
+        conferir_alcance(int64_t(posicao)+ZERAGEM_FOLGA_MTP,"MTP step");
         const auto transicao=transicao_m1(posicao);
         if(!transicao.cauda_contexto && !transicao.anel_gdn) return mtp_em_lote(ancora,posicao,limite);
         std::fprintf(stderr,"mtp transition_m1 position=%d reason=%s w=%d cap=%d\n",posicao,
@@ -1790,6 +1944,25 @@ private:
         return std::min(bonus+1,limite);
     }
     /**
+     * Avança o estado lógico do HOST depois de um verify M4: GDN, janela n-gram, histórico e posição.
+     *
+     * @param entradas âncora e propostas entregues ao verify
+     * @param n linhas comprometidas, a partir da âncora
+     * @return void
+     * @throws std::runtime_error controle GDN sem par entre as formas
+     * @llmdoc Comum ao passo MTP e ao `passo` da geração. Só estado do HOST: os bancos da GPU já foram gravados pelo verify,
+     *   e a publicação do PLE usa o mesmo n.
+     */
+    void avancar_estado_verify(const std::vector<int64_t>& entradas,int32_t n) {
+        a4_.gdn.depois(std::vector<int32_t>(a4_.gdn.camadas.empty() ? 0 : a4_.gdn.camadas[0].estado.size(),n));
+        sincronizar_gdn(a1_,a4_);
+        for(int32_t j=0;j<n;++j) {
+            contexto_={contexto_[1],entradas[size_t(j)]};
+            historicoTokens_.push_back(int32_t(entradas[size_t(j)]));
+        }
+        proxima_+=n;
+    }
+    /**
      * Fecha o passo MTP no HOST: estado lógico (GDN, janela n-gram, posição, histórico), registro e saídas.
      *
      * @param entradas âncora e propostas entregues ao verify
@@ -1805,13 +1978,7 @@ private:
      */
     std::vector<int32_t> fechar_passo_mtp(const std::vector<int64_t>& entradas,int32_t bonus,std::vector<int32_t> saidas,
                                          int32_t n,int32_t posicao,int32_t limite) {
-        a4_.gdn.depois(std::vector<int32_t>(a4_.gdn.camadas.empty() ? 0 : a4_.gdn.camadas[0].estado.size(),n));
-        sincronizar_gdn(a1_,a4_);
-        for(int32_t j=0;j<n;++j) {
-            contexto_={contexto_[1],entradas[size_t(j)]};
-            historicoTokens_.push_back(int32_t(entradas[size_t(j)]));
-        }
-        proxima_+=n;
+        avancar_estado_verify(entradas,n);
         std::fprintf(stderr,"mtp verificado posicao=%d drafts_aceitos=%d comprometidos=%d limite=%d%s\n",posicao,bonus,n,
                      limite,marca_sequencia_stderr());
         saidas.resize(size_t(n));
@@ -1903,6 +2070,7 @@ private:
      * @param publicarNoVerify true quando n = num_bonus + 1 por construção (limite 4)
      * @param entradasAntecipadas true quando antecipar_drafts_seguintes já enfileirou comprimentos, contexto, inícios
      *   e controles GDN desta âncora (drafts antecipados consumidos)
+     * @param logitsInteiros true quando o chamador vai ler os logits da âncora (ler_logits_verify)
      * @return void
      * @throws std::runtime_error: forma/contexto, Engram, enfileiramento recusado ou falha do dispositivo
      * @llmdoc Token e espelho I64 vão nos argumentos do kernel de entradas; as leituras de argmax, num_bonus e
@@ -1910,11 +2078,28 @@ private:
      *   GPU (HIDDEN-NA-GPU). A gravação Engram vai no stream nulo antes do lançamento, sem parar a GPU
      *   (ENGRAM-FLUXO-DECODE): o lote dos drafts já concluiu e ninguém lê o nível quente em voo.
      */
-    void verificar_em_lote(const std::vector<int64_t>& tokens,int32_t posicao,bool publicarNoVerify,bool entradasAntecipadas) {
+    void verificar_em_lote(const std::vector<int64_t>& tokens,int32_t posicao,bool publicarNoVerify,bool entradasAntecipadas,
+                           bool logitsInteiros) {
         Alvo& a=a4_;
         conferir_bloco_alvo(tokens,posicao);
         if(redraftAdiado_) throw std::runtime_error("verify with a deferred re-draft not consumed by the drafts");
         a.ex.preparar_engram_bloco_no_fluxo(tokens,contexto_);
+        lancar_verify(tokens,posicao,publicarNoVerify,entradasAntecipadas,logitsInteiros);
+    }
+    /**
+     * Lança o verify com o Engram já na fila e espera o fim do lote.
+     *
+     * @param tokens âncora e as três propostas (validadas)
+     * @param posicao posição da âncora
+     * @param publicarNoVerify true quando n = num_bonus + 1 por construção (limite 4)
+     * @param entradasAntecipadas true quando as entradas que não dependem das propostas já estão na fila
+     * @param logitsInteiros true quando o chamador vai ler os logits da âncora
+     * @return void
+     * @throws std::runtime_error: enfileiramento recusado ou falha do dispositivo
+     */
+    void lancar_verify(const std::vector<int64_t>& tokens,int32_t posicao,bool publicarNoVerify,bool entradasAntecipadas,
+                       bool logitsInteiros) {
+        Alvo& a=a4_;
         auto& area=loteDecode_->area();
         std::fill_n(area.verify_token_i32,AreaFixadaDecodeMTP::MAXIMO_TOKEN,0);
         for(size_t j=0;j<tokens.size();++j) { area.verify_token_i32[j]=int32_t(tokens[j]);area.verify_espelho_i64[j]=tokens[j]; }
@@ -1924,7 +2109,8 @@ private:
             constexpr size_t LINHAS=AreaFixadaDecodeMTP::LINHAS_VERIFY;
             if(!entradasAntecipadas) enfileirar_entradas_verify(a);
             a.ex.definir_publicar_no_verify_proximo(publicacaoFundida);
-            const auto amostragem=megakernel::amostragem::montar_param_amostragem(amostragem_,uint64_t(posicao));
+            auto amostragem=megakernel::amostragem::montar_param_amostragem(amostragem_,uint64_t(posicao));
+            amostragem.logits_inteiros=logitsInteiros ? 1u : 0u;
             a.ex.definir_amostragem_proximo(&amostragem,1u);
             a.ex.enfileirar_execucao_com_entradas(
                 {{a.b.token->buffer,area.verify_token_i32,uint32_t(a.b.token->elementos*4)},
@@ -1937,6 +2123,60 @@ private:
             if(publicarNoVerify && !publicacaoFundida) a.ex.enfileirar_publicacao_ple(nullptr);
         });
         loteDecode_->concluir();
+    }
+    /** Solta a GPU da espera do Engram e esquece a marca do fim se o passo sair por exceção antes de esperar o verify. */
+    struct DesistenciaEngram {
+        ExecutorServe& ex;    ///< executor do verify
+        LoteDecodeMTP& lote;  ///< lote do decode
+        /** @llmdoc Depois da entrega e da conclusão do verify não faz nada. */
+        ~DesistenciaEngram() { ex.desistir_engram_adiado();lote.esquecer_marca(); }
+    };
+    /**
+     * VERIFY-ADIANTADO: lança o resto do verify do passo enquanto os drafts antecipados ainda rodam.
+     *
+     * @param ancora último id gerado
+     * @param posicao posição da âncora
+     * @return bool true se o verify foi para a fila, à espera do Engram
+     * @throws std::runtime_error lançamento recusado
+     * @llmdoc Tudo o que o verify lê já está na fila ou é conhecido, menos as linhas do Engram, que dependem das propostas. O
+     *   lançamento do grafo custa mais ao HOST do que a abertura à GPU; adiantado, ele sai do caminho, e a GPU só para se
+     *   a entrega do Engram demorar mais do que a abertura. A marca do fim leva tudo num envio só (LoteDecodeMTP::marcar_fim).
+     */
+    bool adiantar_verify_seguinte(int32_t ancora,int32_t posicao) {
+        if(!a4_.ex.suporta_publicacao_verify_fundida()) return false;
+        const auto amostragem=megakernel::amostragem::montar_param_amostragem(amostragem_,uint64_t(posicao));
+        if(!a4_.ex.adiantar_verify(ancora,antecipados_.propostas,a4_.ex.endereco_dispositivo(a4_.b.token_i64->buffer),amostragem,
+                                   loteDecode_->area().verify_argmax)) return false;
+        try { loteDecode_->marcar_fim(); }
+        catch(...) {
+            a4_.ex.desistir_engram_adiado();
+            throw;
+        }
+        return true;
+    }
+    /**
+     * Entrega o Engram ao verify adiantado e espera o fim dele.
+     *
+     * @param tokens âncora e as três propostas
+     * @param posicao posição da âncora
+     * @return void
+     * @throws std::runtime_error: forma/contexto, Engram ou falha do dispositivo
+     * @llmdoc As leituras do aceite e a publicação do PLE já estão na fila. O lote dos drafts foi concluído pelo chamador.
+     *   Se o HOST ficou parado e a GPU desistiu da espera, o verify é refeito. O KV e os registros da GDN são regravados nas
+     *   mesmas posições; a dobra da GDN, que já entrou nos checkpoints, sai do controle (desfazer_dobra); e o PLE não foi
+     *   publicado, porque a publicação lê a marca de passo anulado.
+     */
+    void concluir_verify_adiantado(const std::vector<int64_t>& tokens,int32_t posicao) {
+        conferir_bloco_alvo(tokens,posicao);
+        if(redraftAdiado_) throw std::runtime_error("verify with a deferred re-draft not consumed by the drafts");
+        a4_.ex.entregar_engram_adiado(tokens,contexto_);
+        enfileirar_no_lote([] {});
+        loteDecode_->concluir();
+        if(!a4_.ex.engram_adiado_vencido()) return;
+        std::fprintf(stderr,"mtp verify repeated position=%d reason=engram_deadline%s\n",posicao,marca_sequencia_stderr());
+        desfazer_dobra(std::numeric_limits<int32_t>::max());
+        a4_.ex.regravar_engram_adiado();
+        lancar_verify(tokens,posicao,true,false,false);
     }
     /**
      * Prompt Lookup com uma vaga: grava o slot posicao − 1 do KV do draft com a âncora e o hidden dela, no lugar do d1
@@ -2130,9 +2370,10 @@ private:
      * @param limite máximo de tokens a comprometer (1..4)
      * @return std::vector<int32_t> os n ids gerados
      * @throws std::runtime_error falha de enfileiramento/conclusão, proposta fora do vocabulário ou CORPO64 incoerente
-     * @llmdoc O HOST precisa das três propostas antes do verify (ids Engram calculados no HOST), por isso há uma
-     *   cerca depois dos drafts. Com limite 4, n = num_bonus + 1 e a publicação vai no lote do verify, sem a escrita do
-     *   bônus (o verify já gravou o mesmo valor no mesmo endereço); senão vai, com o bônus escrito da memória fixada, no
+     * @llmdoc O HOST precisa das três propostas para o Engram do verify (ids calculados no HOST), por isso há uma
+     *   cerca depois dos drafts. Com os drafts antecipados e uma vaga, o verify já está na fila atrás deles e só espera
+     *   essa entrega na GPU (VERIFY-ADIANTADO). Com limite 4, n = num_bonus + 1 e a publicação vai no lote do verify, sem
+     *   a escrita do bônus (o verify já gravou o mesmo valor no mesmo endereço); senão vai, com o bônus escrito da memória fixada, no
      *   lote do re-draft, depois da conferência. O re-draft (n − 1 linhas) fica adiado para o lançamento juntado dos
      *   drafts seguintes (REDRAFT-FUNDIDO, com uma vaga) ou enfileirado avulso: a resposta sai com ele em voo, os
      *   drafts do passo seguinte entram atrás dele na mesma fila, e qualquer linha que não é `mtp` o conclui antes.
@@ -2167,9 +2408,14 @@ private:
                 return executar_passo_adaptativo_t8(ancora,posicao,limite,limite_t8,lk7,usar_df2);
         }
 
-        const bool antecipados=antecipados_.ativos && antecipados_.ancora==ancora && antecipados_.posicao==posicao;
+        // A abertura antecipada só serve ao verify desta vaga sozinha: se outra entrou no passo, os drafts são refeitos.
+        const bool antecipados=antecipados_.ativos && antecipados_.ancora==ancora && antecipados_.posicao==posicao &&
+                               (!antecipados_.abertura || passoSolo_);
         if(antecipados_.ativos && !antecipados) concluir_lote_decode();
+        // Com a abertura na fila, o resto do verify vai atrás dela já: só o Engram espera as propostas no HOST.
+        const bool adiantado=antecipados && antecipados_.abertura && limite==4 && adiantar_verify_seguinte(ancora,posicao);
         antecipados_={};
+        const DesistenciaEngram desistencia{a4_.ex,*loteDecode_};
         if(!antecipados) a4_.ex.antecipar_engram_bloco({int64_t(ancora)},contexto_);
 
         // Prompt Lookup com uma vaga: pula os drafts sempre que há match N-gram exato.
@@ -2199,7 +2445,8 @@ private:
         }
         const std::vector<int64_t> entradas{ancora,propostas[0],propostas[1],propostas[2]};
         const bool publicarNoVerify=limite==4;
-        verificar_em_lote(entradas,posicao,publicarNoVerify,antecipados);
+        if(adiantado) concluir_verify_adiantado(entradas,posicao);
+        else verificar_em_lote(entradas,posicao,publicarNoVerify,antecipados,false);
         const std::vector<int32_t> greedy(area.verify_argmax,area.verify_argmax+AreaFixadaDecodeMTP::LINHAS_VERIFY);
         for(size_t j=0;j<greedy.size();++j) validar_escolha(greedy[j],posicao+int32_t(j));
         const int32_t bonus=area.verify_bonus;
@@ -2254,6 +2501,11 @@ private:
      *   propostas (comprimentos, contexto e inícios do Engram, controles GDN) vão para a memória fixada e para a fila: a
      *   conclusão dos drafts não as espera, e a GPU as copia enquanto o HOST confere as propostas e prepara o Engram.
      *   Nenhum lançamento entre elas e o verify as lê ou escreve.
+     *   ABERTURA-ANTECIPADA: com a vaga sozinha no passo, o embedding e as camadas do verify antes do PLE vão atrás
+     *   dessas entradas, com as propostas copiadas na GPU: só o PLE lê o Engram, então a GPU as calcula enquanto o HOST
+     *   acorda, confere as propostas e prepara o Engram. Ela vai para a placa no envio do verify adiantado
+     *   (adiantar_verify_seguinte), que o `mtp` seguinte lança com os drafts ainda rodando. Com mais vagas não, porque o
+     *   verify vai num programa conjunto e o Prompt Lookup pode trocar as propostas.
      */
     void antecipar_drafts_seguintes(const std::vector<int32_t>& gerados,int32_t limite) {
         if(linhaAnteriorNaGPU_<0 || gerados.empty()) return;
@@ -2275,17 +2527,24 @@ private:
                 if(lk.encontrou && lk.quantidade>=qtdMin) return;
             }
         }
+        const int32_t redraft=redraftAdiado_;  // vai no mesmo lançamento dos drafts, que o zera
         enfileirar_drafts(ancora,posicao-1);
+        bool abertura=false;
+        std::array<uint64_t,3> propostas{};
         try {
             loteDecode_->fechar();
             preencher_entradas_verify(a4_,posicao);
             enfileirar_entradas_verify(a4_);
+            if(passoSolo_) {
+                propostas=enderecos_das_propostas(redraft);
+                abertura=a4_.ex.antecipar_abertura_verify(ancora,propostas);
+            }
         }
         catch(...) {
             try { loteDecode_->concluir(); } catch(...) {}
             throw;
         }
-        antecipados_={true,ancora,posicao};
+        antecipados_={true,ancora,posicao,abertura,propostas};
         a4_.ex.antecipar_engram_bloco({int64_t(ancora)},contexto_);
     }
 public:
@@ -2561,13 +2820,16 @@ public:
      *   ou do anterior_ já fechado pelo concluir (última linha do prompt, caminho do rodar). Nada muda na sequência de
      *   lançamentos da requisição atual: a cópia só lê os estados, com o dispositivo parado. Quando a linha passou por G
      *   (atender_bloco com guardaEm), o executar já copiou os estados para o banco e deixou contexto e controles
-     *   em guardaNoBloco_: aqui só falta o hidden, lido do resíduo ainda cedido, então a chamada vem antes do
-     *   draft-prefill da linha.
+     *   em guardasNoBloco_: aqui só falta o hidden, lido do resíduo ainda cedido, então a chamada vem antes do
+     *   draft-prefill da linha. Com duas guardas na linha, a da fronteira vem primeiro, e a do fim traz os estados do
+     *   banco de espera para o da vaga; entre as duas, o chamador publica a primeira na árvore Radix.
      */
     void guardar_prefixo(int32_t posicao,const std::vector<int32_t>& ids) {
-        const bool noBloco=guardaNoBloco_.linhas!=0;
+        const bool daFronteira=guardasNoBloco_.fronteira.linhas!=0;
+        GuardaNoBlocoServe& pedida=daFronteira ? guardasNoBloco_.fronteira : guardasNoBloco_.fim;
+        const bool noBloco=pedida.linhas!=0;
         const bool posicaoValida=noBloco
-            ? draftPendente_.ativo && draftPendente_.posicao+int32_t(guardaNoBloco_.linhas)==posicao && posicao<proxima_
+            ? draftPendente_.ativo && draftPendente_.posicao+int32_t(pedida.linhas)==posicao && posicao<proxima_
             : posicao==proxima_;
         if (!aberta_ || posicao<=0 || posicao%SUBBLOCO_PREFIXO_GUARDADO || !posicaoValida ||
             ids.size()!=size_t(posicao))
@@ -2576,7 +2838,7 @@ public:
         PrefixoGuardado novo;
         novo.anterior.assign(LARGURA_HIDDEN,0.0f);
         if (noBloco) {
-            prefillGrande_->ler_linha_hidden(guardaNoBloco_.linhas-1,novo.anterior.data(),LARGURA_HIDDEN);
+            prefillGrande_->ler_linha_hidden(pedida.linhas-1,novo.anterior.data(),LARGURA_HIDDEN);
         } else if (draftPendente_.ativo) {
             if (draftPendente_.posicao+int32_t(draftPendente_.tokens)!=posicao || !draftPendente_.tokens)
                 throw std::runtime_error("prefix guard with a pending draft-prefill that does not end at the saved position");
@@ -2586,14 +2848,16 @@ public:
             novo.anterior = anterior_;
         }
         if (!noBloco) guardaPrefixo_->guardar();
+        else if (!daFronteira && fimEmEspera_) guardaPrefixo_->promover_espera();
         novo.posicao = posicao;
         novo.ids = ids;
         novo.assinatura = multimodal_.assinatura(uint32_t(posicao));
         novo.fnv = fnv1a64_prefixo(ids, novo.assinatura);
         if (noBloco) {
-            novo.contexto = guardaNoBloco_.contexto;
-            novo.controles = std::move(guardaNoBloco_.controles);
-            guardaNoBloco_ = GuardaNoBlocoServe{};
+            novo.contexto = pedida.contexto;
+            novo.controles = std::move(pedida.controles);
+            pedida = GuardaNoBlocoServe{};
+            fimEmEspera_ = daFronteira;
         } else {
             novo.contexto = contexto_;
             for (const auto& camada : a1_.gdn.camadas) novo.controles.push_back(camada.estado);
@@ -2902,8 +3166,37 @@ public:
         if(antecipados_.ativos && redraftAdiado_)
             throw std::runtime_error("early drafts with a deferred re-draft outside the launch");
         if(!antecipados_.ativos) liberar_redraft_adiado();
+        if(antecipados_.abertura) descartar_abertura();
         antecipados_={};
         if(loteDecode_->aberto()) loteDecode_->concluir();
+    }
+
+    /**
+     * Desfaz no HOST a abertura antecipada que nenhum verify vai consumir (ABERTURA-ANTECIPADA).
+     * @return void
+     * @throws std::runtime_error controle GDN sem par entre as formas
+     */
+    void descartar_abertura() { desfazer_dobra(a4_.ex.descartar_abertura_verify()); }
+    /**
+     * Acerta o estado lógico da GDN depois de um lançamento do verify que não vai valer.
+     * @param camadas camadas do modelo que o lançamento cobriu, a partir da 0
+     * @return void
+     * @throws std::runtime_error controle GDN sem par entre as formas
+     * @llmdoc O lançamento grava registros e anel nas posições que o próximo passo regrava antes de ler, mas no modo de dobra
+     *   (modo 1) ele já somou os w registros ao checkpoint das camadas GDN. O estado lógico dessas camadas passa ao de depois
+     *   da dobra, sem token aceito: {(ini + w) mod cap, 0, p}. O passo seguinte lê o checkpoint com os mesmos bits que a
+     *   dobra teria em registradores.
+     */
+    void desfazer_dobra(int32_t camadas) {
+        for(auto& camada:a4_.gdn.camadas) {
+            const std::string& nome=a4_.ls[camada.buffer].nome;  // L<LL>.gdn.controle
+            if(std::stoi(nome.substr(1))>=camadas) continue;
+            for(size_t b=0;b<camada.estado.size();++b) {
+                const auto& c=camada.atual.at(b);
+                if(c[2]==1) camada.estado[b]={(c[0]+c[1])%cap_,0,c[3]};
+            }
+        }
+        sincronizar_gdn(a1_,a4_);
     }
 
     /**
@@ -2937,7 +3230,8 @@ public:
      *   do bloco anterior é estacionado, se há banco livre: assim ele só roda depois da resposta do último bloco, fora
      *   do TTFT.
      */
-    std::string atender_bloco(int64_t posicao,const std::vector<int32_t>& tokens_i32,bool pularCabeca,uint32_t guardaEm) {
+    std::string atender_bloco(int64_t posicao,const std::vector<int32_t>& tokens_i32,bool pularCabeca,uint32_t guardaEm,
+                              uint32_t fronteiraEm) {
         const bool recusavel=preparar_linha_prompt(true);
         const std::vector<int64_t> tokens(tokens_i32.begin(),tokens_i32.end());
         validar_recusavel(recusavel,[&] {
@@ -2948,18 +3242,21 @@ public:
             // Com a guarda no meio, o executar confere a partição, que depende dela.
             if(!guardaEm) prefillGrande_->validar_forma(uint32_t(tokens.size()),posicao);
         });
-        if(guardaEm && (guardaNoBloco_.linhas || guardaEm>=tokens.size()))
+        if((guardaEm || fronteiraEm) && (guardasNoBloco_.fim.linhas || guardasNoBloco_.fronteira.linhas ||
+                                         guardaEm>=tokens.size() || fronteiraEm>=guardaEm))
             throw std::runtime_error("prefix guard inside a line outside the contract");
         if(!aberta_) abrir();
         anotar_prompt(tokens);
-        guardaNoBloco_.linhas=guardaEm;
-        guardaNoBloco_.banco=guardaPrefixo_;
+        guardasNoBloco_.fim.linhas=guardaEm;
+        guardasNoBloco_.fronteira.linhas=fronteiraEm;
+        guardasNoBloco_.banco=guardaPrefixo_;
+        fimEmEspera_=false;
         const int32_t id=bloco_prefill_grande(tokens,int32_t(posicao),pularCabeca);
         if(!pularCabeca) return resposta_argmax_prefill(id);
         return id==-1 ? "argmax omitido" : "argmax "+std::to_string(id);
     }
     /**
-     * Atende uma linha `passo`: um token da cauda do prompt ou da geração sem MTP, pelo prefill grande.
+     * Atende uma linha `passo` do prompt: o token que sobra na cauda, pelo prefill grande.
      * @param token token da posição
      * @param posicao posição na requisição
      * @return std::string resposta `argmax <id>[ logprobs=...]`
@@ -2971,10 +3268,63 @@ public:
         const bool recusavel=preparar_linha_prompt(false);
         validar_recusavel(recusavel,[&] { validar_token(token);validar_posicao_prompt(posicao,1); });
         if(!aberta_) abrir();
-        else conferir_alcance(posicao,"passo M1");
+        else conferir_alcance(posicao,"single-token step");
         const std::vector<int64_t> tokens{token};
         anotar_prompt(tokens);
         return resposta_argmax_prefill(bloco_prefill_grande(tokens,posicao));
+    }
+    /**
+     * Atende uma linha `passo` da geração: um token por vez, com log-probabilidades se a requisição as pediu.
+     * @param ancora último id gerado
+     * @param posicao posição da âncora
+     * @return std::string resposta `argmax <id>[ logprobs=...]`
+     * @throws std::runtime_error requisição fechada, posição fora da ordem, logits não finitos ou falha do dispositivo
+     * @llmdoc É o verify do passo MTP, com a âncora repetida no lugar das três propostas e só a linha dela comprometida:
+     *   os kernels, a ordem das somas e o token são os do `mtp_lote`, qualquer que seja o número de tokens por passo. A
+     *   âncora repetida pede os mesmos experts, então as linhas descartadas quase não leem pesos a mais. As propostas não
+     *   passam pelos drafts, cujo KV fica sem os slots da geração; uma requisição que chega aqui não volta ao `mtp_lote`.
+     *   Com log-probabilidades, uma leitura só da cabeça dá o token e os logits (grafo de logits inteiros). As transições
+     *   M1 do mtp (cauda do contexto e anel da GDN) valem aqui também.
+     */
+    std::string atender_passo_decode(int32_t ancora,int32_t posicao) {
+        if(!aberta_) throw std::runtime_error("generation step requires a prefill in the same request");
+        concluir_draft_prefill_pendente();
+        if(posicao!=proxima_ || posicao>=contexto_maximo_) throw std::runtime_error("position out of order in the generation step");
+        validar_token(ancora);
+        conferir_alcance(int64_t(posicao)+ZERAGEM_FOLGA_MTP,"generation step");
+        const auto transicao=transicao_m1(posicao);
+        if(transicao.cauda_contexto || transicao.anel_gdn) {
+            const int32_t id=passo(ancora,posicao);
+            historicoTokens_.push_back(ancora);
+            return resposta_argmax_prefill(id);
+        }
+        concluir_lote_decode();
+        a4_.ex.antecipar_engram_bloco({int64_t(ancora)},contexto_);
+        const std::vector<int64_t> entradas(AreaFixadaDecodeMTP::LINHAS_VERIFY,int64_t(ancora));
+        const bool comLogprobs=amostragem_.logprobs>0u;
+        verificar_em_lote(entradas,posicao,false,false,comLogprobs);
+        auto& area=loteDecode_->area();
+        const std::vector<int32_t> greedy(area.verify_argmax,area.verify_argmax+AreaFixadaDecodeMTP::LINHAS_VERIFY);
+        for(size_t j=0;j<greedy.size();++j) validar_escolha(greedy[j],posicao+int32_t(j));
+        const std::vector<int32_t> saidas(area.verify_saidas,area.verify_saidas+AreaFixadaDecodeMTP::LINHAS_VERIFY);
+        const int32_t n=conferir_CORPO64(entradas,greedy,area.verify_bonus,saidas,1);
+        std::string resposta="argmax "+std::to_string(greedy[0]);
+        if(comLogprobs) {
+            logitsAncora_.resize(size_t(dimensoes_modelo::VOCABULARIO));
+            a4_.ex.ler_logits_verify(logitsAncora_.data(),logitsAncora_.size());
+            resposta+=montar_campo_logprobs(logitsAncora_.data(),logitsAncora_.size(),greedy[0],amostragem_.logprobs);
+        }
+        if(dflash2B1_) {
+            dflash2B1_->sair_ativo_sem_penalidade();
+            dflash2B1_->injetar_contexto_pos_verify(posicao,n);
+        }
+        linhaAnteriorNaGPU_=n-1;
+        enfileirar_no_lote([&] {
+            area.publicacao_bonus=n-1;
+            a4_.ex.enfileirar_publicacao_ple(&area.publicacao_bonus);
+        });
+        avancar_estado_verify(entradas,n);
+        return resposta;
     }
     /**
      * Atende um passo MTP da vaga.

@@ -56,6 +56,9 @@ inline constexpr int HC_LARGURA = HC_RAMOS * OCULTO;
 /** @llmdoc Elementos BF16 entre tokens do banco normado do prefill: os quatro ramos e 256 bytes de folga. HC_LARGURA dá
  *  linhas múltiplas de 4 KiB, que começam todas no mesmo canal de memória; a folga espalha as linhas pelos canais. */
 inline constexpr int PASSO_NORMADO = HC_LARGURA + 128;
+/** @llmdoc Elementos BF16 entre tokens da ativação de entrada da GDN e da QSA no prefill: OCULTO e 256 bytes de folga, pelo
+ *  mesmo motivo. A entrada do MoE, a do mixer final e a cedida à NPU continuam com linhas seguidas. */
+inline constexpr int PASSO_ENTRADA_DENSA = OCULTO + 128;
 /** @llmdoc Linhas da projeção baixa das hyper-connections: o posto mais uma porta por ramo. */
 inline constexpr int HC_LINHAS_BAIXO = HC_POSTO + HC_RAMOS;
 

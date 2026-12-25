@@ -13,7 +13,7 @@ Responsabilidades:
   envoltório comum (`llm_http_server.tools.parse_events`), com interpretador e diagnóstico próprios de cada requisição.
 - Ler as métricas que o motor escreve no stderr da troca (aceitação do MTP e faltas do Engram) e medir no relógio do
   servidor TTFT, prefill, decode e duração.
-- Com `preaquecer_engram` (E16), pedir ao sistema as páginas Engram dos próximos pedaços do prompt
+- Nos modelos com Engram e com o NumPy instalado (E16), pedir ao sistema as páginas Engram dos próximos pedaços do prompt
   (`preaquecimento_engram.py`), só do sufixo efetivo e sem alterar argv, protocolo nem reaproveitamento do KV, por
   vaga (desde antes da abertura da troca quando a requisição a abre).
 - Proteger a carga compartilhada pelo protocolo sempre concluído (prompt inteiro e `fim <s>`), inclusive quando o
@@ -95,7 +95,7 @@ from .bancada_windows import (NOME_GPU, ErroSonda, ErroSondaFechada, PossePOSIX,
 from .cache_trechos import CodificadorMensagens
 from .condutor_lote import CondutorLote, ErroLote, ErroSequenciaLote, conduzir_sequencia, estado_de_lote
 from .paginas_pdf import AVISO_PAGINA_EM_FERRAMENTA, DocumentoPreparado, preparar_pdf
-from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao
+from .preaquecimento_engram import PreaquecimentoEngram, PreaquecimentoRequisicao, pode_preaquecer
 from .prefixo_kv import plano_prefill_reaproveitado
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LOGPROBS_MAXIMO, OPCAO_PREFIXO_LOTE, PREFIXO_POR_VAGA, ROTAS_LOTE,
                              TEMPERATURA_MINIMA_ESTOCASTICA, ErroProtocoloLote, ImagemLinha, RecusaLinha,
@@ -2037,7 +2037,7 @@ def _chave_pedido(pedido: dict) -> str:
 class _PreaquecimentoVaga:
     """Pré-aquecimento Engram (E16) de uma requisição do lote, com a base e o plano que a vaga recebe na admissão.
 
-    @llmdoc Criado por `MotorReal.generate` com `preaquecer_engram` ligado. Quando a requisição vai esperar a
+    @llmdoc Criado por `MotorReal.generate` nos modelos com Engram. Quando a requisição vai esperar a
             abertura de uma troca (nenhum condutor vivo), `antecipar` começa já o pré-aquecimento com a base 0 e o
             plano da base 0, para sobrepor os pedaços 0 e 1 ao preparo da troca.
             Na admissão, `admitir` (o `preaquecer` do `CondutorLote.admitir`, sob a condição do condutor) aproveita o
@@ -2247,8 +2247,7 @@ class MotorReal(Engine):
         """Liga o motor real: lê a configuração e o perfil de vagas e toma a trava da bancada.
 
         @param configuracao caminho de um JSON ou dict com os mesmos nomes dos parâmetros abaixo (os parâmetros
-               explícitos prevalecem); aceita ainda `preaquecer_engram` (booleano, desligado por padrão) e as
-               CHAVES_DE_OUTROS_LEITORES, que não usa.
+               explícitos prevalecem); aceita ainda as CHAVES_DE_OUTROS_LEITORES, que não usa.
         @param compartilhado caminho do registro `compartilhado.json` da carga (obrigatório).
         @param diretorio_trocas pasta onde cada troca ganha seu stderr (tem de ser visível ao residente no Windows).
         @param variaveis_template variáveis do chat template (`enable_thinking`, `reasoning_effort`).
@@ -2277,7 +2276,7 @@ class MotorReal(Engine):
                 residente; a trava é a última coisa tomada, depois de toda conferência. O vigia da cessão não nasce
                 aqui: começa no primeiro `_agendar_liberacao` com política de ociosidade (a partida autenticada do HTTP
                 constrói com `liberar_apos_ocioso_s=None` e só depois aplica a política, então a trava fica com o motor
-                durante a conferência do residente). Com `preaquecer_engram` (E16), o mapa da tabela e as vistas dos
+                durante a conferência do residente). Nos modelos com Engram, o mapa da tabela e as vistas dos
                 shards só abrem na primeira requisição que precisar.
         """
         campos = {}
@@ -2291,7 +2290,7 @@ class MotorReal(Engine):
                       "vagas": vagas, "perfis_vagas": perfis_vagas}
         campos.update({k: v for k, v in explicitos.items() if v is not None})
         conhecidos = set(explicitos) | {"diretorio_trocas", "liberar_apos_ocioso_s", "intervalo_cessao_s",
-                                        "preaquecer_engram", *CHAVES_DE_OUTROS_LEITORES}
+                                        *CHAVES_DE_OUTROS_LEITORES}
         desconhecidos = set(campos) - conhecidos
         if desconhecidos:
             raise ValueError("unknown configuration fields: %s" % ", ".join(sorted(desconhecidos)))
@@ -2329,9 +2328,7 @@ class MotorReal(Engine):
         yarn_fator = float(opcoes_troca.get("yarn_fator", "1.0"))
         conferir_contexto_do_perfil(self.capacidade, self.contexto_max, self.pasta_pesos,
                                     pool_compartilhado=self._motor_nativo != "mistral5", yarn_fator=yarn_fator)
-        self.preaquecer_engram = campos.get("preaquecer_engram", False)
-        if type(self.preaquecer_engram) is not bool:
-            raise ValueError("preaquecer_engram requires a boolean")
+        self._preaquece_engram = pode_preaquecer(self.pasta_pesos)
         self._preaquecimento_engram: PreaquecimentoEngram | None = None
         self._trava_preaquecimento = threading.Lock()
         self._trava_lote = threading.Lock()
@@ -2672,8 +2669,8 @@ class MotorReal(Engine):
                 fila e da resposta HTTP) e por `generate` (antes do `start`, pelo `_prompt_do_pedido`, só quando a
                 conferência não guardou o prompt do mesmo pedido). Preferências de raciocínio, se presentes,
                 valem apenas para este prompt; a chamada forçada as desliga (`variaveis_da_geracao`), e o prefixo
-                dela entra no prompt tokenizado. O plano é o da base 0 com a linha cortada na guarda, usado só pelo
-                pré-aquecimento do Engram: a base e o plano efetivos saem da admissão no condutor. A recusa de contexto
+                dela entra no prompt tokenizado. O plano é o da base 0, usado só pelo pré-aquecimento do Engram:
+                a base e o plano efetivos saem da admissão no condutor. A recusa de contexto
                 cita o contexto por vaga e o número de vagas. As
                 ferramentas preparadas são as deste pedido e voltam no próprio `_PromptPreparado`, sem passar por
                 estado do motor, o que vale igual para cada vaga do lote.
@@ -2821,19 +2818,24 @@ class MotorReal(Engine):
             prompt = self._preparados.pop(chave, None)
         return prompt if prompt is not None else self._preparar_prompt(pedido)
 
-    def _obter_preaquecimento(self) -> PreaquecimentoEngram:
+    def _obter_preaquecimento(self) -> PreaquecimentoEngram | None:
         """Pré-aquecimento Engram do motor (mapa da tabela e vistas dos shards), aberto uma vez.
 
-        @return PreaquecimentoEngram
-        @throws ValueError mapa do checkpoint fora do contrato da `TabelaPLE`; OSError abertura das vistas recusada.
-        @llmdoc Criação tardia, na primeira requisição que precisa (E16): falha aqui é erro de configuração e sobe para
-                essa requisição. Só chamado com `preaquecer_engram` ligado. No lote, várias threads HTTP podem chegar
-                juntas: a criação fica sob uma trava própria (não a do estado, para `state()` não esperar a leitura
-                dos cabeçalhos), e as vistas são compartilhadas por todas as vagas.
+        @return PreaquecimentoEngram | None None com o pré-aquecimento desligado por uma falha de abertura.
+        @llmdoc Criação tardia, na primeira requisição que precisa (E16). Mapa fora do contrato da `TabelaPLE` ou vista
+                recusada desliga o pré-aquecimento até o fim do processo, com um aviso no stderr: o motor lê as mesmas
+                linhas sozinho, e a requisição segue. Só chamado nos modelos com Engram. No lote, várias threads HTTP
+                podem chegar juntas: a criação fica sob uma trava própria (não a do estado, para `state()` não esperar a
+                leitura dos cabeçalhos), e as vistas são compartilhadas por todas as vagas.
         """
         with self._trava_preaquecimento:
-            if self._preaquecimento_engram is None:
-                self._preaquecimento_engram = PreaquecimentoEngram(self.pasta_pesos)
+            if self._preaquece_engram and self._preaquecimento_engram is None:
+                try:
+                    self._preaquecimento_engram = PreaquecimentoEngram(self.pasta_pesos)
+                except Exception as erro:
+                    self._preaquece_engram = False
+                    print("napkin: Engram prewarm is off because the table cannot be opened (%s); long new prompts may "
+                          "start slower" % texto_falha(erro), file=sys.stderr, flush=True)
             return self._preaquecimento_engram
 
     def _fechar_preaquecimento(self) -> None:
@@ -3138,9 +3140,9 @@ class MotorReal(Engine):
                 ser liberada, inclusive com o cliente fora. Falha fatal do condutor encerra a
                 troca pelo caminho de falha e põe o motor em `erro`. A vaga é a primeira livre; com todas ocupadas, a fila do
                 núcleo segura o pedido (ela admite no máximo `capacidade` gerações). A vaga e a base saem da admissão do condutor: o `start` leva a base prevista (`prever_base` no condutor vivo,
-                0 sem condutor) e o `end` leva a efetiva em `real_engine.reused_tokens`. E16 (`preaquecer_engram`,
-                só com linha `bloco` no plano): falha ao abrir o mapa ou as vistas é `error` antes do `start`, com o
-                motor em `error`; sem condutor vivo o pré-aquecimento começa antes de `_garantir_lote` (base 0), senão na
+                0 sem condutor) e o `end` leva a efetiva em `real_engine.reused_tokens`. E16 (modelo com Engram,
+                só com linha `bloco` no plano): falha ao abrir o mapa ou as vistas desliga o pré-aquecimento e não toca a
+                requisição (`_obter_preaquecimento`); sem condutor vivo o pré-aquecimento começa antes de `_garantir_lote` (base 0), senão na
                 admissão (`_PreaquecimentoVaga`); é encerrado no primeiro token e no `finally`, e o recibo vai em
                 `real_engine.engram_prewarm` do `end` (None sem pré-aquecimento). A conclusão crua não passa por
                 `parse_events` e sai com o `TokenizadorCru`; com `cache_prompt` falso, a base prevista e a efetiva são 0.
@@ -3158,17 +3160,10 @@ class MotorReal(Engine):
         with self._trava_lote:
             self._ativas_lote += 1
             self._cancelar_temporizador()
-        if self.preaquecer_engram and any(tamanho > 1 for tamanho in prompt.plano):
-            try:
-                preaquecimento = _PreaquecimentoVaga(self._obter_preaquecimento(), prompt.ids, prompt.plano)
-            except Exception as erro:
-                with self._trava_lote:
-                    self._ativas_lote -= 1
-                self._agendar_liberacao()
-                mensagem = "Engram prewarm: %s" % texto_falha(erro)
-                self._marcar_erro(mensagem)
-                yield {"type": "error", "message": mensagem}
-                return
+        if self._preaquece_engram and any(tamanho > 1 for tamanho in prompt.plano):
+            aquecedor = self._obter_preaquecimento()
+            if aquecedor is not None:
+                preaquecimento = _PreaquecimentoVaga(aquecedor, prompt.ids, prompt.plano)
         inicio = time.perf_counter()
         condutor = sequencia = falha = None
         base_prevista = 0
@@ -3216,7 +3211,7 @@ class MotorReal(Engine):
                     self._metricas_stderr_lote(evento, sessao.ler_stderr(desde_stderr), sequencia.vaga)
                     evento["real_engine"] = {"mode": MODO_LOTE, "switch": self._detalhe["switch"],
                                             "setup_ms": preparo_ms, "reused_tokens": sequencia.base}
-                    if self.preaquecer_engram:
+                    if self._preaquece_engram:
                         evento["real_engine"]["engram_prewarm"] = (
                             preaquecimento.encerrar() if preaquecimento is not None else None)
                 yield evento

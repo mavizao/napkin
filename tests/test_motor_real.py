@@ -94,8 +94,8 @@ def gravar_perfil(pasta: Path, vagas: int, contexto: int, argv: list[str] | None
 # Linhas reais do stderr de uma captura, cortadas, com o sufixo da vaga; a última é de outra vaga.
 LINHAS_REAIS = """\
 serve MTP pronto k=3 prefill_formas=0 prefill_grande=2048 redraft_formas=11 cabeca_draft=inteira cap=16
-engram_leitura_linhas requisicao=0 posicao=0 faltas=24303 fatias=16 escopo=thread_auxiliar_preparar_com_plano_e_linhas seq=1
-engram_leitura_linhas requisicao=0 posicao=2048 faltas=16831 fatias=16 escopo=thread_auxiliar_preparar_com_plano_e_linhas seq=1
+engram_leitura_linhas requisicao=0 posicao=0 faltas=24303 lotes=16 escopo=thread_auxiliar_preparar_com_plano_e_linhas seq=1
+engram_leitura_linhas requisicao=0 posicao=2048 faltas=16831 lotes=16 escopo=thread_auxiliar_preparar_com_plano_e_linhas seq=1
 mtp verificado posicao=8000 drafts_aceitos=1 comprometidos=2 limite=4 seq=1
 mtp verificado posicao=8002 drafts_aceitos=3 comprometidos=4 limite=4 seq=1
 mtp verificado posicao=9000 drafts_aceitos=2 comprometidos=3 limite=4 seq=0

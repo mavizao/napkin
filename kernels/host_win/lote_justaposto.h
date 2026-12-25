@@ -302,6 +302,7 @@ public:
     /** @copydoc ExecutorServe::zerar @llmdoc Direto ao executor B1: cópia enfileirada no fluxo nulo. */
     void zerar(uint32_t buffer) override { alias_.zerar(buffer); }
     void ler(uint32_t buffer,void* dados,uint64_t bytes) override;
+    void ler_logits_verify(float* destino,uint64_t elementos) override;
     void preparar_engram_bloco_no_fluxo(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) override;
     /** @copydoc ExecutorServe::antecipar_engram_bloco @llmdoc Ao mesmo executor do preparo, que a espera. */
     void antecipar_engram_bloco(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) override {
@@ -323,6 +324,25 @@ public:
     void definir_publicar_no_verify_proximo(bool ativo) noexcept override;
     void definir_amostragem_proximo(const megakernel::amostragem::ParamAmostragemDev* params,size_t n) noexcept override;
     bool enfileirar_leitura_resumo_verify(void* destino_36b) override;
+    /**
+     * @copydoc ExecutorServe::antecipar_abertura_verify
+     * @llmdoc Direto ao executor B1, atrás do lote real já fechado: o laço só antecipa e só consome com esta vaga sozinha
+     *   no passo, quando o verify também vai pelo B1.
+     */
+    bool antecipar_abertura_verify(int32_t ancora,const std::array<uint64_t,3>& propostas) override {
+        return alias_.antecipar_abertura_verify(ancora,propostas);
+    }
+    bool adiantar_verify(int32_t ancora,const std::array<uint64_t,3>& propostas,uint64_t espelho_i64,
+                         const megakernel::amostragem::ParamAmostragemDev& amostragem,void* resumo_36b) override;
+    void entregar_engram_adiado(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) override;
+    /** @copydoc ExecutorServe::desistir_engram_adiado @llmdoc Direto ao executor B1. */
+    void desistir_engram_adiado() noexcept override { alias_.desistir_engram_adiado(); }
+    /** @copydoc ExecutorServe::engram_adiado_vencido @llmdoc Direto ao executor B1. */
+    bool engram_adiado_vencido() const noexcept override { return alias_.engram_adiado_vencido(); }
+    /** @copydoc ExecutorServe::regravar_engram_adiado @llmdoc Direto ao executor B1: a vaga está sozinha no passo. */
+    void regravar_engram_adiado() override { alias_.regravar_engram_adiado(); }
+    /** @copydoc ExecutorServe::descartar_abertura_verify @llmdoc Direto ao executor B1. */
+    int32_t descartar_abertura_verify() noexcept override { return alias_.descartar_abertura_verify(); }
 
 private:
     friend class CoordenadorLote;
@@ -351,6 +371,8 @@ public:
     void iniciar() override;
     void concluir() override;
     void fechar() override;
+    void marcar_fim() override;
+    void esquecer_marca() noexcept override;
     /** @return bool lote desta vaga aberto @llmdoc Só estado HOST do procurador. */
     bool aberto() const override { return aberto_; }
     /** @return AreaFixadaDecodeMTP& memória fixada desta vaga @llmdoc Viva enquanto o coordenador existir. */
@@ -500,6 +522,13 @@ public:
     }
     /** @return uint32_t N @llmdoc Só leitura. */
     uint32_t sequencias() const noexcept { return n_; }
+    /**
+     * Diz se a rodada em curso tem uma vaga só.
+     * @return bool verdadeiro com uma tarefa na rodada
+     * @llmdoc Então o verify dela vai pelo executor B1 (lancar_sozinho): os programas conjuntos têm duas partes ou mais, e as
+     *   conclusões injetadas das outras vagas não lançam verify.
+     */
+    bool rodada_sozinha() const noexcept { return rodadaSozinha_; }
 
     /**
      * Uma rodada: cada tarefa roda na thread da sua sequência, em revezamento, até todas terminarem.
@@ -516,6 +545,7 @@ public:
         std::vector<std::shared_ptr<Resultado>> rs;
         for(const auto& t:tarefas)
             if(t.seq>=n_ || !vistas.insert(t.seq).second || !t.f) throw std::runtime_error("round with a repeated sequence or one outside the batch");
+        rodadaSozinha_=tarefas.size()==1u;
         for(const auto& t:tarefas) rs.push_back(postar(t.seq,t.f));
         std::exception_ptr erro;
         try {
@@ -616,6 +646,8 @@ private:
     std::vector<std::shared_ptr<Resultado>> injetadas_;
     std::vector<uint64_t> tabela_pendente_;  ///< por vaga: passo da tabela do Engram preparada e ainda não lançada, ou SEM_PASSO
     bool real_aberto_=false, real_fechado_=false;
+    bool rodadaSozinha_=false;               ///< a rodada em curso tem uma tarefa só
+    uint64_t trabalhoReal_=0;                ///< assinatura das formas lançadas no lote real (LoteDecodeMTP::definir_trabalho)
     std::set<std::string> formas_aguardam_;  ///< formas seguradas enquanto as de formas_adiantam_ lançam
     std::set<std::string> formas_adiantam_;  ///< formas que vão antes das seguradas
 
@@ -795,6 +827,8 @@ private:
             else it->push_back(f);
         }
         for(const auto& g:grupos) {
+            // Mistura do FNV-1a de 64 bits: a ordem dos grupos e o tamanho de cada um entram na assinatura.
+            trabalhoReal_=((trabalhoReal_^std::hash<std::string>{}(g[0]->pedido->origem->forma_))*1099511628211ull^g.size())*1099511628211ull;
             std::vector<std::pair<uint32_t,std::string>> chave;
             for(auto* f:g) chave.emplace_back(f->seq,f->pedido->origem->forma_);
             if(const auto it=conjuntos_.find(chave);it!=conjuntos_.end()) { lancar_conjunto(it->second,g);continue; }
@@ -851,6 +885,7 @@ private:
      * @throws std::runtime_error: erro do lote real
      */
     void concluir_real() {
+        real_.definir_trabalho(std::exchange(trabalhoReal_,0u));
         real_.concluir();
         real_aberto_=real_fechado_=false;
         for(auto& l:lotes_) l->no_real_=false;
@@ -910,8 +945,33 @@ private:
 inline void ExecutorSequenciaLote::ler(uint32_t buffer,void* dados,uint64_t bytes) {
     c_.exigir_lote_fechado();alias_.ler(buffer,dados,bytes);
 }
+/**
+ * @copydoc ExecutorServe::ler_logits_verify
+ * @llmdoc Só vale para o lançamento sozinho da vaga (o `passo`), que vai ao executor B1 dela.
+ */
+inline void ExecutorSequenciaLote::ler_logits_verify(float* destino,uint64_t elementos) {
+    c_.exigir_lote_fechado();alias_.ler_logits_verify(destino,elementos);
+}
 inline void ExecutorSequenciaLote::preparar_engram_bloco_no_fluxo(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) {
     c_.preparar_engram_guardado(seq_,[&] { alias_.preparar_engram_bloco_no_fluxo(tokens,contexto); });
+}
+/**
+ * @copydoc ExecutorServe::adiantar_verify
+ * @llmdoc Direto ao executor B1, só com a vaga sozinha na rodada e o lote real fechado: a conclusão dos drafts espera então o
+ *   evento deles. Com o lote real aberto ela esperaria a fila inteira, que está parada até a entrega do Engram.
+ */
+inline bool ExecutorSequenciaLote::adiantar_verify(int32_t ancora,const std::array<uint64_t,3>& propostas,uint64_t espelho_i64,
+                                                   const megakernel::amostragem::ParamAmostragemDev& amostragem,void* resumo_36b) {
+    if(!c_.rodada_sozinha() || !c_.real_fechado_) return false;
+    return alias_.adiantar_verify(ancora,propostas,espelho_i64,amostragem,resumo_36b);
+}
+/**
+ * @copydoc ExecutorServe::entregar_engram_adiado
+ * @llmdoc O verify que lê a tabela já está na fila atrás da gravação: depois da entrega não sobra tabela pendente a proteger.
+ */
+inline void ExecutorSequenciaLote::entregar_engram_adiado(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) {
+    c_.preparar_engram_guardado(seq_,[&] { alias_.entregar_engram_adiado(tokens,contexto); });
+    c_.marcar_tabela(seq_,engram::NivelQuente::SEM_PASSO);
 }
 inline void ExecutorSequenciaLote::enfileirar_execucao() { c_.lancar(*this,nullptr,nullptr); }
 inline void ExecutorSequenciaLote::enfileirar_execucao_com_entradas(const EscritaImediataMTP (&escritas)[2],const CopiaDispositivoMTP& copia) {
@@ -931,17 +991,17 @@ inline void ExecutorSequenciaLote::enfileirar_publicacao_ple(const int32_t* bonu
 }
 /**
  * @copydoc ExecutorServe::suporta_publicacao_verify_fundida
- * @llmdoc Só com uma vaga: em N >= 2 o lançamento pode ir a um programa conjunto no lugar do executor B1.
+ * @llmdoc Só com a vaga sozinha na rodada: com mais, o lançamento pode ir a um programa conjunto no lugar do executor B1.
  */
 inline bool ExecutorSequenciaLote::suporta_publicacao_verify_fundida() const noexcept {
-    return c_.sequencias()==1u && alias_.suporta_publicacao_verify_fundida();
+    return c_.rodada_sozinha() && alias_.suporta_publicacao_verify_fundida();
 }
 /**
  * @copydoc ExecutorServe::definir_publicar_no_verify_proximo
- * @llmdoc Repassado ao executor B1 só com uma vaga, onde todo lançamento vai direto a ele.
+ * @llmdoc Repassado ao executor B1 só com a vaga sozinha na rodada, quando o verify vai por ele.
  */
 inline void ExecutorSequenciaLote::definir_publicar_no_verify_proximo(bool ativo) noexcept {
-    if(c_.sequencias()==1u) alias_.definir_publicar_no_verify_proximo(ativo);
+    if(c_.rodada_sozinha()) alias_.definir_publicar_no_verify_proximo(ativo);
 }
 /**
  * @copydoc ExecutorServe::definir_amostragem_proximo
@@ -953,10 +1013,10 @@ inline void ExecutorSequenciaLote::definir_amostragem_proximo(const megakernel::
 }
 /**
  * @copydoc ExecutorServe::enfileirar_leitura_resumo_verify
- * @llmdoc Repassado ao executor B1 só com uma vaga; em N >= 2 devolve false para as três leituras padrão.
+ * @llmdoc Repassado ao executor B1 só com a vaga sozinha na rodada; com mais, devolve false para as três leituras padrão.
  */
 inline bool ExecutorSequenciaLote::enfileirar_leitura_resumo_verify(void* destino_36b) {
-    return c_.sequencias()==1u && alias_.enfileirar_leitura_resumo_verify(destino_36b);
+    return c_.rodada_sozinha() && alias_.enfileirar_leitura_resumo_verify(destino_36b);
 }
 
 /**
@@ -992,13 +1052,24 @@ inline void LoteSequenciaDecode::fechar() {
     c_.real_.fechar();c_.real_fechado_=true;
 }
 /**
+ * @copydoc LoteDecodeMTP::marcar_fim
+ * @throws std::logic_error: outra vaga na rodada, que poderia lançar depois da marca
+ * @llmdoc Direto ao lote real, só com a vaga sozinha na rodada.
+ */
+inline void LoteSequenciaDecode::marcar_fim() {
+    if(!c_.rodada_sozinha()) throw std::logic_error("early end mark with another sequence in the round");
+    c_.real_.marcar_fim();
+}
+/** @copydoc LoteDecodeMTP::esquecer_marca @llmdoc Só a vaga sozinha na rodada deixa marca: com mais, não há o que esquecer. */
+inline void LoteSequenciaDecode::esquecer_marca() noexcept { c_.real_.esquecer_marca(); }
+/**
  * Plano textual do lote: o que o protocolo sabe do prefill de cada vaga e os ganchos do HOST.
- * @llmdoc O prefixo do prompt vai em linhas `bloco` e a cauda num `bloco` (16 tokens ou mais) ou em `passo`. A linha que
- *   cruzaria o último múltiplo de 2048 do prompt termina nele, e a vaga guarda o prefixo até ali depois da resposta
- *   dessa linha. A linha que termina o prompt guarda também o prefixo perto do fim dele, com o executor copiando os
- *   estados no meio da linha, e a volta da conversa recomeça dali (guarda_do_prompt, tokens_linha). Todo gancho é
- *   obrigatório, menos os da NPU (os quatro juntos, só com a sessão E3) e os de imagem (ler_pixels e torre_visao, só
- *   com imagem_linhas_max).
+ * @llmdoc O prompt vai em linhas `bloco`, e a cauda de menos de 16 tokens em `passo` (tokens_linha). A linha que termina o
+ *   prompt guarda o prefixo perto do fim dele, com o executor copiando os estados no meio da linha, e a volta da conversa
+ *   recomeça dali (guarda_do_prompt). O último múltiplo de 2048 do prompt também fica guardado, para o pedido que divide só
+ *   o começo: no fim da linha que termina nele ou no meio da linha final, que leva os blocos cheios e a cauda juntos para
+ *   ler os pesos dos especialistas uma vez só (fronteira_na_linha). Todo gancho é obrigatório, menos os da NPU (os quatro
+ *   juntos, só com a sessão E3) e os de imagem (ler_pixels e torre_visao, só com imagem_linhas_max).
  *   Ganchos Radix: o `entrar` aceito pela árvore fixa o nó (radix_fixar), e a fixação é solta (radix_soltar) logo depois
  *   do radix_restaurar da primeira linha ou na recusa que zera a vaga antes dele.
  */
@@ -1058,14 +1129,16 @@ struct PlanoTextoLote {
      * @param base prefixo reaproveitado
      * @return uint32_t tokens de uma linha `bloco`, ou 1 para um `passo`
      * @throws Não lança.
-     * @llmdoc Mesma conta de `plano_prefill_reaproveitado` do servidor. Com base múltipla de BLOCO (ou 0), a linha que
-     *   cruzaria o último múltiplo de BLOCO termina nele e a cauda vai sozinha, em `passo` abaixo de CAUDA_MINIMA: as mesmas
-     *   linhas, com os mesmos bits, do prompt lido desde o começo. Com a base na guarda fina, as linhas vão cheias, e a
-     *   penúltima cede BLOCO tokens quando a última ficaria sem lugar para a guarda.
+     * @llmdoc Mesma conta de `plano_prefill_reaproveitado` do servidor. Com base múltipla de BLOCO (ou 0), as linhas
+     *   começam em múltiplos de BLOCO: o MoE decide a rota de cada especialista por segmento de BLOCO tokens, então o
+     *   prompt dá os mesmos bits em qualquer divisão dessas. A cauda de LINHA_COM_GUARDA tokens ou mais vai na mesma linha
+     *   dos blocos cheios que couberem; a menor vai sozinha, em `passo` abaixo de CAUDA_MINIMA. Com a base na guarda fina,
+     *   as linhas vão cheias, e a penúltima cede BLOCO tokens quando a última ficaria sem lugar para a guarda.
      */
     uint32_t tokens_linha(uint32_t consumidos,uint32_t total,uint32_t base) const noexcept {
         const uint32_t cheio=total/BLOCO*BLOCO,resta=total-consumidos;
         if(base%BLOCO==0) {
+            if(total-cheio>=LINHA_COM_GUARDA) return std::min(capacidade_bloco,resta);
             if(consumidos<cheio) return std::min(capacidade_bloco,cheio-consumidos);
             return resta<CAUDA_MINIMA ? 1u : resta;
         }
@@ -1086,19 +1159,33 @@ struct PlanoTextoLote {
         return consumidos+linhas==total && guarda<total && guarda>=consumidos+SUBBLOCO_MINIMO ? guarda-consumidos : 0u;
     }
     /**
+     * Tokens da linha antes da última fronteira de BLOCO do prompt, quando a linha passa por ela e pela guarda fina.
+     * @param consumidos tokens do prompt antes da linha
+     * @param linhas tokens da linha
+     * @param total tokens do prompt
+     * @param base prefixo reaproveitado
+     * @return uint32_t 0 quando a linha começa na fronteira ou depois dela, ou não tem as duas guardas
+     * @throws Não lança.
+     * @llmdoc Mesma conta de `fronteira_na_linha` do servidor. Só existe com base múltipla de BLOCO, e então a fronteira é o
+     *   começo do último sub-bloco da linha, que o executor confere.
+     */
+    static uint32_t fronteira_na_linha(uint32_t consumidos,uint32_t linhas,uint32_t total,uint32_t base) noexcept {
+        const uint32_t cheio=total/BLOCO*BLOCO;
+        return base%BLOCO==0 && cheio>consumidos && guarda_na_linha(consumidos,linhas,total,base) ? cheio-consumidos : 0u;
+    }
+    /**
      * Fim dos sub-blocos cheios do prompt, os que a NPU recebe.
      * @param total tokens do prompt
      * @param base prefixo reaproveitado
      * @return uint32_t base mais BLOCO por sub-bloco cheio, pela partição do executor
      * @throws Não lança.
-     * @llmdoc Sobra de menos de SUBBLOCO_MINIMO linhas até a guarda fina toma linhas do sub-bloco cheio anterior
-     *   (inicio_subbloco_M8B), que deixa de ser cheio.
+     * @llmdoc O último sub-bloco com menos de SUBBLOCO_MINIMO linhas toma linhas do cheio anterior
+     *   (particionar_na_guarda_M8B), que deixa de ser cheio.
      */
     static uint32_t fim_blocos_cheios(uint32_t total,uint32_t base) noexcept {
         if(base%BLOCO==0) return total/BLOCO*BLOCO;
-        const uint32_t guarda=guarda_do_prompt(total,base);
-        if(!guarda) return base;
-        const uint32_t cheios=(guarda-base)/BLOCO,sobra=(guarda-base)%BLOCO;
+        if(!guarda_do_prompt(total,base)) return base;
+        const uint32_t cheios=(total-base)/BLOCO,sobra=(total-base)%BLOCO;
         return base+(cheios-(cheios && sobra && sobra<SUBBLOCO_MINIMO ? 1u : 0u))*BLOCO;
     }
     /**
@@ -1150,7 +1237,7 @@ inline std::string ler_reaproveitamento_lote(const std::string& campos,uint64_t&
  *     ela guardou, ou de um nó da árvore Radix, conferido (posição e hash) antes de qualquer mudança (divergência =
  *     `recusado_seq`); a primeira linha retoma o prefixo antes de ser atendida. Sem `reaproveitar`, a primeira linha
  *     aceita descarta o prefixo anterior da vaga. A linha do prompt que termina na guarda G (último múltiplo de 2048,
- *     acima da base) guarda o prefixo da vaga depois da resposta, antes da linha seguinte.
+ *     acima da base) ou passa pelas guardas do fim guarda o prefixo da vaga depois da resposta, antes da linha seguinte.
  *   - VISAO-PREFILL (só com imagem_linhas_max): `imagem <s> <inicio> <t> <h> <w> <hash> pixels <seção> <deslocamento>
  *     <bytes>`, que a torre de visão transforma em vetores, ou `... prefixo`, sem dado, para a imagem inteira antes da
  *     base G → `imagem <s> <linhas>`, entre o `entrar` e a primeira linha do prompt, uma por imagem em ordem de slot. A
@@ -1159,7 +1246,8 @@ inline std::string ler_reaproveitamento_lote(const std::string& campos,uint64_t&
  *     devolve a vaga a livre; `imagem` depois da primeira linha é recusada sem mudar nada.
  *   - `bloco <s> <posição> <ids...>` → `argmax <s> <id|omitido>`: linha do prompt da vaga (`omitido` nos blocos
  *     intermediários, sem cabeça).
- *   - `passo <s> <id> <posição>` → `argmax <s> <id>`: cauda do prompt (ou passo sem MTP depois dele).
+ *   - `passo <s> <id> <posição>` → `argmax <s> <id>`: cauda do prompt, pelo prefill grande, ou um token da geração, pelo
+ *     verify do `mtp_lote` com uma linha comprometida.
  *   - log-probabilidades: com `logprobs=<k>` (1 a 20) no `entrar`, todo `argmax <s> <id>` da vaga termina em
  *     ` logprobs=<id>:<lp>,<id1>:<lp1>,...` (o token devolvido e os k mais prováveis, sem temperatura nem cortes); o
  *     condutor gera por `passo`, porque o `mtp_lote` não devolve logits.
@@ -1661,7 +1749,8 @@ private:
      *   aceitar a linha, e a recusa o deixa intacto. A linha `bloco` que termina na guarda G (acima da base) guarda o
      *   prefixo [0, G) na tarefa do `depois`, logo depois do draft-prefill da linha e antes da linha seguinte. A linha
      *   que tem a guarda fina no meio copia os estados durante o alvo; o `depois` completa o estado HOST antes do
-     *   draft-prefill, que consome o resíduo, e publica o nó Radix depois dele.
+     *   draft-prefill, que consome o resíduo, e publica o nó Radix depois dele. Se ela passa também pela última fronteira
+     *   de 2048, o `depois` guarda e publica antes o prefixo da fronteira, que fica só na árvore.
      *   VAGA-SOZINHA: a tarefa da linha libera o estacionamento do laço só se a vaga é a única aberta. Nessa vaga, a linha
      *   `bloco` que não termina o prompt e cujas linhas `bloco` restantes cabem nos bancos deixa o draft pendente, e o
      *   `depois` só guarda o prefixo, se a linha termina em G (guardar_prefixo lê então o hidden G − 1 do resíduo cedido);
@@ -1701,9 +1790,12 @@ private:
         const bool pularCabeca=v.consumidos+linha.avancar<v.total;
         /// Tokens da linha antes da guarda fina, quando ela a tem no meio.
         const uint32_t guardaEm=bloco ? PlanoTextoLote::guarda_na_linha(v.consumidos,linha.avancar,v.total,v.base) : 0u;
+        /// Tokens da linha antes da última fronteira de 2048 do prompt, quando ela passa pelas duas guardas.
+        const uint32_t fronteiraEm=bloco ? PlanoTextoLote::fronteira_na_linha(v.consumidos,linha.avancar,v.total,v.base) : 0u;
         const auto atender_no_laco=[&] {
-            return bloco ? laco->atender_bloco(posicaoBloco,linha.tokens,pularCabeca,guardaEm)
-                         : laco->atender_passo(linha.passo.token,linha.passo.posicao);
+            return bloco ? laco->atender_bloco(posicaoBloco,linha.tokens,pularCabeca,guardaEm,fronteiraEm)
+                 : linha.avancar ? laco->atender_passo(linha.passo.token,linha.passo.posicao)
+                                 : laco->atender_passo_decode(linha.passo.token,linha.passo.posicao);
         };
         const bool retomar=recusavel && v.base;             ///< abre a requisição no prefixo guardado
         const bool retomarRadix=retomar && v.radixExterno;  ///< retomada pela árvore Radix
@@ -1764,6 +1856,8 @@ private:
             if(v.ids.size()<posGuarda) throw std::runtime_error("slot ids shorter than the prefix guard");
             idsGuarda.assign(v.ids.begin(),v.ids.begin()+posGuarda);
         }
+        const std::vector<int32_t> idsFronteira(v.ids.begin(),
+            v.ids.begin()+(fronteiraEm ? ptrdiff_t(posicaoBloco)+ptrdiff_t(fronteiraEm) : 0));
         // VAGA-SOZINHA: na linha `bloco` que não termina o prompt da vaga sozinha, e só quando as linhas `bloco` que ainda
         // faltam cabem nos bancos (cada uma estaciona o draft da anterior), o draft-prefill fica pendente; o `depois` só
         // guarda o prefixo, se a linha termina em G, lendo o hidden G − 1 do resíduo ainda cedido (o caminho das linhas
@@ -1785,11 +1879,15 @@ private:
             return "argmax "+std::to_string(vaga)+r.substr(6);
         }
         if(donoAdiado_==vaga) donoAdiado_=SEM_DONO;  // a conclusão do draft abaixo leva estacionados e pendente
-        depois=[this,laco,vaga,guardar,guardaNoMeio=guardaEm!=0,posGuarda,idsGuarda,concluirNPU] {
+        depois=[this,laco,vaga,guardar,guardaNoMeio=guardaEm!=0,posGuarda,idsGuarda,idsFronteira,concluirNPU] {
             if(concluirNPU) plano_.concluir_NPU(vaga);
-            c_.rodar({{vaga,[this,laco,vaga,guardar,guardaNoMeio,posGuarda,&idsGuarda] {
+            c_.rodar({{vaga,[this,laco,vaga,guardar,guardaNoMeio,posGuarda,&idsGuarda,&idsFronteira] {
                 if(guardaNoMeio) {
                     c_.exigir_lote_fechado();
+                    if(!idsFronteira.empty()) {
+                        laco->guardar_prefixo(int32_t(idsFronteira.size()),idsFronteira);
+                        plano_.radix_guardar(vaga,false);
+                    }
                     laco->guardar_prefixo(int32_t(posGuarda),idsGuarda);
                 }
                 laco->concluir_draft_prefill_pendente();

@@ -8,33 +8,22 @@
  * com o token como operando A).
  * @package megakernel.native.gfx1151.f4_moe_grande
  * @llmdoc Reusa desquantização e operandos WMMA da F3. Kernel separado do
- *   persistente: a LDS de 20480 bytes não ocupa a arena compartilhada de F1.
- *   O caminho WMMA anda em etapas de um grupo K32 com dois buffers de 64 linhas
- *   na LDS (passo de 80 B por linha: as 16 linhas de cada ds_load_b128 caem em
- *   bancos distintos). Na etapa s saem primeiro as cargas da ativação e dos pesos
- *   da etapa s+1; o WMMA da etapa s roda com elas em voo; a ativação seguinte só
- *   é gravada no outro buffer depois do WMMA, e uma barreira só de LDS fecha a
- *   etapa sem drenar as cargas globais. O token é o operando A do WMMA e o peso o
- *   operando B: cada lane acumula um canal só, com uma escala E8M0 por grupo, e
- *   as gravações saem em 32 B contíguos por meia onda. O corpo WMMA é instanciado
- *   por número de ladrilhos (1..4). A CTA da porta tem oito ondas (256 threads)
- *   e cada item cobre 128 canais de saída, 16 por onda: a reunião da ativação é
- *   feita uma vez para os 128 canais, então a ativação da faixa é lida 5 vezes.
- *   A porta larga anda em pares de etapas K32: na etapa ímpar de cada par saem
- *   juntas as cargas do par seguinte inteiro, a ativação por linha inteira de
- *   128 B por token (8 lanes por linha) e o peso com a meia onda baixa no grupo
- *   par e a alta no ímpar (os 32 B seguidos da mesma linha do leiaute L8); a
- *   etapa par não pede nada e não tem barreira. Com 1 ou 2 ladrilhos a LDS
- *   cabe mais pares: a larga anda em superetapas de 4 ou 2 pares, com dois
- *   conjuntos de buffers de etapa de LADRILHOS*16 linhas, e uma só barreira
- *   publica a ativação de todos os pares da superetapa seguinte (cada par ainda
- *   pede a sua na própria etapa ímpar). Na etapa par cada meia onda tira
- *   os bytes altos FP16 só do grupo que pediu (6 VALU por palavra) e recebe, por
- *   v_permlanex16, os da outra meia onda e o código; os pares FP16 de cada etapa
- *   saem de v_perm_b32 com seletor por meia onda (4 por palavra), então o operando
- *   B de cada etapa é o mesmo de antes. Quatro buffers de etapa na LDS (dois
- *   pares), uma barreira por par. A redução continua com CTA de TAMANHO_BLOCO e
- *   usa as peças comuns com os parâmetros padrão; a troca dos bytes altos entre as
+ *   persistente: a LDS dele não ocupa a arena compartilhada de F1.
+ *   O caminho WMMA anda em etapas de um grupo K32. As linhas de token ficam na LDS com passo de 80 B: as 16 linhas de
+ *   cada ds_load_b128 caem em bancos distintos. O token é o operando A do WMMA e o peso o operando B: cada lane
+ *   acumula um canal só, com uma escala E8M0 por grupo, e as gravações saem em 32 B contíguos por meia onda. O corpo
+ *   WMMA é instanciado por número de ladrilhos (1..4). A CTA da porta tem oito ondas (256 threads) e cada item cobre
+ *   128 canais de saída, 16 por onda: a reunião da ativação é feita uma vez para os 128 canais.
+ *   A porta larga anda em unidades de quatro pares de etapas K32, que são uma linha de 128 B do peso no leiaute L8. A
+ *   linha inteira das duas matrizes é pedida de uma vez, até quatro pares antes do uso. As escalas dela saem de três
+ *   leituras em cadeia, começadas duas unidades antes (EscalasPorta). Dentro da unidade, a ativação anda em
+ *   superetapas de quatro pares (um ou dois ladrilhos) ou de dois (três ou quatro), com dois conjuntos de buffers na
+ *   LDS e uma barreira só de LDS por superetapa, que não drena as cargas globais. Os pesos em voo levam o kernel a 240
+ *   VGPRs e a LDS a 40960 B: três CTAs residentes por WGP (seis ondas por SIMD).
+ *   Em cada par a meia onda baixa tem o grupo par e a alta o ímpar. Na etapa par cada meia onda tira
+ *   os bytes altos FP16 só do grupo que pediu (6 VALU por palavra), e o ds_swizzle_b32 leva a todas as lanes os do
+ *   grupo de cada etapa; os pares FP16 saem de v_perm_b32 com seletor literal (4 por palavra). A redução continua
+ *   com CTA própria e usa as peças comuns com os parâmetros padrão; a troca dos bytes altos entre as
  *   meias ondas (BytesGrupo e funções vizinhas) é modelo sobre o número de
  *   matrizes, 2 na porta e 1 na redução larga. A porta pequena desquantiza o
  *   MXFP4 por desquantizar_grupo_bytes (10 VALU por palavra de 8 códigos, com
@@ -46,24 +35,23 @@
  *   o conflito de 4 vias do leiaute direto. Larga e pequena dão os mesmos pares FP16 da
  *   f3moe::desquantizar_grupo (16 por palavra); a redução (larga pela troca entre
  *   meias ondas, pequena por desquantizar_grupo_bytes) também.
- *   A porta larga pede os pesos do par seguinte na etapa par, no topo dela, antes da espera
- *   dos do par corrente, e o primeiro WMMA de cada cadeia usa o acumulador zero como
+ *   O primeiro WMMA de cada cadeia da porta larga usa o acumulador zero como
  *   constante embutida (sem a tupla de 8 VGPR zerados).
  *   A porta (larga e pequena) reúne a ativação da cópia FP16 permutada que a cauda do
  *   roteador grava uma vez por token no fim da área de parcelas (ativacao_porta,
  *   bloco_ativacao_porta), sem converter BF16 para FP16 em cada item.
  *   A porta pequena de cinco a oito tokens anda numa passada só, por metades de K
  *   (porta_expansao_pequena_passada_unica), e pede e desquantiza o peso do item uma vez.
- *   A porta larga cruza as meias ondas pelo ds_swizzle_b32 (cruzamento da LDS, fora do VALU):
- *   os bytes altos vão de l para l ^ 16 e a escala sai do código na própria lane, difundida
- *   da lane do grupo par e da do ímpar.
+ *   A porta larga cruza as meias ondas pelo ds_swizzle_b32 (cruzamento da LDS, fora do VALU): os bytes altos e a
+ *   escala saem difundidos da lane do grupo par e da do ímpar (difundir_grupos_porta).
  */
 #pragma once
+#include <algorithm>
 #include "interface.h"
 #include "../f3_moe/moe_w4a16_device.h"
 #include "../mxfp4_delta_e8m0.h"
 
-// A última etapa/superetapa da porta larga não tem barreira LDS própria: quem a cobre é a barreira_lds de fim de item do
+// A última superetapa da porta larga não tem barreira LDS própria: quem a cobre é a barreira_lds de fim de item do
 // laço dinâmico em calcular_porta_expansao. zerar_controle_acumulador grava em uint4 e exige s.parcelas alinhada a 16 B.
 
 namespace moe_grande {
@@ -85,14 +73,7 @@ constexpr uint32_t COLUNAS_PAR = 2 * COLUNAS_ETAPA;
 constexpr uint32_t BLOCOS_PAR = COLUNAS_PAR / 8;
 /** Pares de etapas da porta larga. */
 constexpr uint32_t PARES_PORTA = ETAPAS_PORTA / 2;
-/** uint4 da LDS da porta/expansão: máximo entre os 4 buffers de etapa (20480 B) e as 4 linhas pequenas (suporta Qwen3.8 e Qwen4). */
-constexpr uint32_t UINT4_LDS_PORTA = (4 * UINT4_BUFFER_ETAPA > 4 * (OCULTO / 8))
-    ? (4 * UINT4_BUFFER_ETAPA)
-    : (4 * (OCULTO / 8));
-static_assert(4 * UINT4_BUFFER_ETAPA <= UINT4_LDS_PORTA && 4 * (OCULTO / 8) <= UINT4_LDS_PORTA,
-    "the four wide gate stage buffers and the small gate rows must fit in the gate LDS");
 static_assert(TOKENS_POR_FAIXA == 4 * 16, "wide range has one to four 16-token tiles");
-static_assert(ETAPAS_PORTA % 4 == 0, "the wide gate loop advances two pairs of stages at a time");
 /** Threads da CTA da porta/expansão: oito ondas wave32. */
 constexpr uint32_t TAMANHO_BLOCO_PORTA = 256;
 /** Canais de saída (linhas do intermediário) de um item da porta: 16 por onda. */
@@ -117,14 +98,13 @@ constexpr uint32_t lote_porta() {
 /**
  * Pares de etapas publicados por barreira na porta larga.
  * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
- * @return 4 com um ladrilho, 2 com dois, 1 com três ou quatro
- * @llmdoc Com 1 ou 2 ladrilhos cada buffer de etapa ocupa só LADRILHOS*16 linhas e a LDS da porta
- *   cabe dois conjuntos de 2N buffers (superetapas, porta_expansao_larga). Com 3 ou 4 a larga
- *   continua com uma barreira por par e os buffers de 64 linhas.
+ * @return 4 com um ou dois ladrilhos, 2 com três ou quatro
+ * @llmdoc Cada buffer de etapa ocupa só LADRILHOS*16 linhas, e a LDS da porta cabe dois conjuntos de 2N buffers
+ *   (40960 B com dois ou quatro ladrilhos, o teto de três CTAs por WGP).
  */
 template <uint32_t LADRILHOS>
 constexpr uint32_t pares_superetapa() {
-    return LADRILHOS == 1 ? 4u : LADRILHOS == 2 ? 2u : 1u;
+    return LADRILHOS <= 2 ? 4u : 2u;
 }
 
 /**
@@ -137,11 +117,31 @@ template <uint32_t LADRILHOS>
 constexpr uint32_t uint4_buffer_superetapa() {
     return LADRILHOS * 16 * PASSO_LDS_ETAPA;
 }
-static_assert(2 * 2 * pares_superetapa<1>() * uint4_buffer_superetapa<1>() <= UINT4_LDS_PORTA &&
-              2 * 2 * pares_superetapa<2>() * uint4_buffer_superetapa<2>() <= UINT4_LDS_PORTA,
-    "both superstep buffer sets must fit in the gate LDS");
-static_assert(PARES_PORTA % (2 * pares_superetapa<1>()) == 0 && PARES_PORTA % (2 * pares_superetapa<2>()) == 0,
-    "the superstep loop advances two supersteps at a time");
+
+/**
+ * uint4 da LDS da porta larga com um número de ladrilhos: dois conjuntos de buffers de etapa.
+ * @tparam LADRILHOS ladrilhos de 16 tokens da faixa
+ * @return dois conjuntos de dois buffers por par da superetapa
+ * @llmdoc Um conjunto é lido enquanto o outro recebe a ativação da superetapa seguinte.
+ */
+template <uint32_t LADRILHOS>
+constexpr uint32_t uint4_LDS_larga() {
+    return 2 * 2 * pares_superetapa<LADRILHOS>() * uint4_buffer_superetapa<LADRILHOS>();
+}
+/** uint4 da LDS da porta: o maior entre as faixas largas e as quatro linhas de token da porta pequena. */
+constexpr uint32_t UINT4_LDS_PORTA = std::max({uint4_LDS_larga<1>(), uint4_LDS_larga<2>(), uint4_LDS_larga<3>(),
+    uint4_LDS_larga<4>(), 4 * (OCULTO / 8)});
+/**
+ * Par da unidade em que a porta larga pede o peso da unidade seguinte.
+ * @tparam LADRILHOS ladrilhos de 16 tokens da faixa
+ * @return 0 com um ou dois ladrilhos, 1 com três, 3 com quatro
+ * @llmdoc Quanto mais cedo, maior a antecedência; o limite são os 240 VGPRs de seis ondas por SIMD, e cada ladrilho
+ *   custa 16 de acumulador.
+ */
+template <uint32_t LADRILHOS>
+constexpr uint32_t par_pedido_peso() {
+    return LADRILHOS == 4 ? 3u : LADRILHOS == 3 ? 1u : 0u;
+}
 
 /**
  * Endereços da reunião de uma faixa, fixos em todas as etapas do item.
@@ -278,7 +278,7 @@ __device__ __forceinline__ uint32_t mascara_magnitude() {
  * @llmdoc Os 6 VALU comuns de pares_fp16_palavra (um v_and do sinal, dois deslocamentos e um v_bfi para os
  *   pares, um deslocamento e um v_bfi para os ímpares). Os quatro pares FP16 da palavra saem dos bytes destas
  *   duas palavras por v_perm_b32: pares_fp16_palavra (seletor literal, porta e redução pequenas) e pares_etapa
- *   (seletor por meia onda, porta e redução largas).
+ *   (seletor por meia onda, redução larga).
  */
 __device__ __forceinline__ void bytes_altos_palavra(uint32_t w, uint32_t magnitude, uint32_t& pares, uint32_t& impares) {
     const uint32_t sinais = w & 0x88888888u;
@@ -335,7 +335,7 @@ __device__ __forceinline__ void pares_fp16_palavra(uint32_t w, uint32_t magnitud
  * @return void
  * @llmdoc Mesmo contrato e mesmos bits da f3moe::desquantizar_grupo, com 40 VALU por grupo em vez de
  *   64 (pares_fp16_palavra). Usada pela porta pequena e pela redução pequena; as largas trocam os bytes
- *   altos entre as meias ondas (bytes_grupo, pares_etapa). O decode continua com a da f3moe.
+ *   altos entre as meias ondas (bytes_grupo, difundir_grupos_porta e pares_etapa). O decode continua com a da f3moe.
  */
 __device__ __forceinline__ void desquantizar_grupo_bytes(const uint4 v, uint32_t (&p)[16]) {
     const uint32_t magnitude = mascara_magnitude();
@@ -467,8 +467,7 @@ __device__ __forceinline__ void pedir_reuniao(const uint16_t* origem, const Reun
 /**
  * Grava nos dois buffers de etapa de um par a reunião da porta já carregada.
  * @tparam LOTE uint4 por thread
- * @tparam PASSO_BUFFER uint4 entre o buffer da etapa par e o da ímpar (UINT4_BUFFER_ETAPA, ou
- *   uint4_buffer_superetapa nas superetapas de 1 e 2 ladrilhos)
+ * @tparam PASSO_BUFFER uint4 entre o buffer da etapa par e o da ímpar (uint4_buffer_superetapa)
  * @param reuniao endereços fixos do item (preparar_reuniao_porta)
  * @param brutos uint4 emitidos por pedir_reuniao para o par, da origem ativacao_porta (BF16 da entrada ou cópia FP16)
  * @param buffers primeiro buffer do par na LDS; o segundo começa PASSO_BUFFER depois
@@ -481,7 +480,7 @@ __device__ __forceinline__ void pedir_reuniao(const uint16_t* origem, const Reun
  *   O valor sai de bloco_ativacao_porta: o uint4 da cópia, já convertido uma vez por token pela cauda do
  *   roteador, sem a conversão repetida em cada item.
  */
-template <uint32_t LOTE, uint32_t PASSO_BUFFER = UINT4_BUFFER_ETAPA>
+template <uint32_t LOTE, uint32_t PASSO_BUFFER>
 __device__ __forceinline__ void gravar_reuniao_par(const ReuniaoEtapa<LOTE>& reuniao, const uint4 (&brutos)[LOTE],
     uint4* buffers, uint32_t thread) {
     static_assert(TAMANHO_BLOCO_PORTA % BLOCOS_PAR == 0, "each batch round starts at the same block of the token row");
@@ -618,79 +617,207 @@ static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple
 
 /**
  * Descritor compacto em SGPRs (0 VGPRs) de uma fatia de especialista dentro de um banco Delta-E8M0 do MoE.
- * @llmdoc Preserva ocupação de 8 ondas/SIMD (<= 192 VGPR) nos corpos WMMA de `porta_expansao` e `reducao` sem
- *   materializar ponteiros derivados em VGPRs.
+ * @llmdoc Evita VGPRs de endereço nos corpos WMMA de `porta_expansao` e `reducao`: os
+ *   ponteiros derivados não são materializados.
  */
 struct FatiaEscalaDeltaE8M0MoE {
     const uint8_t* banco;  ///< ponteiro escalar (SGPR) do início do banco Delta-E8M0
     uint32_t exp_off_s;    ///< deslocamento uniforme do especialista (`expert * BYTES_ESCALA`)
 };
 
+/** Pares de etapas cobertos por uma linha de 128 B do peso no leiaute L8: a unidade de pedido da porta larga. */
+constexpr uint32_t PARES_UNIDADE = 4;
+/** Unidades de pedido de peso da porta larga. */
+constexpr uint32_t UNIDADES_PORTA = PARES_PORTA / PARES_UNIDADE;
+static_assert(PARES_PORTA % PARES_UNIDADE == 0 && UNIDADES_PORTA >= 2, "whole 128-byte weight lines cover the wide gate");
+
 /**
- * Peso e código E8M0 da porta e da expansão em voo entre etapas WMMA, em duas fases.
- * @llmdoc Índice 0 é a porta, 1 a expansão. Pedidos na etapa par do par anterior e esperados na etapa par seguinte; a
- *   lane guarda o grupo par (lanes 0..15) ou o ímpar (lanes 16..31) do par. Mantém em voo as cargas assíncronas `hi`
- *   (em codigos) e `b0_pre`, sem espera antes do `sched_barrier(0)`; resolver_pesos_porta as combina e encerra a vida
- *   de `b0_pre`, o que com BytesGrupoImparPorta (17 VGPRs) mantém o kernel em 192 VGPRs (8 ondas por SIMD).
+ * Peso da porta e da expansão em voo, uma linha de 128 B por canal e matriz.
+ * @llmdoc Índice 0 é a porta, 1 a expansão. brutos[m][i] é o grupo 2i + meia onda da linha.
  */
-struct PesosEtapaPorta {
-    uint4 brutos[2];
-    uint32_t codigos[2];
-    uint32_t b0_pre[2];
+struct PesosUnidadePorta {
+    uint4 brutos[2][PARES_UNIDADE];
 };
 
 /**
- * Emite as cargas assíncronas de peso e escala de um grupo K32 da porta e da expansão sem `s_waitcnt`.
+ * Pede a linha de 128 B do peso de cada matriz, sem esperar.
  * @param pesos bancos MXFP4 do especialista (porta, expansão)
- * @param escalas descritores de escala do especialista
  * @param linha canal da lane
- * @param grupo grupo K32 da lane
- * @return PesosEtapaPorta cargas do par em voo
+ * @param grupo primeiro grupo K32 da lane na unidade (8 * unidade + meia onda)
+ * @return cargas em voo
  * @throws Não lança.
- * @llmdoc Da escala saem só as duas cargas constantes de 32 bits (`hi` e `b0`); a decodificação fica para depois do
- *   WMMA anterior.
+ * @llmdoc As quatro cargas de cada matriz saem seguidas do mesmo endereço base, com deslocamento imediato: a linha de
+ *   cache vem inteira num pedido, em vez de voltar a ser pedida em quatro pares seguidos.
  */
-__device__ __forceinline__ PesosEtapaPorta pedir_pesos_porta(const uint8_t* const (&pesos)[2],
-    const FatiaEscalaDeltaE8M0MoE (&escalas)[2], uint32_t linha, uint32_t grupo) {
-    using namespace f3moe;
-    using GeometriaPorta = Geometria<OCULTO, INTERMEDIARIO, 8>;
-    PesosEtapaPorta pedidos;
-    const uint32_t desl_w = GeometriaPorta::desl_peso(linha, grupo);
-    const uint32_t desl_s = GeometriaPorta::desl_escala(linha, grupo);
+__device__ __forceinline__ PesosUnidadePorta pedir_unidade_porta(const uint8_t* const (&pesos)[2], uint32_t linha,
+    uint32_t grupo) {
+    using GeometriaPorta = f3moe::Geometria<OCULTO, INTERMEDIARIO, 8>;
+    static_assert(GeometriaPorta::L == 2 * PARES_UNIDADE, "a unit covers the eight groups of one weight line");
+    PesosUnidadePorta pedidos;
+    const uint32_t deslocamento = GeometriaPorta::desl_peso(linha, grupo);
     #pragma unroll
-    for(uint32_t matriz = 0; matriz < 2; ++matriz) {
-        pedidos.brutos[matriz] = carregar_peso<false>(pesos[matriz] + desl_w);
-        mxfp4_delta_e8m0::emitir_escala_fixo_delta_e8m0<NUM_SB_MOE_GRANDE>(
-            escalas[matriz].banco, escalas[matriz].exp_off_s + desl_s,
-            pedidos.codigos[matriz], pedidos.b0_pre[matriz]);
-    }
+    for(uint32_t matriz = 0; matriz < 2; ++matriz)
+        #pragma unroll
+        for(uint32_t i = 0; i < PARES_UNIDADE; ++i)
+            pedidos.brutos[matriz][i] = f3moe::carregar_peso<false>(pesos[matriz] + deslocamento + 32u * i);
     return pedidos;
 }
 
 /**
- * Conclui a decodificação das escalas Delta-E8M0 pré-carregadas e encerra a vida útil de `b0_pre`.
- * @param atuais cargas pedidas por pedir_pesos_porta; codigos sai com os códigos E8M0
+ * Escalas Delta-E8M0 da porta larga em voo, até duas unidades adiante.
+ * @llmdoc Decodificar um código com exceção pede três leituras em cadeia (cabeçalho, descritor e bytes). Com os pesos
+ *   reais do Qwen4, quatro em cada cinco pedidos de uma onda têm alguma exceção, então a cadeia corre inteira e sem
+ *   desvio: no topo da unidade u saem os bytes da unidade u+1 e o cabeçalho da u+2, e no terceiro par sai o
+ *   descritor da u+2.
+ *   Cada campo é consumido antes de receber a carga nova: nenhum registrador com carga pendente é copiado.
+ *   estado tem a base (bits 0..7), o plano dos oito grupos da linha (8..15), as exceções deles (16..23) e, antes do
+ *   descritor chegar, a marca de grupo com exceção (24).
+ */
+struct EscalasPorta {
+    uint2 cabecalhos[2];     ///< unidade u+2: {off_exc, base0 | base1 << 8 | mascara_grupos16 << 16}
+    uint32_t planos[2];      ///< unidade u+2: palavra do plano base
+    uint32_t descritores[2]; ///< unidade u+2: descritor do grupo de 16 escalas
+    uint32_t origens[2];     ///< unidade u+2: off_exc do superbloco
+    uint32_t marcados[2];    ///< unidade u+2: estado sem as exceções
+    uint2 janelas[2];        ///< unidade u+1: os oito bytes que terminam na última exceção da linha
+    uint32_t estados[2];     ///< unidade u+1: estado completo
+};
+
+/** Bytes entre o início do banco Delta-E8M0 e o fluxo de exceções. */
+constexpr uint32_t DESLOCAMENTO_EXCECOES = 16u + NUM_SB_MOE_GRANDE * 40u;
+
+/**
+ * Índice linear da primeira das oito escalas da linha da lane numa unidade.
+ * @param escala descritor de escala do especialista
+ * @param linha canal da lane
+ * @param unidade unidade de quatro pares
+ * @return índice no banco original
+ * @throws Não lança.
+ * @llmdoc Os oito grupos da linha são escalas seguidas, alinhadas a oito: mesmo superbloco, mesma palavra do plano e
+ *   mesmo grupo de 16.
+ */
+__device__ __forceinline__ uint32_t indice_escala_unidade(const FatiaEscalaDeltaE8M0MoE& escala, uint32_t linha,
+    uint32_t unidade) {
+    return escala.exp_off_s + f3moe::Geometria<OCULTO, INTERMEDIARIO, 8>::desl_escala(linha, 8 * unidade);
+}
+
+/**
+ * Primeira leitura da cadeia: cabeçalho do superbloco e palavra do plano.
  * @param escalas descritores de escala do especialista
  * @param linha canal da lane
- * @param grupo_atual grupo K32 com que as cargas foram pedidas
+ * @param unidade unidade pedida
+ * @param voo recebe cabecalhos e planos
  * @return void
  * @throws Não lança.
- * @llmdoc O asm volatile vazio é o primeiro uso das cargas: a espera cai aqui, depois das cargas da etapa seguinte.
+ * @llmdoc Uma carga de 8 B e uma de 4 B por matriz.
  */
-__device__ __forceinline__ void resolver_pesos_porta(PesosEtapaPorta& atuais,
-                                                     const FatiaEscalaDeltaE8M0MoE (&escalas)[2],
-                                                     uint32_t linha,
-                                                     uint32_t grupo_atual) noexcept {
-    using GeometriaPorta = f3moe::Geometria<OCULTO, INTERMEDIARIO, 8>;
-    const uint32_t desl_s = GeometriaPorta::desl_escala(linha, grupo_atual);
+__device__ __forceinline__ void pedir_cabecalhos(const FatiaEscalaDeltaE8M0MoE (&escalas)[2], uint32_t linha,
+    uint32_t unidade, EscalasPorta& voo) {
     #pragma unroll
     for(uint32_t matriz = 0; matriz < 2; ++matriz) {
-        uint32_t hi = atuais.codigos[matriz];
-        uint32_t b0 = atuais.b0_pre[matriz];
-        asm volatile("" : "+v"(hi), "+v"(b0));
-        atuais.b0_pre[matriz] = 0u;
-        atuais.codigos[matriz] = mxfp4_delta_e8m0::finalizar_escala_fixo_delta_e8m0<NUM_SB_MOE_GRANDE>(
-            escalas[matriz].banco, escalas[matriz].exp_off_s + desl_s, hi, b0);
+        const uint32_t indice = indice_escala_unidade(escalas[matriz], linha, unidade);
+        voo.cabecalhos[matriz] = *reinterpret_cast<const uint2*>(escalas[matriz].banco + 16u + (indice >> 8) * 8u);
+        voo.planos[matriz] = *reinterpret_cast<const uint32_t*>(escalas[matriz].banco + 16u + NUM_SB_MOE_GRANDE * 8u +
+            (indice >> 5) * 4u);
+    }
+}
+
+/**
+ * Segunda leitura da cadeia: descritor do grupo de 16 escalas da linha.
+ * @param escalas descritores de escala do especialista
+ * @param linha canal da lane
+ * @param unidade unidade cujos cabeçalhos estão em voo
+ * @param voo consome cabecalhos e planos; recebe descritores, origens e marcados
+ * @return void
+ * @throws Não lança.
+ * @llmdoc Grupo sem exceção lê o começo do banco (endereço sempre válido) e o valor é ignorado pela marca.
+ */
+__device__ __forceinline__ void pedir_descritores(const FatiaEscalaDeltaE8M0MoE (&escalas)[2], uint32_t linha,
+    uint32_t unidade, EscalasPorta& voo) {
+    #pragma unroll
+    for(uint32_t matriz = 0; matriz < 2; ++matriz) {
+        const uint32_t local = indice_escala_unidade(escalas[matriz], linha, unidade) & 255u;
+        const uint32_t origem = voo.cabecalhos[matriz].x, cabecalho = voo.cabecalhos[matriz].y;
+        const uint32_t base = (cabecalho >> ((local >> 7) * 8u)) & 255u;
+        const uint32_t plano = (voo.planos[matriz] >> (local & 24u)) & 255u;
+        const uint32_t grupo = local >> 4, marca = (cabecalho >> (16u + grupo)) & 1u;
+        const uint32_t ordem = __builtin_popcount((cabecalho >> 16) & ((1u << grupo) - 1u));
+        const uint32_t endereco = marca ? DESLOCAMENTO_EXCECOES + origem + 4u * ordem : 0u;
+        voo.descritores[matriz] = *reinterpret_cast<const uint32_t*>(escalas[matriz].banco + endereco);
+        voo.origens[matriz] = origem;
+        voo.marcados[matriz] = base | (plano << 8) | (marca << 24);
+    }
+}
+
+/**
+ * Terceira leitura da cadeia: os bytes das exceções da linha.
+ * @param escalas descritores de escala do especialista
+ * @param linha canal da lane
+ * @param unidade unidade cujos descritores estão em voo
+ * @param voo consome descritores, origens e marcados; recebe janelas e estados
+ * @return void
+ * @throws Não lança.
+ * @llmdoc A janela de oito bytes termina na última exceção da linha: nunca passa do fim do banco, e o que sobra no
+ *   começo são bytes anteriores do próprio banco. Sem exceção no grupo, lê o começo do banco.
+ */
+__device__ __forceinline__ void pedir_excecoes(const FatiaEscalaDeltaE8M0MoE (&escalas)[2], uint32_t linha,
+    uint32_t unidade, EscalasPorta& voo) {
+    typedef uint32_t palavra2 __attribute__((ext_vector_type(2), aligned(1)));
+    #pragma unroll
+    for(uint32_t matriz = 0; matriz < 2; ++matriz) {
+        const uint32_t posicao = indice_escala_unidade(escalas[matriz], linha, unidade) & 8u;
+        const uint32_t marcado = voo.marcados[matriz], descritor = voo.descritores[matriz];
+        const bool marca = (marcado >> 24) != 0u;
+        const uint32_t excecoes = marca ? (descritor >> posicao) & 255u : 0u;
+        // Exceções do grupo até o fim da linha: as da linha anterior do grupo, se houver, e as dela.
+        const uint32_t ate_o_fim = __builtin_popcount(descritor & ((256u << posicao) - 1u));
+        const uint32_t endereco = marca
+            ? DESLOCAMENTO_EXCECOES + voo.origens[matriz] + (descritor >> 16) + ate_o_fim - 8u : 0u;
+        const palavra2 lida = *reinterpret_cast<const palavra2*>(escalas[matriz].banco + endereco);
+        voo.janelas[matriz] = make_uint2(lida[0], lida[1]);
+        voo.estados[matriz] = (marcado & 0xFFFFu) | (excecoes << 16);
+    }
+}
+
+/**
+ * Bits 0, 2, 4 e 6 de um byte espalhados no bit 0 de cada byte da palavra.
+ * @param bits valor cujos bits pares interessam
+ * @return bit 2i de bits no bit 8i
+ * @throws Não lança.
+ * @llmdoc As parcelas do produto que se cruzam caem fora dos bits 0, 8, 16 e 24, e o vai-um delas também.
+ */
+__device__ __forceinline__ uint32_t espalhar_pares(uint32_t bits) {
+    return ((bits & 0x55u) * 0x00041041u) & 0x01010101u;
+}
+
+/**
+ * Códigos E8M0 dos quatro pares da unidade, um por byte.
+ * @param voo consome janelas e estados
+ * @param meia meia onda da lane: a lane usa os grupos 2i + meia
+ * @param codigos saída: byte i de codigos[m] = código do par i da matriz m
+ * @return void
+ * @throws Não lança.
+ * @llmdoc O código comum é a base mais o bit do plano. Uma exceção troca o byte pelo da janela: a k-ésima exceção da
+ *   linha está no byte 8 - total + k, e o seletor do v_perm_b32 sai da soma prefixa das exceções por par. Sem desvio.
+ */
+__device__ __forceinline__ void concluir_escalas(const EscalasPorta& voo, uint32_t meia, uint32_t (&codigos)[2]) {
+    #pragma unroll
+    for(uint32_t matriz = 0; matriz < 2; ++matriz) {
+        const uint32_t estado = voo.estados[matriz], excecoes = (estado >> 16) & 255u;
+        uint32_t base = estado & 255u;
+        base |= base << 8;
+        base |= base << 16;
+        const uint32_t comum = base + espalhar_pares((estado >> 8) >> meia);
+        // Campo de 2 bits i: exceções entre o grupo do par anterior (inclusive) e o deste par (exclusive).
+        const uint32_t antes = (excecoes << (2u - meia)) & 255u, contados = antes - ((antes >> 1) & 0x55u);
+        uint32_t ordens = (contados | (contados << 12)) & 0x000F000Fu;
+        ordens = (ordens | (ordens << 6)) & 0x03030303u;
+        ordens += 8u - __builtin_popcount(excecoes);  // o começo entra no byte 0 e a soma prefixa o leva a todos
+        ordens += ordens << 8;
+        ordens += ordens << 16;
+        const uint32_t trocados = __builtin_amdgcn_perm(voo.janelas[matriz].y, voo.janelas[matriz].x, ordens);
+        const uint32_t quais = espalhar_pares(excecoes >> meia), mascara = (quais << 8) - quais;
+        codigos[matriz] = (trocados & mascara) | (comum & ~mascara);
     }
 }
 
@@ -699,8 +826,8 @@ __device__ __forceinline__ void resolver_pesos_porta(PesosEtapaPorta& atuais,
  * @tparam MATRIZES matrizes desquantizadas juntas: 2 na porta (0 porta, 1 expansão), 1 na redução
  * @llmdoc pares[m][d] e impares[m][d] são as duas palavras de bytes_altos_palavra da palavra d dos 16 B
  *   do canal lane%16 na matriz m. Na porta larga e na redução larga a meia onda baixa guarda o grupo par
- *   do par de etapas e a alta o ímpar (o grupo que cada uma pediu); a cópia da outra meia onda vem por
- *   trocar_meias_ondas_swizzle. Registradores vivos da etapa par até a etapa ímpar do mesmo par.
+ *   do par de etapas e a alta o ímpar (o grupo que cada uma pediu); os do outro grupo chegam por difundir_grupos_porta
+ *   na porta e por trocar_meias_ondas_swizzle na redução.
  */
 template <uint32_t MATRIZES>
 struct BytesGrupo {
@@ -738,8 +865,8 @@ struct SeletoresMeiaOnda {
  * @param lane índice da lane na onda, de 0 a 31
  * @return bytes02 e bytes13 da meia onda da lane
  * @llmdoc Depende só da lane (dois VGPR). Os seletores literais de pares_fp16_palavra são os da meia onda
- *   baixa: 0x020C000C (p[0], p[1]) e 0x030C010C (p[2], p[3]). Tanto a porta larga (indice_thread_porta) quanto
- *   a redução larga (computar_etapa_par_reducao) passam a lane explicitamente.
+ *   baixa: 0x020C000C (p[0], p[1]) e 0x030C010C (p[2], p[3]). A redução larga (computar_etapa_par_reducao) passa a
+ *   lane explicitamente.
  */
 __device__ __forceinline__ SeletoresMeiaOnda seletores_meia_onda(uint32_t lane) {
     const uint32_t outra = (lane / 16) * 0x04000400u;
@@ -843,7 +970,7 @@ __device__ __forceinline__ void mover_bytes_swizzle(const BytesGrupo<MATRIZES>& 
 
 /**
  * Troca entre as meias ondas pelo cruzamento da LDS, com as escalas das duas etapas do par.
- * @tparam MATRIZES matrizes do par (2 na porta)
+ * @tparam MATRIZES matrizes do par (1 na redução)
  * @param proprios entra com os bytes altos e códigos da própria lane (bytes_grupo); sai com os mesmos bytes e,
  *   em codigos[m], os bits da escala do grupo par (etapa par) da matriz m no canal da lane
  * @param outros recebe os bytes altos da lane l ^ 16 e, em codigos[m], os bits da escala do grupo ímpar (etapa
@@ -949,12 +1076,12 @@ __device__ __forceinline__ void pares_etapa(const BytesGrupo<MATRIZES>& s0, cons
 
 /**
  * Bytes altos e códigos do grupo ímpar do par, em todas as lanes.
- * @tparam MATRIZES matrizes do par (2 na porta, 1 na redução)
+ * @tparam MATRIZES matrizes do par (1 na redução)
  * @param proprios bytes do grupo da própria meia onda (grupo par nas lanes 0..15, ímpar nas 16..31)
  * @param outros bytes da outra meia onda (trocar_meias_ondas_swizzle)
  * @return na meia onda baixa os bytes recebidos da alta, na alta os próprios (9*MATRIZES v_cndmask)
- * @llmdoc Só seleciona palavras inteiras: cada lane fica com os bytes do grupo ímpar do seu canal. A porta larga e
- *   a redução larga chamam na etapa par, antes do WMMA: os bytes próprios e os da outra meia onda morrem ali e só
+ * @llmdoc Só seleciona palavras inteiras: cada lane fica com os bytes do grupo ímpar do seu canal. A redução larga
+ *   chama na etapa par, antes do WMMA: os bytes próprios e os da outra meia onda morrem ali e só
  *   estes 9*MATRIZES atravessam até a etapa ímpar, que forma os pares por pares_dos_bytes (seletor literal).
  */
 template <uint32_t MATRIZES>
@@ -1124,7 +1251,7 @@ __device__ __forceinline__ void porta_expansao_pequena(Entrada e, Agrupamento a,
  * @param s intermediário e a cópia FP16 no fim das parcelas
  * @param f faixa inteira pequena, com mais de TOKENS_PASSADA_PEQUENA/2 tokens
  * @param bloco_linhas bloco de LINHAS_ITEM_PORTA linhas de saída
- * @param memoria LDS para oito ativações de meia linha (os mesmos 20480 B da porta pequena)
+ * @param memoria LDS para oito ativações de meia linha (os mesmos bytes das quatro linhas inteiras da porta pequena)
  * @param onda_cta índice da onda na CTA, em SGPR (indice_thread_porta)
  * @return void
  * @throws Não lança; exige faixa pequena admitida pela CSR (quantidade de 5 a 8).
@@ -1247,44 +1374,65 @@ __device__ __forceinline__ void porta_expansao_pequena_passada_unica(Entrada e, 
 }
 
 /**
- * Pares FP16 e WMMA da etapa par da porta larga, colapsando proprios+outros em impar antes do WMMA (36 -> 18 VGPRs).
+ * Bytes altos e escalas dos dois grupos de um par de etapas, cada um em todas as lanes.
+ * @param proprios bytes altos e códigos do grupo que a meia onda pediu (bytes_grupo)
+ * @param par recebe o grupo da etapa par; codigos[m] fica com os bits da escala
+ * @param impar recebe o grupo da etapa ímpar, com as duas escalas numa palavra
+ * @return void
+ * @throws Não lança.
+ * @llmdoc Um ds_swizzle_b32 por palavra e etapa: da meia onda baixa para a etapa par e da alta para a ímpar. Roda no
+ *   cruzamento da LDS, sem VALU, e deixa os pares das duas etapas saírem com seletor literal (pares_dos_bytes).
+ */
+__device__ __forceinline__ void difundir_grupos_porta(const BytesGrupoPorta& proprios, BytesGrupoPorta& par,
+    BytesGrupoImparPorta& impar) {
+    mover_bytes_swizzle<SWIZZLE_METADE_BAIXA>(proprios, par);
+    BytesGrupoPorta alta;
+    mover_bytes_swizzle<SWIZZLE_METADE_ALTA>(proprios, alta);
+    uint32_t escalas_impar[2];
+    #pragma unroll
+    for(uint32_t m = 0; m < 2; ++m) {
+        const uint32_t escala = bits_escala(proprios.codigos[m]);
+        par.codigos[m] = palavra_swizzle<SWIZZLE_METADE_BAIXA>(escala);
+        escalas_impar[m] = palavra_swizzle<SWIZZLE_METADE_ALTA>(escala);
+        #pragma unroll
+        for(uint32_t d = 0; d < 4; ++d) {
+            impar.pares[m][d] = alta.pares[m][d];
+            impar.impares[m][d] = alta.impares[m][d];
+        }
+    }
+    impar.codigos_par = (escalas_impar[0] >> 16) | (escalas_impar[1] & 0xFFFF0000u);
+}
+
+/**
+ * Pares FP16 e WMMA da etapa par da porta larga.
  * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
- * @param proprios bytes altos e códigos da própria meia onda
- * @param outros bytes altos e códigos da outra meia onda
- * @param impar saída: bytes altos e códigos/escalas do grupo ímpar para a etapa ímpar
+ * @param par bytes altos e escalas do grupo par em todas as lanes (difundir_grupos_porta)
+ * @param impar bytes altos e escalas do grupo ímpar, presos aqui para atravessarem a etapa
  * @param leitura buffer da etapa par na LDS, já cercado por barreira
  * @param acumulados_porta acumuladores da porta por ladrilho
  * @param acumulados_expansao acumuladores da expansão por ladrilho
  * @param lane índice da lane na onda, tomado no item (indice_thread_porta)
  * @return void
  * @throws Não lança.
- * @llmdoc Calcula os pares FP16 do grupo par (s0 = outros, s1 = proprios via pares_etapa) e colapsa proprios/outros
- *   no grupo ímpar (bytes_grupo_impar + fixar_bytes_grupo(impar)) antes do laço WMMA, cortando de 36 para 18 os
- *   registradores vivos através do WMMA da etapa par e até somar_etapa_impar_porta, preservando bits idênticos (δ = 0).
+ * @llmdoc Só os 17 registradores do grupo ímpar atravessam o WMMA da etapa par.
  */
 template <uint32_t LADRILHOS>
-__device__ __forceinline__ void somar_etapa_par_porta(const BytesGrupoPorta& proprios, const BytesGrupoPorta& outros,
-    BytesGrupoImparPorta& impar, const uint4* leitura, f3moe::real8 (&acumulados_porta)[LADRILHOS],
-    f3moe::real8 (&acumulados_expansao)[LADRILHOS], uint32_t lane) {
+__device__ __forceinline__ void somar_etapa_par_porta(const BytesGrupoPorta& par, BytesGrupoImparPorta& impar,
+    const uint4* leitura, f3moe::real8 (&acumulados_porta)[LADRILHOS], f3moe::real8 (&acumulados_expansao)[LADRILHOS],
+    uint32_t lane) {
     using namespace f3moe;
-    const SeletoresMeiaOnda seletores = seletores_meia_onda(lane);
     uint32_t pares_porta[16], pares_expansao[16];
-    pares_etapa(outros, proprios, 0u, seletores, pares_porta);
-    pares_etapa(outros, proprios, 1u, seletores, pares_expansao);
-    const float escala_porta = escala_etapa_swizzle(proprios, outros, 0u, 0u);
-    const float escala_expansao = escala_etapa_swizzle(proprios, outros, 1u, 0u);
-    const BytesGrupoPorta col = bytes_grupo_impar(proprios, outros);
+    #pragma unroll
+    for(uint32_t d = 0; d < 4; ++d) {
+        pares_dos_bytes(par.pares[0][d], par.impares[0][d], pares_porta + 4 * d);
+        pares_dos_bytes(par.pares[1][d], par.impares[1][d], pares_expansao + 4 * d);
+    }
+    const float escala_porta = __uint_as_float(par.codigos[0]), escala_expansao = __uint_as_float(par.codigos[1]);
     #pragma unroll
     for(uint32_t m = 0; m < 2; ++m) {
-        #pragma unroll
-        for(uint32_t d = 0; d < 4; ++d) {
-            impar.pares[m][d] = col.pares[m][d];
-            impar.impares[m][d] = col.impares[m][d];
-        }
         fixar_palavras(impar.pares[m]);
         fixar_palavras(impar.impares[m]);
     }
-    impar.codigos_par = (outros.codigos[0] >> 16) | (outros.codigos[1] & 0xFFFF0000u);
     asm volatile("" : "+v"(impar.codigos_par));
     #pragma unroll
     for(uint32_t j = 0; j < LADRILHOS; ++j) {
@@ -1330,45 +1478,6 @@ __device__ __forceinline__ void somar_etapa_impar_porta(const BytesGrupoImparPor
 }
 
 /**
- * Etapa par (primeira do par) da porta larga: sem barreira; pede os pesos do par seguinte.
- * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
- * @tparam ULTIMA verdadeiro no último par (não emite cargas futuras de peso/escala)
- * @param pesos bancos MXFP4 do especialista (porta, expansão)
- * @param escalas códigos E8M0 do especialista (porta, expansão)
- * @param linha canal da lane
- * @param par_pesos par cujos pesos são pedidos
- * @param seguintes recebe, com !ULTIMA, os pesos pedidos
- * @param atuais pesos do par, esperados aqui
- * @param impar recebe os bytes altos e códigos/escalas do grupo ímpar colapsados para a etapa ímpar
- * @param leitura buffer da etapa par do par, gravado e cercado na etapa ímpar anterior
- * @param acumulados_porta acumuladores da porta por ladrilho
- * @param acumulados_expansao acumuladores da expansão por ladrilho
- * @param lane índice da lane na onda, tomado no item (indice_thread_porta)
- * @return void
- * @throws Não lança.
- * @llmdoc Colapsa proprios+outros em impar (18 VGPRs) antes do WMMA via somar_etapa_par_porta; mesmos bits e ordem FP32.
- */
-template <uint32_t LADRILHOS, bool ULTIMA>
-__device__ __forceinline__ void etapa_porta_par(const uint8_t* const (&pesos)[2],
-    const FatiaEscalaDeltaE8M0MoE (&escalas)[2], uint32_t linha, uint32_t par_pesos, PesosEtapaPorta& seguintes,
-    PesosEtapaPorta& atuais, BytesGrupoImparPorta& impar, const uint4* leitura, f3moe::real8 (&acumulados_porta)[LADRILHOS],
-    f3moe::real8 (&acumulados_expansao)[LADRILHOS], uint32_t lane) {
-    if constexpr (!ULTIMA) {
-        seguintes = pedir_pesos_porta(pesos,escalas,linha,2 * par_pesos + lane / 16);
-        __builtin_amdgcn_sched_barrier(0);
-    }
-    const uint32_t par_atual = ULTIMA ? (PARES_PORTA - 1u) : (par_pesos - 1u);
-    resolver_pesos_porta(atuais, escalas, linha, 2 * par_atual + lane / 16);
-    fixar_peso(atuais.brutos[0],atuais.codigos[0]);
-    fixar_peso(atuais.brutos[1],atuais.codigos[1]);
-    BytesGrupoPorta proprios = bytes_grupo(atuais.brutos,atuais.codigos);
-    BytesGrupoPorta outros;
-    trocar_meias_ondas_swizzle(proprios,outros);
-    somar_etapa_par_porta<LADRILHOS>(proprios,outros,impar,leitura,acumulados_porta,
-        acumulados_expansao,lane);
-}
-
-/**
  * WMMA da etapa ímpar da porta larga entre duas barreiras de escalonamento, sem gravação nem barreira de LDS.
  * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
  * @param leitura buffer da etapa ímpar do par corrente
@@ -1389,102 +1498,104 @@ __device__ __forceinline__ void somar_impar_cercada(const uint4* leitura, const 
 }
 
 /**
- * Etapa ímpar (segunda do par) da porta larga: pede a ativação do par seguinte fora da última iteração.
- * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
- * @tparam ULTIMA verdadeiro no último par (omite reunião, gravação na LDS e barreira)
- * @param x origem da ativação (ativacao_porta: cópia FP16 permutada)
- * @param reuniao endereços fixos da reunião do item (preparar_reuniao_porta)
- * @param par par desta etapa
- * @param leitura buffer da etapa ímpar do par
- * @param escrita primeiro buffer do outro par, recebe a ativação do par seguinte
- * @param impar bytes altos e códigos/escalas do grupo ímpar preparados na etapa par
- * @param acumulados_porta acumuladores da porta por ladrilho
- * @param acumulados_expansao acumuladores da expansão por ladrilho
- * @param thread threadIdx.x tomado no item (indice_thread_porta)
- * @return void
+ * Canal de saída da lane num item da porta larga.
+ * @param bloco_linhas bloco de LINHAS_ITEM_PORTA linhas do item
+ * @param thread índice da thread na CTA
+ * @return linha da matriz: 16 por onda, a mesma nas duas meias ondas
  * @throws Não lança.
- * @llmdoc Com ULTIMA=true, a barreira_lds de fim de item em calcular_porta_expansao cobre a leitura desta etapa.
+ * @llmdoc Só inteiros; refeito em cada ponto de uso para não ocupar VGPR através do laço WMMA.
  */
-template <uint32_t LADRILHOS, bool ULTIMA>
-__device__ __forceinline__ void etapa_porta_impar(const uint16_t* x, const ReuniaoEtapa<lote_porta<LADRILHOS>()>& reuniao,
-    uint32_t par, const uint4* leitura, uint4* escrita, const BytesGrupoImparPorta& impar,
-    f3moe::real8 (&acumulados_porta)[LADRILHOS], f3moe::real8 (&acumulados_expansao)[LADRILHOS], uint32_t thread) {
-    const uint32_t seguinte = par + 1 < PARES_PORTA ? par + 1 : par;
-    uint4 brutos_ativacao[lote_porta<LADRILHOS>()];
-    if constexpr (!ULTIMA) pedir_reuniao(x,reuniao,seguinte * COLUNAS_PAR,brutos_ativacao);
-    somar_impar_cercada<LADRILHOS>(leitura,impar,acumulados_porta,acumulados_expansao,thread % 32);
-    if constexpr (!ULTIMA) {
-        gravar_reuniao_par(reuniao,brutos_ativacao,escrita,thread);
-        barreira_lds();
-    }
+__device__ __forceinline__ uint32_t canal_porta(uint32_t bloco_linhas, uint32_t thread) {
+    return bloco_linhas * LINHAS_ITEM_PORTA + (thread / 32) * 16 + (thread & 15);
 }
 
 /**
- * Superetapa da porta larga com 1 ou 2 ladrilhos: N pares e uma barreira.
- * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, 1 ou 2
- * @tparam ULTIMA verdadeiro na última superetapa (omite cargas/gravações futuras sem consumidor)
+ * Unidade da porta larga: quatro pares de etapas sobre uma linha de 128 B do peso.
+ * @tparam LADRILHOS ladrilhos de 16 tokens da faixa, de 1 a 4
+ * @tparam ULTIMA verdadeiro na última unidade (não pede peso nem a ativação além do fim)
  * @param x origem da ativação (ativacao_porta: cópia FP16 permutada)
  * @param reuniao endereços fixos da reunião do item (preparar_reuniao_porta)
  * @param pesos bancos MXFP4 do especialista (porta, expansão)
- * @param escalas códigos E8M0 do especialista (porta, expansão)
- * @param linha canal da lane
- * @param superetapa índice da superetapa (pares superetapa*N .. superetapa*N + N - 1)
- * @param leitura conjunto de 2N buffers de etapa com a ativação desta superetapa, já cercado
- * @param escrita o outro conjunto, recebe a ativação da superetapa seguinte
- * @param pesos_a pesos do primeiro par, pedidos antes; ao fim, os do primeiro par da superetapa seguinte
- * @param pesos_b registradores de peso dos pares de índice ímpar na superetapa
- * @param impar bytes altos e códigos/escalas do grupo ímpar (18 VGPRs, refeitos a cada par)
+ * @param escalas escalas do especialista (porta, expansão)
+ * @param bloco_linhas bloco de LINHAS_ITEM_PORTA linhas do item
+ * @param unidade índice da unidade
+ * @param memoria os dois conjuntos de buffers de etapa na LDS, o desta unidade já cercado
+ * @param atuais peso desta unidade, em voo; sai com o da seguinte
+ * @param voo escalas desta unidade e das duas seguintes, em voo
  * @param acumulados_porta acumuladores da porta por ladrilho
  * @param acumulados_expansao acumuladores da expansão por ladrilho
- * @param thread threadIdx.x tomado no item (indice_thread_porta)
+ * @param onda_cta índice da onda na CTA, em SGPR (indice_thread_porta)
  * @return void
  * @throws Não lança.
- * @llmdoc Usa BytesGrupoPorta único (impar, 18 VGPRs) e peeling ULTIMA=true sem emitir reuniões/pesos descartados.
+ * @llmdoc As escalas dos quatro pares são concluídas primeiro, e a cadeia das seguintes anda no topo e no terceiro par.
+ *   A ativação da superetapa seguinte é pedida no primeiro par de cada superetapa e gravada no fim dela, seguida de uma
+ *   barreira só de LDS; o peso da unidade seguinte é pedido no par par_pedido_peso, depois da ativação que a
+ *   superetapa ainda vai esperar. Grupos K32 em ordem crescente, com as mesmas operações por par
+ *   (somar_etapa_par_porta e somar_impar_cercada). Os índices da thread são refeitos em cada grupo de pedidos: no
+ *   laço só ficam vivos os endereços da reunião.
  */
 template <uint32_t LADRILHOS, bool ULTIMA>
-__device__ __forceinline__ void superetapa_porta(const uint16_t* x, const ReuniaoEtapa<lote_porta<LADRILHOS>()>& reuniao,
-    const uint8_t* const (&pesos)[2], const FatiaEscalaDeltaE8M0MoE (&escalas)[2], uint32_t linha, uint32_t superetapa,
-    const uint4* leitura, uint4* escrita, PesosEtapaPorta& pesos_a, PesosEtapaPorta& pesos_b,
-    BytesGrupoImparPorta& impar, f3moe::real8 (&acumulados_porta)[LADRILHOS],
-    f3moe::real8 (&acumulados_expansao)[LADRILHOS], uint32_t thread) {
+__device__ __forceinline__ void unidade_porta(const uint16_t* x, const ReuniaoEtapa<lote_porta<LADRILHOS>()>& reuniao,
+    const uint8_t* const (&pesos)[2], const FatiaEscalaDeltaE8M0MoE (&escalas)[2], uint32_t bloco_linhas,
+    uint32_t unidade, uint4* memoria, PesosUnidadePorta& atuais, EscalasPorta& voo,
+    f3moe::real8 (&acumulados_porta)[LADRILHOS], f3moe::real8 (&acumulados_expansao)[LADRILHOS], uint32_t onda_cta) {
     constexpr uint32_t N = pares_superetapa<LADRILHOS>(), PASSO = uint4_buffer_superetapa<LADRILHOS>();
-    constexpr uint32_t LOTE = lote_porta<LADRILHOS>();
-    static_assert(N % 2 == 0, "superstep with an even number of pairs (weights alternated by name)");
-    const uint32_t lane = thread % 32;
-    const uint32_t primeiro = superetapa * N;
-    const uint32_t origem_ativacao = primeiro + N < PARES_PORTA ? primeiro + N : primeiro;
+    constexpr uint32_t LOTE = lote_porta<LADRILHOS>(), SUPERETAPAS = PARES_UNIDADE / N;
+    uint32_t codigos[2];
+    {
+        const uint32_t thread = indice_thread_porta(onda_cta), linha = canal_porta(bloco_linhas, thread);
+        concluir_escalas(voo, thread / 16 % 2, codigos);
+        if constexpr (!ULTIMA) {
+            // Perto do fim, as unidades que não existem repetem a última: endereço válido, valor sem uso.
+            pedir_excecoes(escalas, linha, unidade + 1, voo);
+            pedir_cabecalhos(escalas, linha, min(unidade + 2, UNIDADES_PORTA - 1), voo);
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    PesosUnidadePorta seguintes;
     uint4 brutos_ativacao[N][LOTE];
     #pragma unroll
-    for(uint32_t i = 0; i < N; ++i) {
-        const uint32_t par = primeiro + i;
-        const uint32_t seguinte = par + 1 < PARES_PORTA ? par + 1 : par;
-        const bool ultimoParDaSuperetapa = (i + 1 == N);
-        PesosEtapaPorta& atuais = i % 2 == 0 ? pesos_a : pesos_b;
-        PesosEtapaPorta& seguintes = i % 2 == 0 ? pesos_b : pesos_a;
-        if constexpr (ULTIMA) {
-            if(ultimoParDaSuperetapa) {
-                etapa_porta_par<LADRILHOS,true>(pesos,escalas,linha,seguinte,seguintes,atuais,impar,
-                    leitura + 2 * i * PASSO,acumulados_porta,acumulados_expansao,lane);
-            } else {
-                etapa_porta_par<LADRILHOS,false>(pesos,escalas,linha,seguinte,seguintes,atuais,impar,
-                    leitura + 2 * i * PASSO,acumulados_porta,acumulados_expansao,lane);
+    for(uint32_t i = 0; i < PARES_UNIDADE; ++i) {
+        const uint32_t superetapa = unidade * SUPERETAPAS + i / N;
+        const bool ha_seguinte = !ULTIMA || i / N + 1 < SUPERETAPAS;
+        const uint4* const leitura = memoria + (superetapa % 2) * (2 * N * PASSO);
+        uint4* const escrita = memoria + ((superetapa + 1) % 2) * (2 * N * PASSO);
+        if(i % N == 0 && ha_seguinte)
+            #pragma unroll
+            for(uint32_t k = 0; k < N; ++k)
+                pedir_reuniao(x, reuniao, ((superetapa + 1) * N + k) * COLUNAS_PAR, brutos_ativacao[k]);
+        if constexpr (!ULTIMA) {
+            if(i == 2)
+                pedir_descritores(escalas, canal_porta(bloco_linhas, indice_thread_porta(onda_cta)),
+                    min(unidade + 2, UNIDADES_PORTA - 1), voo);
+            if(i == par_pedido_peso<LADRILHOS>()) {
+                const uint32_t thread = indice_thread_porta(onda_cta);
+                seguintes = pedir_unidade_porta(pesos, canal_porta(bloco_linhas, thread),
+                    8 * (unidade + 1) + thread / 16 % 2);
             }
-        } else {
-            etapa_porta_par<LADRILHOS,false>(pesos,escalas,linha,seguinte,seguintes,atuais,impar,
-                leitura + 2 * i * PASSO,acumulados_porta,acumulados_expansao,lane);
-            if(ultimoParDaSuperetapa)
-                #pragma unroll
-                for(uint32_t k = 0; k < N; ++k)
-                    pedir_reuniao(x,reuniao,(origem_ativacao + k) * COLUNAS_PAR,brutos_ativacao[k]);
         }
-        somar_impar_cercada<LADRILHOS>(leitura + (2 * i + 1) * PASSO,impar,acumulados_porta,acumulados_expansao,lane);
+        __builtin_amdgcn_sched_barrier(0);
+        const uint32_t lane = indice_thread_porta(onda_cta) % 32;
+        uint4 brutos[2] = {atuais.brutos[0][i], atuais.brutos[1][i]};
+        uint32_t codigos_par[2] = {(codigos[0] >> (8 * i)) & 255u, (codigos[1] >> (8 * i)) & 255u};
+        fixar_peso(brutos[0], codigos_par[0]);
+        fixar_peso(brutos[1], codigos_par[1]);
+        BytesGrupoPorta par;
+        BytesGrupoImparPorta impar;
+        difundir_grupos_porta(bytes_grupo(brutos, codigos_par), par, impar);
+        somar_etapa_par_porta<LADRILHOS>(par, impar, leitura + 2 * (i % N) * PASSO, acumulados_porta,
+            acumulados_expansao, lane);
+        somar_impar_cercada<LADRILHOS>(leitura + (2 * (i % N) + 1) * PASSO, impar, acumulados_porta,
+            acumulados_expansao, lane);
+        if(i % N == N - 1 && ha_seguinte) {
+            const uint32_t thread = indice_thread_porta(onda_cta);
+            #pragma unroll
+            for(uint32_t k = 0; k < N; ++k)
+                gravar_reuniao_par<LOTE, PASSO>(reuniao, brutos_ativacao[k], escrita + 2 * k * PASSO, thread);
+            barreira_lds();
+        }
     }
-    if constexpr (!ULTIMA) {
-        #pragma unroll
-        for(uint32_t i = 0; i < N; ++i)
-            gravar_reuniao_par<LOTE,PASSO>(reuniao,brutos_ativacao[i],escrita + 2 * i * PASSO,thread);
-        barreira_lds();
-    }
+    if constexpr (!ULTIMA) atuais = seguintes;
 }
 
 /**
@@ -1496,33 +1607,17 @@ __device__ __forceinline__ void superetapa_porta(const uint16_t* x, const Reunia
  * @param s intermediário
  * @param f faixa
  * @param bloco_linhas bloco de LINHAS_ITEM_PORTA linhas
- * @param memoria LDS, pelo menos 4*UINT4_BUFFER_ETAPA uint4
+ * @param memoria LDS, pelo menos UINT4_LDS_PORTA uint4
  * @param onda_cta índice da onda na CTA, em SGPR (indice_thread_porta)
  * @return void
- * @llmdoc Os ladrilhos de 16 tokens reaproveitam cada peso. Mantém a ordem
- *   crescente dos grupos K32 e o acumulador FP32 com escala por grupo da F3.
- *   Prólogo: endereços da reunião lidos da CSR uma vez, ativação do par 0 gravada
- *   nos buffers do par A com os pesos do par 0 em voo, barreira só de LDS. O laço
- *   anda de dois em dois pares (quatro etapas) com os pares de buffers A/B e os
- *   registradores de peso alternados por nome (sem cópia de registrador com carga
- *   pendente, que forçaria a espera). Com 1 ou 2 ladrilhos (pares_superetapa > 1)
- *   o prólogo grava a ativação dos N pares da primeira superetapa no conjunto A e
- *   o laço anda de duas em duas superetapas (superetapa_porta), conjuntos A/B
- *   alternados, uma barreira por superetapa. A última etapa/superetapa não tem barreira
- *   final e depende da barreira_lds de fim de item em calcular_porta_expansao (qualquer novo chamador deve cercar a
- *   LDS antes do item seguinte). Epílogo: o elemento c do ladrilho j é o token j*16 + 2c +
- *   lane/16 no canal da lane; cada meia onda grava 16 canais seguidos de um token.
- *   Bits iguais. A onda w cobre os canais w*16..w*16+15 do bloco; a reunião de
- *   cada par é repartida pelas TAMANHO_BLOCO_PORTA threads (um ou dois uint4 por
- *   thread). Índices da thread: o prólogo os tira de indice_thread_porta no começo
- *   do item e o epílogo de outra chamada depois do laço, de modo que nada que só o
- *   epílogo lê (posição permutada do canal, meia onda dos tokens) fica vivo através
- *   do laço WMMA, e nada que só a porta pequena ou outro número de ladrilhos lê fica
- *   vivo desde a entrada do kernel. Mesmos endereços, mesmos testes de token e as
- *   mesmas operações de ponto flutuante na mesma ordem. O prólogo pede os pesos do par 0
- *   em pesos_a e cada etapa par pede os do par seguinte no nome alternado.
- *   A reunião lê de ativacao_porta(e,s) a cópia FP16 permutada que a cauda do roteador gravou (os mesmos uint4
- *   que a conversão daria).
+ * @throws Não lança.
+ * @llmdoc Os ladrilhos de 16 tokens reaproveitam cada peso. Mantém a ordem crescente dos grupos K32 e o acumulador
+ *   FP32 com escala por grupo da F3. Prólogo: endereços da reunião lidos da CSR uma vez, ativação da primeira
+ *   superetapa gravada na LDS com o peso da primeira unidade em voo, barreira só de LDS. O laço anda de unidade em
+ *   unidade (unidade_porta). A última superetapa não tem barreira final e depende da barreira_lds de fim de item em
+ *   calcular_porta_expansao. Epílogo: o elemento c do ladrilho j é o token j*16 + 2c + lane/16 no canal da lane; cada
+ *   meia onda grava 16 canais seguidos de um token. Os índices da thread são refeitos na última unidade e no epílogo
+ *   (indice_thread_porta), para não atravessarem vivos o laço WMMA.
  */
 template <uint32_t LADRILHOS>
 __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, Bancos b, Saidas s,
@@ -1530,8 +1625,7 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
     using namespace f3moe;
     static_assert(LADRILHOS >= 1 && LADRILHOS <= 4, "wide range has one to four tiles");
     const uint32_t thread = indice_thread_porta(onda_cta);
-    const uint32_t onda = thread / 32, lane = thread % 32;
-    const uint32_t linha = bloco_linhas * LINHAS_ITEM_PORTA + onda * 16 + (lane & 15);
+    const uint32_t lane = thread % 32, linha = canal_porta(bloco_linhas,thread);
     real8 acumulados_porta[LADRILHOS], acumulados_expansao[LADRILHOS];
     #pragma unroll
     for(uint32_t j = 0; j < LADRILHOS; ++j)
@@ -1543,80 +1637,36 @@ __device__ __forceinline__ void porta_expansao_larga(Entrada e, Agrupamento a, B
     const uint8_t* const pesos[2] = {b.porta + exp_off_w, b.expansao + exp_off_w};
     const uint32_t exp_off_s = __builtin_amdgcn_readfirstlane(uint32_t(f.especialista) * uint32_t(BYTES_ESCALA));
     const FatiaEscalaDeltaE8M0MoE escalas[2] = {{b.escala_porta, exp_off_s}, {b.escala_expansao, exp_off_s}};
+    EscalasPorta voo;
+    pedir_cabecalhos(escalas,linha,0u,voo);
     const ReuniaoEtapa<lote_porta<LADRILHOS>()> reuniao = preparar_reuniao_porta<LADRILHOS>(a,f,thread);
+    pedir_descritores(escalas,linha,0u,voo);
+    pedir_cabecalhos(escalas,linha,1u,voo);
     const uint16_t* const ativacao = ativacao_porta(e,s);
-    PesosEtapaPorta pesos_a, pesos_b;
-    BytesGrupoImparPorta impar;
-    constexpr uint32_t N = pares_superetapa<LADRILHOS>();
-    if constexpr (N == 1) {
-        static_assert(PARES_PORTA >= 2 && PARES_PORTA % 2 == 0, "PARES_PORTA must be even >= 2");
-        uint4* const par_a = memoria;
-        uint4* const par_b = memoria + 2 * UINT4_BUFFER_ETAPA;
-        {
-            uint4 brutos_ativacao[lote_porta<LADRILHOS>()];
-            pedir_reuniao(ativacao,reuniao,0,brutos_ativacao);
-            pesos_a = pedir_pesos_porta(pesos,escalas,linha,lane / 16);
-            gravar_reuniao_par(reuniao,brutos_ativacao,par_a,thread);
-        }
-        barreira_lds();
-        #pragma unroll 1
-        for(uint32_t par = 0; par + 2 < PARES_PORTA; par += 2) {
-            etapa_porta_par<LADRILHOS,false>(pesos,escalas,linha,par + 1,pesos_b,pesos_a,impar,
-                par_a,acumulados_porta,acumulados_expansao,lane);
-            etapa_porta_impar<LADRILHOS,false>(ativacao,reuniao,par,
-                par_a + UINT4_BUFFER_ETAPA,par_b,impar,acumulados_porta,acumulados_expansao,thread);
-            etapa_porta_par<LADRILHOS,false>(pesos,escalas,linha,par + 2,
-                pesos_a,pesos_b,impar,par_b,acumulados_porta,acumulados_expansao,lane);
-            etapa_porta_impar<LADRILHOS,false>(ativacao,reuniao,par + 1,
-                par_b + UINT4_BUFFER_ETAPA,par_a,impar,acumulados_porta,acumulados_expansao,thread);
-        }
-        // Índices refeitos: os endereços dos pares desenrolados não atravessam vivos o laço WMMA.
-        const uint32_t thread_fim = indice_thread_porta(onda_cta);
-        const uint32_t lane_fim = thread_fim % 32;
-        const uint32_t linha_fim = bloco_linhas * LINHAS_ITEM_PORTA + (thread_fim / 32) * 16 + (lane_fim & 15);
-        constexpr uint32_t PAR_FIM = PARES_PORTA - 2;
-        etapa_porta_par<LADRILHOS,false>(pesos,escalas,linha_fim,PAR_FIM + 1,pesos_b,pesos_a,impar,
-            par_a,acumulados_porta,acumulados_expansao,lane_fim);
-        etapa_porta_impar<LADRILHOS,false>(ativacao,reuniao,PAR_FIM,
-            par_a + UINT4_BUFFER_ETAPA,par_b,impar,acumulados_porta,acumulados_expansao,thread_fim);
-        etapa_porta_par<LADRILHOS,true>(pesos,escalas,linha_fim,PAR_FIM + 1,
-            pesos_a,pesos_b,impar,par_b,acumulados_porta,acumulados_expansao,lane_fim);
-        etapa_porta_impar<LADRILHOS,true>(ativacao,reuniao,PAR_FIM + 1,
-            par_b + UINT4_BUFFER_ETAPA,par_a,impar,acumulados_porta,acumulados_expansao,thread_fim);
-    } else {
-        constexpr uint32_t PASSO = uint4_buffer_superetapa<LADRILHOS>(), LOTE = lote_porta<LADRILHOS>();
-        constexpr uint32_t SUPERETAPAS = PARES_PORTA / N;
-        static_assert(SUPERETAPAS >= 2 && SUPERETAPAS % 2 == 0, "PARES_PORTA/N must be even >= 2");
-        uint4* const conjunto_a = memoria;
-        uint4* const conjunto_b = memoria + 2 * N * PASSO;
-        {
-            uint4 brutos_ativacao[N][LOTE];
-            #pragma unroll
-            for(uint32_t i = 0; i < N; ++i) pedir_reuniao(ativacao,reuniao,i * COLUNAS_PAR,brutos_ativacao[i]);
-            pesos_a = pedir_pesos_porta(pesos,escalas,linha,lane / 16);
-            #pragma unroll
-            for(uint32_t i = 0; i < N; ++i)
-                gravar_reuniao_par<LOTE,PASSO>(reuniao,brutos_ativacao[i],conjunto_a + 2 * i * PASSO,thread);
-        }
-        barreira_lds();
-        #pragma unroll 1
-        for(uint32_t superetapa = 0; superetapa + 2 < SUPERETAPAS; superetapa += 2) {
-            superetapa_porta<LADRILHOS,false>(ativacao,reuniao,pesos,escalas,linha,superetapa,
-                conjunto_a,conjunto_b,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread);
-            superetapa_porta<LADRILHOS,false>(ativacao,reuniao,pesos,escalas,linha,superetapa + 1,
-                conjunto_b,conjunto_a,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread);
-        }
-        const uint32_t thread_fim = indice_thread_porta(onda_cta);
-        const uint32_t linha_fim = bloco_linhas * LINHAS_ITEM_PORTA + (thread_fim / 32) * 16 + (thread_fim & 15);
-        superetapa_porta<LADRILHOS,false>(ativacao,reuniao,pesos,escalas,linha_fim,SUPERETAPAS - 2,
-            conjunto_a,conjunto_b,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread_fim);
-        superetapa_porta<LADRILHOS,true>(ativacao,reuniao,pesos,escalas,linha_fim,SUPERETAPAS - 1,
-            conjunto_b,conjunto_a,pesos_a,pesos_b,impar,acumulados_porta,acumulados_expansao,thread_fim);
+    PesosUnidadePorta atuais;
+    {
+        constexpr uint32_t N = pares_superetapa<LADRILHOS>(), PASSO = uint4_buffer_superetapa<LADRILHOS>();
+        constexpr uint32_t LOTE = lote_porta<LADRILHOS>();
+        uint4 brutos_ativacao[N][LOTE];
+        #pragma unroll
+        for(uint32_t k = 0; k < N; ++k) pedir_reuniao(ativacao,reuniao,k * COLUNAS_PAR,brutos_ativacao[k]);
+        atuais = pedir_unidade_porta(pesos,linha,lane / 16);
+        pedir_excecoes(escalas,linha,0u,voo);
+        pedir_descritores(escalas,linha,1u,voo);
+        #pragma unroll
+        for(uint32_t k = 0; k < N; ++k)
+            gravar_reuniao_par<LOTE,PASSO>(reuniao,brutos_ativacao[k],memoria + 2 * k * PASSO,thread);
     }
+    barreira_lds();
+    #pragma unroll 1
+    for(uint32_t unidade = 0; unidade + 1 < UNIDADES_PORTA; ++unidade)
+        unidade_porta<LADRILHOS,false>(ativacao,reuniao,pesos,escalas,bloco_linhas,unidade,memoria,atuais,voo,
+            acumulados_porta,acumulados_expansao,onda_cta);
+    unidade_porta<LADRILHOS,true>(ativacao,reuniao,pesos,escalas,bloco_linhas,UNIDADES_PORTA - 1,memoria,atuais,voo,
+        acumulados_porta,acumulados_expansao,onda_cta);
     const uint32_t thread_epilogo = indice_thread_porta(onda_cta);
     const uint32_t lane_epilogo = thread_epilogo % 32;
-    const uint32_t posicao = posicao_permutada(bloco_linhas * LINHAS_ITEM_PORTA + (thread_epilogo / 32) * 16 +
-        (lane_epilogo & 15));
+    const uint32_t posicao = posicao_permutada(canal_porta(bloco_linhas,thread_epilogo));
     const uint32_t meia_onda = lane_epilogo >> 4;
     #pragma unroll
     for(uint32_t j = 0; j < LADRILHOS; ++j) {
@@ -1671,16 +1721,15 @@ __device__ __forceinline__ void zerar_controle_acumulador(uint32_t tokens, float
  *   posterior à dispersão; cada item é um bloco de LINHAS_ITEM_PORTA canais de
  *   uma faixa (ITENS_PORTA_POR_FAIXA itens por faixa). A faixa
  *   larga tem de 1 a 64 tokens (prefixar_grupos_preparar_faixas corta em TOKENS_POR_FAIXA), logo
- *   de 1 a 4 ladrilhos: o último ramo é exatamente o caso de quatro. A LDS de
- *   20480 B é a da porta pequena; a larga usa nela os quatro buffers de etapa
- *   (dois pares) com 3 ou 4 ladrilhos e dois conjuntos de 2N buffers de
- *   LADRILHOS*16 linhas com 1 ou 2 (superetapas). O laço de itens executa barreira_lds ao fim de cada item
- *   (a última etapa/superetapa da porta larga não tem barreira própria). Zera antes o controle do acumulador da redução (zerar_controle_acumulador). Lê a ativação da
+ *   de 1 a 4 ladrilhos: o último ramo é exatamente o caso de quatro. A LDS é dividida entre a porta
+ *   pequena e os dois conjuntos de buffers de etapa da larga (UINT4_LDS_PORTA). O laço de itens executa barreira_lds
+ *   ao fim de cada item (a última superetapa da porta larga não tem barreira própria). Zera antes o controle do
+ *   acumulador da redução (zerar_controle_acumulador). Lê a ativação da
  *   cópia FP16 no fim das parcelas (ativacao_porta), disjunta do acumulador e do controle zerado aqui. A faixa
  *   pequena de cinco a oito tokens vai para porta_expansao_pequena_passada_unica. Os itens são tomados pelo
- *   bilhete dinâmico da porta (bilhete_porta). Cabe em 192 VGPRs, sem derrame (8 ondas por SIMD).
+ *   bilhete dinâmico da porta (bilhete_porta). Cabe em 240 VGPRs, sem derrame (6 ondas por SIMD).
  */
-static __global__ __launch_bounds__(TAMANHO_BLOCO_PORTA) __attribute__((amdgpu_waves_per_eu(8)))
+static __global__ __launch_bounds__(TAMANHO_BLOCO_PORTA) __attribute__((amdgpu_waves_per_eu(6)))
 void calcular_porta_expansao(Entrada e, Agrupamento a, Bancos b, Saidas s) {
     if(*a.erro) return;
     const uint32_t onda = __builtin_amdgcn_readfirstlane(threadIdx.x / 32u);

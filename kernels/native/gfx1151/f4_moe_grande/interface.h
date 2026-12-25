@@ -4,7 +4,7 @@
  * Responsabilidades: descrever o agrupamento estável, os bancos e as áreas
  * fornecidas pelo executor; dimensionar apenas armazenamento, sem alocar ou executar;
  * contratar o empacotamento de ordem e token na CSR, o acumulador F32 por token da redução com os bilhetes da
- * redução e da porta, a cópia FP16 permutada da entrada para a porta e a capacidade de faixas da CSR por
+ * redução e da porta, a lista de faixas própria da porta, a cópia FP16 permutada da entrada para a porta e a capacidade de faixas da CSR por
  * segmentos de tokens que o MoE de N linhas do executor de prefill M8B usa;
  * declarar em Saidas o acumulador da redução, que os lançadores apontam para a saída F32 quando a camada termina nela.
  * @package megakernel.native.gfx1151.f4_moe_grande
@@ -84,21 +84,44 @@ constexpr size_t PASSO_TRABALHO_ROTEADOR = DESLOCAMENTO_LOGITS_ROTEADOR +
 
 /**
  * Blocos de canais da saída: um contador por token e bloco (ITENS_POR_FAIXA_REDUCAO).
- * @llmdoc A redução soma cada parcela num acumulador F32 por token [M][OCULTO], no começo da área de parcelas, na
+ * @llmdoc A redução soma cada parcela num acumulador F32 por token [M][PASSO_ACUMULADOR], no começo da área de parcelas, na
  *   ordem do contrato (contador por token e bloco de canais), e a combinação lê só o acumulador.
  */
 constexpr uint32_t BLOCOS_ACUMULADOR = ITENS_POR_FAIXA_REDUCAO;
 
 /**
+ * Elementos F32 entre linhas do acumulador guardado nas parcelas: OCULTO mais 256 B de folga.
+ * @llmdoc Um item da redução lê e grava os mesmos canais de até 64 tokens. Com linhas de 8 KiB, todos esses endereços
+ *   caem nos mesmos canais de memória; a folga os espalha. Na saída F32, natural para os outros operadores, as linhas
+ *   continuam com OCULTO elementos (obter_controle_acumulador escolhe o passo).
+ */
+constexpr uint32_t PASSO_ACUMULADOR = OCULTO + 64u;
+
+/**
  * Deslocamento, em palavras de 4 bytes a partir do início da área de parcelas, dos contadores do acumulador.
  * @param tokens quantidade de tokens do bloco
- * @return M*OCULTO: os contadores ficam logo depois do acumulador [M][OCULTO]
+ * @return M*PASSO_ACUMULADOR: os contadores ficam logo depois do acumulador [M][PASSO_ACUMULADOR]
  * @throws Não lança.
  * @llmdoc constexpr para valer no HOST e na GPU. A área de parcelas tem 11*M*OCULTO palavras, muito mais que o
  *   acumulador mais os contadores.
  */
 constexpr size_t deslocamento_contadores_acumulador(uint32_t tokens) {
-    return size_t(tokens) * OCULTO;
+    return size_t(tokens) * PASSO_ACUMULADOR;
+}
+
+/** Faixas de especialistas de até oito tokens que fecham a lista da porta: 80 itens curtos, um por CTA da grade dela. */
+constexpr uint32_t FAIXAS_CURTAS_NO_FIM = 20;
+
+/**
+ * Deslocamento, em palavras de 4 bytes a partir do início da área de parcelas, da lista de faixas da porta.
+ * @param tokens quantidade de tokens do bloco
+ * @return primeira palavra múltipla de 4 depois dos contadores e dos bilhetes da redução e da porta
+ * @throws Não lança.
+ * @llmdoc A lista tem a mesma capacidade de Agrupamento::faixas. Vive entre a CSR e o fim da porta, no trecho livre das
+ *   parcelas antes da cópia FP16 (conferido por ligar_controle_porta).
+ */
+constexpr size_t deslocamento_faixas_porta(uint32_t tokens) {
+    return (deslocamento_contadores_acumulador(tokens) + size_t(tokens) * BLOCOS_ACUMULADOR + 2u + 3u) / 4u * 4u;
 }
 
 /**
@@ -133,7 +156,7 @@ constexpr size_t bytes_ativacao_FP16(uint32_t tokens) {
  * @return PARCELAS*M*OCULTO*4 − bytes_ativacao_FP16(M): a cópia ocupa o fim da área de parcelas
  * @throws Não lança.
  * @llmdoc A área de parcelas tem PARCELAS*M*OCULTO palavras F32 (dimensionar). A redução só usa o começo
- *   (acumulador [M][OCULTO] e controle), longe do fim. Entre a cauda do roteador (que grava a cópia) e a
+ *   (acumulador [M][PASSO_ACUMULADOR] e controle), longe do fim. Entre a cauda do roteador (que grava a cópia) e a
  *   porta (que a lê) só rodam os kernels da CSR, que não tocam as parcelas. O valor é múltiplo de 256 B.
  */
 constexpr size_t deslocamento_ativacao_FP16(uint32_t tokens) {
@@ -205,6 +228,7 @@ struct Agrupamento {
     uint32_t* erro;
     uint32_t capacidade_faixas;
     uint32_t* bilhete_porta = nullptr;  ///< bilhete dinâmico da porta, zerado em dispersar_rotas; o lançador o preenche
+    FaixaEspecialista* faixas_porta = nullptr;  ///< as mesmas faixas na ordem da porta; o lançador o preenche
 };
 
 /**
@@ -228,7 +252,7 @@ struct Bancos {
  * Áreas aritméticas.
  * @llmdoc intermediario é FP16 permutado [11M][640], com PASSO_INTERMEDIARIO entre linhas; parcelas é F32 [11M][2560];
  *   saida é F32 natural [M][2560]. BF16 de saída pertence ao próximo operador.
- *   acumulador é o acumulador F32 [M][2560] da redução: os lançadores de ligacao.h o escolhem
+ *   acumulador é o acumulador F32 da redução, [M][PASSO_ACUMULADOR] nas parcelas e [M][OCULTO] na saída: os lançadores de ligacao.h o escolhem
  *   (parcelas ou saida) antes de lançar a redução e recusam lançar com ele nulo. Os lançadores que terminavam na
  *   cópia do acumulador (enfileirar e enfileirar_segmentos) passam a saída, sem cópia do acumulador depois; os
  *   contadores e o bilhete continuam nas parcelas. Os lançadores sem combinação (a combinação fundida do prefill lê o

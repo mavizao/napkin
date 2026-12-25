@@ -4,15 +4,17 @@ Responsabilidades:
 - Definir a chave do prefixo: a lista exata dos ids do prompt, comparada inteira; o HOST confere a mesma lista pelo
   FNV-1a de 64 bits dos ids em int32 little-endian (`fnv1a64_ids`, igual a modo_serve.h::fnv1a64_ids), que pode
   continuar do hash já conhecido de um prefixo em vez de recalcular desde o início.
-- Calcular a guarda G de um prompt (último múltiplo de 2048) e o plano de linhas do prompt a partir da base, com a
-  linha que cruzaria G cortada nela (`guarda_prefixo`, `plano_prefill_reaproveitado`), pela mesma regra do HOST.
+- Calcular as guardas de um prompt (a fronteira, último múltiplo de 2048, e a fina, perto do fim) e o plano de linhas do
+  prompt a partir da base (`guarda_prefixo`, `guarda_do_prompt`, `fronteira_na_linha`, `plano_prefill_reaproveitado`),
+  pela mesma regra do HOST.
 - Espelhar no servidor os nós da árvore de prefixos compartilhada entre vagas (`ArvorePrefixoRadix`), de onde o
   condutor tira a base de uma requisição quando outra vaga ou outro turno já calculou o prefixo.
 
 @package napkin.server.motor
 @llmdoc Funções puras e um índice sem E/S. O KV mora nos estados GPU da troca aberta e morre com ela, então quem
-        encerra a troca esquece os prefixos (`CondutorLote.esquecer_prefixos`). Toda requisição, inclusive a de base 0,
-        corta uma linha em G, e a partição em sub-blocos de 2048 sai igual à da mesma requisição recalculada.
+        encerra a troca esquece os prefixos (`CondutorLote.esquecer_prefixos`). Toda linha de uma requisição de base 0 ou
+        múltipla de 2048 começa num múltiplo de 2048, e a partição em segmentos de 2048 sai igual à da mesma requisição
+        recalculada.
 """
 
 from __future__ import annotations
@@ -278,6 +280,22 @@ def guarda_do_prompt(total: int, base: int) -> int:
     return 0 if base % SUBBLOCO_PREFIXO else cheio
 
 
+def fronteira_na_linha(consumidos: int, fim: int, total: int, base: int) -> int:
+    """Última fronteira de 2048 do prompt, quando a linha dos Qwen passa por ela e pela guarda fina (a conta do HOST).
+
+    @param consumidos tokens do prompt antes da linha.
+    @param fim tokens do prompt depois da linha.
+    @param total tokens do prompt.
+    @param base prefixo reaproveitado.
+    @return int posição da fronteira, ou 0 quando a linha não guarda os dois prefixos.
+    @llmdoc O HOST guarda a fronteira só na árvore: o banco da vaga fica com a guarda fina.
+    """
+    cheio = guarda_prefixo(total)
+    if base % SUBBLOCO_PREFIXO or fim != total or not consumidos < cheio:
+        return 0
+    return cheio if cheio < guarda_do_prompt(total, base) < total else 0
+
+
 def guardas_no_bloco(total: int) -> tuple[int, int]:
     """Posições em que o HOST guarda o prefixo de um prompt quando ele não corta o bloco (Mistral 5).
 
@@ -294,21 +312,20 @@ def guardas_no_bloco(total: int) -> tuple[int, int]:
 
 def plano_prefill_reaproveitado(total: int, base: int, capacidade: int,
                                 guarda_no_bloco: bool = False) -> list[tuple[int, int]]:
-    """Linhas `bloco` (posição, tokens) e passos M1 do prompt a partir da base, com a linha cortada na guarda.
+    """Linhas `bloco` (posição, tokens) e passos M1 do prompt a partir da base.
 
     @param total tokens do prompt.
     @param base 0, um múltiplo de 2048 até G do prompt ou uma guarda fina (múltiplo de PAGINA_PREFIXO que deixe ao menos
            SUBBLOCO_MINIMO tokens); com `guarda_no_bloco`, qualquer posição que deixe ao menos CAUDA_MINIMA tokens.
     @param capacidade maior linha do executor (prefill_pedaco_M8B, ou o prefixo inteiro sem pedaços).
-    @param guarda_no_bloco verdadeiro quando o HOST guarda o prefixo no meio do bloco (Mistral 5): as linhas vão cheias
-           até o fim do prompt, sem corte na guarda nem passos M1 na cauda; a penúltima cede tokens para a última ter ao
-           menos CAUDA_MINIMA.
+    @param guarda_no_bloco verdadeiro no Mistral 5: as linhas vão cheias até o fim do prompt em qualquer base, sem passos
+           M1 na cauda; a penúltima cede tokens para a última ter ao menos CAUDA_MINIMA.
     @return list de (posição, tokens); tokens = 1 é um `passo` (cauda abaixo de 16).
     @throws ValueError base fora do contrato ou capacidade abaixo de 2048.
-    @llmdoc Mesma regra do HOST: até G, linhas de min(capacidade, G − consumidos); depois de G, linhas de
-            min(capacidade, prefixo − consumidos), com o prefixo = G mais a cauda de 16 ou mais; cauda menor vai em
-            passos M1. Para prompt de até 2048 tokens o plano é o da rota 2048 (uma linha ou passos). Da guarda fina em
-            diante as linhas vão cheias, e a penúltima cede 2048 tokens quando a última ficaria sem lugar para a guarda.
+    @llmdoc Mesma regra do HOST. Com base múltipla de 2048 e G o último múltiplo de 2048 do prompt: a cauda depois de G
+            com LINHA_COM_GUARDA tokens ou mais vai na mesma linha dos blocos cheios que couberem; a menor vai numa linha
+            só dela, ou em passos M1 abaixo de 16. Da guarda fina em diante as linhas vão cheias, e a penúltima cede 2048
+            tokens quando a última ficaria sem lugar para a guarda.
     """
     guarda = guarda_prefixo(total)
     if guarda_no_bloco:
@@ -341,7 +358,7 @@ def plano_prefill_reaproveitado(total: int, base: int, capacidade: int,
     prefixo = guarda + (cauda if cauda >= CAUDA_MINIMA else 0)
     plano, consumidos = [], base
     while consumidos < prefixo:
-        fim = guarda if consumidos < guarda else prefixo
+        fim = guarda if consumidos < guarda and cauda < LINHA_COM_GUARDA else prefixo
         n = min(capacidade, fim - consumidos)
         plano.append((consumidos, n))
         consumidos += n

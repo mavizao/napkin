@@ -5,7 +5,7 @@
  * Responsabilidades:
  * - executar projeções densas MXFP4 do MTP para M ∈ 1..16 (qsa_entrada sem LDS, fc/qsa_o_proj em Split-K4);
  * - quantizar na GPU uma única vez a base da cabeça podada (65.536 linhas) de INT8 para MXFP4 N16×K32;
- * - executar o argmax completo WMMA 16×16×16 por faixa para V ∈ 1..4 vagas simultaneamente.
+ * - refinar em WMMA 16×16×16 os ladrilhos dessa base que passam da triagem de 2 bits, com argmax parcial por grupo, para V ∈ 1..4 vagas.
  *
  * @package megakernel.native.gfx1151.lote_real_m16
  * @llmdoc Usam exclusivamente instruções nativas wave32 do gfx1151 (WMMA BF16 16×16×16, v_permlanex16, DPP).
@@ -17,6 +17,8 @@
 #include "memoria_m16.h"
 #include "densas_hc_m16.h"
 #include "moe_m16.h"
+#include "cabeca_dois_bits_m16.h"
+#include "draft_m16.h"
 #include "../argmax_chave.h"
 #include "../dimensoes_modelo.h"
 
@@ -315,50 +317,69 @@ static __global__ void __launch_bounds__(256) quantizar_cabeca_draft_mxfp4_n16(c
 }
 
 /**
- * Cabeça podada base MXFP4 (padrão 65.536 linhas = 256 faixas de 256 linhas) + argmax parcial por faixa para V ∈ 1..4 vagas.
+ * A triagem da base do rascunho tem dois estágios.
+ *
+ * @tparam V vagas do conjunto
+ * @llmdoc Com 3 e 4 vagas no Qwen4, as linhas vivas de todas as vagas juntas já custam o que o primeiro estágio poupa.
+ */
+template <int V>
+inline constexpr bool DRAFT_DOIS_ESTAGIOS = V <= 2 || dimensoes_modelo::OCULTO > 2048;
+
+/**
+ * Refino MXFP4 exato da base da cabeça podada: refaz só os ladrilhos que ainda podem ganhar e grava um argmax parcial por grupo.
  *
  * @tparam V número de vagas do conjunto (1..4)
  * @param x ativação BF16 [V][OCULTO] (arena_.hc_mix final do draft)
  * @param peso_mx base MXFP4 em ladrilhos [OCULTO/32][16][16 B] a cada PASSO_LADRILHO_CABECA bytes
  * @param escala_mx escalas E8M0 N16×K32 [n_base/16][OCULTO/32][16 B]
  * @param mapa_mx mapa de IDs originais I32 [n_base]
- * @param n_base quantidade de linhas (múltiplo de 256, ex.: 65536)
- * @param partes_totais total de faixas em argmax_val/argmax_idx (partes_mx + partes_cauda)
- * @param argmax_val saída parcial de máximos F32 [V][partes_totais]
+ * @param n_base quantidade de linhas (múltiplo de 16)
+ * @param partes_totais total de partes em argmax_val/argmax_idx (as deste kernel e as da cauda)
+ * @param cotas saída da triagem [n_base / 2][V]
+ * @param melhor linha de maior estimativa por vaga [V] (reiniciada pelo último bloco)
+ * @param ticket contador do último bloco (auto-reiniciado em 0)
+ * @param argmax_val saída parcial de máximos F32 [V][partes_totais], partes 0..gridDim.x - 1
  * @param argmax_idx saída parcial de IDs originais I64 [V][partes_totais]
  * @return void
- * @llmdoc Grid (n_base / 256) × 256 (8 waves × 2 tiles de 16 linhas = 256 linhas/CTA). Zero LDS de ativação,
- *   pré-carga K64, redução determinística u6_chave/u6_melhor.
+ * @llmdoc Grid (DRAFT_REFINO_GRUPOS) × 256. A conta de um ladrilho é uma multiplicação WMMA por grupo de 16 colunas, com a escala
+ *   do grupo de 32 aplicada depois, sempre na mesma ordem. Zero LDS de ativação, redução determinística u6_chave/u6_melhor. A primeira
+ *   volta do laço dá o corte, e o ladrilho de cada volta vai para a L2 de uma vez, antes da conta, que o lê em série.
  */
 template <int V>
-__global__ void __launch_bounds__(256) draft_cabeca_base_mxfp4_lote_m16(const uint16_t* __restrict__ x,
-                                                                        const uint8_t* __restrict__ peso_mx,
-                                                                        const uint8_t* __restrict__ escala_mx,
-                                                                        const int32_t* __restrict__ mapa_mx,
-                                                                        int n_base,
-                                                                        int partes_totais,
-                                                                        float* __restrict__ argmax_val,
-                                                                        int64_t* __restrict__ argmax_idx) {
-    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "draft_cabeca_base_mxfp4_lote_m16: V in 1..4");
+__global__ void __launch_bounds__(256) draft_cabeca_refino_mxfp4_lote_m16(const uint16_t* __restrict__ x,
+                                                                          const uint8_t* __restrict__ peso_mx,
+                                                                          const uint8_t* __restrict__ escala_mx,
+                                                                          const int32_t* __restrict__ mapa_mx,
+                                                                          int n_base,
+                                                                          int partes_totais,
+                                                                          const float* __restrict__ cotas,
+                                                                          long long* __restrict__ melhor,
+                                                                          unsigned int* __restrict__ ticket,
+                                                                          float* __restrict__ argmax_val,
+                                                                          int64_t* __restrict__ argmax_idx) {
+    static_assert(V >= 1 && V <= VAGAS_MAXIMAS, "draft_cabeca_refino_mxfp4_lote_m16: V in 1..4");
     constexpr int K = dimensoes_modelo::OCULTO;
     constexpr int NBLOCOS64 = K / 64;
     constexpr size_t GRUPOS_K = size_t(K / 32);
     constexpr int M_PARES = (V + 1) / 2;
+    constexpr int COTAS_LADRILHO = 16 / CABECA_LINHAS_COTA;
 
     __shared__ int32_t lchv[8 * V];
     __shared__ uint32_t lids[8 * V];
     __shared__ float lval[8 * V];
+    __shared__ int32_t s_corte[V];
 
-    const int lane = int(threadIdx.x & 31u);
-    const int onda = int(threadIdx.x >> 5);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int onda_local = tid >> 5;
     const int l16 = lane & 15;
     const int metade = lane >> 4;
-    const int m_linha = min(l16, V - 1);
-    const int faixa = int(blockIdx.x);
-    const int tile0 = faixa * 16 + onda * 2;
-    const int num_tiles = n_base >> 4;
+    const int onda = int(blockIdx.x) * 8 + onda_local;
+    const int ondas = int(gridDim.x) * 8;
+    const int ladrilhos = n_base >> 4;
+    const CodigoAquecido<2> codigo;
+    const uint16_t* pa = x + size_t(min(l16, V - 1)) * K;
 
-    const uint16_t* pa = x + size_t(m_linha) * K;
     int32_t chv[M_PARES];
     uint32_t ids[M_PARES];
     float val[M_PARES];
@@ -369,104 +390,107 @@ __global__ void __launch_bounds__(256) draft_cabeca_base_mxfp4_lote_m16(const ui
         val[i] = -INFINITY;
     }
 
-    if (tile0 < num_tiles) {
-        const uint8_t* pw[2];
-        const uint8_t* pe[2];
-        bool ativa[2];
-        f3_gdn::v8f32 acc[2];
+    // Logits exatos das 16 linhas de um ladrilho: a via devolve as chaves das vagas `2 i + metade` e guarda as melhores.
+    auto refinar = [&](int ladrilho, int32_t (&chaves)[M_PARES]) {
+        const size_t no_ladrilho = size_t(metade) * 16u + size_t(l16);
+        const uint8_t* pw = peso_mx + size_t(ladrilho) * PASSO_LADRILHO_CABECA + no_ladrilho * 16u;
+        const uint8_t* pe = escala_mx + size_t(ladrilho) * GRUPOS_K * 16u + no_ladrilho;
+        constexpr int TRAZIDAS = K / 512;                    // linhas de cache dos pesos por via; as escalas cabem em mais uma
+        uint32_t trazida[TRAZIDAS + 1];
 #pragma unroll
-        for (int tv = 0; tv < 2; ++tv) {
-            const int tile = tile0 + tv;
-            ativa[tv] = (tile < num_tiles);
-            const size_t ladrilho = size_t(min(tile, num_tiles - 1)), no_ladrilho = size_t(metade) * 16u + size_t(l16);
-            pw[tv] = peso_mx + ladrilho * PASSO_LADRILHO_CABECA + no_ladrilho * 16u;
-            pe[tv] = escala_mx + ladrilho * GRUPOS_K * 16u + no_ladrilho;
-            acc[tv] = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
-        }
-
-        uint4 w_meu[2];
-        uint32_t e_meu[2];
-#pragma unroll
-        for (int tv = 0; tv < 2; ++tv) {
-            w_meu[tv] = f3moe::carregar_peso<true>(pw[tv]);
-            e_meu[tv] = f3moe::carregar_escala<false>(pe[tv]);
-        }
-        f3_gdn::v16i16 a0 = f3_gdn::ler_fragmento(pa + 0);
-        f3_gdn::v16i16 a1 = f3_gdn::ler_fragmento(pa + 16);
-        f3_gdn::v16i16 a2 = f3_gdn::ler_fragmento(pa + 32);
-        f3_gdn::v16i16 a3 = f3_gdn::ler_fragmento(pa + 48);
-
+        for (int i = 0; i < TRAZIDAS; ++i)
+            trazida[i] = *reinterpret_cast<const uint32_t*>(peso_mx + size_t(ladrilho) * PASSO_LADRILHO_CABECA + size_t(i * 32 + lane) * 128u);
+        trazida[TRAZIDAS] = *reinterpret_cast<const uint32_t*>(escala_mx + size_t(ladrilho) * GRUPOS_K * 16u + size_t(min(lane, K / 256 - 1)) * 128u);
+        f3_gdn::v8f32 acc = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+        uint4 w_meu = f3moe::carregar_peso<true>(pw);
+        uint32_t e_meu = f3moe::carregar_escala<false>(pe);
 #pragma unroll 1
         for (int g64 = 0; g64 < NBLOCOS64; ++g64) {
-            uint4 wc[2];
-            uint32_t ec[2];
-#pragma unroll
-            for (int tv = 0; tv < 2; ++tv) {
-                wc[tv] = w_meu[tv];
-                ec[tv] = e_meu[tv];
-            }
-            const f3_gdn::v16i16 b0 = a0;
-            const f3_gdn::v16i16 b1 = a1;
-            const f3_gdn::v16i16 b2 = a2;
-            const f3_gdn::v16i16 b3 = a3;
+            const uint4 wc = w_meu;
+            const uint32_t ec = e_meu;
             if (g64 + 1 < NBLOCOS64) {
                 const size_t off_g = size_t(g64 + 1) * 32u;
-#pragma unroll
-                for (int tv = 0; tv < 2; ++tv) {
-                    w_meu[tv] = f3moe::carregar_peso<true>(pw[tv] + off_g * 16u);
-                    e_meu[tv] = f3moe::carregar_escala<false>(pe[tv] + off_g);
-                }
-                const int kf = (g64 + 1) * 64;
-                a0 = f3_gdn::ler_fragmento(pa + kf + 0);
-                a1 = f3_gdn::ler_fragmento(pa + kf + 16);
-                a2 = f3_gdn::ler_fragmento(pa + kf + 32);
-                a3 = f3_gdn::ler_fragmento(pa + kf + 48);
+                w_meu = f3moe::carregar_peso<true>(pw + off_g * 16u);
+                e_meu = f3moe::carregar_escala<false>(pe + off_g);
             }
-#pragma unroll
-            for (int tv = 0; tv < 2; ++tv) {
-                const uint4 w_outro = make_uint4(
-                    __builtin_amdgcn_permlanex16(wc[tv].x, wc[tv].x, 0x76543210u, 0xfedcba98u, false, false),
-                    __builtin_amdgcn_permlanex16(wc[tv].y, wc[tv].y, 0x76543210u, 0xfedcba98u, false, false),
-                    __builtin_amdgcn_permlanex16(wc[tv].z, wc[tv].z, 0x76543210u, 0xfedcba98u, false, false),
-                    __builtin_amdgcn_permlanex16(wc[tv].w, wc[tv].w, 0x76543210u, 0xfedcba98u, false, false));
-                const uint32_t e_outro =
-                    __builtin_amdgcn_permlanex16(ec[tv], ec[tv], 0x76543210u, 0xfedcba98u, false, false);
-                const uint4 w0 = metade ? w_outro : wc[tv];
-                const uint4 w1 = metade ? wc[tv] : w_outro;
-                const float esc0 = f3moe::escala_grupo(metade ? e_outro : ec[tv]);
-                const float esc1 = f3moe::escala_grupo(metade ? ec[tv] : e_outro);
+            const uint16_t* pk = pa + g64 * 64;
+            const uint4 w_outro = make_uint4(
+                __builtin_amdgcn_permlanex16(wc.x, wc.x, 0x76543210u, 0xfedcba98u, false, false),
+                __builtin_amdgcn_permlanex16(wc.y, wc.y, 0x76543210u, 0xfedcba98u, false, false),
+                __builtin_amdgcn_permlanex16(wc.z, wc.z, 0x76543210u, 0xfedcba98u, false, false),
+                __builtin_amdgcn_permlanex16(wc.w, wc.w, 0x76543210u, 0xfedcba98u, false, false));
+            const uint32_t e_outro = __builtin_amdgcn_permlanex16(ec, ec, 0x76543210u, 0xfedcba98u, false, false);
+            const uint4 w0 = metade ? w_outro : wc;
+            const uint4 w1 = metade ? wc : w_outro;
+            const float esc0 = f3moe::escala_grupo(metade ? e_outro : ec);
+            const float esc1 = f3moe::escala_grupo(metade ? ec : e_outro);
 
-                f3_gdn::v8f32 ag0 = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
-                ag0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, e2m1_16_para_bf16(w0.x, w0.y), ag0);
-                ag0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, e2m1_16_para_bf16(w0.z, w0.w), ag0);
+            f3_gdn::v8f32 ag0 = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+            ag0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(pk + 0), e2m1_16_para_bf16(w0.x, w0.y), ag0);
+            ag0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(pk + 16), e2m1_16_para_bf16(w0.z, w0.w), ag0);
 #pragma unroll
-                for (int i = 0; i < M_PARES; ++i) acc[tv][i] = __builtin_fmaf(ag0[i], esc0, acc[tv][i]);
+            for (int i = 0; i < M_PARES; ++i) acc[i] = __builtin_fmaf(ag0[i], esc0, acc[i]);
 
-                f3_gdn::v8f32 ag1 = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
-                ag1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b2, e2m1_16_para_bf16(w1.x, w1.y), ag1);
-                ag1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b3, e2m1_16_para_bf16(w1.z, w1.w), ag1);
+            f3_gdn::v8f32 ag1 = f3_gdn::v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+            ag1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(pk + 32), e2m1_16_para_bf16(w1.x, w1.y), ag1);
+            ag1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(f3_gdn::ler_fragmento(pk + 48), e2m1_16_para_bf16(w1.z, w1.w), ag1);
 #pragma unroll
-                for (int i = 0; i < M_PARES; ++i) acc[tv][i] = __builtin_fmaf(ag1[i], esc1, acc[tv][i]);
+            for (int i = 0; i < M_PARES; ++i) acc[i] = __builtin_fmaf(ag1[i], esc1, acc[i]);
+        }
+#pragma unroll
+        for (int i = 0; i <= TRAZIDAS; ++i) asm volatile("" : : "v"(trazida[i]));
+        const uint32_t col = uint32_t(ladrilho * 16 + l16);
+#pragma unroll
+        for (int i = 0; i < M_PARES; ++i) {
+            chaves[i] = u6_chave(acc[i]);
+            if (2 * i + metade < V && u6_melhor(chaves[i], col, chv[i], ids[i])) {
+                chv[i] = chaves[i];
+                ids[i] = col;
+                val[i] = acc[i];
             }
         }
+    };
 
+    int32_t corte[V], chaves[M_PARES];
+    int atual = 0, proximo = onda;
+    uint32_t mascara = 0u;
+#pragma unroll 1
+    for (bool cortado = false, fim = false; !fim; cortado = true) {
+        uint32_t linha = 0u;
+        bool calcula = onda_local < V;
+        if (!cortado) {                                      // cada onda refaz o ladrilho da melhor linha de uma vaga
+            linha = __builtin_amdgcn_readfirstlane(linha_da_triagem(melhor, min(onda_local, V - 1)));
+        } else {
+            while (mascara == 0u && proximo < ladrilhos) {
+                atual = proximo;
+                proximo += 32 * ondas;
+                const int ladrilho = atual + lane * ondas;
+                bool vivo = false;
+                if (ladrilho < ladrilhos) {
+                    const float* c = cotas + size_t(ladrilho) * COTAS_LADRILHO * V;
 #pragma unroll
-        for (int tv = 0; tv < 2; ++tv) {
-            if (!ativa[tv]) continue;
-            const uint32_t col = uint32_t((tile0 + tv) * 16 + l16);
+                    for (int i = 0; i < COTAS_LADRILHO; ++i) {
 #pragma unroll
-            for (int i = 0; i < M_PARES; ++i) {
-                const int v = 2 * i + metade;
-                if (v < V) {
-                    const float xval = acc[tv][i];
-                    const int32_t kv = u6_chave(xval);
-                    if (u6_melhor(kv, col, chv[i], ids[i])) {
-                        chv[i] = kv;
-                        ids[i] = col;
-                        val[i] = xval;
+                        for (int v = 0; v < V; ++v) vivo |= u6_chave(c[i * V + v]) >= corte[v];
                     }
                 }
+                mascara = uint32_t(__ballot(vivo));
             }
+            calcula = mascara != 0u;
+            fim = !calcula;
+            if (calcula) linha = uint32_t(atual + __builtin_ctz(mascara) * ondas) * 16u;
+            mascara &= mascara - 1u;
+        }
+        if (calcula) refinar(int(linha >> 4), chaves);
+        if (!cortado) {
+            codigo.soltar();
+#pragma unroll
+            for (int i = 0; i < M_PARES; ++i) {
+                if (calcula && metade == (onda_local & 1) && l16 == int(linha & 15u) && i == (onda_local >> 1)) s_corte[onda_local] = chaves[i];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int v = 0; v < V; ++v) corte[v] = s_corte[v];
         }
     }
 
@@ -488,29 +512,33 @@ __global__ void __launch_bounds__(256) draft_cabeca_base_mxfp4_lote_m16(const ui
         }
         const int v = 2 * i + metade;
         if (l16 == 0 && v < V) {
-            lchv[onda * V + v] = ck;
-            lids[onda * V + v] = ci;
-            lval[onda * V + v] = cv;
+            lchv[onda_local * V + v] = ck;
+            lids[onda_local * V + v] = ci;
+            lval[onda_local * V + v] = cv;
         }
     }
     __syncthreads();
 
-    if (int(threadIdx.x) < V) {
-        const int v = int(threadIdx.x);
+    if (tid < V) {
         int32_t bc = INT32_MIN;
         uint32_t bi = UINT32_MAX;
         float bv = -INFINITY;
 #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (u6_melhor(lchv[w * V + v], lids[w * V + v], bc, bi)) {
-                bc = lchv[w * V + v];
-                bi = lids[w * V + v];
-                bv = lval[w * V + v];
+            if (u6_melhor(lchv[w * V + tid], lids[w * V + tid], bc, bi)) {
+                bc = lchv[w * V + tid];
+                bi = lids[w * V + tid];
+                bv = lval[w * V + tid];
             }
         }
-        const size_t pos = size_t(v) * size_t(partes_totais) + size_t(faixa);
+        const size_t pos = size_t(tid) * size_t(partes_totais) + size_t(blockIdx.x);
         argmax_val[pos] = bv;
-        argmax_idx[pos] = int64_t(mapa_mx[bi]);
+        argmax_idx[pos] = bi != UINT32_MAX ? int64_t(mapa_mx[bi]) : 0;
+    }
+    if (tid == 0 && atomicAdd(ticket, 1u) + 1u == gridDim.x) {   // todos os grupos já leram `melhor` antes de somar aqui
+        *ticket = 0u;
+        int32_t* inicio = reinterpret_cast<int32_t*>(melhor);
+        for (int i = 0; i < 2 * V; ++i) inicio[i] = INT32_MIN;
     }
 }
 

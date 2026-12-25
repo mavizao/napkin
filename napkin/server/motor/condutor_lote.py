@@ -47,7 +47,7 @@ from typing import Callable, Iterator
 from .montador import MontadorTexto
 from .prefixo_kv import (CAUDA_MINIMA, LINHA_COM_GUARDA, SUBBLOCO_MINIMO, SUBBLOCO_PREFIXO, ArvorePrefixoRadix,
                          chave_igual_prefixo, deve_guardar_fronteira_prefixo, empacotar_ids_i32, fnv1a64_ids,
-                         fnv1a64_prefixo_com_ids, guarda_do_prompt, guarda_prefixo, guardas_no_bloco,
+                         fnv1a64_prefixo_com_ids, fronteira_na_linha, guarda_do_prompt, guarda_prefixo, guardas_no_bloco,
                          plano_prefill_reaproveitado, tem_marcas, ultima_fronteira_prefixo)
 from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocoloLote, RecusaLinha,
                              RecusaSequencia, ler_aceitos_lote, ler_argmax, ler_argmax_logprobs,
@@ -56,6 +56,9 @@ from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LIMITE_MTP_LOTE, ErroProtocol
 
 DRAFTS_MTP_LOTE = 3
 """Drafts propostos por passo MTP com limite 4 (mesma conta da aceitação pelo protocolo no lote 1)."""
+
+SO_NA_ARVORE = -1
+"""Banco de um prefixo que o HOST publica na árvore Radix sem deixar na vaga (`CondutorLote._fronteiras`)."""
 
 
 class ErroLote(RuntimeError):
@@ -1081,7 +1084,8 @@ class CondutorLote:
                 s.indice_plano += 1
                 s.consumidos_item = 0
             if novos_prefixos:
-                self._prefixos[s.vaga] = {**self._prefixos[s.vaga], **novos_prefixos}
+                da_vaga = {banco: p for banco, p in novos_prefixos.items() if banco != SO_NA_ARVORE}
+                self._prefixos[s.vaga] = {**self._prefixos[s.vaga], **da_vaga}
                 self._uso_prefixos[s.vaga] = s.ordem
                 for prefixo_ids, _mv, fnv_pos in novos_prefixos.values():
                     self._radix.registrar(prefixo_ids, len(prefixo_ids), fnv_pos)
@@ -1105,12 +1109,14 @@ class CondutorLote:
 
         @param s sequência em `lendo`, com guarda.
         @param m tokens da linha.
-        @return dict[int, int] banco → posição, em ordem crescente de posição; vazio se a linha não guarda nada.
+        @return dict[int, int] banco → posição, em ordem crescente de posição; vazio se a linha não guarda nada. O banco
+                SO_NA_ARVORE marca o prefixo que o HOST publica na árvore sem deixar na vaga.
         """
         fim = s.consumidos + m
         if not self.guarda_no_bloco:
             if m > 1 and fim == len(s.ids) and s.consumidos + SUBBLOCO_MINIMO <= s.guarda < fim:
-                return {0: s.guarda}
+                fronteira = fronteira_na_linha(s.consumidos, fim, len(s.ids), s.base)
+                return {**({SO_NA_ARVORE: fronteira} if fronteira else {}), 0: s.guarda}
             return {0: fim} if m > 1 and deve_guardar_fronteira_prefixo(fim, s.base, guarda_prefixo(len(s.ids))) else {}
         if m < CAUDA_MINIMA:
             return {}

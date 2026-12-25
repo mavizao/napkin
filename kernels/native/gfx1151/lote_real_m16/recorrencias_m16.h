@@ -16,6 +16,8 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
+#include "aquecer_codigo.h"
 #include "memoria_m16.h"
 #include "../f3_gdn/gdn_w8a16.h"
 #include "../f3_qsahc/qsahc_device.h"
@@ -347,8 +349,20 @@ __device__ __forceinline__ float gdn_quadrado_m16(float x) {
     return x * x;
 }
 
-/** Conv curta de um canal GDN num token (idêntico a gdn_rec_conv). */
-__device__ __forceinline__ float gdn_conv_m16(float (&hist)[3], const float (&wc)[4], float novo) {
+/**
+ * Conv curta de um canal GDN num token, com os dois fatores do resultado separados.
+ *
+ * @param hist três entradas anteriores; a função desloca a fila
+ * @param wc pesos do canal
+ * @param novo entrada do token
+ * @param soma saída: soma ponderada
+ * @param porta saída: sigmoide da soma
+ * @return void
+ * @llmdoc A conta do erro da regra delta usa soma · porta numa FMA, sem arredondar o produto antes. Quem guarda a conv de v
+ *   para depois precisa dos dois fatores.
+ */
+__device__ __forceinline__ void gdn_conv_fatores_m16(float (&hist)[3], const float (&wc)[4], float novo, float& soma,
+                                                     float& porta) {
     float s = hist[0] * wc[0];
     s = __builtin_fmaf(hist[1], wc[1], s);
     s = __builtin_fmaf(hist[2], wc[2], s);
@@ -356,7 +370,22 @@ __device__ __forceinline__ float gdn_conv_m16(float (&hist)[3], const float (&wc
     hist[0] = hist[1];
     hist[1] = hist[2];
     hist[2] = novo;
-    return s * f3_gdn::sigmoide(s);
+    soma = s;
+    porta = f3_gdn::sigmoide(s);
+}
+
+/**
+ * Conv curta de um canal GDN num token, com a SiLU (idêntico a gdn_rec_conv).
+ *
+ * @param hist três entradas anteriores; a função desloca a fila
+ * @param wc pesos do canal
+ * @param novo entrada do token
+ * @return float soma · sigmoide(soma)
+ */
+__device__ __forceinline__ float gdn_conv_m16(float (&hist)[3], const float (&wc)[4], float novo) {
+    float soma, porta;
+    gdn_conv_fatores_m16(hist, wc, novo, soma, porta);
+    return soma * porta;
 }
 
 /** Posição (ini + r) mod cap sem divisão (ini, r < cap). */
@@ -365,345 +394,342 @@ __device__ __forceinline__ int gdn_pos_m16(int ini, int r, int cap) {
     return (s >= cap) ? (s - cap) : s;
 }
 
-/** Grupos de 32 colunas V por cabeça V; o bilhete da porta conta até ele. */
-inline constexpr uint32_t GDN_GRUPOS_POR_CABECA = 4;
+/** Grupos de 32 colunas V por cabeça V. */
+inline constexpr int GDN_GRUPOS_POR_CABECA = 4;
+
+/** Registros que o passo de quatro tokens pode achar no anel: w + TOKENS_POR_VAGA <= CAP = 16. */
+inline constexpr int GDN_REGISTROS_T4 = 12;
+
+/** Dezesseis FP32 lidos por carga escalar. */
+typedef float dezesseis_f32_m16 __attribute__((ext_vector_type(16)));
 
 /**
- * Diz se este bloco foi o último dos GDN_GRUPOS_POR_CABECA da cabeça V a gravar o parcial.
+ * Endereço de uma lane a partir de uma base igual em toda a onda.
  *
- * @param bilhete contador da cabeça, múltiplo de GDN_GRUPOS_POR_CABECA antes do lançamento
- * @param marca_lds palavra livre na LDS
- * @return bool verdadeiro só no último bloco, já com as escritas dos outros visíveis
- * @llmdoc O contador nunca é zerado no kernel: a cada lançamento ele anda exatamente GDN_GRUPOS_POR_CABECA, e só o resto
- *   da divisão importa. Quem interrompe um lançamento no meio o zera no HOST.
+ * @tparam E tipo do elemento
+ * @param base endereço uniforme
+ * @param desl deslocamento da lane, em elementos
+ * @return E* endereço da lane
+ * @llmdoc O deslocamento sem sinal de 32 bits deixa o compilador usar a base em registrador escalar, sem soma de 64 bits
+ *   por lane: menos código antes dos pedidos à memória.
  */
-__device__ __forceinline__ bool gdn_ultimo_da_cabeca_m16(uint32_t* bilhete, uint32_t* marca_lds) {
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0)
-        *marca_lds = (atomicAdd(bilhete, 1u) % GDN_GRUPOS_POR_CABECA == GDN_GRUPOS_POR_CABECA - 1u) ? 1u : 0u;
-    __syncthreads();
-    const bool ultimo = *marca_lds != 0u;
-    if (ultimo) __threadfence();
-    return ultimo;
+template <class E>
+__device__ __forceinline__ E* gdn_na_lane_m16(E* base, uint32_t desl) {
+    return base + size_t(desl);
 }
 
 /**
- * Porta de uma cabeça V da GDN: norma RMS da cabeça vezes sigmoid(z), em BF16.
+ * Impede o compilador de passar pedidos à memória de um lado para o outro deste ponto.
  *
- * @tparam T tokens da vaga (4 ou 8)
- * @param parcial parciais da cabeça F32 [4][T][GDN_PARCIAL_GRUPO]
- * @param z linhas z da cabeça na saída do in_proj, passo GDN_LINHAS_ENTRADA por token
- * @param normw_peso L<LL>.gdn.norma F32 [128]
- * @param y destino BF16 da cabeça, passo GDN_DIM_V por token
  * @return void
- * @llmdoc Um bloco de 128 threads. A onda tem uma lane por (token, grupo): lane 4u + q lê a soma do grupo q no token u;
- *   com T = 4 as lanes 16..31 repetem as primeiras. Soma dos grupos na ordem 0..3, eps = 1e-6f.
+ * @llmdoc As cargas voltam na ordem em que saem: um pedido pequeno posto atrás do estado inteiro esperaria por ele.
  */
-template <int T>
-__device__ __forceinline__ void gdn_porta_cabeca_m16(const float* parcial, const float* z,
-                                                     const float* __restrict__ normw_peso, uint16_t* y) {
-    using namespace ::f3_gdn;
-    const int j = int(threadIdx.x);
-    const int g = j >> 5;
-    const int l = j & 31;
-    const float eps = 1e-6f;
-    const float normw = normw_peso[j];
-    const float soma = parcial[((l & 3) * T + ((l >> 2) & (T - 1))) * GDN_PARCIAL_GRUPO + 32];
-    float o_tok[T], z_tok[T];
+__device__ __forceinline__ void gdn_fixar_ordem_m16() {
+    asm volatile("" ::: "memory");
+}
+
+/**
+ * Valor FP32 de uma lane, em registrador escalar.
+ *
+ * @param x valor por lane
+ * @param lane lane lida, igual em toda a onda
+ * @return float o valor daquela lane
+ */
+__device__ __forceinline__ float gdn_da_lane_m16(float x, int lane) {
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), lane));
+}
+
+/**
+ * Pede por carga escalar os 32 valores de k de um registro do anel que cabem a uma onda.
+ *
+ * @param base endereço dos valores, igual nas 32 lanes
+ * @param k destino em registradores escalares
+ * @return void
+ * @llmdoc O endereço passa por um `asm` opaco para o compilador não içar todas as leituras para fora do laço de registros.
+ */
+__device__ __forceinline__ void gdn_pedir_registro_k_m16(const float* base, dezesseis_f32_m16 (&k)[2]) {
+    asm volatile("" : "+s"(base));
+    const auto* p = (const __attribute__((address_space(4))) dezesseis_f32_m16*)(uintptr_t)base;
+    k[0] = p[0];
+    k[1] = p[1];
+}
+
+/**
+ * Refaz no estado da onda as atualizações dos registros do anel.
+ *
+ * @tparam REGISTROS tamanho da fila de erros
+ * @param S estado da onda, uma linha de k por registrador
+ * @param kreg registros de k da cabeça K F32 [CAP][128]
+ * @param dreg decaimentos das 32 colunas F32 [CAP], endereço igual nas 32 lanes
+ * @param erro erro de cada registro na coluna da lane; cada volta desloca a fila
+ * @param ini início dos registros
+ * @param w registros válidos (0..REGISTROS)
+ * @param cap capacidade do anel
+ * @param parte bloco de 32 linhas de k da onda
+ * @return void
+ * @llmdoc Os 32 valores de k são os mesmos nas 32 lanes: vêm em escalares, um registro adiantado, sem LDS nem barreira.
+ */
+template <int REGISTROS>
+__device__ __forceinline__ void gdn_refazer_registros_m16(float (&S)[32], const float* kreg, const float* dreg,
+                                                          float (&erro)[REGISTROS], int ini, int w, int cap, int parte) {
+    if (w <= 0) return;
+    const float* kb = kreg + __builtin_amdgcn_readfirstlane(parte) * 32;
+    dezesseis_f32_m16 prox[2];
+    gdn_pedir_registro_k_m16(kb + ini * 128, prox);
+#pragma unroll 1
+    for (int r = 0; r < w; ++r) {
+        const dezesseis_f32_m16 k0 = prox[0], k1 = prox[1];
+        const float decai = *(const __attribute__((address_space(4))) float*)(uintptr_t)(dreg + gdn_pos_m16(ini, r, cap));
+        gdn_pedir_registro_k_m16(kb + gdn_pos_m16(ini, r + 1 < w ? r + 1 : 0, cap) * 128, prox);
+        const float e = erro[0];
 #pragma unroll
-    for (int u = 0; u < T; ++u) {
-        o_tok[u] = parcial[(g * T + u) * GDN_PARCIAL_GRUPO + l];
-        z_tok[u] = z[size_t(u) * GDN_LINHAS_ENTRADA + j];
-    }
+        for (int i = 0; i + 1 < REGISTROS; ++i) erro[i] = erro[i + 1];
 #pragma unroll
-    for (int u = 0; u < T; ++u) {
-        float media = 0.f;
-#pragma unroll
-        for (int q = 0; q < 4; ++q) media += __shfl(soma, 4 * u + q, 32);
-        media *= 1.f / DIM;
-        const float val = o_tok[u] * rsqrtf(media + eps) * normw * sigmoide(z_tok[u]);
-        y[size_t(u) * dimensoes_modelo::GDN_DIM_V + j] = f32_para_bf16(val);
+        for (int i = 0; i < 32; ++i) S[i] = __builtin_fmaf(i < 16 ? k0[i & 15] : k1[i & 15], e, S[i] * decai);
     }
 }
 
 /**
- * Rascunho LDS em fases disjuntas da recorrência GDN (caminho curto T = 4).
+ * Rascunho LDS de 32 colunas V na recorrência GDN de quatro tokens.
  *
- * @llmdoc A fase de replay (k_reg, erro_reg, decai_reg = 10.304 B) termina antes da fase dos 4 tokens novos
- *   (q_tok, k_tok, parciais, red_tok e v/a/b = 5.792 B). O union reduz a LDS de 16.096 B para 10.304 B (12 waves/SIMD).
+ * @llmdoc parcial_kv alterna entre duas cópias: a do token u só é regravada em u + 2, depois da barreira de u + 1, a que
+ *   toda onda chega já tendo lido a do token u.
  */
-struct alignas(16) GdnColunasLDSM16 {
-    union {
-        struct {
-            float k_reg[16][128];
-            float erro_reg[16][32];
-            float decai_reg[16];
-        } replay;
-        struct {
-            float parcial_kv[4][32];
-            float parcial_o[4][32];
-            float q_tok[TOKENS_POR_VAGA][128];
-            float k_tok[TOKENS_POR_VAGA][128];
-            float red_tok[TOKENS_POR_VAGA][8];
-            float v_tok[TOKENS_POR_VAGA][32];
-            float a_tok[TOKENS_POR_VAGA];
-            float b_tok[TOKENS_POR_VAGA];
-        } passo;
-    };
+struct GdnColunasLDSM16 {
+    float parcial_kv[2][4][32];
+    float parcial_o[TOKENS_POR_VAGA][4][32];
+    float v_soma[TOKENS_POR_VAGA][32];
+    float v_porta[TOKENS_POR_VAGA][32];
 };
-static_assert(sizeof(GdnColunasLDSM16) == 10304u, "GdnColunasLDSM16 must occupy 10,304 B aligned to 16 B");
+
+/** Rascunho LDS da recorrência GDN de quatro tokens: q e k da cabeça e os quatro grupos de 32 colunas V. */
+struct alignas(16) GdnCabecaLDSM16 {
+    float q_tok[TOKENS_POR_VAGA][128];
+    float k_tok[TOKENS_POR_VAGA][128];
+    float red_tok[TOKENS_POR_VAGA][8];
+    float soma_o[TOKENS_POR_VAGA][GDN_GRUPOS_POR_CABECA];
+    GdnColunasLDSM16 col[GDN_GRUPOS_POR_CABECA];
+};
+static_assert(sizeof(GdnCabecaLDSM16) == 20672u, "GdnCabecaLDSM16 must occupy 20,672 B aligned to 16 B");
 
 /**
- * Recorrência GDN multi-vaga (T = 4, caminho curto ReplaySSM) num lançamento: conv curta de q, k e v, regra delta de 32
- * colunas V por bloco e porta da cabeça V (δ = 0).
+ * Recorrência GDN multi-vaga (T = 4, caminho curto ReplaySSM) num lançamento: conv curta de q, k e v, regra delta e porta
+ * de uma cabeça V por bloco (δ = 0).
  *
  * @tparam V número de vagas do conjunto (1..4)
  * @param banco ponteiros das vagas
- * @param camada_gdn índice compacto da camada GDN (0..35)
- * @param proj saída in_proj F32 [4·V][16480]
- * @param peso_conv L<LL>.gdn.conv_w F32 [10240][4]
- * @param a_log_peso L<LL>.gdn.a_log F32 [48]
- * @param dt_bias_peso L<LL>.gdn.dt_bias F32 [48]
+ * @param camada_gdn índice compacto da camada GDN
+ * @param proj saída in_proj F32 [4·V][GDN_LINHAS_ENTRADA]
+ * @param peso_conv L<LL>.gdn.conv_w F32 [GDN_CANAIS_CONV][4]
+ * @param a_log_peso L<LL>.gdn.a_log F32 [GDN_CABECAS_V]
+ * @param dt_bias_peso L<LL>.gdn.dt_bias F32 [GDN_CABECAS_V]
  * @param normw_peso L<LL>.gdn.norma F32 [128]
- * @param parcial_sai rascunho F32 [V][48][4][4][33]
- * @param bilhetes contadores [V][GDN_CABECAS_V] de gdn_ultimo_da_cabeca_m16, em alocação própria
  * @param saida destino BF16 [4·V][GDN_DIM_V]
  * @return void
- * @llmdoc Grid (GDN_CABECAS_V · 4, V) × 128 (4 grupos de 32 colunas por cabeça V), LDS de 10.304 B com as fases replay
- *   e passo em union. As 128 threads do bloco são os 128 canais da cabeça K, então cada bloco calcula os próprios q e
- *   k; dos 4 · GDN_V_POR_QK blocos que dividem uma cabeça K, só o primeiro grava o anel de q e k e os registros de k.
- *   Não há corrida com os outros: no anel eles leem p..p+2 e a escrita vai em p+3..p+6 (módulo 8), e nos registros leem as posições
- *   ini..ini+w−1 e a escrita vai em ini+w..ini+w+3 (módulo CAP, com w + 4 <= CAP). O último bloco de cada cabeça V faz
- *   a porta. Mesmas operações FP32, na mesma ordem, do caminho curto de três kernels da referência.
+ * @llmdoc Grid (GDN_CABECAS_V, V) × 512: um grupo de 16 ondas por cabeça V. A onda (g, parte) cuida das colunas
+ *   32g..32g+31 e das linhas de k 32·parte..32·parte+31. As ondas de g = 0 calculam q e as de g = 1 calculam k, para as 16.
+ *   A conv de v e a soma final da saída se dividem por parte, um token cada, e os escalares de cada token (normas,
+ *   decaimento e beta) saem de uma conta só, um token por lane: a volta de cada token fica com o estado e uma barreira.
+ *   Todos os pedidos à memória saem antes da primeira espera, os pequenos na frente do estado, e o preparo corre enquanto
+ *   ele chega. O estado é lido e gravado sem ocupar a L2, e o código entra nela no início (CodigoAquecido). Só a primeira cabeça V de cada cabeça K grava o anel de q e k e
+ *   os registros de k. Não há corrida com as outras: no anel elas leem p..p+2 e a escrita vai em p+3..p+6 (módulo 8), e nos
+ *   registros usam as posições ini..ini+w−1 e a escrita vai em ini+w..ini+w+3 (módulo CAP, com w + 4 <= CAP).
  */
 template <int V>
-__global__ void __launch_bounds__(128) gdn_recorrencia_lote_m16(BancoVagasVerifyM16<V> banco,
+__global__ void __launch_bounds__(512) gdn_recorrencia_lote_m16(BancoVagasVerifyM16<V> banco,
                                                                 int camada_gdn,
                                                                 const float* __restrict__ proj,
                                                                 const float* __restrict__ peso_conv,
                                                                 const float* __restrict__ a_log_peso,
                                                                 const float* __restrict__ dt_bias_peso,
                                                                 const float* __restrict__ normw_peso,
-                                                                float* parcial_sai,
-                                                                uint32_t* bilhetes,
                                                                 uint16_t* __restrict__ saida) {
     using namespace ::f3_gdn;
-    __shared__ GdnColunasLDSM16 lds;
-    const int hg = int(blockIdx.x);
-    const int h = hg >> 2;
-    const int g = hg & 3;
+    constexpr int T = TOKENS_POR_VAGA;
+    __shared__ GdnCabecaLDSM16 lds;
+    const CodigoAquecido<3> codigo;
+    const int h = int(blockIdx.x);
     const int v = int(blockIdx.y);
     const int tid = int(threadIdx.x);
     const int l = tid & 31;
-    const int parte = tid >> 5;
+    const int parte = (tid >> 5) & 3;
+    const int g = tid >> 7;
+    const int canal_k = tid & 127;
     const int j = 32 * g + l;
+    GdnColunasLDSM16& col = lds.col[g];
     const int cap = banco.cap_gdn;
     const auto& vaga = banco.vagas[v];
     const int32_t* cv = vaga.gdn_controle[camada_gdn];
     const int ini = cv[0], w = cv[1], modo = cv[2], p = cv[3];
 
     const int kh = h / dimensoes_modelo::GDN_V_POR_QK;
-    const float* pv = proj + size_t(v * TOKENS_POR_VAGA) * GDN_LINHAS_ENTRADA;
+    const float* pv = proj + size_t(v * T) * GDN_LINHAS_ENTRADA;
     float* kreg = vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
-    const size_t rg = size_t(h) * 4 + g;
-    float* ckpt = vaga.gdn_ckpt[camada_gdn] + rg * 128 * 32 + size_t(parte * 32) * 32 + l;
-    float* ereg = vaga.gdn_erro[camada_gdn] + rg * cap * 32;
-    float* dreg = vaga.gdn_decai[camada_gdn] + rg * cap;
-    float* parcial = parcial_sai + (size_t(v) * CABECAS_V * 4 + rg) * TOKENS_POR_VAGA * GDN_PARCIAL_GRUPO;
+    float* ckpt = vaga.gdn_ckpt[camada_gdn] + size_t(h) * GDN_GRUPOS_POR_CABECA * 128 * 32;
+    const uint32_t ckpt_lane = uint32_t(tid >> 5) * 1024u + uint32_t(l);
+    float* ereg = vaga.gdn_erro[camada_gdn] + size_t(h) * GDN_GRUPOS_POR_CABECA * cap * 32;
+    const uint32_t ereg_lane = uint32_t(g * cap * 32 + l);
+    float* dreg = vaga.gdn_decai[camada_gdn] +
+                  (size_t(h) * GDN_GRUPOS_POR_CABECA + __builtin_amdgcn_readfirstlane(g)) * cap;
 
-    const int canal_v = 2 * DK + h * DIM + j;
-    float* anel = vaga.gdn_anel[camada_gdn] + size_t(canal_v) * GDN_ANEL;
-    float hist[3], wc[4];
+    // Pedidos pequenos: q ou k da cabeça K (g < 2), v das colunas, portas e erros dos registros.
+    const int canal_qk = kh * DIM;
+    float* anel = vaga.gdn_anel[camada_gdn];
+    float hist_qk[3], ent_qk[T];
+    float4 w4_qk;
+    gdn_fixar_ordem_m16();
+    if (g < 2) {
+        const uint32_t x = uint32_t(g * DK + canal_k);
+        w4_qk = *gdn_na_lane_m16(reinterpret_cast<const float4*>(peso_conv) + canal_qk, x);
 #pragma unroll
-    for (int i = 0; i < 3; ++i) hist[i] = anel[(p + i) & (GDN_ANEL - 1)];
-    {
-        const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal_v) * 4);
-        wc[0] = w4.x;
-        wc[1] = w4.y;
-        wc[2] = w4.z;
-        wc[3] = w4.w;
+        for (int u = 0; u < T; ++u) ent_qk[u] = *gdn_na_lane_m16(pv + size_t(u) * GDN_LINHAS_ENTRADA + canal_qk, x);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) hist_qk[i] = *gdn_na_lane_m16(anel + indice_anel_conv(canal_qk, p + i), x);
     }
-
-    const float* pw = pv + size_t(parte) * GDN_LINHAS_ENTRADA;
-    const float v_ent = pw[canal_v];
-    const float a_ent = pw[GDN_LINHA_A + h];
-    const float b_ent = pw[GDN_LINHA_B + h];
-
-    const int pos_base = gdn_pos_m16(ini, w, cap);
-    const bool grava_qk = hg % int(GDN_GRUPOS_POR_CABECA * dimensoes_modelo::GDN_V_POR_QK) == 0;
-    float qk_tok_l[2][TOKENS_POR_VAGA];
+    const int canal_v = 2 * DK + h * DIM;
+    const float4 w4_v = *gdn_na_lane_m16(reinterpret_cast<const float4*>(peso_conv) + canal_v, uint32_t(j));
+    // Conv de v do token `parte`: entradas parte - 3..parte, com as negativas no anel.
+    float v_ent[4];
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const int canal = q * DK + kh * DIM + tid;
-        float* anel_qk = vaga.gdn_anel[camada_gdn] + size_t(canal) * GDN_ANEL;
-        const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal) * 4);
-        const float wc_qk[4] = {w4.x, w4.y, w4.z, w4.w};
-        float hist_qk[3], ent_qk[TOKENS_POR_VAGA];
-#pragma unroll
-        for (int i = 0; i < 3; ++i) hist_qk[i] = anel_qk[(p + i) & (GDN_ANEL - 1)];
-#pragma unroll
-        for (int u = 0; u < TOKENS_POR_VAGA; ++u) ent_qk[u] = pv[size_t(u) * GDN_LINHAS_ENTRADA + canal];
-#pragma unroll
-        for (int u = 0; u < TOKENS_POR_VAGA; ++u) qk_tok_l[q][u] = gdn_conv_m16(hist_qk, wc_qk, ent_qk[u]);
-        if (grava_qk) {
-            if (modo == 2) {
-#pragma unroll
-                for (int i = 0; i < 3; ++i) anel_qk[(p + 3 + i) & (GDN_ANEL - 1)] = hist_qk[i];
-            } else {
-#pragma unroll
-                for (int u = 0; u < TOKENS_POR_VAGA; ++u) anel_qk[(p + 3 + u) & (GDN_ANEL - 1)] = ent_qk[u];
-            }
-        }
+    for (int i = 0; i < 4; ++i) {
+        const int u = parte - 3 + i;
+        const float* de = u < 0 ? anel + indice_anel_conv(canal_v + j, p + 3 + u)
+                                : pv + size_t(u) * GDN_LINHAS_ENTRADA + canal_v + j;
+        v_ent[i] = *de;
     }
-    const float(&q_tok_l)[TOKENS_POR_VAGA] = qk_tok_l[0];
-    const float(&k_tok_l)[TOKENS_POR_VAGA] = qk_tok_l[1];
-    if (grava_qk && modo != 2) {
-#pragma unroll
-        for (int u = 0; u < TOKENS_POR_VAGA; ++u) kreg[gdn_pos_m16(pos_base, u, cap) * 128 + tid] = k_tok_l[u];
-    }
+    // Lane u % 4: a e b do token u.
+    const uint32_t token_lane = uint32_t(l & (T - 1)) * uint32_t(GDN_LINHAS_ENTRADA);
+    const float a_ent = *gdn_na_lane_m16(pv + GDN_LINHA_A + h, token_lane);
+    const float b_ent = *gdn_na_lane_m16(pv + GDN_LINHA_B + h, token_lane);
+    const float z_ent = *gdn_na_lane_m16(pv + GDN_LINHA_Z + h * DIM,
+                                         uint32_t(parte) * uint32_t(GDN_LINHAS_ENTRADA) + uint32_t(j));
+    const float normw = normw_peso[j];
     const float a_log = a_log_peso[h];
     const float dtb = dt_bias_peso[h];
-
+    // As posições depois de w vêm junto e não são usadas.
+    float erro_reg[GDN_REGISTROS_T4];
+#pragma unroll
+    for (int r = 0; r < GDN_REGISTROS_T4; ++r)
+        erro_reg[r] = *gdn_na_lane_m16(ereg + size_t(gdn_pos_m16(ini, r, cap)) * 32, ereg_lane);
+    gdn_fixar_ordem_m16();
     float S[32];
 #pragma unroll
-    for (int i = 0; i < 32; ++i) S[i] = ckpt[i * 32];
+    for (int i = 0; i < 32; ++i) S[i] = __builtin_nontemporal_load(gdn_na_lane_m16(ckpt + i * 32, ckpt_lane));
+    gdn_fixar_ordem_m16();
 
-    if (w > 0) {
-#pragma unroll 1
-        for (int r = 0; r < w; ++r) {
-            lds.replay.k_reg[r][tid] = kreg[gdn_pos_m16(ini, r, cap) * 128 + tid];
-        }
-        for (int idx = tid; idx < w * 32; idx += 128) {
-            const int r = idx >> 5;
-            lds.replay.erro_reg[r][idx & 31] = ereg[gdn_pos_m16(ini, r, cap) * 32 + (idx & 31)];
-        }
-        if (tid < w) {
-            lds.replay.decai_reg[tid] = dreg[gdn_pos_m16(ini, tid, cap)];
-        }
-        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-
-#pragma unroll 1
-        for (int r = 0; r < w; ++r) {
-            const float decai = lds.replay.decai_reg[r];
-            const float erro = lds.replay.erro_reg[r][l];
-            const float4* k4 = reinterpret_cast<const float4*>(lds.replay.k_reg[r] + parte * 32);
+    const int pos_base = gdn_pos_m16(ini, w, cap);
+    // No modo 2 o anel guarda só os três últimos tokens, a partir de p + 3.
+    const int salto = modo == 2 ? 1 : 0;
+    if (g < 2) {
+        const bool grava = h % dimensoes_modelo::GDN_V_POR_QK == 0;
+        const float wc[4] = {w4_qk.x, w4_qk.y, w4_qk.z, w4_qk.w};
 #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const float4 kv4 = k4[q];
-                S[4 * q + 0] = __builtin_fmaf(kv4.x, erro, S[4 * q + 0] * decai);
-                S[4 * q + 1] = __builtin_fmaf(kv4.y, erro, S[4 * q + 1] * decai);
-                S[4 * q + 2] = __builtin_fmaf(kv4.z, erro, S[4 * q + 2] * decai);
-                S[4 * q + 3] = __builtin_fmaf(kv4.w, erro, S[4 * q + 3] * decai);
-            }
+        for (int u = 0; u < T; ++u) {
+            const float x = gdn_conv_m16(hist_qk, wc, ent_qk[u]);
+            (g ? lds.k_tok : lds.q_tok)[u][canal_k] = x;
+            const float s = somar_onda(gdn_quadrado_m16(x));
+            if (!l) lds.red_tok[u][2 * parte + g] = s;
+            if (grava && g && modo != 2) kreg[gdn_pos_m16(pos_base, u, cap) * 128 + canal_k] = x;
+            if (grava && u >= salto)
+                *gdn_na_lane_m16(anel + indice_anel_conv(canal_qk, p + 3 + u - salto), uint32_t(g * DK + canal_k)) = ent_qk[u];
         }
-        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
     }
-    if (modo == 1) {
-#pragma unroll
-        for (int i = 0; i < 32; ++i) ckpt[i * 32] = S[i];
+    {
+        const float wc[4] = {w4_v.x, w4_v.y, w4_v.z, w4_v.w};
+        float hist[3] = {v_ent[0], v_ent[1], v_ent[2]};
+        float soma, porta;
+        gdn_conv_fatores_m16(hist, wc, v_ent[3], soma, porta);
+        col.v_soma[parte][l] = soma;
+        col.v_porta[parte][l] = porta;
+        if (parte >= salto) anel[indice_anel_conv(canal_v + j, p + 3 + parte - salto)] = v_ent[3];
     }
 
-    lds.passo.v_tok[parte][l] = v_ent;
-    if (!l) {
-        lds.passo.a_tok[parte] = a_ent;
-        lds.passo.b_tok[parte] = b_ent;
-    }
+    gdn_refazer_registros_m16(S, kreg, dreg, erro_reg, ini, w, cap, parte);
+    const auto gravar_estado = [&]() {
 #pragma unroll
-    for (int u = 0; u < TOKENS_POR_VAGA; ++u) {
-        lds.passo.q_tok[u][tid] = q_tok_l[u];
-        lds.passo.k_tok[u][tid] = k_tok_l[u];
-        const float sq = somar_onda(gdn_quadrado_m16(q_tok_l[u]));
-        const float sk = somar_onda(gdn_quadrado_m16(k_tok_l[u]));
-        if (!l) {
-            lds.passo.red_tok[u][2 * parte] = sq;
-            lds.passo.red_tok[u][2 * parte + 1] = sk;
-        }
-    }
-    if (modo != 2) anel[(p + 3 + parte) & (GDN_ANEL - 1)] = v_ent;
+        for (int i = 0; i < 32; ++i) __builtin_nontemporal_store(S[i], gdn_na_lane_m16(ckpt + i * 32, ckpt_lane));
+    };
+    if (modo == 1) gravar_estado();
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-    const float decaimento_base = -__expf(a_log);
-#pragma unroll 1
-    for (int u = 0; u < TOKENS_POR_VAGA; ++u) {
-        const float vv = gdn_conv_m16(hist, wc, lds.passo.v_tok[u][l]);
-        float2 n2 = {0.f, 0.f};
+    // Lane u % 4: escalares do token u.
+    float2 n2 = {0.f, 0.f};
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            n2.x += lds.passo.red_tok[u][2 * i];
-            n2.y += lds.passo.red_tok[u][2 * i + 1];
-        }
-        const float escala_q = 0.08838834764831845f / sqrtf(n2.x + 1e-6f);
-        const float escala_k = 1.f / sqrtf(n2.y + 1e-6f);
-        const float gg = decaimento_base * softplus(lds.passo.a_tok[u] + dtb);
-        const float beta = sigmoide(lds.passo.b_tok[u]);
-        const float decai = __expf(gg);
-        const float4* kf4 = reinterpret_cast<const float4*>(lds.passo.k_tok[u] + parte * 32);
-        const float4* qf4 = reinterpret_cast<const float4*>(lds.passo.q_tok[u] + parte * 32);
+    for (int i = 0; i < 4; ++i) {
+        n2.x += lds.red_tok[l & (T - 1)][2 * i];
+        n2.y += lds.red_tok[l & (T - 1)][2 * i + 1];
+    }
+    const float escala_q_lane = 0.08838834764831845f / sqrtf(n2.x + 1e-6f);
+    const float escala_k_lane = 1.f / sqrtf(n2.y + 1e-6f);
+    const float decaimento_base = -__expf(a_log);
+    const float decai_lane = __expf(decaimento_base * softplus(a_ent + dtb));
+    const float beta_lane = sigmoide(b_ent);
+    if (modo != 2 && !parte && l < T) dreg[gdn_pos_m16(pos_base, l, cap)] = decai_lane;
+
+#pragma unroll 1
+    for (int u = 0; u < T; ++u) {
+        const float decai = gdn_da_lane_m16(decai_lane, u), beta = gdn_da_lane_m16(beta_lane, u);
+        const float escala_k = gdn_da_lane_m16(escala_k_lane, u);
+        const float v_soma = col.v_soma[u][l], v_porta = col.v_porta[u][l];
+        const float4* kf4 = reinterpret_cast<const float4*>(lds.k_tok[u] + parte * 32);
+        const float4* qf4 = reinterpret_cast<const float4*>(lds.q_tok[u] + parte * 32);
+        float4 k4[8], q4[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) k4[q] = kf4[q];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) q4[q] = qf4[q];
         float kv = 0.f;
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
-            const float4 k4 = kf4[q];
             S[4 * q + 0] *= decai;
-            kv = __builtin_fmaf(S[4 * q + 0], k4.x, kv);
+            kv = __builtin_fmaf(S[4 * q + 0], k4[q].x, kv);
             S[4 * q + 1] *= decai;
-            kv = __builtin_fmaf(S[4 * q + 1], k4.y, kv);
+            kv = __builtin_fmaf(S[4 * q + 1], k4[q].y, kv);
             S[4 * q + 2] *= decai;
-            kv = __builtin_fmaf(S[4 * q + 2], k4.z, kv);
+            kv = __builtin_fmaf(S[4 * q + 2], k4[q].z, kv);
             S[4 * q + 3] *= decai;
-            kv = __builtin_fmaf(S[4 * q + 3], k4.w, kv);
+            kv = __builtin_fmaf(S[4 * q + 3], k4[q].w, kv);
         }
-        lds.passo.parcial_kv[parte][l] = kv;
+        col.parcial_kv[u & 1][parte][l] = kv;
         asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
         kv = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) kv += lds.passo.parcial_kv[i][l];
-        const float erro_k = (vv - kv * escala_k) * beta * escala_k;
-        if (modo != 2 && !parte) {
-            const int pos = gdn_pos_m16(pos_base, u, cap);
-            ereg[pos * 32 + l] = erro_k;
-            if (!l) dreg[pos] = decai;
-        }
+        for (int i = 0; i < 4; ++i) kv += col.parcial_kv[u & 1][i][l];
+        const float erro_k = __builtin_fmaf(v_soma, v_porta, -ple_mul(kv, escala_k)) * beta * escala_k;
+        if (modo != 2 && !parte)
+            *gdn_na_lane_m16(ereg + size_t(gdn_pos_m16(pos_base, u, cap)) * 32, ereg_lane) = erro_k;
         float o = 0.f;
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
-            const float4 k4 = kf4[q];
-            const float4 q4 = qf4[q];
-            S[4 * q + 0] = __builtin_fmaf(k4.x, erro_k, S[4 * q + 0]);
-            o = __builtin_fmaf(S[4 * q + 0], q4.x, o);
-            S[4 * q + 1] = __builtin_fmaf(k4.y, erro_k, S[4 * q + 1]);
-            o = __builtin_fmaf(S[4 * q + 1], q4.y, o);
-            S[4 * q + 2] = __builtin_fmaf(k4.z, erro_k, S[4 * q + 2]);
-            o = __builtin_fmaf(S[4 * q + 2], q4.z, o);
-            S[4 * q + 3] = __builtin_fmaf(k4.w, erro_k, S[4 * q + 3]);
-            o = __builtin_fmaf(S[4 * q + 3], q4.w, o);
+            S[4 * q + 0] = __builtin_fmaf(k4[q].x, erro_k, S[4 * q + 0]);
+            o = __builtin_fmaf(S[4 * q + 0], q4[q].x, o);
+            S[4 * q + 1] = __builtin_fmaf(k4[q].y, erro_k, S[4 * q + 1]);
+            o = __builtin_fmaf(S[4 * q + 1], q4[q].y, o);
+            S[4 * q + 2] = __builtin_fmaf(k4[q].z, erro_k, S[4 * q + 2]);
+            o = __builtin_fmaf(S[4 * q + 2], q4[q].z, o);
+            S[4 * q + 3] = __builtin_fmaf(k4[q].w, erro_k, S[4 * q + 3]);
+            o = __builtin_fmaf(S[4 * q + 3], q4[q].w, o);
         }
-        lds.passo.parcial_o[parte][l] = o;
-        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-        o = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) o += lds.passo.parcial_o[i][l];
-        o *= escala_q;
-        if (!parte) {
-            const float s = somar_onda(gdn_quadrado_m16(o));
-            parcial[u * GDN_PARCIAL_GRUPO + l] = o;
-            if (!l) parcial[u * GDN_PARCIAL_GRUPO + 32] = s;
-        }
+        col.parcial_o[u][parte][l] = o;
     }
-    if (modo == 2) {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    if (modo == 2) gravar_estado();
+
+    // Porta do token `parte`: norma RMS da cabeça, com os grupos somados na ordem 0..3, vezes sigmoid(z).
+    float o = 0.f;
 #pragma unroll
-        for (int i = 0; i < 32; ++i) ckpt[i * 32] = S[i];
-        if (!parte) {
+    for (int q = 0; q < 4; ++q) o += col.parcial_o[parte][q][l];
+    o *= gdn_da_lane_m16(escala_q_lane, __builtin_amdgcn_readfirstlane(parte));
+    const float s = somar_onda(gdn_quadrado_m16(o));
+    if (!l) lds.soma_o[parte][g] = s;
+    codigo.soltar();
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    float media = 0.f;
 #pragma unroll
-            for (int i = 0; i < 3; ++i) anel[(p + 3 + i) & (GDN_ANEL - 1)] = hist[i];
-        }
-    }
-    const size_t cabeca = size_t(v) * CABECAS_V + h;
-    if (gdn_ultimo_da_cabeca_m16(bilhetes + cabeca, reinterpret_cast<uint32_t*>(lds.passo.parcial_kv[0])))
-        gdn_porta_cabeca_m16<TOKENS_POR_VAGA>(
-            parcial_sai + cabeca * GDN_GRUPOS_POR_CABECA * TOKENS_POR_VAGA * GDN_PARCIAL_GRUPO,
-            pv + GDN_LINHA_Z + h * DIM, normw_peso,
-            saida + size_t(v * TOKENS_POR_VAGA) * dimensoes_modelo::GDN_DIM_V + h * DIM);
+    for (int q = 0; q < 4; ++q) media += lds.soma_o[parte][q];
+    media *= 1.f / DIM;
+    const float val = o * rsqrtf(media + 1e-6f) * normw * sigmoide(z_ent);
+    saida[size_t(v * T + parte) * dimensoes_modelo::GDN_DIM_V + h * DIM + j] = f32_para_bf16(val);
 }
 
 // ===== Cadeia QSA multi-vaga (δ = 0) =====
@@ -1247,74 +1273,241 @@ __device__ __forceinline__ void qsa_atencao_onda_rajada(const f3_qsahc::ParamAte
     }
 }
 
+/** Com até 8 cabeças Q por cabeça KV sobram registradores para adiantar o K do segundo ladrilho e o V do primeiro. */
+inline constexpr bool QSA_ADIANTA_M16 = f3_qsahc::Q_POR_KV <= 8;
+/** Ondas por grupo de trabalho da atenção QSA do verify, uma parte por onda. */
+inline constexpr int QSA_ONDAS_M16 = QSA_ADIANTA_M16 ? 1 : 2;
+/** Grupos de trabalho que cobrem as partes no eixo z da atenção QSA do verify. */
+inline constexpr int QSA_BLOCOS_M16 = (QSA_PARTES_VERIFY + QSA_ONDAS_M16 - 1) / QSA_ONDAS_M16;
+
 /**
- * Atenção parcial QSA multi-vaga: cada bloco atende os 4 tokens consecutivos de uma vaga sobre 4 partes (δ = 0 em BF16).
+ * Atenção parcial de uma parte (dois ladrilhos de 16 posições) numa onda, com os pedidos do ladrilho seguinte adiantados.
+ *
+ * @tparam KV_FP8 false = padrão BF16 (δ = 0); true = modo opt-in OCP FP8 E4M3FN com escala FP32 por token e cabeça
+ * @param p parâmetros da atenção da vaga
+ * @param q_lds Q [Q_POR_KV][PASSO_Q_LDS_M16] BF16 já na LDS
+ * @param parte índice da parte (0..64)
+ * @param g cabeça KV
+ * @param m token do passo (0..4·V-1)
+ * @return void
+ * @llmdoc Mesmas contas, na mesma ordem, de qsa_atencao_onda_rajada. Os endereços dos dois ladrilhos saem juntos. Com
+ *   QSA_ADIANTA_M16 o K de um ladrilho vem inteiro numa ida só, e o do segundo é pedido antes da conta de V do primeiro;
+ *   sem ele, K vem em quatro idas de quatro blocos. As colunas do WMMA além de Q_POR_KV repetem uma cabeça e não são usadas.
+ */
+template <bool KV_FP8>
+__device__ __forceinline__ void qsa_atender_parte_m16(const f3_qsahc::ParamAtencao& p,
+                                                      const uint16_t (*q_lds)[PASSO_Q_LDS_M16],
+                                                      int parte,
+                                                      int g,
+                                                      int m){
+    namespace q3 = ::megakernel::f3_qsahc;
+    using Bloco = std::conditional_t<KV_FP8, uint2, uint4>;  // oito valores do cache
+    constexpr int BLOCOS_K = q3::DIM / 16;
+    constexpr int K_POR_IDA = QSA_ADIANTA_M16 ? BLOCOS_K : 4;
+    constexpr float escala = 1.4426950408889634f / 16.0f;
+    const int T = p.contagem[m];
+    const int tiles = (T + q3::TILE - 1) / q3::TILE;
+    const int tile_ini = parte * QSA_TILES_POR_PARTE_VERIFY;
+    const int tile_fim = min(tiles, tile_ini + QSA_TILES_POR_PARTE_VERIFY);
+    if (tile_ini >= tile_fim) return;
+
+    const int lane = int(threadIdx.x & 31u);
+    const int linha = lane & 15, metade = lane >> 4;
+    const int idx_prim = linha << 2, idx_seg = (linha + 16) << 2;
+    const uint4* qrow = reinterpret_cast<const uint4*>(&q_lds[linha < q3::Q_POR_KV ? linha : linha - q3::Q_POR_KV][0]);
+    const int* ids = p.ids + size_t(m) * q3::TOKENS_MAX;
+    float m_run = -INFINITY, l_run = 0.0f;
+    float o[q3::Q_POR_KV][8];
+#pragma unroll
+    for (int h = 0; h < q3::Q_POR_KV; ++h)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[h][j] = 0.0f;
+
+    int sfs[QSA_TILES_POR_PARTE_VERIFY];
+#pragma unroll
+    for (int i = 0; i < QSA_TILES_POR_PARTE_VERIFY; ++i) {
+        const int i_tok = (tile_ini + i) * q3::TILE + linha;
+        sfs[i] = ids[i_tok < T ? i_tok : 0];
+    }
+#pragma unroll
+    for (int i = 0; i < QSA_TILES_POR_PARTE_VERIFY; ++i) sfs[i] = q3::slot_fisico(p.tabela, sfs[i]);
+
+    const auto endereco = [&](const uint16_t* cache, int sf) __attribute__((always_inline)) {
+        constexpr size_t BLOCOS_LINHA = size_t(q3::DIM / 8);
+        return reinterpret_cast<const Bloco*>(cache) + (size_t(sf) * q3::CAB_KV + g) * BLOCOS_LINHA;
+    };
+    const auto pedir_k = [&](int sf, int ini, Bloco (&k)[K_POR_IDA]) __attribute__((always_inline)) {
+        const Bloco* krow = endereco(p.cache_k, sf) + metade;
+#pragma unroll
+        for (int i = 0; i < K_POR_IDA; ++i) k[i] = krow[2 * (ini + i)];
+    };
+    const auto para_bf16 = [](const Bloco& b) __attribute__((always_inline)) {
+        if constexpr (KV_FP8) return q3::fp8x8_para_bf16x8(b);
+        else return b;
+    };
+    const auto trazer = [](const uint4& u, int idx) __attribute__((always_inline)) {
+        return make_uint4(uint32_t(__builtin_amdgcn_ds_bpermute(idx, int(u.x))), uint32_t(__builtin_amdgcn_ds_bpermute(idx, int(u.y))),
+                          uint32_t(__builtin_amdgcn_ds_bpermute(idx, int(u.z))), uint32_t(__builtin_amdgcn_ds_bpermute(idx, int(u.w))));
+    };
+
+    Bloco km[K_POR_IDA], vv[q3::TILE];
+    if constexpr (QSA_ADIANTA_M16) pedir_k(sfs[0], 0, km);
+#pragma unroll 1
+    for (int tile = tile_ini; tile < tile_fim; ++tile) {
+        const int sf = tile == tile_ini ? sfs[0] : sfs[1];
+        const auto pedir_v = [&]() __attribute__((always_inline)) {
+#pragma unroll
+            for (int t = 0; t < q3::TILE; ++t) vv[t] = endereco(p.cache_v, __builtin_amdgcn_readlane(sf, t))[lane];
+        };
+        if constexpr (QSA_ADIANTA_M16) {
+            pedir_v();
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        q3::v8f s = {};
+#pragma unroll 1
+        for (int ini = 0; ini < BLOCOS_K; ini += K_POR_IDA) {
+            if constexpr (!QSA_ADIANTA_M16) pedir_k(sf, ini, km);
+#pragma unroll
+            for (int i = 0; i < K_POR_IDA; ++i) {
+                const uint4 k = para_bf16(km[i]);
+                union { uint4 u[2]; q3::v16s v; } a, b;
+                a.u[0] = trazer(k, idx_prim);
+                a.u[1] = trazer(k, idx_seg);
+                b.u[0] = qrow[2 * (ini + i)];
+                b.u[1] = qrow[2 * (ini + i) + 1];
+                s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a.v, b.v, s);
+            }
+        }
+        float pv[8];
+        float mloc = -INFINITY;
+        float k_esc_via = 1.0f, v_esc_via = 1.0f;
+        if constexpr (KV_FP8) {
+            k_esc_via = p.escala_k[size_t(sf) * q3::CAB_KV + g];
+            v_esc_via = p.escala_v[size_t(sf) * q3::CAB_KV + g];
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            float esc = escala;
+            if constexpr (KV_FP8)
+                esc = __int_as_float(__builtin_amdgcn_ds_bpermute((2 * v + metade) << 2, __float_as_int(k_esc_via))) * escala;
+            pv[v] = (tile * q3::TILE + 2 * v + metade < T) ? s[v] * esc : -INFINITY;
+            mloc = fmaxf(mloc, pv[v]);
+        }
+        mloc = fmaxf(mloc, q3::outra_linha16(mloc));
+        const float m_novo = fmaxf(m_run, mloc);
+        const float alfa = exp2f(m_run - m_novo);
+        float soma = 0.0f;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            pv[v] = exp2f(pv[v] - m_novo);
+            soma += pv[v];
+        }
+        if constexpr (QSA_ADIANTA_M16) {
+            if (tile + 1 < tile_fim) {
+                __builtin_amdgcn_sched_barrier(0);
+                pedir_k(sfs[1], 0, km);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        } else {
+            pedir_v();
+        }
+        soma += q3::outra_linha16(soma);
+        l_run = l_run * alfa + soma;
+        m_run = m_novo;
+#pragma unroll
+        for (int h = 0; h < q3::Q_POR_KV; ++h) {
+            const float a_h = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(alfa), h));
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[h][j] *= a_h;
+        }
+#pragma unroll
+        for (int t = 0; t < q3::TILE; ++t) {
+            float vf[8];
+            if constexpr (KV_FP8)
+                q3::fp8x8_para_f32_escalado(vv[t], __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v_esc_via), t)), vf);
+            else
+                q3::bf16x8_para_f32(vv[t], vf);
+            const int idx_p = t >> 1, base_via = 16 * (t & 1);
+#pragma unroll
+            for (int h = 0; h < q3::Q_POR_KV; ++h) {
+                const float ph = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(pv[idx_p]), base_via + h));
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[h][j] = fmaf(ph, vf[j], o[h][j]);
+            }
+        }
+    }
+    const size_t base_parte = (size_t(m) * q3::CAB_KV + g) * QSA_PARTES_VERIFY + parte;
+    float4* destino = reinterpret_cast<float4*>(p.parc_o + base_parte * q3::Q_POR_KV * q3::DIM) + 2 * lane;
+#pragma unroll
+    for (int h = 0; h < q3::Q_POR_KV; ++h) {
+        destino[h * (q3::DIM / 4)] = make_float4(o[h][0], o[h][1], o[h][2], o[h][3]);
+        destino[h * (q3::DIM / 4) + 1] = make_float4(o[h][4], o[h][5], o[h][6], o[h][7]);
+    }
+    if (lane < q3::Q_POR_KV) {
+        p.parc_ml[(base_parte * q3::Q_POR_KV + lane) * 2] = m_run;
+        p.parc_ml[(base_parte * q3::Q_POR_KV + lane) * 2 + 1] = l_run;
+    }
+}
+
+/**
+ * Atenção parcial QSA multi-vaga, com os tokens de cada vaga lado a lado (δ = 0 em BF16).
  *
  * @tparam V número de vagas do conjunto (1..4)
  * @tparam KV_FP8 false = padrão BF16 (δ = 0); true = modo opt-in OCP FP8 E4M3FN
- * @param banco ponteiros das vagas
+ * @param banco ponteiros das vagas; o passo de oito tokens repete a mesma vaga nas duas posições
  * @param camada_qsa índice compacto da camada QSA (0..11)
- * @param qsa_q Q BF16 [4·V][6144]
+ * @param qsa_q Q BF16 [4·V][DIM_ATENCAO]
  * @param qsa_ids ids I32 [4·V][2051]
  * @param qsa_contagem contagem I32 [4·V]
- * @param qsa_parc_o parciais O F32 [4·V][2][65][12][256]
- * @param qsa_parc_ml parciais ML F32 [4·V][2][65][12][2]
+ * @param qsa_parc_o parciais O F32 [4·V][2][65][Q_POR_KV][256]
+ * @param qsa_parc_ml parciais ML F32 [4·V][2][65][Q_POR_KV][2]
  * @return void
- * @llmdoc Grid (ceil(65/4) = 17, 2, V) × 128. Blocos cujas partes estão todas além da contagem dos 4 tokens retornam
- *   imediatamente sem copiar Q nem gravar parciais vazias. Os 4 tokens da mesma vaga rodam em sequência no mesmo CTA
- *   para manter o KV cache da vaga quente em L1/L2.
+ * @llmdoc Grid (4·V, 2, QSA_BLOCOS_M16) × (32 · QSA_ONDAS_M16). O eixo x sai primeiro, então os tokens de uma mesma parte
+ *   rodam juntos: as posições deles quase coincidem, e cada linha de K e V vem uma vez da memória para a L2. Partes vazias
+ *   não gravam nada, pois qsa_combinar_lote_m16 só lê as ativas.
  */
 template <int V, bool KV_FP8 = false>
-__global__ void __launch_bounds__(128, 1) qsa_atender_lote_m16(BancoVagasVerifyM16<V> banco,
-                                                               int camada_qsa,
-                                                               const uint16_t* __restrict__ qsa_q,
-                                                               const int32_t* __restrict__ qsa_ids,
-                                                               const int32_t* __restrict__ qsa_contagem,
-                                                               float* __restrict__ qsa_parc_o,
-                                                               float* __restrict__ qsa_parc_ml) {
+__global__ void __launch_bounds__(32 * QSA_ONDAS_M16, 1) qsa_atender_lote_m16(BancoVagasVerifyM16<V> banco,
+                                                                              int camada_qsa,
+                                                                              const uint16_t* __restrict__ qsa_q,
+                                                                              const int32_t* __restrict__ qsa_ids,
+                                                                              const int32_t* __restrict__ qsa_contagem,
+                                                                              float* __restrict__ qsa_parc_o,
+                                                                              float* __restrict__ qsa_parc_ml) {
     namespace q3 = ::megakernel::f3_qsahc;
-    __shared__ __attribute__((aligned(16))) uint16_t q_lds[q3::TILE][PASSO_Q_LDS_M16];
-
-    const int pb = int(blockIdx.x) * q3::ONDAS_ATENCAO;
+    __shared__ __attribute__((aligned(16))) uint16_t q_lds[q3::Q_POR_KV][PASSO_Q_LDS_M16];
+    constexpr int BLOCOS_LINHA = q3::DIM / 8;
+    constexpr int VIAS = 32 * QSA_ONDAS_M16;
+    constexpr int BLOCOS_VIA = q3::Q_POR_KV * BLOCOS_LINHA / VIAS;
+    const int m = int(blockIdx.x);
     const int g = int(blockIdx.y);
-    const int v = int(blockIdx.z);
-    const int onda = int(threadIdx.x >> 5);
-    const auto& vaga = banco.vagas[v];
+    const int tid = int(threadIdx.x);
+    const int parte = int(blockIdx.z) * QSA_ONDAS_M16 + (tid >> 5);
+    if (int(blockIdx.z) * QSA_ONDAS_M16 * QSA_TILES_POR_PARTE_VERIFY * q3::TILE >= qsa_contagem[m]) return;
 
-    const int32_t* cont_v = qsa_contagem + size_t(v * TOKENS_POR_VAGA);
-    int max_tiles = 0;
-#pragma unroll
-    for (int t = 0; t < TOKENS_POR_VAGA; ++t) {
-        const int tt = (cont_v[t] + q3::TILE - 1) / q3::TILE;
-        if (tt > max_tiles) max_tiles = tt;
-    }
-    if (pb * QSA_TILES_POR_PARTE_VERIFY >= max_tiles) return;
-
+    const auto& vaga = banco.vagas[m / TOKENS_POR_VAGA];
     q3::ParamAtencao p{};
-    p.q = qsa_q + size_t(v * TOKENS_POR_VAGA) * q3::DIM_ATENCAO;
     p.cache_k = vaga.qsa_k_cache[camada_qsa];
     p.cache_v = vaga.qsa_v_cache[camada_qsa];
     p.escala_k = vaga.qsa_k_escala[camada_qsa];
     p.escala_v = vaga.qsa_v_escala[camada_qsa];
     p.tabela = vaga.qsa_tabela;
-    p.passo_tabela = 0;
-    p.ids = qsa_ids + size_t(v * TOKENS_POR_VAGA) * q3::TOKENS_MAX;
-    p.contagem = cont_v;
-    p.tiles_por_parte = QSA_TILES_POR_PARTE_VERIFY;
-    p.partes = QSA_PARTES_VERIFY;
-    p.parc_o = qsa_parc_o + size_t(v * TOKENS_POR_VAGA) * q3::CAB_KV * QSA_PARTES_VERIFY * q3::Q_POR_KV * q3::DIM;
-    p.parc_ml = qsa_parc_ml + size_t(v * TOKENS_POR_VAGA) * q3::CAB_KV * QSA_PARTES_VERIFY * q3::Q_POR_KV * 2;
+    p.ids = qsa_ids;
+    p.contagem = qsa_contagem;
+    p.parc_o = qsa_parc_o;
+    p.parc_ml = qsa_parc_ml;
 
-#pragma unroll 1
-    for (int t = 0; t < TOKENS_POR_VAGA; ++t) {
-        const int tiles_t = (cont_v[t] + q3::TILE - 1) / q3::TILE;
-        if (pb * QSA_TILES_POR_PARTE_VERIFY >= tiles_t) continue;
-        qsa_copiar_q_lote_m16(p, q_lds, g, t);
-        __syncthreads();
-        if (pb + onda < QSA_PARTES_VERIFY)
-            qsa_atencao_onda_rajada<KV_FP8>(p, q_lds, pb + onda, g, t);
-        __syncthreads();
+    const uint4* q = reinterpret_cast<const uint4*>(qsa_q + (size_t(m) * q3::CAB_Q + g * q3::Q_POR_KV) * q3::DIM);
+    uint4 q_via[BLOCOS_VIA];
+#pragma unroll
+    for (int i = 0; i < BLOCOS_VIA; ++i) q_via[i] = q[tid + i * VIAS];
+#pragma unroll
+    for (int i = 0; i < BLOCOS_VIA; ++i) {
+        const int u = tid + i * VIAS;
+        reinterpret_cast<uint4*>(&q_lds[u / BLOCOS_LINHA][0])[u % BLOCOS_LINHA] = q_via[i];
     }
+    __syncthreads();
+    if (parte < QSA_PARTES_VERIFY) qsa_atender_parte_m16<KV_FP8>(p, q_lds, parte, g, m);
 }
 
 /**

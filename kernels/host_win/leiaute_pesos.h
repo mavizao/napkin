@@ -128,6 +128,18 @@ constexpr uint32_t EXPERTS_BLOCOS=uint32_t(dimensoes_modelo::MOE_LINHAS_ROTEADOR
     CAMADA_MTP=uint32_t(dimensoes_modelo::CAMADA_MTP),
     FAIXAS_P4=320, E8M0_MAXIMO_KERNEL=240;
 constexpr uint32_t L_GATE_UP=8, L_DOWN=4;  // T = (K/32)/L e W = 32/L
+
+/**
+ * Diz se os passos do peso do MoE ficam girados dentro do trecho.
+ *
+ * @param passos passos de 512 B por trecho (8 no Qwen4, 10 no Flash-Next)
+ * @return true só quando o trecho é potência de dois, como em Geometria::GIRA_PASSOS
+ * @throws Não lança.
+ * @llmdoc O tipo do banco (TIPO_PESO_MOE) sai desta mesma regra.
+ */
+constexpr bool passos_girados(uint64_t passos) noexcept { return (passos & (passos-1))==0; }
+/** Tipo dos bancos de peso gate, up e down do MoE dos Qwen, que têm o mesmo trecho: cada modelo aceita só o do seu leiaute. */
+constexpr const char* TIPO_PESO_MOE=passos_girados(uint64_t(dimensoes_modelo::OCULTO)/256) ? "U8_MXFP4_GIRADO" : "U8_MXFP4";
 constexpr uint64_t GDN_LINHAS=uint64_t(dimensoes_modelo::GDN_LINHAS_ENTRADA),
     QSA_ENTRADA_LINHAS=uint64_t(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA),
     HC_RAMOS=uint64_t(dimensoes_modelo::HC_RAMOS),
@@ -506,7 +518,7 @@ inline Plano montar_plano(const std::filesystem::path& pasta_cabecalhos,const js
                 if(x.forma!=esperada || cam==int(CAMADA_MTP)) throw std::runtime_error("MXFP4 expert with unexpected shape: "+x.nome);
                 const uint64_t bloco=linhas*(escala ? k/32 : k/2);
                 d.t=escala ? Transformacao::MXFP4_ESCALA : Transformacao::MXFP4_PESO;
-                d.banco=p.banco("peso",pre+".moe."+mat[0]+(escala ? "s" : "w"),escala ? "E8M0" : "U8_MXFP4",EXPERTS_BLOCOS*bloco,
+                d.banco=p.banco("peso",pre+".moe."+mat[0]+(escala ? "s" : "w"),escala ? "E8M0" : TIPO_PESO_MOE,EXPERTS_BLOCOS*bloco,
                                 "["+std::to_string(EXPERTS_BLOCOS)+", "+std::to_string(bloco)+"]",cam);
                 d.desl=uint64_t(ex)*bloco;d.lanes=mat=="down" ? L_DOWN : L_GATE_UP;
             } else if(x.dtype=="BF16" && !escala && x.forma.size()==2) {  // MTP: BF16 -> INT8 por canal
@@ -769,14 +781,20 @@ inline uint8_t canonicalizar_par_e2m1(uint8_t b) noexcept {
  * @param ladrilho recebe o bloco reordenado (mesmo tamanho)
  * @return void
  * @llmdoc Especificação de moe_w4a16_device.h (Geometria::desl_peso/desl_escala): G = K/32, T = G/L, W = 32/L; o
- *   grupo (linha, g) vai para q·T·512 + t·512 + lane·16 (peso) ou q·T·32 + t·32 + lane (escala), com q = linha/W,
- *   t = g/L e lane = (linha%W)·L + g%L. Nos pesos (`!escala`), canonicaliza `-0,0 -> +0,0` em cada nibble E2M1.
+ *   grupo (linha, g) da escala vai para q·T·32 + t·32 + lane, com q = linha/W, t = g/L e lane = (linha%W)·L + g%L. O
+ *   peso fica em trechos de P = T·(8/L) passos de 512 B, um ladrilho com L = 8 e dois com L = 4: o passo t' do trecho r
+ *   (t' = q%(8/L)·T + t, r = q/(8/L)) fica na posição (t' + r) % P quando passos_girados(P), como em
+ *   Geometria::desl_passo, e na posição t' nos outros casos. O banco leva o dtype TIPO_PESO_MOE, que o motor exige:
+ *   um residente com o outro leiaute é recusado. Nos pesos (`!escala`), canonicaliza `-0,0 -> +0,0` em cada nibble
+ *   E2M1.
  */
 inline void ladrilhar_bloco(const uint8_t* natural,uint64_t linhas,uint64_t k,uint32_t lanes,bool escala,uint8_t* ladrilho) {
-    const uint64_t G=k/32,T=G/lanes,W=32/lanes,u=escala ? 1 : 16;
+    const uint64_t G=k/32,T=G/lanes,W=32/lanes,u=escala ? 1 : 16,juntos=8/lanes,P=T*juntos;
+    const bool girado=!escala && passos_girados(P);
     for(uint64_t l=0;l<linhas;++l) for(uint64_t g=0;g<G;++g) {
-        const uint64_t q=l/W,t=g/lanes,lane=(l%W)*lanes+g%lanes;
-        uint8_t* dst=ladrilho+(q*T*32+t*32+lane)*u;
+        const uint64_t q=l/W,t=g/lanes,lane=(l%W)*lanes+g%lanes,r=q/juntos;
+        const uint64_t passo=!girado ? q*T+t : r*P+(q%juntos*T+t+r)%P;
+        uint8_t* dst=ladrilho+(passo*32+lane)*u;
         const uint8_t* src=natural+(l*G+g)*u;
         if(escala) {
             dst[0]=src[0];

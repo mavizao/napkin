@@ -58,5 +58,6 @@ MK_API int mk_escrever(void* sessao, uint64_t endereco, const void* dados, uint6
 MK_API int mk_lote_iniciar(void* sessao, uint64_t stream);
 MK_API int mk_lote_fechar(void* sessao, uint64_t stream);
 MK_API int mk_lote_concluir(void* sessao, uint64_t stream);
+MK_API int mk_lote_encerrar(void* sessao, uint64_t stream);
 MK_API const char* mk_erro(void* sessao);
 }

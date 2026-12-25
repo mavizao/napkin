@@ -150,7 +150,7 @@ class ExecutorPrefillGrandeHIP final : public ExecutorPrefillGrandeServe {
     float yarnMscale_ = 1.0f;                 ///< fator atenção YaRN em cos/sin rotacionados (1.0f = nativo δ = 0)
     std::function<void()> zeragemAgendada_;   ///< zeragem da abertura adiada para depois da entrada da camada 0
     const prefill_grande::EntradaMultimodalPrefill* multimodal_ = nullptr;  ///< requisição aberta; nulo = texto puro
-    GuardaNoBlocoServe* guardaNoBloco_ = nullptr;  ///< guarda do prefixo no meio do próximo executar; nulo = sem ela
+    GuardasNoBlocoServe* guardasNoBloco_ = nullptr;  ///< guardas do prefixo no meio do próximo executar; nulo = sem elas
     uint32_t maximoM8B_ = 0;                  ///< maior prefixo M8B aceito numa linha; 0 = só bloco base 2048
     uint16_t* tapsDFlash2Prefill_ = nullptr;  ///< buffer BF16 [<=2048, 5*H] para semear SWA-2048 do DFlash2 (nullptr = desligado)
     const OverlayDeltaE8M0Prefill* deltaE8M0_ = nullptr;  ///< overlay opcional de bancos comprimidos Delta-E8M0 da sessão
@@ -286,10 +286,10 @@ public:
      * @throws std::runtime_error pedido vazio, sem banco ou com outro ainda por consumir
      * @llmdoc Só guarda o ponteiro; o executar seguinte o consome e confere a posição contra a partição M8B.
      */
-    void definir_guarda_no_bloco(GuardaNoBlocoServe* guarda) override {
-        if (!guarda || !guarda->linhas || !guarda->banco || guardaNoBloco_)
+    void definir_guarda_no_bloco(GuardasNoBlocoServe* guardas) override {
+        if (!guardas || !guardas->fim.linhas || !guardas->banco || guardasNoBloco_)
             throw std::runtime_error("prefix guard inside a line empty or already requested");
-        guardaNoBloco_ = guarda;
+        guardasNoBloco_ = guardas;
     }
 
     /**
@@ -430,8 +430,8 @@ public:
      * @return void
      * @throws std::runtime_error linha acima do prefixo reservado ou fora do contexto
      * @throws std::exception sequência de sub-blocos fora do plano NPU declarado
-     * @llmdoc Só os sub-blocos de 2048 linhas vão à NPU, e eles vêm antes dos menores; uma linha curta partida na guarda
-     *   pode não ter nenhum, e então não há requisição NPU aberta a conferir.
+     * @llmdoc Só os sub-blocos de 2048 linhas vão à NPU, e eles vêm antes dos menores; uma linha curta pode não ter
+     *   nenhum, e então não há requisição NPU aberta a conferir.
      */
     void validar_linha_com_guarda(const prefill_grande::ParticaoPrefillM8B& particao, int64_t posicao) const {
         if (particao.tokens > maximoM8B_ || posicao < 0 || int64_t(particao.tokens) > int64_t(contexto_) - posicao)
@@ -514,17 +514,22 @@ public:
      *   inteira da partição; o HOST não chama iniciar_bloco, passa o plug ao nativo (que vincula cada sub-bloco de
      *   2048) e escreve a linha `prefill_grande M8B` com os sub-blocos. As linhas de tempo saem uma vez por chamada.
      *   Guarda no meio da linha (definir_guarda_no_bloco, sempre pela rota M8B): o nativo copia os estados de cada camada
-     *   para o banco entre o sub-bloco que termina na guarda e o seguinte; aqui saem o contexto n-gram e os controles GDN
-     *   daquele ponto. No catch, relatar_falha_bloco publica a causa com o carimbo de parede.
+     *   para o banco quando eles estão na guarda, dentro do último sub-bloco, e também no começo dele se a linha passa pela
+     *   última fronteira de 2048 do prompt; aqui saem o contexto n-gram e os controles GDN de cada ponto. No catch,
+     *   relatar_falha_bloco publica a causa com o carimbo de parede.
      */
     ResultadoBlocoPrefillGrandeServe executar(uint64_t requisicao, const std::vector<int64_t>& tokens,
         int32_t posicao, ControlesGDN& controles, const std::vector<int32_t>& paginas,
         std::array<int64_t, 2>& contexto, int32_t& proxima, bool pularCabeca = false) override {
-        GuardaNoBlocoServe* const guarda = std::exchange(guardaNoBloco_, nullptr);
+        GuardasNoBlocoServe* const guarda = std::exchange(guardasNoBloco_, nullptr);
         if (tokens.empty() || tokens.size() > capacidade() || posicao != proxima)
             throw std::runtime_error("block outside the reservation or the large prefill order");
-        const auto particaoGuarda = guarda ? prefill_grande::particionar_na_guarda_M8B(uint32_t(tokens.size()), guarda->linhas)
-                                           : prefill_grande::ParticaoPrefillM8B{};
+        const auto particaoGuarda = guarda
+            ? prefill_grande::particionar_na_guarda_M8B(uint32_t(tokens.size()), guarda->fim.linhas)
+            : prefill_grande::ParticaoPrefillM8B{};
+        if (guarda && guarda->fronteira.linhas &&
+            guarda->fronteira.linhas != prefill_grande::inicio_subbloco_M8B(particaoGuarda, particaoGuarda.subblocos - 1))
+            throw std::runtime_error("prefix boundary guard outside the start of the last sub-block");
         if (guarda) validar_linha_com_guarda(particaoGuarda, posicao);
         else validar_forma(uint32_t(tokens.size()), posicao);
         (void)prefill_grande::chamada_usa_multimodal(multimodal_, posicao, tokens.size());
@@ -564,22 +569,32 @@ public:
         configuracao.multimodal = multimodal_;
         configuracao.paginasPoolQSA = paginasPoolQSA_;
         configuracao.kvCacheFp8 = kvCacheFp8_;
-        std::function<void(uint32_t)> guardarCamada;
+        std::function<void(uint32_t, prefill_grande::EstadosGuarda, prefill_grande::PontoGuarda)> guardarCamada;
         if (guarda) {
-            guardarCamada = [guarda](uint32_t camada) { guarda->banco->guardar_camada(camada); };
+            const bool comFronteira = guarda->fronteira.linhas != 0;
+            guardarCamada = [guarda, comFronteira](uint32_t camada, prefill_grande::EstadosGuarda estados,
+                                                   prefill_grande::PontoGuarda ponto) {
+                guarda->banco->guardar_camada(camada, estados == prefill_grande::EstadosGuarda::PLE,
+                                              comFronteira && ponto == prefill_grande::PontoGuarda::FIM);
+            };
             configuracao.guardarCamada = &guardarCamada;
-            configuracao.linhasAteGuarda = guarda->linhas;
-            guarda->contexto = {tokens[guarda->linhas - 2], tokens[guarda->linhas - 1]};
-            guarda->controles.clear();
-            for (const auto& camada : controles.camadas) {
-                guarda->controles.push_back(camada.estado);
-                for (auto& estado : guarda->controles.back()) {
-                    prefill_recorrencias::ControleGDN emG{estado[0], estado[1], 0, estado[2]};
-                    for (uint32_t k = 0; k + 1 < particaoGuarda.subblocos; ++k)
-                        emG = prefill_recorrencias::controle_gdn_final(emG, uint32_t(controles.cap));
-                    estado = {emG.inicio, emG.registros, emG.historico};
+            configuracao.linhasAteGuarda = guarda->fim.linhas;
+            configuracao.guardarInicioUltimo = comFronteira;
+            const auto preencher = [&](GuardaNoBlocoServe& ponto, uint32_t publicacoes) {
+                ponto.contexto = {tokens[ponto.linhas - 2], tokens[ponto.linhas - 1]};
+                ponto.controles.clear();
+                for (const auto& camada : controles.camadas) {
+                    ponto.controles.push_back(camada.estado);
+                    for (auto& estado : ponto.controles.back()) {
+                        prefill_recorrencias::ControleGDN emG{estado[0], estado[1], 0, estado[2]};
+                        for (uint32_t k = 0; k < publicacoes; ++k)
+                            emG = prefill_recorrencias::controle_gdn_final(emG, uint32_t(controles.cap));
+                        estado = {emG.inicio, emG.registros, emG.historico};
+                    }
                 }
-            }
+            };
+            if (comFronteira) preencher(guarda->fronteira, particaoGuarda.subblocos - 1);
+            preencher(guarda->fim, prefill_grande::publicacoes_GDN_M8B(particaoGuarda) - 1);
         }
         try {
         const std::vector<ProgramaPrefillCompartilhado> programas{{ligacoes_, enderecos_, controles}};

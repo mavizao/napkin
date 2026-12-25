@@ -4,8 +4,8 @@
  * Responsabilidades:
  * - fixar as entradas e saídas do roteador (EntradaRoteador) e a área de trabalho de um ladrilho de até 64 tokens;
  * - acumular_b128: a cadeia de 8 produtos BF16 × BF16 em FP32 dos escores;
- * - cauda: softmax FP32 dos 512, top-10 por torneio na wave com desempate pelo menor índice e pesos renormalizados FP32;
- *   grava ids [M][10] e pesos [M][10] em ordem decrescente de score.
+ * - cauda: softmax FP32 dos 512, top-TOPK por rodadas de máximo na wave com desempate pelo menor índice e pesos
+ *   renormalizados FP32; grava ids [M][10] e pesos [M][10] em ordem decrescente de score.
  *
  * @package megakernel.native.gfx1151.f3_moe
  * @llmdoc Os escores são do f4_moe_grande/ligacao.h, que grava os logits na área de trabalho e chama a cauda. Ordem de
@@ -82,21 +82,7 @@ __device__ __forceinline__ void acumular_b128(const uint4 v, const uint4 xb, flo
 }
 
 /**
- * Um passo do torneio (prob maior; empate pelo menor índice) com a lane l ^ D.
- *
- * @param bv prob do candidato da lane (atualizada)
- * @param bi índice do candidato da lane (atualizado)
- * @return void
- * @llmdoc O F3MOE_PASSO do corpo_topk da F3, por DPP row_xmask (D < 16) ou v_permlanex16 (D = 16).
- */
-template <int D> __device__ __forceinline__ void passo_torneio(float& bv, int& bi) {
-    const float ov = f3moe::trocar_xor<D>(bv);
-    const int oi = f3moe::trocar_xor_int<D>(bi);
-    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-}
-
-/**
- * Softmax FP32 + top-TOPK por torneio na wave para um único token.
+ * Softmax FP32 + top-TOPK por rodadas de máximo na wave para um único token.
  *
  * @param lg logits FP32 [EXPERTS] do token
  * @param lane lane da wave (0..31)
@@ -104,11 +90,13 @@ template <int D> __device__ __forceinline__ void passo_torneio(float& bv, int& b
  * @param escolhido_v saída: probabilidades softmax dos TOPK experts vencedores
  * @param soma_top saída: soma das TOPK probabilidades para renormalização
  * @return void
- * @llmdoc As mesmas operações FP32 e o mesmo desempate pelo menor índice do f3moe::corpo_topk.
+ * @llmdoc As mesmas operações FP32 e o mesmo desempate pelo menor índice de lote_real_m16::moe_topk_tabela_custos. Em
+ *   cada rodada só o valor passa entre as vias; a posição sai das máscaras de igualdade com o máximo, em SGPR: a
+ *   primeira linha j com alguma via e a menor via dela dão o menor índice lane + 32j. O vencedor vira −1.
  */
 __device__ __forceinline__ void cauda_token(const float* lg, uint32_t lane, int (&escolhido_i)[roteador::TOPK],
                                             float (&escolhido_v)[roteador::TOPK], float& soma_top) {
-    float v[EXP_POR_LANE];
+    float __attribute__((ext_vector_type(EXP_POR_LANE))) v;  // vetor: a escrita na linha do vencedor é indexada por M0
     float mx = -INFINITY;
 #pragma unroll
     for (int j = 0; j < int(EXP_POR_LANE); ++j) {
@@ -132,22 +120,25 @@ __device__ __forceinline__ void cauda_token(const float* lg, uint32_t lane, int 
     soma_top = 0.f;
 #pragma unroll
     for (uint32_t k = 0; k < roteador::TOPK; ++k) {
-        float bv = v[0];
-        int bi = int(lane);
+        float maior = v[0];
 #pragma unroll
-        for (int j = 1; j < int(EXP_POR_LANE); ++j)
-            if (v[j] > bv) { bv = v[j]; bi = int(lane) + 32 * j; }
-        passo_torneio<1>(bv, bi);
-        passo_torneio<2>(bv, bi);
-        passo_torneio<4>(bv, bi);
-        passo_torneio<8>(bv, bi);
-        passo_torneio<16>(bv, bi);
-        escolhido_v[k] = bv;
-        escolhido_i[k] = bi;
-        soma_top += bv;
+        for (int j = 1; j < int(EXP_POR_LANE); ++j) maior = fmaxf(maior, v[j]);
+        maior = fmaxf(maior, f3moe::trocar_xor<1>(maior));
+        maior = fmaxf(maior, f3moe::trocar_xor<2>(maior));
+        maior = fmaxf(maior, f3moe::trocar_xor<4>(maior));
+        maior = fmaxf(maior, f3moe::trocar_xor<8>(maior));
+        maior = fmaxf(maior, f3moe::trocar_xor<16>(maior));
+        uint32_t vias = 0, linha = 0;
 #pragma unroll
-        for (int j = 0; j < int(EXP_POR_LANE); ++j)
-            if (bi == int(lane) + 32 * j) v[j] = -1.f;
+        for (int j = int(EXP_POR_LANE) - 1; j >= 0; --j) {
+            const uint32_t iguais = __builtin_amdgcn_ballot_w32(v[j] == maior);
+            if (iguais) { vias = iguais; linha = uint32_t(j); }
+        }
+        const uint32_t via = __builtin_ctz(vias | 0x80000000u);
+        v[linha] = lane == via ? -1.f : v[linha];
+        escolhido_v[k] = maior;
+        escolhido_i[k] = int(via + 32 * linha);
+        soma_top += maior;
     }
 }
 

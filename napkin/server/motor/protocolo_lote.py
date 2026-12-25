@@ -63,8 +63,10 @@ Prefixo reaproveitado por vaga (`lote_prefixo_reaproveitado=vaga`, em toda troca
 - O plano de linhas do prompt de toda requisição (base 0 ou G) é `plano_prefill_reaproveitado(total, base, P)` de
   `prefixo_kv.py`, com P o `prefill_pedaco_M8B` da troca; tamanho 1 é `passo`, os outros são `bloco`.
 - Depois da resposta à linha `bloco` que termina exatamente na guarda G = `guarda_prefixo(total)`, com G acima da
-  base, o HOST guarda o prefixo [0, G) da vaga antes de atender a linha seguinte. No Mistral 5 as guardas são as de
-  `guardas_no_bloco(total)` e ficam no meio da linha que passa por elas. Recusa no `entrar` ou na primeira linha não muda o prefixo guardado; falha fatal mata a troca e todos os prefixos.
+  base, o HOST guarda o prefixo [0, G) da vaga antes de atender a linha seguinte. A linha que termina o prompt guarda o
+  prefixo até `guarda_do_prompt(total, base)`, no meio dela, e publica na árvore também o de `fronteira_na_linha`. No
+  Mistral 5 as guardas são as de `guardas_no_bloco(total)`, também no meio da linha. Recusa no `entrar` ou na primeira
+  linha não muda o prefixo guardado; falha fatal mata a troca e todos os prefixos.
 
 Imagem (contrato do residente da V3, `/tmp/visao/CONTRATO-RESIDENTE-PREFILL-V3.md`, e o lado HTTP em
 `/tmp/visao/CONTRATO-HTTP-RESIDENTE.md`):

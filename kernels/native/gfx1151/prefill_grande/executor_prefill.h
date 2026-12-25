@@ -24,8 +24,8 @@
  * - omitir norma_final, HC_final e lm_head nos blocos intermediários do prompt quando ConfiguracaoPrefill::pularCabeca
  *   está ativo, marcando ResultadoPrefill::cabecaPulada com sentinela explícita;
  * - lançar as duas metades da saída GDN sobreposta (a primeira sem barreira junto à recorrência e a segunda com
- *   barreira após a exportação do estado) no ladrilho 128x256;
- * - lançar o o_proj das camadas QSA M2048 não cedidas no ladrilho 128x256;
+ *   barreira após a exportação do estado) nas peças de lancar_saida_dividida (128x256, 128x128 e 64x128);
+ * - lançar o o_proj das camadas QSA não cedidas nas mesmas peças;
  * - com a entrada multimodal da requisição (ConfiguracaoPrefill::multimodal) e o bloco dentro do prompt, expandir o
  *   vetor de imagem no lugar do lookup nas linhas marcadas e girar a QSA pelas posições T, H e W de cada slot;
  * - devolver no ResultadoPrefill quantas vezes o controle GDN avançou e incluir o executor M8B
@@ -61,7 +61,6 @@
 #include "auxiliares_prefill.h"
 #include "entrada_norma_fundida.h"
 #include "ple_prefill.h"
-#include "logits_prefill.h"
 #include "../prefill_denso/cabeca_prompt.h"
 #include "../f4_moe_grande/ligacao.h"
 #include "../npu_e3_prefill/plug_prefill_e3.h"
@@ -121,6 +120,11 @@ struct ModeloPrefill {
     PesosProjecao cabeca;
 };
 
+/** @llmdoc Ponto da chamada M8B em que o prefixo é guardado: começo do último sub-bloco ou perto do fim do prompt. */
+enum class PontoGuarda : uint32_t { FRONTEIRA, FIM };
+/** @llmdoc Estados de uma camada que a guarda copia: o histórico da PLE para na guarda antes da recorrência GDN. */
+enum class EstadosGuarda : uint32_t { PLE, RECORRENCIA };
+
 /** @llmdoc Escolhas explícitas do dono para um bloco, sem grade inferida do hardware. */
 struct ConfiguracaoPrefill {
     uint32_t capacidadeTokens;
@@ -153,10 +157,12 @@ struct ConfiguracaoPrefill {
     megakernel::amostragem::ParamAmostragemDev amostragem{};
     /// Banco `F32[VOCABULARIO]` que recebe os logits da última linha com `top_p`, `top_k` ou logprobs; nulo nos demais.
     float* logitsUltimaLinha = nullptr;
-    /// Guarda do prefixo no meio de uma chamada M8B: linhas antes da guarda (0 = chamada sem guarda) e a função que
-    /// enfileira, no fluxo da chamada, a cópia dos estados de uma camada logo depois do sub-bloco que termina nela.
+    /// Guarda do prefixo perto do fim de uma chamada M8B: linhas antes dela, no último sub-bloco (0 = chamada sem guarda).
     uint32_t linhasAteGuarda = 0;
-    const std::function<void(uint32_t)>* guardarCamada = nullptr;
+    /// Guarda também o prefixo no começo do último sub-bloco, a fronteira de 2048 do prompt; só com linhasAteGuarda.
+    bool guardarInicioUltimo = false;
+    /// Enfileira, no fluxo da chamada, a cópia dos estados vivos de uma camada para o banco de um dos dois pontos.
+    const std::function<void(uint32_t, EstadosGuarda, PontoGuarda)>* guardarCamada = nullptr;
 };
 
 /** @llmdoc Resultado device concluído; controles/contexto só podem ser comprometidos pelo dono depois do retorno. */
@@ -165,7 +171,7 @@ struct ResultadoPrefill {
     float* residuoHC;
     std::array<prefill_recorrencias::ControleGDN, dimensoes_modelo::CAMADAS> controles;
     std::array<int64_t, 2> contextoFinal{};  ///< dois últimos tokens do bloco, ainda não comprometidos
-    /// Quantas vezes controle_gdn_final foi aplicado aos controles de entrada: 1 neste executor, K no executor M8B.
+    /// Quantas vezes controle_gdn_final foi aplicado aos controles de entrada: 1 neste executor, publicacoes_GDN_M8B no M8B.
     uint32_t subblocos = 1;
     /// Verdadeiro quando norma_final, HC_final e lm_head foram omitidos por pularCabeca (cabeca contém sentinela).
     bool cabecaPulada = false;
@@ -335,7 +341,8 @@ struct JanelaMisturadorFinal {
 /**
  * Escolhe as linhas que o mixer final produz.
  * @param m tokens do bloco, de 1 a 32768
- * @return JanelaMisturadorFinal do início do ladrilho de linhas que contém a linha m − 1 até o fim do bloco
+ * @return JanelaMisturadorFinal do início do ladrilho de linhas que contém a linha m − 1 até o fim do bloco; o bloco
+ *   inteiro quando ele cabe num ladrilho
  * @throws std::invalid_argument m fora de 1..32768 ou ladrilhos de linha dos dois GEMM sem alinhamento comum
  * @llmdoc O passo é o maior ladrilho de linhas dos planos HC baixo (64) e HC cima (128), exigido múltiplo do
  *   outro. Com início múltiplo do passo, cada ladrilho do mixer restrito cobre as mesmas linhas, nas mesmas
@@ -349,6 +356,7 @@ inline JanelaMisturadorFinal planejar_janela_misturador_final(uint32_t m) {
     const auto cima = prefill_denso::planejar_densa(prefill_denso::ModoSaidaDensa::HC_CIMA, int(m),
         dimensoes_modelo::HC_LARGURA, dimensoes_modelo::HC_POSTO);
     const int passo = baixo.linhasLadrilho > cima.linhasLadrilho ? baixo.linhasLadrilho : cima.linhasLadrilho;
+    if (int(m) <= passo) return {0, m};
     if (baixo.linhasLadrilho < 1 || cima.linhasLadrilho < 1 || passo % baixo.linhasLadrilho || passo % cima.linhasLadrilho)
         throw std::invalid_argument("final mixer row tiles without common alignment");
     const uint32_t inicio = (m - 1) / uint32_t(passo) * uint32_t(passo);
@@ -461,7 +469,7 @@ inline uint32_t* enfileirar_combinacao_adiada_antes_misturador(const f3_qsahc::P
  * @param normado BF16[M,PASSO_NORMADO]
  * @param baixo BF16[M,320]
  * @param injecao F32[M,4], dispensado no mixer final
- * @param entrada saída BF16[M,2560] da mistura
+ * @param entrada saída BF16[M,passoEntrada] da mistura
  * @param baseTemporarios arena temporária da classe
  * @param bytesTemporarios capacidade da arena
  * @param final se verdadeiro, downN320 sem injeção
@@ -469,6 +477,7 @@ inline uint32_t* enfileirar_combinacao_adiada_antes_misturador(const f3_qsahc::P
  * @param contadoresZerados contadores split-K do HC baixo deste mixer, já zerados pelo kernel anterior do stream (norma
  *   HC, expansão normada, combinação fundida ou soma do prólogo do draft)
  * @param linhasInvertidas o HC baixo percorre as linhas de ladrilho do último token ao primeiro (HC_atencao e HC_MoE)
+ * @param passoEntrada elementos BF16 entre linhas de entrada
  * @return void
  * @throws std::runtime_error arena insuficiente
  * @throws std::invalid_argument contrato denso inválido, ou contadores zerados diferentes dos do HC baixo
@@ -478,7 +487,8 @@ inline uint32_t* enfileirar_combinacao_adiada_antes_misturador(const f3_qsahc::P
  */
 inline void enfileirar_misturador(const PesosHC& pesos, uint32_t m, uint16_t* normado, uint16_t* baixo,
     float* injecao, uint16_t* entrada, uint64_t baseTemporarios, uint64_t bytesTemporarios,
-    bool final, hipStream_t fluxo, const uint32_t* contadoresZerados, bool linhasInvertidas = false) {
+    bool final, hipStream_t fluxo, const uint32_t* contadoresZerados, bool linhasInvertidas = false,
+    int passoEntrada = dimensoes_modelo::OCULTO) {
     const int n = final ? int(dimensoes_modelo::HC_POSTO) : int(dimensoes_modelo::HC_LINHAS_BAIXO);
     const auto reserva = reservar_temporarios_HC_baixo(m, final, baseTemporarios, bytesTemporarios);
     const auto& plano = reserva.plano;
@@ -495,7 +505,7 @@ inline void enfileirar_misturador(const PesosHC& pesos, uint32_t m, uint16_t* no
     prefill_denso::ParametrosDensos cimaDenso{};
     cimaDenso.peso = pesos.cima; cimaDenso.escala = pesos.escalaCima; cimaDenso.x = baixo;
     cimaDenso.m = int(m); cimaDenso.n = dimensoes_modelo::HC_LARGURA; cimaDenso.k = dimensoes_modelo::HC_POSTO;
-    cimaDenso.saidaBF16 = entrada; cimaDenso.normado = normado;
+    cimaDenso.saidaBF16 = entrada; cimaDenso.passoSaidaBF16 = passoEntrada; cimaDenso.normado = normado;
     prefill_denso::lancar_densa(cimaDenso, prefill_denso::ModoSaidaDensa::HC_CIMA, 0, 0, fluxo);
 }
 
@@ -679,8 +689,8 @@ struct ContextoSaidaGDNSobreposta {
  * @throws std::invalid_argument faixa fora do contrato do lançador.
  * @throws std::runtime_error falha HIP no lançamento.
  * @llmdoc Chamado por executar_gdn_bloco logo depois de enfileirar a segunda metade da recorrência (com
- *   barreira). Lança no ladrilho 128x256 (64 KiB LDS, 8 ondas/SIMD), rodando junto com a
- *   recorrência nos WGPs disponíveis e preenchendo 2 CTAs/WGP conforme ela drena; a metade seguinte da saída é
+ *   barreira). A faixa sai nas peças de lancar_saida_dividida (ladrilhos 128x256, 128x128 e 64x128), que rodam junto com a
+ *   recorrência nos WGPs disponíveis e ocupam os outros conforme ela drena; a metade seguinte da saída é
  *   enfileirada pelo executor com barreira, depois da exportação do estado.
  */
 inline void lancar_primeira_metade_saida_GDN(void* contexto, uint32_t inicio, uint32_t tokens) {
@@ -691,18 +701,19 @@ inline void lancar_primeira_metade_saida_GDN(void* contexto, uint32_t inicio, ui
 /**
  * Enfileira, sem bit de barreira, a segunda metade de M da entrada GDN blocada.
  * @param contexto ContextoSaidaGDNSobreposta do executor com os parâmetros da entrada do bloco inteiro.
- * @param inicio primeira linha da faixa.
- * @param tokens linhas da faixa.
+ * @param inicio primeira linha da faixa, que vai até o fim do bloco.
  * @return void
  * @throws std::invalid_argument faixa fora do contrato do lançador.
  * @throws std::runtime_error falha HIP no lançamento.
  * @llmdoc Chamado por executar_gdn_bloco logo depois da primeira faixa
  *   compactada (com barreira); o GEMM roda nos WGPs que ela deixa livres. A segunda faixa, com barreira, espera os
- *   dois. Reaproveita o contexto da saída sobreposta (parâmetros densos e fluxo emprestados).
+ *   dois. Reaproveita o contexto da saída sobreposta (parâmetros densos e fluxo emprestados). Com a guarda do prefixo
+ *   no meio do sub-bloco, a recorrência pede só as linhas até ela, e a entrada leva também as de depois.
  */
-inline void lancar_segunda_metade_entrada_GDN(void* contexto, uint32_t inicio, uint32_t tokens) {
+inline void lancar_segunda_metade_entrada_GDN(void* contexto, uint32_t inicio, uint32_t) {
     const auto& entrada = *static_cast<const ContextoSaidaGDNSobreposta*>(contexto);
-    prefill_denso::lancar_densa_entrada_GDN_linhas(*entrada.densa, int(inicio), int(tokens), true, entrada.fluxo);
+    prefill_denso::lancar_densa_entrada_GDN_linhas(*entrada.densa, int(inicio), entrada.densa->m - int(inicio), true,
+                                                   entrada.fluxo);
 }
 
 /**
@@ -929,15 +940,18 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         const uint32_t* contadoresAtencao = contadoresDaCombinacaoFundida ? contadoresDaCombinacaoFundida :
             enfileirar_norma_antes_misturador<false>(norma, m, capacidades, false, temporariosHC, fluxo);
         contadoresDaCombinacaoFundida = nullptr;
+        // Só o plano por fases reserva a folga; a NPU lê linhas seguidas.
+        const int passoEntrada = porFases && !entrada_cedida(indice) ? dimensoes_modelo::PASSO_ENTRADA_DENSA :
+                                                                       dimensoes_modelo::OCULTO;
         enfileirar_misturador(camada.HCAtencao, m, normado, baixo, injecao, entrada, temporariosHC.first,
-            temporariosHC.second, false, fluxo, contadoresAtencao, true);
+            temporariosHC.second, false, fluxo, contadoresAtencao, true, passoEntrada);
         if constexpr (!dflash2::TAP_MODO_HC_MEAN_DF2) {
             if (df2TailLen > 0u) {
                 const int tapIdx = dflash2::indice_tap_camada(int(indice));
                 if (tapIdx >= 0) {
                     hipLaunchKernelGGL(dflash2::dflash2_capturar_tap_mix_bf16, dim3(df2TailLen), dim3(256), 0, fluxo,
-                                       entrada + size_t(df2RowIni) * size_t(dimensoes_modelo::OCULTO),
-                                       configuracao.tapsDFlash2Prefill, tapIdx, int(df2TailLen));
+                                       entrada + size_t(df2RowIni) * size_t(passoEntrada),
+                                       configuracao.tapsDFlash2Prefill, tapIdx, int(df2TailLen), passoEntrada);
                     moe_grande::exigir_HIP(hipGetLastError());
                 }
             }
@@ -951,7 +965,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             densa.inicioAB = int(dimensoes_modelo::GDN_LINHA_PORTAS);
             densa.linhasAB = 2 * int(dimensoes_modelo::GDN_CABECAS_V);
         }
-        densa.x = entrada;
+        densa.x = entrada; densa.passoX = passoEntrada;
         densa.m = int(m);
         densa.n = camada.QSA ? int(dimensoes_modelo::ATENCAO_LINHAS_ENTRADA) : int(dimensoes_modelo::GDN_LINHAS_ENTRADA);
         densa.k = dimensoes_modelo::OCULTO; densa.saidaF32 = projecao;
@@ -1022,7 +1036,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
             saidaSobreposta.pesoMXFP4 = camada.saida.pesoMXFP4; saidaSobreposta.escalaE8M0 = camada.saida.escalaE8M0;
             saidaSobreposta.pesoAB = nullptr; saidaSobreposta.escalaAB = nullptr;
             saidaSobreposta.inicioAB = 0; saidaSobreposta.linhasAB = 0;
-            saidaSobreposta.x = atencao; saidaSobreposta.n = dimensoes_modelo::OCULTO;
+            saidaSobreposta.x = atencao; saidaSobreposta.passoX = 0; saidaSobreposta.n = dimensoes_modelo::OCULTO;
             saidaSobreposta.k = dimensoes_modelo::GDN_DIM_V;
             saidaSobreposta.saidaF32 = saida;
             prefill_recorrencias::SobreposicaoSaidaGDN sobreposicao{};
@@ -1045,9 +1059,9 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         densa.peso = camada.saida.peso; densa.escala = camada.saida.escala;
         densa.pesoMXFP4 = camada.saida.pesoMXFP4; densa.escalaE8M0 = camada.saida.escalaE8M0;
         densa.pesoAB = nullptr; densa.escalaAB = nullptr; densa.inicioAB = 0; densa.linhasAB = 0;
-        densa.x = atencao;
+        densa.x = atencao; densa.passoX = 0;
         densa.n = dimensoes_modelo::OCULTO; densa.k = dimensoes_modelo::SAIDA_MISTURADOR; densa.saidaF32 = saida;
-        // o_proj QSA: ladrilho 128x256 para todo m elegível.
+        // o_proj QSA: todo m elegível sai nas peças de lancar_saida_dividida (ladrilhos 128x256, 128x128 e 64x128).
         const bool saidaQSAN256 = camada.QSA &&
             prefill_denso::bloco_m_elegivel_mod256(densa.m) &&
             densa.n == int(dimensoes_modelo::OCULTO) &&
@@ -1140,19 +1154,13 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_grande(const 
         auto* parciais = cursorCabeca.reservar<f3s::ResultadoCabeca>(configuracao.blocosCabeca);
         auto* contador = cursorCabeca.reservar<uint32_t>(1);
         auto* cabeca = cursorCabeca.reservar<f3s::ResultadoCabeca>(1);
-        prefill_denso::lancar_cabeca_prompt(int(m), configuracao.blocosCabeca, modelo.cabeca.peso,
-            modelo.cabeca.escala, entrada, parciais, planoCabeca.bytesParciais, contador, cabeca, fluxo,
-            megakernel::amostragem::sorteio_da_linha(configuracao.amostragem, 0u));
         // Com `top_p` ou `top_k`, o token sai dos logits do vocabulário inteiro; sem eles, a cabeça já sorteou.
         const bool cortes = megakernel::amostragem::tem_cortes_sorteio(configuracao.amostragem, uint32_t(dimensoes_modelo::VOCABULARIO));
         float* const dstLogits = configuracao.logitsUltimaLinha;
-        if (dstLogits || cortes) {
-            if (!dstLogits) throw std::runtime_error("prefill sampling requires a logits scratch buffer");
-            materializar_logits_prefill<<<configuracao.blocosCabeca, f3s::CAB_BLOCO, 0, fluxo>>>(
-                reinterpret_cast<const uint8_t*>(modelo.cabeca.peso), modelo.cabeca.escala,
-                entrada + uint64_t(m - 1) * dimensoes_modelo::OCULTO, dstLogits);
-            moe_grande::exigir_HIP(hipGetLastError());
-        }
+        if (cortes && !dstLogits) throw std::runtime_error("prefill sampling requires a logits scratch buffer");
+        prefill_denso::lancar_cabeca_prompt(int(m), configuracao.blocosCabeca, modelo.cabeca.peso,
+            modelo.cabeca.escala, entrada, parciais, planoCabeca.bytesParciais, contador, cabeca, fluxo,
+            megakernel::amostragem::sorteio_da_linha(configuracao.amostragem, 0u), dstLogits);
         if (cortes) {
             megakernel::amostragem::amostrar_vocab_unico_m16<<<dim3(1u), dim3(256u), 0, fluxo>>>(
                 dstLogits, uint32_t(dimensoes_modelo::VOCABULARIO), configuracao.amostragem,

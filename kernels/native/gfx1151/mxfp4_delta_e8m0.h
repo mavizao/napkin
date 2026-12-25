@@ -177,71 +177,65 @@ __host__ __device__ __forceinline__ uint32_t popcount32_delta_e8m0(uint32_t x) n
 }
 
 /**
- * Emite apenas as duas cargas constantes de 32 bits (`hi` e `b0_word`) de uma escala em posição arbitrária `idx`,
- * sem nenhuma operação ALU dependente (ideal para software-pipelining antes de `__builtin_amdgcn_sched_barrier(0)`).
+ * Decodifica de uma vez `N` escalas E8M0 em posições arbitrárias por lane, com as exceções em lote.
  *
- * @tparam NUM_SB quantidade constante de super-blocos do banco MoE
+ * @tparam NUM_SB total constante de super-blocos do banco MoE
+ * @tparam N escalas por lane
  * @param banco ponteiro escalar do banco Delta-E8M0
- * @param idx índice linear da escala (`exp_off_s + desl_s`)
- * @param hi_out recebe a metade alta de 32 bits do descritor `cabecalhos[sb]` (`base0 | base1<<8 | mask16<<16`)
- * @param b0_out recebe a palavra `planos_b0[(sb << 3) | (loc >> 5)]`
+ * @param idx índices lineares das escalas
+ * @param codigos recebe os códigos E8M0 exatos (`δ = 0`)
  * @return void
- * @llmdoc Dispara duas cargas puras de 32 bits sem `s_waitcnt`; `off_exc` só é lido no ramo frio (<5%) de
- *   `finalizar_escala_fixo_delta_e8m0`.
+ * @throws Não lança; exige índices dentro do banco.
+ * @llmdoc São no máximo três idas à memória em série para as `N` escalas: cabeçalhos com planos, descritores e bytes de
+ *   exceção. As duas últimas só acontecem se alguma lane da wave tiver exceção, e a posição sem exceção lê o começo do
+ *   banco, endereço sempre válido, e descarta o valor. As barreiras de escalonamento mantêm cada leva de cargas inteira
+ *   antes da primeira espera.
  */
-template <uint32_t NUM_SB>
-__device__ __forceinline__ void emitir_escala_fixo_delta_e8m0(const uint8_t* banco,
-                                                              uint32_t idx,
-                                                              uint32_t& hi_out,
-                                                              uint32_t& b0_out) noexcept {
-    const uint32_t sb = idx >> 8;
-    const uint32_t loc = idx & 255u;
-    const auto cab_u32 = __builtin_bit_cast(PtrConstU32DeltaE8M0, banco + 16u);
-    const auto b0_ptr = __builtin_bit_cast(PtrConstU32DeltaE8M0, banco + 16u + size_t(NUM_SB) * 8u);
-    hi_out = cab_u32[(sb << 1) | 1u];
-    b0_out = b0_ptr[(sb << 3) | (loc >> 5)];
-}
-
-/**
- * Conclui a decodificação O(1) de uma escala pré-carregada por `emitir_escala_fixo_delta_e8m0`.
- *
- * @tparam NUM_SB quantidade constante de super-blocos do banco MoE
- * @param banco ponteiro escalar do banco Delta-E8M0
- * @param idx índice linear da escala (`exp_off_s + desl_s`)
- * @param hi metade alta pré-carregada de `cabecalhos[sb]`
- * @param b0_word palavra pré-carregada de `planos_b0`
- * @return uint32_t código E8M0 exato (`δ = 0`)
- * @llmdoc No caso comum (>95%), executa apenas 4 instruções VALU em registradores, com 0 acessos de memória.
- */
-template <uint32_t NUM_SB>
-__device__ __forceinline__ uint32_t finalizar_escala_fixo_delta_e8m0(const uint8_t* banco,
-                                                                     uint32_t idx,
-                                                                     uint32_t hi,
-                                                                     uint32_t b0_word) noexcept {
-    const uint32_t loc = idx & 255u;
-    const uint32_t base = (loc < 128u) ? (hi & 0xFFu) : ((hi >> 8) & 0xFFu);
-    uint32_t val = base + ((b0_word >> (loc & 31u)) & 1u);
-    const uint32_t mask16 = hi >> 16;
-    const uint32_t g16 = loc >> 4;
-    if (__builtin_expect(((mask16 >> g16) & 1u) != 0u, 0)) {
-        uint32_t idx_frio = idx;
-        asm volatile("" : "+v"(idx_frio));
-        const uint32_t sb_frio = idx_frio >> 8;
-        const uint32_t loc_frio = idx_frio & 255u;
-        const uint32_t g16_frio = loc_frio >> 4;
-        const auto cab_u32 = __builtin_bit_cast(PtrConstU32DeltaE8M0, banco + 16u);
-        const auto fexc_base = __builtin_bit_cast(PtrConstU8DeltaE8M0, banco + 16u + size_t(NUM_SB) * 40u);
-        const uint32_t off_exc = cab_u32[sb_frio << 1];
-        const uint32_t ord_g = popcount32_delta_e8m0(mask16 & ((1u << g16_frio) - 1u));
-        const uint32_t desc = __builtin_bit_cast(PtrConstU32DeltaE8M0, fexc_base + off_exc)[ord_g];
-        const uint32_t em16 = desc & 0xFFFFu;
-        const uint32_t p16 = loc_frio & 15u;
-        if ((em16 >> p16) & 1u) {
-            const uint32_t ord_e = popcount32_delta_e8m0(em16 & ((1u << p16) - 1u));
-            val = uint32_t(fexc_base[off_exc + (desc >> 16) + ord_e]);
-        }
+template <uint32_t NUM_SB, uint32_t N>
+__device__ __forceinline__ void decodificar_escalas_lote_delta_e8m0(const uint8_t* banco, const uint32_t (&idx)[N],
+                                                                    uint32_t (&codigos)[N]) noexcept {
+    constexpr uint32_t DESL_CAB = 16u, DESL_B0 = DESL_CAB + NUM_SB * 8u, DESL_FLUXO = DESL_CAB + NUM_SB * 40u;
+    const auto carregar32 = [&](uint32_t desl) { return *__builtin_bit_cast(PtrConstU32DeltaE8M0, banco + desl); };
+    uint32_t desl_exc[N], alta[N], plano[N];
+#pragma unroll
+    for (uint32_t n = 0; n < N; ++n) {
+        const uint32_t sb = idx[n] >> 8;
+        desl_exc[n] = carregar32(DESL_CAB + sb * 8u);
+        alta[n] = carregar32(DESL_CAB + sb * 8u + 4u);
+        plano[n] = carregar32(DESL_B0 + (idx[n] >> 5) * 4u);
     }
-    return val;
+    __builtin_amdgcn_sched_barrier(0);
+    bool com_descritor[N], alguma = false;
+#pragma unroll
+    for (uint32_t n = 0; n < N; ++n) {
+        const uint32_t loc = idx[n] & 255u;
+        codigos[n] = ((alta[n] >> ((loc >> 7) * 8u)) & 0xFFu) + ((plano[n] >> (loc & 31u)) & 1u);
+        com_descritor[n] = ((alta[n] >> (16u + (loc >> 4))) & 1u) != 0u;
+        alguma = alguma || com_descritor[n];
+    }
+    if (alguma) {
+        uint32_t descritor[N], bruto[N];
+        bool excecao[N];
+#pragma unroll
+        for (uint32_t n = 0; n < N; ++n) {
+            const uint32_t g16 = (idx[n] & 255u) >> 4;
+            const uint32_t ordem = popcount32_delta_e8m0((alta[n] >> 16) & ((1u << g16) - 1u));
+            descritor[n] = carregar32(com_descritor[n] ? DESL_FLUXO + desl_exc[n] + ordem * 4u : 0u);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (uint32_t n = 0; n < N; ++n) {
+            const uint32_t p16 = idx[n] & 15u, mascara = descritor[n] & 0xFFFFu;
+            excecao[n] = com_descritor[n] && ((mascara >> p16) & 1u) != 0u;
+            const uint32_t ordem = popcount32_delta_e8m0(mascara & ((1u << p16) - 1u));
+            bruto[n] = uint32_t(*__builtin_bit_cast(PtrConstU8DeltaE8M0,
+                banco + (excecao[n] ? DESL_FLUXO + desl_exc[n] + (descritor[n] >> 16) + ordem : 0u)));
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (uint32_t n = 0; n < N; ++n)
+            if (excecao[n]) codigos[n] = bruto[n];
+    }
 }
 
 /**
@@ -714,9 +708,9 @@ static __global__ void __launch_bounds__(256) verificar_roundtrip_delta_e8m0_ker
 }
 
 /**
- * Verificador exaustivo GPU com `NUM_SB` fixo em compilação: exercita os 4 leitores reais usados pelos kernels de
- * produção (`ler_escala_fixo_delta_e8m0`, `emitir/finalizar_escala_fixo_delta_e8m0`, `ler_escala_onda32_delta_e8m0` e
- * `PrefetchOnda32DeltaE8M0<NUM_SB, 10>` cruzando fronteiras de 2 e 3 super-blocos em `w32` par e ímpar).
+ * Verificador exaustivo GPU com `NUM_SB` fixo em compilação: exercita três leitores deste arquivo
+ * (`ler_escala_fixo_delta_e8m0`, `ler_escala_onda32_delta_e8m0` e `PrefetchOnda32DeltaE8M0<NUM_SB, 10>` cruzando
+ * fronteiras de 2 e 3 super-blocos em `w32` par e ímpar).
  *
  * @tparam NUM_SB total constante de super-blocos do banco MoE do modelo alvo
  * @param bruto banco E8M0 original `[0 .. n_bruto)`
@@ -724,7 +718,7 @@ static __global__ void __launch_bounds__(256) verificar_roundtrip_delta_e8m0_ker
  * @param n_bruto quantidade total de escalas a verificar
  * @param erros_dev acumulador atômico de divergências encontradas
  * @return void
- * @llmdoc Fecha 100% da cobertura dos leitores de produção de `moe_m16.h`, `porta_expansao.h` e `reducao.h`.
+ * @llmdoc Não cobre `decodificar_escalas_lote_delta_e8m0` nem a cadeia de `porta_expansao.h` (EscalasPorta).
  */
 template <uint32_t NUM_SB>
 __global__ void __launch_bounds__(256) verificar_roundtrip_fixo_delta_e8m0_kernel(const uint8_t* __restrict__ bruto,
@@ -753,12 +747,8 @@ __global__ void __launch_bounds__(256) verificar_roundtrip_fixo_delta_e8m0_kerne
     if (idx >= n_bruto) return;
     const uint32_t esp = uint32_t(bruto[idx]);
     const uint32_t lido_fixo = ler_escala_fixo_delta_e8m0<NUM_SB>(banco_comp, idx);
-    uint32_t hi_em = 0u;
-    uint32_t b0_em = 0u;
-    emitir_escala_fixo_delta_e8m0<NUM_SB>(banco_comp, idx, hi_em, b0_em);
-    const uint32_t lido_fases = finalizar_escala_fixo_delta_e8m0<NUM_SB>(banco_comp, idx, hi_em, b0_em);
     const bool ok_onda = (((w32 + 1u) << 5) <= n_bruto) ? (lido_onda_fixa == esp) : true;
-    if (lido_fixo != esp || lido_fases != esp || !ok_onda || !ok_lote10) {
+    if (lido_fixo != esp || !ok_onda || !ok_lote10) {
         atomicAdd(erros_dev, 1u);
     }
 }
@@ -774,7 +764,7 @@ struct BancoComprimidoDeltaE8M0 {
 
 /**
  * Comprime na GPU um único banco MoE `E8M0` (`bytes_brutos` escalas, `NUM_SB` super-blocos) e verifica roundtrip `δ = 0`
- * tanto pelos leitores genéricos quanto pelos 4 leitores de produção com `NUM_SB` fixo em compilação.
+ * tanto pelos leitores genéricos quanto pelos três leitores com `NUM_SB` fixo do verificador.
  *
  * @tparam NUM_SB total constante de super-blocos esperado para os bancos MoE do modelo alvo
  * @param bruto_ptr ponteiro device do banco `E8M0` bruto original

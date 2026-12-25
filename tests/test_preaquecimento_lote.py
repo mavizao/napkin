@@ -2,12 +2,12 @@
 
 Responsabilidades:
 - Conferir pelo MotorReal em lote, no perfil da produção (4 vagas, 65536 por vaga, prefixo por vaga), contra o
-  residente falso em lote, que o argv e as linhas da troca são idênticos com a opção ligada e desligada, o texto de cada
-  requisição também, e que só o braço ligado pede páginas: a requisição que abre a troca começa o pré-aquecimento
-  antes de a troca ser pedida (base 0), a continuação começa na admissão com a base do prefixo da vaga e a requisição
-  diferente começa na admissão da outra vaga com base 0; o recibo sai no `motor_real` do `fim`.
-- Conferir a falha ao abrir o mapa (erro antes do `start`, motor em `erro`, nenhuma troca e reabertura na requisição
-  seguinte), a saída antes da admissão (o antecipado é juntado, nenhuma linha sai) e a configuração inválida.
+  residente falso em lote, que o argv e as linhas da troca são idênticos com e sem a tabela do Engram no checkpoint, o
+  texto de cada requisição também, e que só o motor com a tabela pede páginas: a requisição que abre a troca começa o
+  pré-aquecimento antes de a troca ser pedida (base 0), a continuação começa na admissão com a base do prefixo da vaga e
+  a requisição diferente começa na admissão da outra vaga com base 0; o recibo sai no `real_engine` do `end`.
+- Conferir que o construtor não abre o mapa, a falha ao abri-lo (aviso no stderr, requisição até o fim e nenhuma nova
+  tentativa na requisição seguinte) e a saída antes da admissão (o antecipado é juntado, nenhuma linha sai).
 - Conferir o condutor direto: `preaquecer` recebe a base e o plano efetivos antes de qualquer linha, cada `bloco` é
   precedido do aviso ao pré-aquecimento com o índice do pedaço, as linhas são as mesmas sem ele e a falha do
   `preaquecer` não muda o estado do condutor.
@@ -15,7 +15,7 @@ Responsabilidades:
   admissão e o recibo é idempotente.
 - Conferir a S1 (`MultiplexedQueue._concluir`): o recibo `engram_prewarm` do `real_engine` do `end` vai para os
   extras da linha do Registro só quando existe (ausente e None não criam a chave), sem virar métrica publicada e sem
-  mudar o resto da linha; pelo MotorReal em lote, só o braço ligado leva o recibo, igual ao do `fim`.
+  mudar o resto da linha; pelo MotorReal em lote, só o motor com a tabela leva o recibo, igual ao do `end`.
 
 @package testes
 @llmdoc Testes unittest (biblioteca padrão), rodados pelo pytest do servidor junto com `test_lote.py` e
@@ -27,6 +27,8 @@ Responsabilidades:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import unittest
 from unittest import mock
 
@@ -96,19 +98,20 @@ class AquecedorFalso:
 
 
 class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
-    """MotorReal em lote com `preaquecer_engram`, no perfil da produção.
+    """MotorReal em lote com e sem a tabela do Engram no checkpoint, no perfil da produção.
 
     @llmdoc Herda o preparo do `TestesMotorRealLote`; os testes herdados são desligados no fim do módulo.
     """
 
     def criar_producao(self, ligado: bool, rotulo: str) -> object:
-        """MotorReal com 4 vagas, 65536 por vaga e prefixo por vaga, com a opção pedida.
+        """MotorReal com 4 vagas, 65536 por vaga e prefixo por vaga, com ou sem a tabela do Engram.
 
-        @param ligado valor de `preaquecer_engram`. @param rotulo subpasta das trocas deste motor.
+        @param ligado se o checkpoint tem a tabela. @param rotulo subpasta das trocas deste motor.
         @return MotorReal
         @llmdoc A subpasta evita colisão do rótulo da troca (que só tem segundos) entre motores do mesmo teste.
         """
-        motor = self.criar_lote(4, 65536, configuracao={"preaquecer_engram": ligado})
+        with mock.patch.object(real, "pode_preaquecer", mock.Mock(return_value=ligado)):
+            motor = self.criar_lote(4, 65536)
         motor.diretorio_trocas /= rotulo
         return motor
 
@@ -139,7 +142,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
         return len(tl.tmr.TokenizadorFalso().ids_prompt(mensagens_chatml(pedido)))
 
     def test_linhas_identicas_e_ganchos_nas_tres_situacoes(self):
-        """Desligado e ligado: argv, linhas e textos iguais; só o ligado pede páginas, nos três pontos certos."""
+        """Sem e com a tabela: argv, linhas e textos iguais; só o motor com ela pede páginas, nos três pontos certos."""
         aquecedor = AquecedorFalso(lambda: len(self.residente.trocas))
         fabrica = mock.Mock(return_value=aquecedor)
         bracos = []
@@ -170,7 +173,7 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
                     (totais[1], plano_desde(totais[1], 7968), 7968, antes_B + 1),
                     (totais[2], plano_desde(totais[2], 0), 0, antes_B + 1)]
         self.assertEqual([(c["total"], c["plano"], c["base"], c["trocas"]) for c in aquecedor.chamadas], esperado)
-        self.assertEqual(esperado[0][1], [6144, 1896])
+        self.assertEqual(esperado[0][1], [8040])
         for chamada in aquecedor.chamadas:
             indices = [i for i, n in enumerate(chamada["plano"]) if n > 1]
             self.assertEqual([c.args[0] for c in chamada["faixa"].liberar_para_envio.call_args_list], indices)
@@ -181,19 +184,20 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
             {"error": None, "antecipado": False, "antecipado_descartado": False}])
         self.assertEqual(aquecedor.fechado, 1)
 
-    def test_falha_ao_abrir_o_mapa_e_erro_antes_da_troca(self):
-        """Mapa recusado: `erro` como único evento, motor em `erro`, nenhuma troca; a requisição seguinte reabre."""
-        aquecedor = AquecedorFalso(lambda: len(self.residente.trocas))
-        fabrica = mock.Mock(side_effect=[OSError("views refused"), aquecedor])
-        with mock.patch.object(real, "PreaquecimentoEngram", fabrica):
+    def test_falha_ao_abrir_o_mapa_desliga_e_a_requisicao_segue(self):
+        """Mapa recusado: um aviso no stderr, as requisições terminam bem e o mapa não é tentado de novo."""
+        fabrica = mock.Mock(side_effect=OSError("views refused"))
+        with (mock.patch.object(real, "PreaquecimentoEngram", fabrica),
+              contextlib.redirect_stderr(io.StringIO()) as avisos):
             motor = self.criar_producao(True, "failure")
-            eventos = list(motor.generate(self.pedidos()[0]))
-            self.assertEqual(eventos, [{"type": "error", "message": "Engram prewarm: views refused"}])
-            self.assertEqual(motor.state()["state"], "error")
-            self.assertEqual(self.residente.trocas, [])
-            self.assertEqual(list(motor.generate(self.pedidos()[0]))[-1]["type"], "end")
-        self.assertEqual(fabrica.call_count, 2)
-        self.assertEqual([c["base"] for c in aquecedor.chamadas], [0])
+            for pedido in self.pedidos()[::2]:
+                eventos = list(motor.generate(pedido))
+                self.assertEqual((eventos[0]["type"], eventos[-1]["type"]), ("start", "end"), eventos[-1])
+                self.assertNotIn("engram_prewarm", eventos[-1]["real_engine"])
+        self.assertNotEqual(motor.state()["state"], "error")
+        self.assertEqual(avisos.getvalue().count("Engram prewarm is off because the table cannot be opened (views refused)"), 1)
+        fabrica.assert_called_once()
+        self.assertEqual(len(self.residente.trocas), 1)
 
     def test_saida_antes_da_admissao_junta_o_antecipado(self):
         """Cliente que desiste depois do `inicio`: o antecipado é juntado uma vez e nenhuma troca é pedida."""
@@ -211,20 +215,17 @@ class TestesMotorRealPreaquecimentoLote(tl.TestesMotorRealLote):
             self.assertEqual(list(motor.generate(self.pedidos()[0]))[-1]["type"], "end")
             self.assertEqual(len(self.residente.trocas), 1)
 
-    def test_configuracao_invalida_recusada_sem_trava(self):
-        """Texto no lugar de booleano é recusado no construtor; ligado no lote não abre o mapa no construtor."""
-        with self.assertRaisesRegex(ValueError, "boolean"):
-            self.criar_lote(4, 65536, configuracao={"preaquecer_engram": "true"})
-        self.assertTrue(self.trava_livre())
+    def test_construtor_nao_abre_o_mapa(self):
+        """O construtor só confere se a tabela existe; o mapa abre na primeira requisição."""
         fabrica = mock.Mock()
         with mock.patch.object(real, "PreaquecimentoEngram", fabrica):
             motor = self.criar_producao(True, "construtor")
-        self.assertTrue(motor.preaquecer_engram)
+        self.assertTrue(motor._preaquece_engram)
         fabrica.assert_not_called()
         self.assertEqual(self.residente.pedidos, [])
 
     def test_recibo_nos_extras_da_linha_pela_fila(self):
-        """S1: pela fila, só o braço ligado leva o recibo do `fim` na linha; as chaves e campos fixos são os mesmos."""
+        """S1: pela fila, só o motor com a tabela leva o recibo do `end` na linha; as chaves e campos fixos são os mesmos."""
         aquecedor = AquecedorFalso(lambda: len(self.residente.trocas))
         registros, finais = [], []
         with mock.patch.object(real, "PreaquecimentoEngram", mock.Mock(return_value=aquecedor)):
@@ -416,8 +417,8 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
             condutor.parar(tl.PRAZO_S)
 
     def test_aviso_antes_de_cada_bloco_e_linhas_iguais(self):
-        """`preaquecer(0, [6144, 1896])` antes do `entrar`; aviso 0 antes do bloco 0 e 1 antes do bloco 1."""
-        ids = tlp.ids_de(1, 8040)
+        """`preaquecer(0, [8192, 1896])` antes do `entrar`; aviso 0 antes do bloco 0 e 1 antes do bloco 1."""
+        ids = tlp.ids_de(1, 10088)
         _simulado_sem, condutor_sem, eventos_sem = self.montar()
         seq_sem = condutor_sem.admitir("s", ids, 50)
         tlp.ate_o_fim(seq_sem)
@@ -437,12 +438,12 @@ class TestesCondutorPreaquecimento(unittest.TestCase):
         sequencia = condutor.admitir("c", ids, 50, preaquecer)
         itens = tlp.ate_o_fim(sequencia)
         self.assertEqual(itens[-1][0], "concluida")
-        self.assertEqual(recebidos, [(0, [6144, 1896], 0)])
+        self.assertEqual(recebidos, [(0, [8192, 1896], 0)])
         linhas = [e[1] for e in eventos if e[0] == "linha"]
         self.assertEqual(linhas, [e[1] for e in eventos_sem])
-        self.assertEqual(eventos[:5], [("linha", "entrar 0 8040 50"), ("liberar", 0),
-                                       ("linha", linha_bloco(0, 0, ids[:6144])), ("liberar", 1),
-                                       ("linha", linha_bloco(0, 6144, ids[6144:]))])
+        self.assertEqual(eventos[:5], [("linha", "entrar 0 10088 50"), ("liberar", 0),
+                                       ("linha", linha_bloco(0, 0, ids[:8192])), ("liberar", 1),
+                                       ("linha", linha_bloco(0, 8192, ids[8192:]))])
         self.assertEqual(sum(1 for e in eventos if e[0] == "liberar"), 2)
 
     def test_falha_do_preaquecer_nao_muda_o_condutor(self):

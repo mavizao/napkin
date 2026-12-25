@@ -53,7 +53,7 @@ struct BaseCabecaDraftMXFP4HIP {
     uint8_t* escala_mx = nullptr;   ///< E8M0_DENSA [n_base/16][OCULTO/32][16 B]
     int32_t* mapa_mx = nullptr;     ///< IDs originais I32 [n_base]
     int32_t n_base = 0;             ///< linhas da seleção (DRAFT_PODADA_BASE)
-    int32_t partes_mx = 0;          ///< n_base / 256
+    std::shared_ptr<PlanosDaCabecaHIP> plano;  ///< planos da triagem das mesmas linhas
 
     BaseCabecaDraftMXFP4HIP() = default;
     BaseCabecaDraftMXFP4HIP(const BaseCabecaDraftMXFP4HIP&) = delete;
@@ -64,6 +64,62 @@ struct BaseCabecaDraftMXFP4HIP {
         if (mapa_mx) (void)hipFree(mapa_mx);
         if (escala_mx) (void)hipFree(escala_mx);
         if (peso_mx) (void)hipFree(peso_mx);
+    }
+};
+
+/**
+ * Estado da triagem da base da cabeça podada de um executor: cotas, linha de maior estimativa por vaga e contador do refino.
+ *
+ * @llmdoc Os passos do mesmo grafo usam o estado em sequência, e o refino de cada um o devolve vazio.
+ */
+struct TriagemDraftHIP {
+    float* cotas = nullptr;        ///< [DRAFT_PODADA_BASE / CABECA_LINHAS_COTA][V]
+    long long* melhor = nullptr;   ///< [2][VAGAS_MAXIMAS], a final e a do sinal; vazio = INT32_MIN nas duas metades
+    unsigned int* ticket = nullptr;
+
+    TriagemDraftHIP() = default;
+    TriagemDraftHIP(const TriagemDraftHIP&) = delete;
+    TriagemDraftHIP& operator=(const TriagemDraftHIP&) = delete;
+
+    /** Libera os três buffers. */
+    ~TriagemDraftHIP() {
+        if (ticket) (void)hipFree(ticket);
+        if (melhor) (void)hipFree(melhor);
+        if (cotas) (void)hipFree(cotas);
+    }
+
+    /**
+     * Aloca o estado e o deixa vazio.
+     *
+     * @param vagas tokens de cada lançamento (1..VAGAS_MAXIMAS)
+     * @return void
+     * @throws std::runtime_error erro HIP de alocação ou cópia
+     */
+    void alocar(int vagas) {
+        auto pegar = [](void** p, size_t bytes, const char* nome) {
+            const hipError_t err = hipMalloc(p, bytes);
+            if (err != hipSuccess) throw std::runtime_error(std::string("draft M16 (") + nome + "): " + hipGetErrorString(err));
+        };
+        pegar(reinterpret_cast<void**>(&cotas),
+              size_t(lote_real_m16::DRAFT_PODADA_BASE / lote_real_m16::CABECA_LINHAS_COTA) * size_t(vagas) * sizeof(float),
+              "alloc head triage bounds");
+        pegar(reinterpret_cast<void**>(&melhor), size_t(2 * lote_real_m16::VAGAS_MAXIMAS) * sizeof(long long), "alloc head triage best rows");
+        pegar(reinterpret_cast<void**>(&ticket), sizeof(unsigned int), "alloc head triage ticket");
+        limpar();
+    }
+
+    /**
+     * Volta ao estado vazio, na alocação e depois de uma execução interrompida.
+     *
+     * @return void
+     * @throws std::runtime_error erro HIP de cópia
+     */
+    void limpar() {
+        std::array<int32_t, 4 * lote_real_m16::VAGAS_MAXIMAS> vazio;
+        vazio.fill(INT32_MIN);
+        hipError_t err = hipMemcpy(melhor, vazio.data(), sizeof(vazio), hipMemcpyHostToDevice);
+        if (err == hipSuccess) err = hipMemset(ticket, 0, sizeof(unsigned int));
+        if (err != hipSuccess) throw std::runtime_error(std::string("draft M16 (reset head triage): ") + hipGetErrorString(err));
     }
 };
 
@@ -124,7 +180,7 @@ inline void exigir_hip_draft_m16(hipError_t err, const char* contexto) {
  * @param selecao IDs da base em ordem crescente (DRAFT_PODADA_BASE linhas)
  * @return std::shared_ptr<BaseCabecaDraftMXFP4HIP> base quantizada pronta na GPU
  * @throws std::runtime_error parâmetros inválidos ou erro HIP
- * @llmdoc Roda uma única vez na subida (~0,5 ms). O mapa de IDs é também o índice das linhas na lm_head.
+ * @llmdoc Roda uma única vez na subida, com os planos da triagem das mesmas linhas. O mapa de IDs é também o índice das linhas na lm_head.
  */
 inline std::shared_ptr<BaseCabecaDraftMXFP4HIP> construir_base_cabeca_draft_mxfp4(
     const uint8_t* cabeca_peso, const float* cabeca_escala, const std::vector<int32_t>& selecao) {
@@ -133,7 +189,6 @@ inline std::shared_ptr<BaseCabecaDraftMXFP4HIP> construir_base_cabeca_draft_mxfp
     auto res = std::make_shared<BaseCabecaDraftMXFP4HIP>();
     const int32_t n_base = lote_real_m16::DRAFT_PODADA_BASE;
     res->n_base = n_base;
-    res->partes_mx = n_base / 256;
 
     const size_t bytes_w = size_t(n_base / 16) * lote_real_m16::PASSO_LADRILHO_CABECA;
     const size_t bytes_e = size_t(n_base) * size_t(dimensoes_modelo::OCULTO / 32);
@@ -147,8 +202,12 @@ inline std::shared_ptr<BaseCabecaDraftMXFP4HIP> construir_base_cabeca_draft_mxfp
                        nullptr, cabeca_peso, cabeca_escala, res->mapa_mx, n_base, res->peso_mx, res->escala_mx);
     exigir_hip_draft_m16(hipGetLastError(), "quantizar_cabeca_draft_mxfp4_n16");
     exigir_hip_draft_m16(hipStreamSynchronize(nullptr), "sincronizar quantizar_cabeca_draft_mxfp4");
-    std::printf("serve draft_cabeca_mxfp4=yes rows=%d parts_mx=%d weight_mb=%.2f\n",
-                n_base, res->partes_mx, double(bytes_w + bytes_e) / (1024.0 * 1024.0));
+    res->plano = PlanosDaCabecaHIP::construir(lote_real_m16::LinhasMXFP4M16{res->peso_mx, res->escala_mx}, size_t(n_base),
+                                             propriedades_modelo::ColunasExatasCabeca<dimensoes_modelo::MODELO_ID>::LISTA);
+    const size_t bytes_p = lote_real_m16::bytes_plano_cabeca<1>(size_t(n_base)) + lote_real_m16::bytes_plano_cabeca<2>(size_t(n_base)) +
+                           2u * lote_real_m16::bytes_par_dois_bits(size_t(n_base));
+    std::printf("serve draft_cabeca_mxfp4=yes rows=%d weight_mb=%.2f triage_mb=%.2f\n",
+                n_base, double(bytes_w + bytes_e) / (1024.0 * 1024.0), double(bytes_p) / (1024.0 * 1024.0));
     std::fflush(stdout);
     return res;
 }
@@ -399,6 +458,50 @@ inline void enfileirar_fc_draft_m16(lote_real_m16::OrdemM16 ordem, hipStream_t f
 }
 
 /**
+ * Enfileira a base da cabeça podada: triagem, com o que mais só lê a ativação, e por último o refino exato.
+ *
+ * @tparam V vagas do conjunto (1..4)
+ * @tparam Cauda chamável sem argumentos
+ * @param ordem JUNTO se a triagem pode correr ao lado do kernel anterior
+ * @param fluxo stream HIP
+ * @param base pesos MXFP4, mapa de IDs e plano da base
+ * @param triagem estado próprio do executor
+ * @param x ativação BF16 [V][OCULTO]
+ * @param partes partes por vaga no argmax parcial
+ * @param argmax_val saída parcial de valores [V][partes]; a base grava as partes [0, DRAFT_REFINO_GRUPOS)
+ * @param argmax_idx saída parcial de IDs [V][partes]
+ * @param cauda enfileira a cauda privada, que roda junto do primeiro kernel da triagem
+ * @return void
+ * @throws std::runtime_error erro HIP de lançamento
+ */
+template <int V, class Cauda>
+inline void enfileirar_base_cabeca_draft_m16(megakernel::lote_real_m16::OrdemM16 ordem, hipStream_t fluxo,
+                                             const BaseCabecaDraftMXFP4HIP& base, const TriagemDraftHIP& triagem, const uint16_t* x,
+                                             int32_t partes, float* argmax_val, int64_t* argmax_idx, Cauda&& cauda) {
+    using namespace megakernel::lote_real_m16;
+    constexpr int BITS = DRAFT_DOIS_ESTAGIOS<V> ? 1 : 2;
+    long long* const melhor_primeira = DRAFT_DOIS_ESTAGIOS<V> ? triagem.melhor + VAGAS_MAXIMAS : triagem.melhor;
+    exigir_hip_draft_m16(lancar_kernel_m16(ordem, cabeca_triagem_valu_m16<V, BITS>, dim3(GRUPOS_TRIAGEM_VALU<V, BITS>), dim3(256), fluxo,
+                                           BITS == 1 ? base.plano->sinais : base.plano->plano,
+                                           BITS == 1 ? base.plano->par_sinais : base.plano->par, base.plano->colunas, x, int(base.n_base),
+                                           CABECA_Z_RASCUNHO, megakernel::amostragem::LinhasSorteio{}, triagem.cotas, melhor_primeira,
+                                           static_cast<uint32_t*>(nullptr)),
+                         "draft_cabeca_triagem_valu");
+    cauda();
+    if constexpr (DRAFT_DOIS_ESTAGIOS<V>) {
+        hipLaunchKernelGGL((cabeca_triagem_vivas_m16<V, LinhasMXFP4M16>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
+                           LinhasMXFP4M16{base.peso_mx, base.escala_mx}, base.plano->plano, base.plano->par, base.plano->colunas, x,
+                           int(base.n_base), CABECA_Z_RASCUNHO, megakernel::amostragem::LinhasSorteio{}, triagem.cotas, melhor_primeira,
+                           triagem.melhor, triagem.ticket);
+        exigir_hip_draft_m16(hipGetLastError(), "draft_cabeca_triagem_vivas");
+    }
+    hipLaunchKernelGGL((draft_cabeca_refino_mxfp4_lote_m16<V>), dim3(uint32_t(DRAFT_REFINO_GRUPOS)), dim3(256), 0, fluxo, x,
+                       base.peso_mx, base.escala_mx, base.mapa_mx, int(base.n_base), int(partes), triagem.cotas, triagem.melhor,
+                       triagem.ticket, argmax_val, argmax_idx);
+    exigir_hip_draft_m16(hipGetLastError(), "draft_cabeca_refino_mxfp4");
+}
+
+/**
  * Executor dedicado HIP + hipGraph_t para o draft MTP em lote real (V ∈ {1..4}, R ∈ {0..3} com V = 1); a aritmética do draft
  * depende de V (cabeçalho deste arquivo).
  *
@@ -446,12 +549,13 @@ public:
                 }
             }
         }
-        banco_.partes_comuns = pesos_.cabeca_base_mxfp4->partes_mx;
+        banco_.partes_comuns = lote_real_m16::DRAFT_REFINO_GRUPOS;
         banco_.partes_podadas = banco_.partes_comuns + lote_real_m16::DRAFT_CAUDA_PARTES_VALU;
         try {
             exigir_hip_draft_m16(hipMalloc(reinterpret_cast<void**>(&moe_ticket_dev_), sizeof(unsigned int)),
                                  "draft alloc moe_ticket");
             exigir_hip_draft_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "draft init moe_ticket");
+            triagem_.alocar(V);
         } catch (...) {
             if (moe_ticket_dev_) { (void)hipFree(moe_ticket_dev_); moe_ticket_dev_ = nullptr; }
             throw;
@@ -461,7 +565,7 @@ public:
     ExecutorDraftLoteHIP(const ExecutorDraftLoteHIP&) = delete;
     ExecutorDraftLoteHIP& operator=(const ExecutorDraftLoteHIP&) = delete;
 
-    /** Libera apenas o grafo HIP e o ticket próprio; nunca libera VRAM da sessão. */
+    /** Libera o grafo HIP e os estados próprios; nunca libera VRAM da sessão. */
     ~ExecutorDraftLoteHIP() override {
         if (grafo_exec_) (void)hipGraphExecDestroy(grafo_exec_);
         if (grafo_) (void)hipGraphDestroy(grafo_);
@@ -525,14 +629,23 @@ public:
             "enfileirar_leitura D2H");
     }
 
+    /**
+     * @copydoc ExecutorServe::endereco_dispositivo
+     * @llmdoc Mesmo contrato do ExecutorHIP (exigir_endereco_dispositivo, modo_serve.h). O laço pede o das três propostas,
+     *   que a abertura antecipada do verify copia na GPU.
+     */
+    uint64_t endereco_dispositivo(uint32_t buffer) const override {
+        return exigir_endereco_dispositivo(ls_.at(buffer), end_.at(buffer), "draft M16: ");
+    }
+
     /** @copydoc ExecutorServe::enfileirar_execucao */
     void enfileirar_execucao() override {
         if (!grafo_exec_) capturar();
-        if (moe_sujo_) limpar_ticket_moe_();
+        if (sujo_) limpar_estados_();
         try {
             exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "queued hipGraphLaunch");
         } catch (...) {
-            moe_sujo_ = true;
+            sujo_ = true;
             throw;
         }
     }
@@ -573,33 +686,89 @@ public:
                                    uint32_t((destino % 16u == 0u) && (cp.origem % 16u == 0u) && (cp.bytes % 16u == 0u)),
                                    0u};
         }
-        if (iw > 0u || ic > 0u || moe_sujo_) {
+        if (sujo_) limpar_estados_();
+        if (iw > 0u || ic > 0u) {
             hipLaunchKernelGGL(aplicar_entradas_verify_m16_hip, dim3(1), dim3(256), 0, nullptr, pacote,
                                nullptr, 0, moe_ticket_dev_);
             exigir_hip_draft_m16(hipGetLastError(), "aplicar_entradas_draft_m16_hip");
-            moe_sujo_ = false;
         }
         try {
             exigir_hip_draft_m16(hipGraphLaunch(grafo_exec_, nullptr), "hipGraphLaunch draft");
         } catch (...) {
-            moe_sujo_ = true;
+            sujo_ = true;
             throw;
         }
     }
 
 private:
     /**
+     * Banco de vagas visto por um passo do rascunho: token, hidden, comprimento e saída do passo na posição 0.
+     *
+     * @param passo índice do passo (0 = d1, 1 = d2, 2 = d3)
+     * @return BancoVagasDraftM16<V> cópia do banco com os ponteiros do passo
+     * @llmdoc Em d2 e d3 o token é a proposta anterior, e o hidden é o resíduo pós-MoE em arena_.fc_hid.
+     */
+    lote_real_m16::BancoVagasDraftM16<V> banco_do_passo(int passo) const {
+        auto b = banco_;
+        for (int k = 0; k < V; ++k) {
+            auto& vaga = b.vagas[k];
+            vaga.qsa_comp[0] = banco_.vagas[k].qsa_comp[passo];
+            vaga.draft_saida[0] = banco_.vagas[k].draft_saida[passo];
+            if (passo > 0) {
+                vaga.argmax_ent = banco_.vagas[k].draft_saida[passo - 1];
+                vaga.hyper_ent = arena_.fc_hid + size_t(k) * dimensoes_modelo::HC_LARGURA;
+            }
+        }
+        return b;
+    }
+
+    /**
+     * Enfileira a norma do hidden de um passo junto do lançamento anterior.
+     *
+     * @param fluxo stream HIP
+     * @param banco banco do passo dono do hidden (banco_do_passo)
+     * @return void
+     * @throws std::runtime_error em erro HIP
+     * @llmdoc Lê o hidden do passo (hyper_ent) e grava norm_hid. Em d1 vai junto do embedding; em d2 e d3, junto da projeção
+     *   baixa do HC_final do passo anterior, que não toca em nenhum dos dois.
+     */
+    void enfileirar_norma_hidden(hipStream_t fluxo, const lote_real_m16::BancoVagasDraftM16<V>& banco) {
+        using namespace megakernel::lote_real_m16;
+        exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<V, 0, 0>, dim3(uint32_t(V)),
+                                               dim3(128), fluxo, banco, pesos_.pre_fc_norm_hid,
+                                               pesos_.pre_fc_norm_hid_f32, arena_.norm_hid),
+                             "draft_normar_hid");
+    }
+
+    /**
+     * Enfileira o fc_hidden (HC_RAMOS linhas por vaga) de norm_hid para fc_hid.
+     *
+     * @param ordem relação com o lançamento anterior
+     * @param fluxo stream HIP
+     * @return void
+     * @throws std::runtime_error em erro HIP
+     * @llmdoc Sobrescreve em fc_hid o resíduo que a norma leu, então precisa de uma barreira entre os dois: a do fc_embedding em
+     *   d1, e a da projeção alta do HC_final em d2 e d3, onde vai na frente da cabeça do passo anterior.
+     */
+    void enfileirar_fc_hidden(lote_real_m16::OrdemM16 ordem, hipStream_t fluxo) {
+        enfileirar_fc_draft_m16<V * dimensoes_modelo::HC_RAMOS>(ordem, fluxo, arena_.norm_hid, pesos_.fc_hid_peso,
+                                                                pesos_.fc_hid_escala, pesos_.fc_hid_escala_e8m0,
+                                                                arena_.fc_hid);
+    }
+
+    /**
      * Enfileira um passo especulativo completo d ∈ {0, 1, 2} (M = V linhas) no stream indicado.
      *
      * @tparam PASSO índice do passo (0 = d1, 1 = d2, 2 = d3)
      * @param fluxo stream HIP
-     * @param res_ant resíduo pós-MoE do passo anterior (ignorado quando PASSO == 0)
-     * @param res_novo destino do resíduo pós-MoE deste passo (gravado quando PASSO < 2)
      * @return void
+     * @llmdoc Os três passos lançam os mesmos kernels, com o banco de banco_do_passo: o código de d2 e d3 já está no cache de
+     *   instruções. Todos gravam o resíduo pós-MoE em arena_.fc_hid; o de d3 ninguém lê.
      */
     template <int PASSO>
-    void enfileirar_passo_draft(hipStream_t fluxo, const float* res_ant, float* res_novo) {
+    void enfileirar_passo_draft(hipStream_t fluxo) {
         using namespace megakernel::lote_real_m16;
+        const auto banco = banco_do_passo(PASSO);
         constexpr int M = V;
         constexpr int R_SEMLDS = (M <= 2) ? 2 : 1;
         auto blocos_densa_sem_lds = [](int N) -> uint32_t {
@@ -608,26 +777,20 @@ private:
         };
         auto checar = [](const char* etapa) { exigir_hip_draft_m16(hipGetLastError(), etapa); };
 
-        // A) Prólogo MTP fundido: (embedding + pre_fc_norm_emb) || norm_hid -> fc_emb || fc_hid -> (soma + hc_attn_norm).
-        //    Os dois ramos só se encontram na soma: um vai de embed a norm_emb e fc_emb, o outro de res_ant a norm_hid e
-        //    fc_hid. Quando res_ant é arena_.fc_hid, a norma já terminou de lê-lo antes de a projeção gravar nele.
+        // A) Prólogo MTP: embedding + norma -> fc_emb, e norm_hid -> fc_hid; os dois ramos se encontram na soma. Em d2 e d3
+        //    o ramo do hidden já rodou ao lado da cabeça do token anterior (etapas F e G).
         {
-            hipLaunchKernelGGL((draft_embedding_normar_lote_m16<V, R, PASSO>), dim3(uint32_t(M)), dim3(128), 0, fluxo,
-                               banco_, pesos_.embed_peso, pesos_.embed_escala, pesos_.pre_fc_norm_emb,
+            hipLaunchKernelGGL((draft_embedding_normar_lote_m16<V, 0, 0>), dim3(uint32_t(M)), dim3(128), 0, fluxo,
+                               banco, pesos_.embed_peso, pesos_.embed_escala, pesos_.pre_fc_norm_emb,
                                pesos_.pre_fc_norm_emb_f32, arena_.norm_emb);
             checar("draft_embedding_normar");
 
-            exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<V, R, PASSO>,
-                                                   dim3(uint32_t(M)), dim3(128), fluxo, banco_, res_ant,
-                                                   pesos_.pre_fc_norm_hid, pesos_.pre_fc_norm_hid_f32, arena_.norm_hid),
-                                 "draft_normar_hid");
+            if constexpr (PASSO == 0) enfileirar_norma_hidden(fluxo, banco);
 
             enfileirar_fc_draft_m16<M>(OrdemM16::DEPOIS, fluxo, arena_.norm_emb, pesos_.fc_emb_peso,
                                        pesos_.fc_emb_escala, pesos_.fc_emb_escala_e8m0, arena_.fc_emb);
 
-            enfileirar_fc_draft_m16<M * dimensoes_modelo::HC_RAMOS>(OrdemM16::JUNTO, fluxo, arena_.norm_hid,
-                                                                    pesos_.fc_hid_peso, pesos_.fc_hid_escala,
-                                                                    pesos_.fc_hid_escala_e8m0, arena_.fc_hid);
+            if constexpr (PASSO == 0) enfileirar_fc_hidden(OrdemM16::JUNTO, fluxo);
 
             hipLaunchKernelGGL(draft_somar_prologo_normar_hc_lote_m16, dim3(4u, uint32_t(M)), dim3(256), 0, fluxo,
                                arena_.fc_hid, arena_.fc_emb, arena_.residuo_a, pesos_.hc_attn.norma, arena_.hc_norm);
@@ -682,16 +845,16 @@ private:
         {
             constexpr uint32_t ITENS_QSA_PREP =
                 uint32_t(f3_qsahc::CAB_Q + 2 * f3_qsahc::CAB_KV + f3_qsahc::CAB_IDX + 1);
-            hipLaunchKernelGGL((draft_qsa_preparar_lote_m16<V, R, PASSO>), dim3(ITENS_QSA_PREP, uint32_t(M)), dim3(32), 0, fluxo,
-                               banco_, pesos_.qsa_pesos, arena_.qsa_entrada, arena_.qsa_q, arena_.qsa_iq);
+            hipLaunchKernelGGL((draft_qsa_preparar_lote_m16<V, 0, 0>), dim3(ITENS_QSA_PREP, uint32_t(M)), dim3(32), 0, fluxo,
+                               banco, pesos_.qsa_pesos, arena_.qsa_entrada, arena_.qsa_q, arena_.qsa_iq);
             checar("draft_qsa_preparar");
 
-            hipLaunchKernelGGL((draft_qsa_pontuar_lote_m16<V, PASSO>), dim3(40u, uint32_t(M)), dim3(256), 0,
-                               fluxo, banco_, arena_.qsa_iq, arena_.qsa_escores);
+            hipLaunchKernelGGL((draft_qsa_pontuar_lote_m16<V, 0>), dim3(40u, uint32_t(M)), dim3(256), 0,
+                               fluxo, banco, arena_.qsa_iq, arena_.qsa_escores);
             checar("draft_qsa_pontuar");
 
-            hipLaunchKernelGGL((draft_qsa_selecionar_lote_m16<V, PASSO>), dim3(uint32_t(M)), dim3(32 * ONDAS_SELECAO_M16), 0,
-                               fluxo, banco_, arena_.qsa_escores, arena_.qsa_ids, arena_.qsa_contagem);
+            hipLaunchKernelGGL((draft_qsa_selecionar_lote_m16<V, 0>), dim3(uint32_t(M)), dim3(32 * ONDAS_SELECAO_M16), 0,
+                               fluxo, banco, arena_.qsa_escores, arena_.qsa_ids, arena_.qsa_contagem);
             checar("draft_qsa_selecionar");
 
             if (banco_.vagas[0].qsa_k_escala != nullptr) {
@@ -779,23 +942,23 @@ private:
             checar("draft_moe_rotear_topk_fundido");
         }
 
-        hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<V>), dim3(120u), dim3(128), 0, fluxo,
+        hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<V>), dim3(grupos_gate_up_draft_m16<V>()), dim3(128), 0, fluxo,
                            arena_.hc_mix, arena_.moe_tabela, pesos_.moe_gate_peso, pesos_.moe_gate_escala,
                            pesos_.moe_up_peso, pesos_.moe_up_escala, arena_.moe_h);
         checar("draft_moe_gate_up_w8");
 
-        hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<V>), dim3(120u), dim3(128), 0, fluxo,
+        hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<V>), dim3(grupos_down_draft_m16<V>()), dim3(128), 0, fluxo,
                            arena_.moe_tabela, arena_.moe_h, pesos_.moe_down_peso, pesos_.moe_down_escala,
                            arena_.moe_y_slot);
         checar("draft_moe_down_w8");
 
-        // F) Fusão L2 pos-MoE (4, M) × 256 + HC_final
+        // F) Fusão L2 pos-MoE (4, M) × 256 + HC_final, com a norma do hidden do token seguinte ao lado
+        constexpr bool TEM_SEGUINTE = PASSO + 1 < DRAFT_PASSOS_MTP;
         {
-            constexpr bool GRAVAR_RES = (PASSO + 1 < DRAFT_PASSOS_MTP);
-            hipLaunchKernelGGL((draft_hc_combinar_normar_pos_moe_m16<GRAVAR_RES>),
+            hipLaunchKernelGGL((draft_hc_combinar_normar_pos_moe_m16<true>),
                                dim3(uint32_t(f3_qsahc::HC), uint32_t(M)), dim3(256), 0,
                                fluxo, arena_.moe_tabela, arena_.moe_y_slot, arena_.residuo_b, arena_.hc_inject,
-                               res_novo, pesos_.hc_final.norma, arena_.hc_norm);
+                               arena_.fc_hid, pesos_.hc_final.norma, arena_.hc_norm);
             checar("draft_hc_pos_moe_norm_final");
 
             hipLaunchKernelGGL(
@@ -804,6 +967,10 @@ private:
                 pesos_.hc_final.down_peso, pesos_.hc_final.down_escala, arena_.hc_norm,
                 f3_qsahc::LOWRANK, static_cast<float*>(nullptr), arena_.hc_silu);
             checar("draft_hc_final_down_sem_lds");
+
+            // Junto da projeção baixa, que só lê hc_norm e grava hc_silu: a norma lê fc_hid, que o pós-MoE acabou de gravar,
+            // e grava norm_hid.
+            if constexpr (TEM_SEGUINTE) enfileirar_norma_hidden(fluxo, banco_do_passo(PASSO + 1));
 
             // Despacho em tempo de compilação por modelo: Flash-Next (HC_POSTO = 320 -> VALU sem LDS) vs Qwen4 (HC_POSTO = 256 -> WMMA).
             if constexpr (f3_qsahc::LOWRANK / 16 != 16) {
@@ -821,22 +988,22 @@ private:
 
         // G) Cabeça podada: base MXFP4 comum às vagas, cauda privada de cada vaga e argmax.
         {
-            const auto& cm = *pesos_.cabeca_base_mxfp4;
-            hipLaunchKernelGGL((draft_cabeca_base_mxfp4_lote_m16<V>), dim3(uint32_t(cm.partes_mx)), dim3(256), 0,
-                               fluxo, arena_.hc_mix, cm.peso_mx, cm.escala_mx, cm.mapa_mx, cm.n_base,
-                               banco_.partes_podadas, arena_.argmax_val, arena_.argmax_idx);
-            checar("draft_cabeca_base_mxfp4");
+            // O fc_hidden do token seguinte vai na frente da triagem da base: tem poucas ondas, só lê norm_hid e grava fc_hid, que a
+            // cabeça não toca.
+            if constexpr (TEM_SEGUINTE) enfileirar_fc_hidden(OrdemM16::DEPOIS, fluxo);
+            // A cauda roda junto da triagem: as duas só leem hc_mix, e a cauda grava as partes [partes_comuns, partes_podadas).
+            enfileirar_base_cabeca_draft_m16<V>(
+                TEM_SEGUINTE ? OrdemM16::JUNTO : OrdemM16::DEPOIS, fluxo, *pesos_.cabeca_base_mxfp4, triagem_, arena_.hc_mix,
+                banco_.partes_podadas, arena_.argmax_val, arena_.argmax_idx, [&] {
+                    exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_cabeca_cauda_valu_sem_lds_lote_m16<V>,
+                                                           dim3(uint32_t(DRAFT_CAUDA_PARTES_VALU), uint32_t(V)), dim3(128),
+                                                           fluxo, banco_, arena_.hc_mix, DRAFT_PODADA_CAUDA,
+                                                           arena_.argmax_val, arena_.argmax_idx),
+                                         "draft_cabeca_cauda_valu_sem_lds");
+                });
 
-            // Junto da base: as duas só leem hc_mix, e a base grava as faixas [0, partes_comuns) do argmax parcial de
-            // cada vaga, enquanto a cauda grava [partes_comuns, partes_podadas).
-            exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_cabeca_cauda_valu_sem_lds_lote_m16<V>,
-                                                   dim3(uint32_t(DRAFT_CAUDA_PARTES_VALU), uint32_t(V)), dim3(128),
-                                                   fluxo, banco_, arena_.hc_mix, DRAFT_PODADA_CAUDA, arena_.argmax_val,
-                                                   arena_.argmax_idx),
-                                 "draft_cabeca_cauda_valu_sem_lds");
-
-            hipLaunchKernelGGL((draft_argmax_final_lote_m16<V, PASSO>), dim3(uint32_t(V)), dim3(128), 0, fluxo,
-                               banco_, arena_.argmax_val, arena_.argmax_idx);
+            hipLaunchKernelGGL((draft_argmax_final_lote_m16<V, 0>), dim3(uint32_t(V)), dim3(128), 0, fluxo,
+                               banco, arena_.argmax_val, arena_.argmax_idx);
             checar("draft_argmax_final");
         }
     }
@@ -861,7 +1028,7 @@ private:
                 checar("redraft_embedding_normar");
 
                 exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<V, R, -1>,
-                                                       dim3(uint32_t(MR)), dim3(128), fluxo, banco_, nullptr,
+                                                       dim3(uint32_t(MR)), dim3(128), fluxo, banco_,
                                                        pesos_.pre_fc_norm_hid, pesos_.pre_fc_norm_hid_f32,
                                                        arena_.norm_hid),
                                      "redraft_normar_hid");
@@ -929,21 +1096,18 @@ private:
         }
 
         // 1..3) Passos especulativos d1, d2, d3 encadeados na GPU (sem volta ao HOST).
-        // Nota: d1 grava o resíduo pós-MoE em arena_.fc_hid (já livre após o prólogo de d1, nunca tocado no resto do
-        // passo!) para que d2 leia arena_.fc_hid em draft_normar_hid sem colidir com residuo_a/residuo_b!
-        // Como draft_normar_hid de d2 lê arena_.fc_hid ANTES de enfileirar_fc_draft_m16(fc_hid) sobrescrever arena_.fc_hid,
-        // isso é 100% seguro, sem alocação extra! Mesmo esquema para d2 -> d3!
-        enfileirar_passo_draft<0>(fluxo, nullptr, arena_.fc_hid);
-        enfileirar_passo_draft<1>(fluxo, arena_.fc_hid, arena_.fc_hid);
-        enfileirar_passo_draft<2>(fluxo, arena_.fc_hid, nullptr);
+        // O resíduo pós-MoE de cada passo fica em arena_.fc_hid, livre depois do prólogo. A norma do hidden do passo seguinte o
+        // lê, e o fc_hidden só o sobrescreve depois da barreira que espera essa norma.
+        enfileirar_passo_draft<0>(fluxo);
+        enfileirar_passo_draft<1>(fluxo);
+        enfileirar_passo_draft<2>(fluxo);
     }
 
-    /** Restaura moe_ticket_dev_ após execução interrompida por exceção. */
-    void limpar_ticket_moe_() {
-        if (moe_ticket_dev_) {
-            exigir_hip_draft_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "draft reset moe_ticket");
-        }
-        moe_sujo_ = false;
+    /** Restaura moe_ticket_dev_ e a triagem após execução interrompida por exceção. */
+    void limpar_estados_() {
+        exigir_hip_draft_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "draft reset moe_ticket");
+        triagem_.limpar();
+        sujo_ = false;
     }
 
     const std::vector<Ligacao>& ls_;
@@ -954,7 +1118,8 @@ private:
     hipGraph_t grafo_ = nullptr;
     hipGraphExec_t grafo_exec_ = nullptr;
     unsigned int* moe_ticket_dev_ = nullptr;
-    bool moe_sujo_ = false;
+    TriagemDraftHIP triagem_;
+    bool sujo_ = false;
 };
 
 /**
@@ -1152,7 +1317,7 @@ private:
         checar("redraft_av_emb_norm");
 
         exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<1, R, -1>, dim3(uint32_t(MR)),
-                                               dim3(128), fluxo, banco_, nullptr, pesos_.pre_fc_norm_hid,
+                                               dim3(128), fluxo, banco_, pesos_.pre_fc_norm_hid,
                                                pesos_.pre_fc_norm_hid_f32, arena_.norm_hid),
                              "redraft_av_norm_hid");
 

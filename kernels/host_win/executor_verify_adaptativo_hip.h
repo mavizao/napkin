@@ -5,7 +5,7 @@
  * Responsabilidades:
  * - gerenciar os pequenos buffers dedicados da vaga (~5 MiB total, sem colidir com ArenaM8B) para entradas/saídas T = 8,
  *   ple_conv_entrada_t8, hyper_input_t8 e gdn_cauda_anel;
- * - capturar um único hipGraphExec_t completo para verify T = 8 (48 camadas VALU δ = 0 reutilizando os kernels M = 8
+ * - capturar num hipGraphExec_t o verify T = 8 do PLE em diante (camadas VALU δ = 0 reutilizando os kernels M = 8
  *   sem LDS/NT de densas_hc_m16.h, moe_m16.h, recorrencias_m16.h e cabeca_triagem_m16.h + recorrências T = 8 de
  *   adaptativo_b1.h + publicação variável PLE 1..8 e cauda GDN);
  * - capturar hipGraphExec_t dedicados para drafts neurais encadeados K = 1 e K = 7 (contrato em QUANTIDADES_DRAFT) e
@@ -132,8 +132,6 @@ public:
                   "adapt hyper_ancora_d");
             alloc(reinterpret_cast<void**>(&moe_ticket_dev_), sizeof(unsigned int), "adapt moe_ticket");
             exigir_hip_verify_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "adapt init moe_ticket");
-            alloc(reinterpret_cast<void**>(&gdn_bilhetes_dev_), GDN_BILHETES_BYTES, "adapt gdn_bilhetes");
-            exigir_hip_verify_m16(hipMemset(gdn_bilhetes_dev_, 0, GDN_BILHETES_BYTES), "adapt init gdn_bilhetes");
             alloc(reinterpret_cast<void**>(&param_amostragem_dev_), sizeof(param_na_gpu_), "adapt param_amostragem");
             exigir_hip_verify_m16(hipMemcpy(param_amostragem_dev_, &param_na_gpu_, sizeof(param_na_gpu_), hipMemcpyHostToDevice),
                                   "adapt init param_amostragem");
@@ -149,22 +147,22 @@ public:
                                   "adapt ent_r_host");
 
             {
-                constexpr size_t TILES = size_t(dimensoes_modelo::VOCABULARIO) / size_t(f3s::CAB_TILE);
-                alloc(reinterpret_cast<void**>(&tri_sup_dev_), size_t(ADAPT_T8) * TILES * sizeof(float), "adapt tri_sup");
-                alloc(reinterpret_cast<void**>(&tri_inf_dev_), size_t(ADAPT_T8) * sizeof(int32_t), "adapt tri_inf");
+                alloc(reinterpret_cast<void**>(&tri_cotas_dev_), size_t(ADAPT_T8) * size_t(CABECA_UNIDADES) * sizeof(float), "adapt tri_cotas");
+                alloc(reinterpret_cast<void**>(&tri_melhor_dev_), size_t(ADAPT_T8) * sizeof(long long), "adapt tri_melhor");
                 alloc(reinterpret_cast<void**>(&tri_parcial_dev_),
-                      size_t(CABECA_TRIAGEM_BLOCOS) * size_t(ADAPT_T8) * sizeof(f3s::ResultadoCabeca), "adapt tri_parcial");
+                      size_t(CABECA_GRUPOS) * size_t(ADAPT_T8) * sizeof(f3s::ResultadoCabeca), "adapt tri_parcial");
                 alloc(reinterpret_cast<void**>(&tri_ticket_dev_), sizeof(unsigned int), "adapt tri_ticket");
                 alloc(reinterpret_cast<void**>(&tri_saida_dev_), size_t(ADAPT_T8) * sizeof(f3s::ResultadoCabeca),
                       "adapt tri_saida");
-                std::array<int32_t, ADAPT_T8> inf_ini;
-                inf_ini.fill(INT32_MIN);
-                exigir_hip_verify_m16(hipMemcpy(tri_inf_dev_, inf_ini.data(), sizeof(inf_ini), hipMemcpyHostToDevice),
-                                      "adapt tri init inf");
+                std::array<int32_t, 2 * ADAPT_T8> vazio;
+                vazio.fill(INT32_MIN);
+                exigir_hip_verify_m16(hipMemcpy(tri_melhor_dev_, vazio.data(), sizeof(vazio), hipMemcpyHostToDevice),
+                                      "adapt tri init best rows");
                 exigir_hip_verify_m16(hipMemset(tri_ticket_dev_, 0, sizeof(unsigned int)), "adapt tri init ticket");
             }
 
-            banco_d_base_.partes_comuns = pesos_d_.cabeca_base_mxfp4->partes_mx;
+            triagem_d_.alocar(1);
+            banco_d_base_.partes_comuns = lote_real_m16::DRAFT_REFINO_GRUPOS;
             banco_d_base_.partes_podadas = banco_d_base_.partes_comuns + lote_real_m16::DRAFT_CAUDA_PARTES;
         } catch (...) {
             liberar_recursos_();
@@ -315,7 +313,8 @@ public:
     /**
      * @copydoc ExecutorAdaptativoB1Serve::executar_verify_t8
      * @throws std::runtime_error argumentos fora do contrato ou erro HIP
-     * @llmdoc Uma espera do fluxo nulo, a do verify, porque o HOST lê sai_v_host_ logo depois. O re-draft interno e a
+     * @llmdoc O embedding e as camadas antes do PLE vão para a GPU antes do preparo do Engram, que só o PLE lê.
+     *   Uma espera do fluxo nulo, a do verify, porque o HOST lê sai_v_host_ logo depois. O re-draft interno e a
      *   cópia da âncora são enfileirados e enviados sem espera: a resposta sai enquanto a GPU os faz, e o passo
      *   seguinte entra atrás deles no mesmo fluxo. O espelho deles, ent_r_host_[1], só é reescrito depois da espera do
      *   verify seguinte. O que não é passo MTP chama concluir_pendente antes.
@@ -337,11 +336,8 @@ public:
             : megakernel::amostragem::ParamAmostragemDev{};
         // Só `top_p` e `top_k` precisam de todos os logits: a triagem sorteia sozinha com `temperature`.
         const bool logits_inteiros = megakernel::amostragem::tem_cortes_sorteio(p_am, uint32_t(dimensoes_modelo::VOCABULARIO));
-        if (logits_inteiros) {
-            if (!grafo_v8_stoch_exec_) capturar_verify_t8_estocastico_();
-        } else {
-            if (!grafo_v8_exec_) capturar_verify_t8();
-        }
+        if (!grafo_v8_exec_) capturar_verify_t8();
+        if (logits_inteiros && !grafo_v8_stoch_exec_) capturar_verify_t8_estocastico_();
 
         // 1) Prepara entradas no buffer fixado (tokens, comprimentos, controles GDN, limite_n).
         for (int j = 0; j < ADAPT_T8; ++j) {
@@ -364,15 +360,20 @@ public:
                                   "adapt v8 param_amostragem H2D");
         }
 
-        // 2) Engram no fluxo para os 8 tokens gravando direto em ent_v_dev_->engram_slots.
-        const int32_t inicios[2] = {0, ADAPT_T8};
-        engram::preparar_passo_no_fluxo(tabela_engram_, quente_engram_, tokens.data(), uint32_t(ADAPT_T8),
-                                              inicios, 1u, contexto_engram.data(), eos_, ids_engram_dev_,
-                                              ent_v_dev_->engram_slots, nullptr);
-
-        // 3) Lança grafo único verify T = 8 + publicar PLE (1..8) + publicar cauda GDN (>=6).
         if (tri_sujo_) garantir_triagem_limpa_();
         try {
+            // 2) Abertura (embedding e camadas antes do PLE) já na GPU enquanto o HOST prepara o Engram dos 8 tokens, que
+            // grava direto em ent_v_dev_->engram_slots.
+            enfileirar_cadeia_verify_t8(nullptr, ParteVerifyT8::ABERTURA);
+#if defined(_WIN32)
+            prefill_denso::enviar_fluxo_sem_espera(nullptr);  // no Linux o lançamento já toca a fila da placa
+#endif
+            const int32_t inicios[2] = {0, ADAPT_T8};
+            engram::preparar_passo_no_fluxo(tabela_engram_, quente_engram_, tokens.data(), uint32_t(ADAPT_T8),
+                                                  inicios, 1u, contexto_engram.data(), eos_, ids_engram_dev_,
+                                                  ent_v_dev_->engram_slots, nullptr);
+
+            // 3) Resto do verify T = 8 + publicar PLE (1..8) + publicar cauda GDN (>=6).
             exigir_hip_verify_m16(hipGraphLaunch(logits_inteiros ? grafo_v8_stoch_exec_ : grafo_v8_exec_, nullptr),
                                   logits_inteiros ? "adapt v8 stoch launch" : "adapt v8 launch");
             exigir_hip_verify_m16(hipMemcpyAsync(sai_v_host_, sai_v_dev_, sizeof(SaidasVerifyAdaptativoB1),
@@ -476,7 +477,14 @@ private:
         }
     }
 
-    /** Captura o hipGraphExec_t completo do verify T = 8 (VALU δ = 0) + publicação PLE e cauda GDN. */
+    /**
+     * Captura o verify T = 8 (VALU δ = 0) do PLE em diante, com a publicação PLE e a cauda GDN.
+     *
+     * @return void
+     * @throws std::runtime_error erro HIP na captura ou na instanciação
+     * @llmdoc A abertura (embedding e camadas antes do PLE) fica fora do grafo: executar_verify_t8 a manda em lançamentos
+     *   diretos, para ela correr enquanto o HOST prepara o Engram.
+     */
     void capturar_verify_t8() {
         using namespace megakernel::lote_real_m16;
         hipStream_t cap = nullptr;
@@ -485,7 +493,7 @@ private:
         try {
             exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal), "adapt begin cap v8");
             em_captura = true;
-            enfileirar_cadeia_verify_t8(cap, false);
+            enfileirar_cadeia_verify_t8(cap, ParteVerifyT8::RESTO, false);
             em_captura = false;
             exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_v8_), "adapt end cap v8");
             exigir_hip_verify_m16(hipGraphInstantiate(&grafo_v8_exec_, grafo_v8_, nullptr, nullptr, 0),
@@ -543,7 +551,7 @@ private:
             exigir_hip_verify_m16(hipStreamBeginCapture(cap, hipStreamCaptureModeThreadLocal),
                                   "adapt begin cap v8 stoch");
             em_captura = true;
-            enfileirar_cadeia_verify_t8(cap, true);
+            enfileirar_cadeia_verify_t8(cap, ParteVerifyT8::RESTO, true);
             em_captura = false;
             exigir_hip_verify_m16(hipStreamEndCapture(cap, &grafo_v8_stoch_), "adapt end cap v8 stoch");
             exigir_hip_verify_m16(hipGraphInstantiate(&grafo_v8_stoch_exec_, grafo_v8_stoch_, nullptr, nullptr, 0),
@@ -576,14 +584,30 @@ private:
         return linhas;
     }
 
-    /** Enfileira toda a cadeia de 48 camadas + PLE + lm_head + argmax/amostragem + publicação para V = 1, T = 8. */
-    void enfileirar_cadeia_verify_t8(hipStream_t fluxo, bool estocastico = false) {
+    /** Parte da cadeia do verify T = 8: a abertura vai direto no fluxo e o resto num grafo. */
+    enum class ParteVerifyT8 {
+        ABERTURA,  ///< embedding e camadas antes do PLE: não leem o Engram
+        RESTO      ///< do PLE à publicação
+    };
+
+    /**
+     * Enfileira uma parte da cadeia do verify com V = 1 e T = 8: camadas, PLE, lm_head, argmax ou sorteio e publicação.
+     *
+     * @param fluxo stream HIP em modo captura, ou o nulo na abertura
+     * @param parte parte da cadeia a enfileirar
+     * @param estocastico quando true, calcula todos os logits e sorteia sobre eles (`top_p` e `top_k`)
+     * @return void
+     * @throws std::runtime_error qualquer erro retornado por hipGetLastError
+     * @llmdoc Cada camada sem PLE troca os dois resíduos duas vezes, então o resto começa com o mesmo resíduo em que a
+     *   abertura começou. As duas partes vão na mesma chamada de executar_verify_t8, sem outro uso da arena entre elas.
+     */
+    void enfileirar_cadeia_verify_t8(hipStream_t fluxo, ParteVerifyT8 parte, bool estocastico = false) {
         using namespace megakernel::lote_real_m16;
         constexpr int V_EQ = 2;  // M = 4 * 2 = 8 (reutiliza densas VALU sem LDS, HC, QSA, MoE e triagem lm_head δ = 0)
         constexpr int M = ADAPT_T8;
         constexpr int R_DENSA = 2;
         auto blocos_densa = [](int N) -> uint32_t {
-            constexpr int POR_BLOCO = 4 * R_DENSA;
+            constexpr int POR_BLOCO = 8 * R_DENSA;
             return uint32_t((N + POR_BLOCO - 1) / POR_BLOCO);
         };
         auto blocos_wmma = [](int N, int ondas_blk, int ntil) -> uint32_t {
@@ -594,14 +618,16 @@ private:
 
         float* res_atual = arena_v_.residuo_a;
         float* res_prox = arena_v_.residuo_b;
+        const int camada_ini = parte == ParteVerifyT8::RESTO ? CAMADA_PLE : 0;
+        const int camada_fim = parte == ParteVerifyT8::ABERTURA ? CAMADA_PLE : int(dimensoes_modelo::CAMADAS);
 
         // 1) Embedding dos 8 tokens -> res_atual (reutiliza embedding_lote_m16<2> via banco2_)
-        hipLaunchKernelGGL((embedding_lote_m16<V_EQ>), dim3(uint32_t(M)), dim3(128), 0, fluxo,
-                           banco2_, pesos_v_.embed_peso, pesos_v_.embed_escala, res_atual);
-        checar("adapt_embedding");
+        if (parte == ParteVerifyT8::ABERTURA) {
+            hipLaunchKernelGGL((embedding_lote_m16<V_EQ>), dim3(uint32_t(M)), dim3(128), 0, fluxo,
+                               banco2_, pesos_v_.embed_peso, pesos_v_.embed_escala, res_atual);
+            checar("adapt_embedding");
 
-        // 2) Norma HC inicial da camada 0
-        {
+            // 2) Norma HC inicial da camada 0
             f3_qsahc::ParamHCNorma p{};
             p.x = res_atual;
             p.w_norma = pesos_v_.camadas[0].hc_attn.norma;
@@ -611,7 +637,7 @@ private:
         }
 
         // 3) 48 camadas (camada 1 inclui PLE/Engram T = 8)
-        for (int c = 0; c < int(dimensoes_modelo::CAMADAS); ++c) {
+        for (int c = camada_ini; c < camada_fim; ++c) {
             const auto& cam = pesos_v_.camadas[size_t(c)];
 
             if (c == CAMADA_PLE) {
@@ -619,19 +645,19 @@ private:
                                    banco2_, arena_v_.ple_emb);
                 checar("adapt_ple_reunir");
 
-                hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, 2, 4>),
-                                   dim3(blocos_densa(int(dimensoes_modelo::HC_LARGURA))), dim3(128), 0, fluxo,
+                hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
+                                   dim3(blocos_densa(int(dimensoes_modelo::HC_LARGURA))), dim3(256), 0, fluxo,
                                    pesos_v_.ple.key_peso, pesos_v_.ple.key_escala, arena_v_.ple_emb,
-                                   int(dimensoes_modelo::HC_LARGURA), arena_v_.ple_key, nullptr);
+                                   int(dimensoes_modelo::HC_LARGURA), arena_v_.ple_key);
                 checar("adapt_ple_key");
 
                 // value junto de key, e norm_query junto de norm_key: cada par só lê o que o outro não grava.
                 exigir_hip_verify_m16(
                     lancar_kernel_m16(OrdemM16::JUNTO,
-                                      densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, 2, 4>,
-                                      dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(128), fluxo,
+                                      densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>,
+                                      dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(256), fluxo,
                                       pesos_v_.ple.value_peso, pesos_v_.ple.value_escala, arena_v_.ple_emb,
-                                      int(dimensoes_modelo::OCULTO), arena_v_.ple_val, nullptr),
+                                      int(dimensoes_modelo::OCULTO), arena_v_.ple_val),
                     "adapt_ple_val");
 
                 hipLaunchKernelGGL(ple_normar_lote_m16, dim3(uint32_t(4 * M)), dim3(128), 0, fluxo,
@@ -664,9 +690,9 @@ private:
                 checar("adapt_hc_norm_L01");
             }
 
-            // HC Atenção: down em VALU sem LDS R = 2 (100% δ = 0 contra verify-m4) e up em VALU sem LDS
-            hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::HC_LARGURA, f3_qsahc::GEMV_HC_BAIXO, 2, 2>),
-                               dim3(uint32_t((f3_qsahc::LINHAS_HC_BAIXO + 3) / 4)), dim3(64), 0, fluxo,
+            // HC Atenção: down em VALU sem LDS, uma onda por linha e por grupo de quatro tokens (δ = 0 contra verify-m4), e up em VALU sem LDS
+            hipLaunchKernelGGL((densa_hc_baixo_valu_lote_m16<V_EQ>), dim3(uint32_t(f3_qsahc::LINHAS_HC_BAIXO / LINHAS_GRUPO_HC_BAIXO)),
+                               dim3(LINHAS_GRUPO_HC_BAIXO * V_EQ * 32), 0, fluxo,
                                cam.hc_attn.down_peso, cam.hc_attn.down_escala, arena_v_.hc_norm,
                                f3_qsahc::LINHAS_HC_BAIXO, arena_v_.hc_inject, arena_v_.hc_silu);
             checar("adapt_hc_attn_down");
@@ -677,12 +703,12 @@ private:
             if (taps_dflash2_dev_ && tap_idx_hc >= 0) {
                 const float* tap_res = dflash2::TAP_MODO_HC_MEAN_DF2 ? res_atual : nullptr;
                 uint16_t* tap_dst = taps_dflash2_dev_ + size_t(tap_idx_hc) * size_t(dflash2::OCULTO_DF2);
-                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, true>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ, true>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
                                    dim3(256), 0, fluxo, cam.hc_attn.up_peso, cam.hc_attn.up_escala, arena_v_.hc_silu,
                                    arena_v_.hc_norm, arena_v_.hc_mix, tap_res, tap_dst, M);
                 checar("adapt_hc_attn_up_tap");
             } else {
-                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+                hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
                                    dim3(256), 0, fluxo, cam.hc_attn.up_peso, cam.hc_attn.up_escala, arena_v_.hc_silu,
                                    arena_v_.hc_norm, arena_v_.hc_mix);
                 checar("adapt_hc_attn_up");
@@ -713,17 +739,16 @@ private:
                         checar("adapt_gdn_in_w4a16_wmma");
                     }
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, 2, 4>),
-                                       dim3(blocos_densa(GDN_LINHAS_ENTRADA)), dim3(128), 0, fluxo,
+                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
+                                       dim3(blocos_densa(GDN_LINHAS_ENTRADA)), dim3(256), 0, fluxo,
                                        cam.ent_peso, cam.ent_escala, arena_v_.hc_mix, GDN_LINHAS_ENTRADA,
-                                       arena_v_.gdn_qkvzba, nullptr);
+                                       arena_v_.gdn_qkvzba);
                     checar("adapt_gdn_in");
                 }
 
-                hipLaunchKernelGGL(gdn_recorrencia_adaptativo_b1, dim3(uint32_t(dimensoes_modelo::GDN_CABECAS_V * 4)),
-                                   dim3(128), 0, fluxo, banco_v_, ig, arena_v_.gdn_qkvzba, cam.gdn_conv_w,
-                                   cam.gdn_a_log, cam.gdn_dt_bias, cam.gdn_norma, arena_v_.gdn_parcial,
-                                   gdn_bilhetes_dev_, arena_v_.gdn_norm_saida);
+                hipLaunchKernelGGL(gdn_recorrencia_adaptativo_b1, dim3(uint32_t(dimensoes_modelo::GDN_CABECAS_V)),
+                                   dim3(512), 0, fluxo, banco_v_, ig, arena_v_.gdn_qkvzba, cam.gdn_conv_w,
+                                   cam.gdn_a_log, cam.gdn_dt_bias, cam.gdn_norma, arena_v_.gdn_norm_saida);
                 checar("adapt_gdn_recorrencia");
 
                 if (cam.sai_mxfp4) {
@@ -733,10 +758,10 @@ private:
                                        arena_v_.gdn_norm_saida, int(dimensoes_modelo::OCULTO), arena_v_.bloco_saida);
                     checar("adapt_gdn_out_w4a16_wmma");
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::GDN_DIM_V, f3_qsahc::GEMV_F32, 2, 4>),
-                                       dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(128), 0, fluxo,
+                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::GDN_DIM_V, 2, 8>),
+                                       dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(256), 0, fluxo,
                                        cam.sai_peso, cam.sai_escala, arena_v_.gdn_norm_saida, int(dimensoes_modelo::OCULTO),
-                                       arena_v_.bloco_saida, nullptr);
+                                       arena_v_.bloco_saida);
                     checar("adapt_gdn_out");
                 }
             } else {
@@ -749,10 +774,10 @@ private:
                                        arena_v_.hc_mix, f3_qsahc::LINHAS_ENTRADA, arena_v_.qsa_entrada);
                     checar("adapt_qsa_in_w4a16_wmma");
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, f3_qsahc::GEMV_F32, 2, 4>),
-                                       dim3(blocos_densa(f3_qsahc::LINHAS_ENTRADA)), dim3(128), 0, fluxo,
+                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::OCULTO, 2, 8>),
+                                       dim3(blocos_densa(f3_qsahc::LINHAS_ENTRADA)), dim3(256), 0, fluxo,
                                        cam.ent_peso, cam.ent_escala, arena_v_.hc_mix, f3_qsahc::LINHAS_ENTRADA,
-                                       arena_v_.qsa_entrada, nullptr);
+                                       arena_v_.qsa_entrada);
                     checar("adapt_qsa_in");
                 }
 
@@ -771,15 +796,14 @@ private:
                                    banco2_, arena_v_.qsa_escores, arena_v_.qsa_ids, arena_v_.qsa_contagem);
                 checar("adapt_qsa_sel");
 
-                constexpr uint32_t BLOCOS_PARTE = uint32_t((QSA_PARTES_VERIFY + f3_qsahc::ONDAS_ATENCAO - 1) /
-                                                           f3_qsahc::ONDAS_ATENCAO);
+                const dim3 grade_partes{uint32_t(M), uint32_t(f3_qsahc::CAB_KV), uint32_t(QSA_BLOCOS_M16)};
                 if (banco_v_.vaga.qsa_k_escala[iq] != nullptr) {
-                    hipLaunchKernelGGL((qsa_atender_adaptativo_b1<true>), dim3(BLOCOS_PARTE, uint32_t(f3_qsahc::CAB_KV)),
-                                       dim3(128), 0, fluxo, banco_v_, iq, arena_v_.qsa_q, arena_v_.qsa_ids,
+                    hipLaunchKernelGGL((qsa_atender_lote_m16<V_EQ, true>), grade_partes, dim3(32 * QSA_ONDAS_M16), 0, fluxo,
+                                       banco2_, iq, arena_v_.qsa_q, arena_v_.qsa_ids,
                                        arena_v_.qsa_contagem, arena_v_.qsa_parc_o, arena_v_.qsa_parc_ml);
                 } else {
-                    hipLaunchKernelGGL((qsa_atender_adaptativo_b1<false>), dim3(BLOCOS_PARTE, uint32_t(f3_qsahc::CAB_KV)),
-                                       dim3(128), 0, fluxo, banco_v_, iq, arena_v_.qsa_q, arena_v_.qsa_ids,
+                    hipLaunchKernelGGL((qsa_atender_lote_m16<V_EQ, false>), grade_partes, dim3(32 * QSA_ONDAS_M16), 0, fluxo,
+                                       banco2_, iq, arena_v_.qsa_q, arena_v_.qsa_ids,
                                        arena_v_.qsa_contagem, arena_v_.qsa_parc_o, arena_v_.qsa_parc_ml);
                 }
                 checar("adapt_qsa_atender");
@@ -796,10 +820,10 @@ private:
                                        arena_v_.qsa_y, int(dimensoes_modelo::OCULTO), arena_v_.bloco_saida);
                     checar("adapt_qsa_out_w4a16_wmma");
                 } else {
-                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, f3_qsahc::DIM_ATENCAO, f3_qsahc::GEMV_F32, 2, 4>),
-                                       dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(128), 0, fluxo,
+                    hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, f3_qsahc::DIM_ATENCAO, 2, 8>),
+                                       dim3(blocos_densa(int(dimensoes_modelo::OCULTO))), dim3(256), 0, fluxo,
                                        cam.sai_peso, cam.sai_escala, arena_v_.qsa_y, int(dimensoes_modelo::OCULTO),
-                                       arena_v_.bloco_saida, nullptr);
+                                       arena_v_.bloco_saida);
                     checar("adapt_qsa_out");
                 }
             }
@@ -818,14 +842,14 @@ private:
                 std::swap(res_atual, res_prox);
             }
 
-            // HC MoE: down em VALU sem LDS R = 2 (100% δ = 0 contra verify-m4) e up em VALU sem LDS
-            hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::HC_LARGURA, f3_qsahc::GEMV_HC_BAIXO, 2, 2>),
-                               dim3(uint32_t((f3_qsahc::LINHAS_HC_BAIXO + 3) / 4)), dim3(64), 0, fluxo,
+            // HC MoE: down em VALU sem LDS, uma onda por linha e por grupo de quatro tokens (δ = 0 contra verify-m4), e up em VALU sem LDS
+            hipLaunchKernelGGL((densa_hc_baixo_valu_lote_m16<V_EQ>), dim3(uint32_t(f3_qsahc::LINHAS_HC_BAIXO / LINHAS_GRUPO_HC_BAIXO)),
+                               dim3(LINHAS_GRUPO_HC_BAIXO * V_EQ * 32), 0, fluxo,
                                cam.hc_mlp.down_peso, cam.hc_mlp.down_escala, arena_v_.hc_norm,
                                f3_qsahc::LINHAS_HC_BAIXO, arena_v_.hc_inject, arena_v_.hc_silu);
             checar("adapt_hc_mlp_down");
 
-            hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+            hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
                                dim3(256), 0, fluxo, cam.hc_mlp.up_peso, cam.hc_mlp.up_escala, arena_v_.hc_silu,
                                arena_v_.hc_norm, arena_v_.hc_mix);
             checar("adapt_hc_mlp_up");
@@ -838,16 +862,7 @@ private:
                                arena_v_.moe_x_fp16);
             checar("adapt_moe_rot_topk_fundido");
 
-            hipLaunchKernelGGL((moe_gate_up_hibrido_lote_m16<V_EQ>),
-                               dim3(GRADE_MOE), dim3(128), 0, fluxo,
-                               cam.moe_banco, arena_v_.moe_tabela, arena_v_.moe_custos, arena_v_.moe_x_fp16, arena_v_.moe_h);
-            checar("adapt_moe_gu");
-
-            hipLaunchKernelGGL((moe_down_hibrido_lote_m16<V_EQ>),
-                               dim3(GRADE_MOE), dim3(128), 0, fluxo,
-                               cam.moe_banco, arena_v_.moe_tabela, arena_v_.moe_custos, arena_v_.moe_h,
-                               arena_v_.moe_y_slot);
-            checar("adapt_moe_down");
+            lancar_experts_moe_m16<V_EQ>(fluxo, cam.moe_banco, arena_v_, checar);
 
             // Fusão pos-MoE + HC_combine + RMSNorm em (4, M) × 256 (layer 47 grava em hyper_t8_dev_ via banco2_)
             if (c == 0) {
@@ -873,14 +888,16 @@ private:
             }
         }
 
-        // 4) Mixer HC final: down em VALU sem LDS R = 2 (100% δ = 0 contra verify-m4) e up em VALU sem LDS
-        hipLaunchKernelGGL((densa_w8a16_valu_sem_lds_lote_m16<V_EQ, dimensoes_modelo::HC_LARGURA, f3_qsahc::GEMV_HC_BAIXO, 2, 2>),
-                           dim3(uint32_t((f3_qsahc::LOWRANK + 3) / 4)), dim3(64), 0, fluxo,
+        if (parte == ParteVerifyT8::ABERTURA) return;
+
+        // 4) Mixer HC final: down em VALU sem LDS, uma onda por linha e por grupo de quatro tokens (δ = 0 contra verify-m4), e up em VALU sem LDS
+        hipLaunchKernelGGL((densa_hc_baixo_valu_lote_m16<V_EQ>), dim3(uint32_t(f3_qsahc::LOWRANK / LINHAS_GRUPO_HC_BAIXO)),
+                           dim3(LINHAS_GRUPO_HC_BAIXO * V_EQ * 32), 0, fluxo,
                            pesos_v_.hc_final.down_peso, pesos_v_.hc_final.down_escala, arena_v_.hc_norm,
                            f3_qsahc::LOWRANK, nullptr, arena_v_.hc_silu);
         checar("adapt_hc_final_down");
 
-        hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(uint32_t(dimensoes_modelo::OCULTO / 8)),
+        hipLaunchKernelGGL((densa_hc_cima_valu_lote_m16<V_EQ>), dim3(blocos_hc_cima_valu_m16<V_EQ>()),
                            dim3(256), 0, fluxo, pesos_v_.hc_final.up_peso, pesos_v_.hc_final.up_escala,
                            arena_v_.hc_silu, arena_v_.hc_norm, arena_v_.hc_mix);
         checar("adapt_hc_final_up");
@@ -906,18 +923,16 @@ private:
                                banco_v_, stoch_tokens_dev_);
             checar("adapt_consolidar_stoch_t8");
         } else {
-            hipLaunchKernelGGL((cabeca_triagem_wmma_lote_m16<V_EQ>), dim3(CABECA_TRIAGEM_BLOCOS), dim3(256), 0, fluxo,
-                               pesos_v_.lm_head_planos->alto, pesos_v_.lm_head_planos->par,
-                               arena_v_.hc_mix, int(dimensoes_modelo::VOCABULARIO), tri_z_, linhas_sorteio_(),
-                               tri_sup_dev_, tri_inf_dev_, arena_v_.cabeca_x_f16);
-            checar("adapt_cabeca_triagem_2planos_wmma");
+            hipLaunchKernelGGL((cabeca_triagem_wmma_lote_m16<V_EQ>), dim3(CABECA_GRUPOS_WMMA), dim3(256), 0, fluxo,
+                               pesos_v_.lm_head_plano->plano, pesos_v_.lm_head_plano->par, pesos_v_.lm_head_plano->colunas,
+                               arena_v_.hc_mix, CABECA_Z_ALVO, linhas_sorteio_(), tri_cotas_dev_, tri_melhor_dev_,
+                               arena_v_.cabeca_x_f16);
+            checar("adapt_cabeca_triagem_wmma");
 
-            hipLaunchKernelGGL((cabeca_refino_planos_sem_lds_lote_m16<V_EQ>), dim3(CABECA_TRIAGEM_BLOCOS), dim3(256),
-                               0, fluxo, pesos_v_.lm_head_planos->alto, pesos_v_.lm_head_planos->baixo,
-                               pesos_v_.lm_head_escala, arena_v_.cabeca_x_f16, int(dimensoes_modelo::VOCABULARIO), linhas_sorteio_(),
-                               tri_sup_dev_, tri_inf_dev_, tri_parcial_dev_, tri_ticket_dev_,
-                               tri_saida_dev_);
-            checar("adapt_cabeca_refino_2planos_sem_lds");
+            hipLaunchKernelGGL((cabeca_refino_valu_lote_m16<V_EQ>), dim3(CABECA_GRUPOS), dim3(256), 0, fluxo,
+                               pesos_v_.lm_head_peso, pesos_v_.lm_head_escala, arena_v_.cabeca_x_f16, linhas_sorteio_(),
+                               tri_cotas_dev_, tri_melhor_dev_, tri_parcial_dev_, tri_ticket_dev_, tri_saida_dev_);
+            checar("adapt_cabeca_refino_valu");
 
             hipLaunchKernelGGL(argmax_verificar_mtp_triagem_adaptativo_b1, dim3(1u), dim3(32), 0, fluxo,
                                banco_v_, tri_saida_dev_);
@@ -959,7 +974,7 @@ private:
         checar("adapt_rd_emb_norm");
 
         exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<1, R, -1>, dim3(uint32_t(MR)),
-                                               dim3(128), fluxo, b, nullptr, pesos_d_.pre_fc_norm_hid,
+                                               dim3(128), fluxo, b, pesos_d_.pre_fc_norm_hid,
                                                pesos_d_.pre_fc_norm_hid_f32, arena_d_.norm_hid),
                              "adapt_rd_norm_hid");
 
@@ -1031,7 +1046,7 @@ private:
 
         // hyper_ent é arena_d_.fc_hid a partir do segundo passo: a norma o lê antes de a projeção gravar nele.
         exigir_hip_draft_m16(lancar_kernel_m16(OrdemM16::JUNTO, draft_normar_hid_lote_m16<1, 0, 0>, dim3(1u), dim3(128),
-                                               fluxo, b, nullptr, pesos_d_.pre_fc_norm_hid,
+                                               fluxo, b, pesos_d_.pre_fc_norm_hid,
                                                pesos_d_.pre_fc_norm_hid_f32, arena_d_.norm_hid),
                              "adapt_d_norm_hid");
 
@@ -1149,12 +1164,12 @@ private:
                            moe_ticket_dev_, arena_d_.moe_tabela);
         checar("adapt_d_moe_rot_topk_fundido");
 
-        hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<1>), dim3(120u), dim3(128), 0, fluxo,
+        hipLaunchKernelGGL((draft_moe_gate_up_w8_lote_m16<1>), dim3(grupos_gate_up_draft_m16<1>()), dim3(128), 0, fluxo,
                            arena_d_.hc_mix, arena_d_.moe_tabela, pesos_d_.moe_gate_peso, pesos_d_.moe_gate_escala,
                            pesos_d_.moe_up_peso, pesos_d_.moe_up_escala, arena_d_.moe_h);
         checar("adapt_d_moe_gu");
 
-        hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<1>), dim3(120u), dim3(128), 0, fluxo,
+        hipLaunchKernelGGL((draft_moe_down_w8_lote_m16<1>), dim3(grupos_down_draft_m16<1>()), dim3(128), 0, fluxo,
                            arena_d_.moe_tabela, arena_d_.moe_h, pesos_d_.moe_down_peso, pesos_d_.moe_down_escala,
                            arena_d_.moe_y_slot);
         checar("adapt_d_moe_down");
@@ -1175,19 +1190,17 @@ private:
                            arena_d_.hc_norm, arena_d_.hc_mix);
         checar("adapt_d_hc_fin_up");
 
-        const auto& cm = *pesos_d_.cabeca_base_mxfp4;
-        hipLaunchKernelGGL((draft_cabeca_base_mxfp4_lote_m16<1>), dim3(uint32_t(cm.partes_mx)), dim3(256), 0, fluxo,
-                           arena_d_.hc_mix, cm.peso_mx, cm.escala_mx, cm.mapa_mx, cm.n_base, b.partes_podadas,
-                           arena_d_.argmax_val, arena_d_.argmax_idx);
-        checar("adapt_d_cab_mxfp4");
-
-        hipLaunchKernelGGL(draft_cabeca_converter_x_f16, dim3(1u), dim3(256), 0, fluxo,
-                           arena_d_.hc_mix, arena_d_.cabeca_x_f16);
-        checar("adapt_d_cab_f16_cauda");
-        hipLaunchKernelGGL((draft_cabeca_cauda_privada_lote_m16<1>), dim3(uint32_t(DRAFT_CAUDA_PARTES), 1u),
-                           dim3(128), 0, fluxo, b, arena_d_.cabeca_x_f16, arena_d_.argmax_val,
-                           arena_d_.argmax_idx);
-        checar("adapt_d_cab_cauda");
+        enfileirar_base_cabeca_draft_m16<1>(
+            OrdemM16::DEPOIS, fluxo, *pesos_d_.cabeca_base_mxfp4, triagem_d_, arena_d_.hc_mix, b.partes_podadas, arena_d_.argmax_val,
+            arena_d_.argmax_idx, [&] {
+                hipLaunchKernelGGL(draft_cabeca_converter_x_f16, dim3(1u), dim3(256), 0, fluxo,
+                                   arena_d_.hc_mix, arena_d_.cabeca_x_f16);
+                checar("adapt_d_cab_f16_cauda");
+                hipLaunchKernelGGL((draft_cabeca_cauda_privada_lote_m16<1>), dim3(uint32_t(DRAFT_CAUDA_PARTES), 1u),
+                                   dim3(128), 0, fluxo, b, arena_d_.cabeca_x_f16, arena_d_.argmax_val,
+                                   arena_d_.argmax_idx);
+                checar("adapt_d_cab_cauda");
+            });
 
         hipLaunchKernelGGL((draft_argmax_final_lote_m16<1, 0>), dim3(1u), dim3(128), 0, fluxo,
                            b, arena_d_.argmax_val, arena_d_.argmax_idx);
@@ -1248,14 +1261,12 @@ private:
         if (moe_ticket_dev_) {
             exigir_hip_verify_m16(hipMemset(moe_ticket_dev_, 0, sizeof(unsigned int)), "adapt reset moe_ticket");
         }
-        if (gdn_bilhetes_dev_) {
-            exigir_hip_verify_m16(hipMemset(gdn_bilhetes_dev_, 0, GDN_BILHETES_BYTES), "adapt reset gdn_bilhetes");
-        }
-        if (tri_inf_dev_) {
-            std::array<int32_t, lote_real_m16::ADAPT_T8> inf_ini;
-            inf_ini.fill(INT32_MIN);
-            exigir_hip_verify_m16(hipMemcpy(tri_inf_dev_, inf_ini.data(), sizeof(inf_ini), hipMemcpyHostToDevice),
-                                  "adapt reset tri_inf");
+        triagem_d_.limpar();
+        if (tri_melhor_dev_) {
+            std::array<int32_t, 2 * lote_real_m16::ADAPT_T8> vazio;
+            vazio.fill(INT32_MIN);
+            exigir_hip_verify_m16(hipMemcpy(tri_melhor_dev_, vazio.data(), sizeof(vazio), hipMemcpyHostToDevice),
+                                  "adapt reset tri_melhor");
             if (tri_ticket_dev_) {
                 exigir_hip_verify_m16(hipMemset(tri_ticket_dev_, 0, sizeof(unsigned int)), "adapt reset tri_ticket");
             }
@@ -1289,9 +1300,8 @@ private:
         if (ent_r_dev_) { (void)hipFree(ent_r_dev_); ent_r_dev_ = nullptr; }
         if (hyper_ancora_d_dev_) { (void)hipFree(hyper_ancora_d_dev_); hyper_ancora_d_dev_ = nullptr; }
         if (moe_ticket_dev_) { (void)hipFree(moe_ticket_dev_); moe_ticket_dev_ = nullptr; }
-        if (gdn_bilhetes_dev_) { (void)hipFree(gdn_bilhetes_dev_); gdn_bilhetes_dev_ = nullptr; }
-        if (tri_sup_dev_) { (void)hipFree(tri_sup_dev_); tri_sup_dev_ = nullptr; }
-        if (tri_inf_dev_) { (void)hipFree(tri_inf_dev_); tri_inf_dev_ = nullptr; }
+        if (tri_cotas_dev_) { (void)hipFree(tri_cotas_dev_); tri_cotas_dev_ = nullptr; }
+        if (tri_melhor_dev_) { (void)hipFree(tri_melhor_dev_); tri_melhor_dev_ = nullptr; }
         if (tri_parcial_dev_) { (void)hipFree(tri_parcial_dev_); tri_parcial_dev_ = nullptr; }
         if (tri_ticket_dev_) { (void)hipFree(tri_ticket_dev_); tri_ticket_dev_ = nullptr; }
         if (tri_saida_dev_) { (void)hipFree(tri_saida_dev_); tri_saida_dev_ = nullptr; }
@@ -1324,16 +1334,13 @@ private:
     EntradasRedraftAdaptativoB1* ent_r_dev_ = nullptr;
     float* hyper_ancora_d_dev_ = nullptr;
     unsigned int* moe_ticket_dev_ = nullptr;
-    /** Bytes dos bilhetes da recorrência GDN: um contador por cabeça V. */
-    static constexpr size_t GDN_BILHETES_BYTES = size_t(dimensoes_modelo::GDN_CABECAS_V) * sizeof(uint32_t);
-    uint32_t* gdn_bilhetes_dev_ = nullptr;
 
-    float* tri_sup_dev_ = nullptr;
-    int32_t* tri_inf_dev_ = nullptr;
+    TriagemDraftHIP triagem_d_;            ///< base da cabeça podada nos passos especulativos
+    float* tri_cotas_dev_ = nullptr;       ///< [CABECA_UNIDADES][8] maior cota de cada par de linhas
+    long long* tri_melhor_dev_ = nullptr;  ///< [8] linha de maior estimativa; vazia = `INT32_MIN` nas duas metades
     f3s::ResultadoCabeca* tri_parcial_dev_ = nullptr;
     unsigned int* tri_ticket_dev_ = nullptr;
     f3s::ResultadoCabeca* tri_saida_dev_ = nullptr;
-    float tri_z_ = lote_real_m16::CABECA_TRIAGEM_Z_PADRAO;
     bool tri_sujo_ = false;
 
     lote_real_m16::EntradasVerifyAdaptativoB1* ent_v_host_ = nullptr;

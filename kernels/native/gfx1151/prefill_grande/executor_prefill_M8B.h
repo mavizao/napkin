@@ -11,7 +11,10 @@
  *   direto na saída); nos modelos com a
  *   propriedade propriedades_modelo::MOE_M8C, blocos acima de 4096 tokens usam a CSR única;
  * - publicar o Engram de cada sub-bloco na ordem da produção (logo antes da PLE do sub-bloco) e somar os recibos;
- * - avançar o controle GDN de cada camada uma vez por sub-bloco e devolver o resíduo final de N linhas;
+ * - avançar o controle GDN de cada camada uma vez por sub-bloco, e outra na guarda do prefixo dentro do último, e
+ *   devolver o resíduo final de N linhas;
+ * - deixar no banco do prefixo os estados de cada camada na guarda perto do fim do prompt e, na linha que passa pela última
+ *   fronteira de 2048 dele, também os do começo do último sub-bloco;
  * - dividir a entrada GDN também no sub-bloco da cauda (por exemplo M1841), pelo corte
  *   metade_sobreposicao_saida_gdn(m);
  * - passar a entrada multimodal da requisição (ConfiguracaoPrefill::multimodal) à entrada de cada sub-bloco e à
@@ -84,6 +87,42 @@ inline TrabalhoMoE ligar_MoE_segmentos(uint32_t n, CursorTemporarios& cursor, ui
 }
 
 /**
+ * Continua a recorrência GDN de um sub-bloco da linha da guarda do prefixo até o fim dele.
+ * @param buffers estados e temporários da camada, com a projeção do sub-bloco inteiro
+ * @param controle controle publicado na guarda, sem registros vivos
+ * @param capacidade capacidade do anel ReplaySSM
+ * @param inicio linha da guarda no sub-bloco
+ * @param tokens linhas da guarda até o fim
+ * @param fluxo stream da chamada
+ * @return void
+ * @throws std::invalid_argument faixa vazia ou controle inválido
+ * @throws std::runtime_error erro HIP imediato
+ * @llmdoc A mesma importação, recorrência e exportação de executar_gdn_bloco sem sobreposição. O estado publicado na
+ *   guarda já foi copiado para o banco do prefixo pelos lançamentos anteriores do fluxo.
+ */
+inline void continuar_gdn_depois_da_guarda(const prefill_recorrencias::BuffersGDN& buffers,
+    prefill_recorrencias::ControleGDN controle, uint32_t capacidade, uint32_t inicio, uint32_t tokens, hipStream_t fluxo) {
+    namespace pr = prefill_recorrencias;
+    (void)pr::controle_gdn_final(controle, capacidade);
+    if (!inicio || !tokens) throw std::invalid_argument("GDN after the prefix guard without rows");
+    const dim3 gradeEstado((pr::ESTADO_ELEMENTOS_GDN + 255) / 256);
+    hipLaunchKernelGGL(pr::importar_estado_gdn, gradeEstado, dim3(256), 0, fluxo, buffers, controle, capacidade);
+    pr::conferir_lancamento_gdn(hipGetLastError());
+    if (buffers.projecaoBlocada)
+        hipLaunchKernelGGL(pr::recorrer_gdn_bloco_blocado, dim3(pr::GRUPOS_GDN), dim3(pr::THREADS_GDN), 0, fluxo,
+                          buffers, buffers.historico_a, buffers.historico_b, inicio, tokens);
+    else
+        hipLaunchKernelGGL(pr::recorrer_gdn_bloco, dim3(pr::GRUPOS_GDN), dim3(pr::THREADS_GDN), 0, fluxo,
+                          buffers, buffers.historico_a, buffers.historico_b, inicio, tokens);
+    pr::conferir_lancamento_gdn(hipGetLastError());
+    hipLaunchKernelGGL(pr::exportar_estado_gdn, gradeEstado, dim3(256), 0, fluxo, buffers, buffers.historico_b, controle);
+    pr::conferir_lancamento_gdn(hipGetLastError());
+}
+
+/** @llmdoc Linhas a partir das quais a combinação e o HC da atenção saem em duas faixas. */
+constexpr uint32_t LINHAS_MINIMAS_COMBINACAO_CORTADA = 1024;
+
+/**
  * Executa um prefixo de mais de 2048 tokens com o laço invertido e o MoE de N linhas.
  * @param pedido N tokens do M8B (quantidade = N = particionar_prefill_M8B(N).tokens), posição e contexto da chamada
  * @param configuracao configurar_bloco_prefill_grande(N, ...) com o preparo Engram do sub-bloco 0
@@ -95,7 +134,7 @@ inline TrabalhoMoE ligar_MoE_segmentos(uint32_t n, CursorTemporarios& cursor, ui
  * @param bytesArena bytes reservados (o maior entre os planos de hoje e bytes_arena_prefill_M8B)
  * @param ciclo vida da sessão, resíduo pendente e causas de falha
  * @return ResultadoPrefill com residuoHC de N linhas, cabeça da linha N − 1, controles depois dos K sub-blocos,
- *   subblocos = K
+ *   subblocos = publicacoes_GDN_M8B
  * @throws std::invalid_argument configuração incompleta, tokens fora da partição ou descritor inválido
  * @throws std::runtime_error entrada, capacidade, hash, publicação ou operação HIP inválida
  * @throws std::logic_error zeragem adiada não executada
@@ -108,6 +147,9 @@ inline TrabalhoMoE ligar_MoE_segmentos(uint32_t n, CursorTemporarios& cursor, ui
  *   último. O hash do sub-bloco 1 é submetido logo no começo; depois de enfileirar o
  *   passo (1, k), o hash de k + 1 é consumido, as linhas de k + 1 começam e o hash de k + 2 é submetido. Qualquer
  *   erro depois do início da GPU é terminal para a sessão, como na produção.
+ *   Com linhasAteGuarda, a guarda do prefixo cai no último sub-bloco, que roda inteiro: só a recorrência GDN para nela,
+ *   publica o estado, deixa a cópia no banco e continua (continuar_gdn_depois_da_guarda). O histórico da PLE é
+ *   publicado duas vezes: até a guarda, para a cópia, e até o fim.
  */
 __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const soma_cpu::PedidoAntecipacaoNgram& pedido,
     const ConfiguracaoPrefill& configuracao, const ModeloPrefill& modelo, soma_cpu::AntecipacaoNgram& auxiliar,
@@ -132,6 +174,9 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     const uint32_t subblocos = particao.subblocos;
     if (bool(configuracao.guardarCamada) != bool(configuracao.linhasAteGuarda))
         throw std::invalid_argument("M8B prefix guard without its copy function");
+    const uint32_t linhasAntesGuarda = linhas_antes_da_guarda_M8B(particao);
+    if (configuracao.guardarInicioUltimo && (!linhasAntesGuarda || subblocos < 2))
+        throw std::invalid_argument("M8B boundary guard without the guard near the end of the prompt");
     // Entrada multimodal: a chamada inteira dentro do prompt da requisição (cada sub-bloco a reconfere em com_multimodal).
     const bool usaMultimodal = chamada_usa_multimodal(configuracao.multimodal, pedido.posicao, n);
     const auto plano = planejar_memoria_M8B(particao, configuracao.capacidadeTokens, configuracao.janela,
@@ -236,7 +281,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         sub.contexto = k ? host_win::contexto_apos_prefill(pedidos[k - 1]) : pedido.contexto;
     }
     ResultadoPrefill resultado{};
-    resultado.subblocos = subblocos;
+    resultado.subblocos = publicacoes_GDN_M8B(particao);
     /**
      * Consome o hash do sub-bloco k, começa a leitura das linhas, submete o hash de k + 1 e vincula os destinos.
      * @param k sub-bloco
@@ -275,33 +320,43 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
     ContextoSaidaGDNSobreposta contextoSaidaGDN{};
     prefill_denso::ParametrosDensos entradaDividida{};
     ContextoSaidaGDNSobreposta contextoEntradaGDN{};
+    /** Copia para o banco os estados de uma camada depois de um sub-bloco inteiro. */
+    const auto guardar_camada_inteira = [&](uint32_t indice, PontoGuarda ponto) {
+        if (indice == CAMADA_PLE) (*configuracao.guardarCamada)(indice, EstadosGuarda::PLE, ponto);
+        (*configuracao.guardarCamada)(indice, EstadosGuarda::RECORRENCIA, ponto);
+    };
     /**
      * Enfileira a combinação fundida, com o resíduo da atenção adiado, do MoE de N linhas para o sub-bloco k.
      * @param k sub-bloco
      * @param proximaNorma peso da norma seguinte (HCAtencao da camada seguinte ou a finalHC)
      * @param final verdadeiro depois da última camada (o mixer seguinte é o final)
      * @param linhasMisturador linhas do mixer seguinte
+     * @param inicio primeira linha da faixa, contada no sub-bloco
+     * @param m linhas da faixa
      * @return uint32_t* contadores zerados do HC baixo do mixer seguinte
      * @throws std::runtime_error contrato, arena ou disjunção inválidos
      * @throws std::invalid_argument forma densa inválida
      * @llmdoc O acumulador e o mapa de linhas do sub-bloco começam na linha 2048·k da área MoE; o resíduo combinado
      *   vai no lugar para a fatia k de RESIDUO_A, com os fatores da atenção no começo da fatia k de RESIDUO_B.
+     *   Com inicio, todos os bancos avançam pelas linhas anteriores da fatia, e o NORMADO pelas do sub-bloco.
      */
-    const auto combinar_MoE = [&](uint32_t k, const float* proximaNorma, bool final, uint32_t linhasMisturador) {
-        const uint32_t m = linhas(k);
-        float* const a = residuoA + linha(k) * dimensoes_modelo::HC_LARGURA;
-        float* const b = residuoB + linha(k) * dimensoes_modelo::HC_LARGURA;
+    const auto combinar_MoE = [&](uint32_t k, const float* proximaNorma, bool final, uint32_t linhasMisturador,
+                                  uint32_t inicio, uint32_t m) {
+        const uint64_t primeira = linha(k) + inicio;
+        float* const a = residuoA + primeira * dimensoes_modelo::HC_LARGURA;
+        float* const fatores = residuoB + linha(k) * dimensoes_modelo::HC_LARGURA + uint64_t(inicio) * dimensoes_modelo::HC_RAMOS;
         const CapacidadesHC capacidades{uint64_t(m) * dimensoes_modelo::HC_LARGURA * 4,
             uint64_t(m) * dimensoes_modelo::OCULTO * 4, uint64_t(m) * dimensoes_modelo::HC_RAMOS * 4,
             uint64_t(m) * dimensoes_modelo::HC_LARGURA * 4, dimensoes_modelo::HC_LARGURA * 4,
             uint64_t(m) * dimensoes_modelo::PASSO_NORMADO * 2};
         moe_grande::Agrupamento agrupamento = trabalhoMoE.agrupamento;
-        agrupamento.linhas += linha(k) * moe_grande::PARCELAS;
+        agrupamento.linhas += primeira * moe_grande::PARCELAS;
         moe_grande::Saidas saidas = trabalhoMoE.saidas;
-        saidas.parcelas += linha(k) * moe_grande::OCULTO;
-        float* const injecao = injecaoN + linha(k) * dimensoes_modelo::HC_RAMOS;
-        return enfileirar_combinacao_adiada_antes_misturador({a, saidaN + linha(k) * dimensoes_modelo::OCULTO, injecao, a,
-            proximaNorma, normado}, b, m, capacidades, agrupamento, saidas, final, temporariosHC, fluxo, linhasMisturador);
+        saidas.parcelas += primeira * moe_grande::PASSO_ACUMULADOR;
+        return enfileirar_combinacao_adiada_antes_misturador({a, saidaN + primeira * dimensoes_modelo::OCULTO,
+            injecaoN + primeira * dimensoes_modelo::HC_RAMOS, a, proximaNorma,
+            normado + uint64_t(inicio) * dimensoes_modelo::PASSO_NORMADO}, fatores, m, capacidades, agrupamento, saidas,
+            final, temporariosHC, fluxo, linhasMisturador);
     };
     /**
      * Enfileira o passo (camada, k): combinação da camada anterior do sub-bloco k e corpo da camada até o HC do MoE.
@@ -312,11 +367,16 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
      * @throws std::runtime_error capacidade, publicação Engram ou operação HIP inválida
      * @throws std::logic_error zeragem adiada não executada ou entrada GDN dividida sem a saída sobreposta
      * @llmdoc Corpo de executar_prefill_grande no plano por fases, com m, posição, contrato, cessões e
-     *   controle GDN do sub-bloco e as fatias k dos bancos persistentes no lugar dos bancos de 2048 linhas.
+     *   controle GDN do sub-bloco e as fatias k dos bancos persistentes no lugar dos bancos de 2048 linhas. Nas camadas
+     *   depois da PLE, a combinação e o HC da atenção saem em duas faixas de linhas: a da segunda, limitada pela banda, vai
+     *   na frente do GEMM da entrada da primeira, sem barreira entre os dois, e esconde parte do próprio tempo.
      */
     const auto passo = [&](uint32_t indice, uint32_t k) {
         const auto& camada = modelo.camadas[indice];
         const uint32_t m = linhas(k);
+        // Linha da guarda do prefixo dentro deste sub-bloco (0 = nenhuma) e linhas da primeira recorrência GDN.
+        const uint32_t guarda = k + 1 == subblocos ? linhasAntesGuarda : 0u;
+        const uint32_t linhasGDN = guarda ? guarda : m;
         const uint32_t posicaoK = posicao(k);
         float* const a = residuoA + linha(k) * dimensoes_modelo::HC_LARGURA;
         float* const b = residuoB + linha(k) * dimensoes_modelo::HC_LARGURA;
@@ -330,6 +390,15 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             uint64_t(m) * dimensoes_modelo::PASSO_NORMADO * 2};
         const auto contrato = prefill_recorrencias::montar_contrato_bloco(m, posicaoK, configuracao.capacidadeTokens,
             configuracao.janela, configuracao.partesAtencao, configuracao.tilesPorParte);
+        // A NPU lê linhas seguidas.
+        const bool cedeEntrada = entrada_cedida(indice, k);
+        const int passoEntrada = cedeEntrada ? dimensoes_modelo::OCULTO : dimensoes_modelo::PASSO_ENTRADA_DENSA;
+        // Linhas da primeira faixa da combinação e do HC da atenção; m quando eles saem inteiros. As capturas do DFlash2 leem
+        // o bloco inteiro logo depois deles, e a entrada cedida à NPU não se divide.
+        const uint32_t metadeAtencao = prefill_recorrencias::metade_sobreposicao_saida_gdn(camada.QSA ? m : linhasGDN);
+        const bool cortarCombinacao = indice > CAMADA_PLE && m >= LINHAS_MINIMAS_COMBINACAO_CORTADA && metadeAtencao &&
+            !df2TailLen && !cedeEntrada && (camada.QSA || controles[indice].registros == 0);
+        const uint32_t faixaHC = cortarCombinacao ? metadeAtencao : m;
         const uint32_t* contadoresAtencao = nullptr;
         if (indice == 0) {
             const EntradaPrefill dadosEntrada = com_multimodal({tokensN + linha(k), modelo.embedding,
@@ -345,7 +414,7 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                 true);
             contadoresAtencao = reserva.contadores;
         } else if (indice != CAMADA_PLE) {
-            contadoresAtencao = combinar_MoE(k, camada.HCAtencao.norma, false, m);
+            contadoresAtencao = combinar_MoE(k, camada.HCAtencao.norma, false, faixaHC, 0, faixaHC);
             if constexpr (dflash2::TAP_MODO_HC_MEAN_DF2) {
                 if (df2TailLen > 0u) {
                     const int tapIdx = dflash2::indice_tap_camada(int(indice) - 1);
@@ -381,13 +450,23 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             const CombinacaoAntesPLE combinacao{b, saida, injecao, a};
             enfileirar_PLE({m, slotsN + linha(k) * engram::CABECAS, quente.linhas_gpu(), tabela.escala(), a, a,
                            modelo.historicoPLE}, modelo.PLE, trabalho, temporariosPLE.second, fluxo, &combinacao);
+            if (guarda) {
+                const auto publicar_historico = [&](uint32_t tokens) {
+                    hipLaunchKernelGGL(publicar_historico_PLE, dim3((dimensoes_modelo::HC_LARGURA + 255) / 256), dim3(256),
+                                       0, fluxo, trabalho.chave, modelo.historicoPLE, tokens);
+                    conferir_lancamento_PLE("publish PLE history at the prefix guard");
+                };
+                publicar_historico(guarda);
+                (*configuracao.guardarCamada)(indice, EstadosGuarda::PLE, PontoGuarda::FIM);
+                publicar_historico(m);
+            }
         }
         if (!contadoresAtencao)
             contadoresAtencao = enfileirar_norma_antes_misturador<false>(
                 {a, nullptr, nullptr, nullptr, camada.HCAtencao.norma, normado}, m, capacidades, false,
                 temporariosHC, fluxo);
-        enfileirar_misturador(camada.HCAtencao, m, normado, baixo, injecao, entrada, temporariosHC.first,
-            temporariosHC.second, false, fluxo, contadoresAtencao, true);
+        enfileirar_misturador(camada.HCAtencao, faixaHC, normado, baixo, injecao, entrada, temporariosHC.first,
+            temporariosHC.second, false, fluxo, contadoresAtencao, true, passoEntrada);
         if constexpr (!dflash2::TAP_MODO_HC_MEAN_DF2) {
             if (df2TailLen > 0u) {
                 const int tapIdx = dflash2::indice_tap_camada(int(indice));
@@ -400,18 +479,18 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                         const uint32_t ovLen = uint32_t(ovFim - ovIni);
                         hipLaunchKernelGGL(
                             dflash2::dflash2_capturar_tap_mix_bf16, dim3(ovLen), dim3(256), 0, fluxo,
-                            entrada + size_t(ovIni - subIni) * size_t(dimensoes_modelo::OCULTO),
+                            entrada + size_t(ovIni - subIni) * size_t(passoEntrada),
                             configuracao.tapsDFlash2Prefill +
                                 size_t(ovIni - df2RowIni) * size_t(dflash2::DIM_CONTEXTO_DF2),
-                            tapIdx, int(ovLen));
+                            tapIdx, int(ovLen), passoEntrada);
                         moe_grande::exigir_HIP(hipGetLastError());
                     }
                 }
             }
         }
-        const bool cedeEntrada = entrada_cedida(indice, k);
         prefill_denso::ParametrosDensos densa{};
         densa.peso = camada.entrada.peso; densa.escala = camada.entrada.escala; densa.x = entrada;
+        densa.passoX = passoEntrada;
         densa.pesoMXFP4 = camada.entrada.pesoMXFP4; densa.escalaE8M0 = camada.entrada.escalaE8M0;
         if (camada.entrada.pesoAB) {
             densa.pesoAB = camada.entrada.pesoAB;
@@ -441,10 +520,29 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         // Só a primeira metade de M da entrada sai agora, no corte da recorrência (896 no M1841); a segunda vai com a
         // faixa 0 compactada.
         const bool dividirEntradaGDN = projecaoGDNBlocada &&
-            prefill_recorrencias::metade_sobreposicao_saida_gdn(m) != 0u && controles[indice].registros == 0;
-        const int metadeEntradaGDN = int(prefill_recorrencias::metade_sobreposicao_saida_gdn(m));
+            prefill_recorrencias::metade_sobreposicao_saida_gdn(linhasGDN) != 0u && controles[indice].registros == 0;
+        const int metadeEntradaGDN = int(prefill_recorrencias::metade_sobreposicao_saida_gdn(linhasGDN));
         std::function<void()>* zeragem = indice == 0 && k == 0 ? configuracao.zeragemAdiada : nullptr;
-        if (dividirEntradaGDN) {
+        if (cortarCombinacao) {
+            // A combinação só toca as linhas da segunda faixa; o GEMM lê e grava as da primeira.
+            const uint32_t resto = m - faixaHC;
+            const uint32_t* contadoresResto = combinar_MoE(k, camada.HCAtencao.norma, false, resto, faixaHC, resto);
+            if (camada.QSA) prefill_denso::lancar_densa_primeiras_linhas_entrada_QSA(densa, int(faixaHC), fluxo);
+            else prefill_denso::lancar_densa_entrada_GDN_linhas(densa, 0, int(faixaHC), true, fluxo);
+            enfileirar_misturador(camada.HCAtencao, resto, normado + uint64_t(faixaHC) * dimensoes_modelo::PASSO_NORMADO,
+                baixo + uint64_t(faixaHC) * dimensoes_modelo::HC_POSTO, injecao + uint64_t(faixaHC) * dimensoes_modelo::HC_RAMOS,
+                entrada + uint64_t(faixaHC) * uint64_t(passoEntrada), temporariosHC.first, temporariosHC.second, false, fluxo,
+                contadoresResto, true, passoEntrada);
+            if (camada.QSA) {
+                prefill_denso::ParametrosDensos segunda = densa;
+                segunda.x += size_t(faixaHC) * size_t(passoEntrada);
+                segunda.saidaF32 += size_t(faixaHC) * size_t(densa.n);
+                segunda.m = int(resto);
+                densa_entrada_F32(indice, false, segunda, false, projecaoQSABlocada, nullptr);
+            } else {
+                entradaDividida = densa;
+            }
+        } else if (dividirEntradaGDN) {
             entradaDividida = densa;
             prefill_denso::lancar_densa_entrada_GDN_linhas(entradaDividida, 0, metadeEntradaGDN, false, fluxo);
             if (zeragem && *zeragem) std::exchange(*zeragem, nullptr)();
@@ -476,13 +574,13 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
             GDN.estado_plano = cursor.reservar<float>(contrato.estado_gdn);
             GDN.historico_a = cursor.reservar<float>(contrato.historico_gdn);
             GDN.historico_b = cursor.reservar<float>(contrato.historico_gdn);
-            metadeSaidaGDN = prefill_recorrencias::metade_sobreposicao_saida_gdn(m);
+            metadeSaidaGDN = prefill_recorrencias::metade_sobreposicao_saida_gdn(linhasGDN);
             saidaSobreposta = densa;
             saidaSobreposta.peso = camada.saida.peso; saidaSobreposta.escala = camada.saida.escala;
             saidaSobreposta.pesoMXFP4 = camada.saida.pesoMXFP4; saidaSobreposta.escalaE8M0 = camada.saida.escalaE8M0;
             saidaSobreposta.pesoAB = nullptr; saidaSobreposta.escalaAB = nullptr;
             saidaSobreposta.inicioAB = 0; saidaSobreposta.linhasAB = 0;
-            saidaSobreposta.x = atencao; saidaSobreposta.n = dimensoes_modelo::OCULTO;
+            saidaSobreposta.x = atencao; saidaSobreposta.passoX = 0; saidaSobreposta.n = dimensoes_modelo::OCULTO;
             saidaSobreposta.k = dimensoes_modelo::GDN_DIM_V;
             saidaSobreposta.saidaF32 = saida;
             prefill_recorrencias::SobreposicaoSaidaGDN sobreposicao{};
@@ -498,11 +596,19 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
                 sobreposicao.contextoEntrada = &contextoEntradaGDN;
                 contextoEntradaGDN = {&entradaDividida, fluxo};
             }
-            (void)prefill_recorrencias::executar_gdn_bloco(contrato, GDN, controles[indice], camada.capacidadeRegistros,
+            auto contratoGDN = contrato;
+            contratoGDN.tokens = linhasGDN;
+            (void)prefill_recorrencias::executar_gdn_bloco(contratoGDN, GDN, controles[indice], camada.capacidadeRegistros,
                 fluxo, sobreposicao);
             controles[indice] = prefill_recorrencias::controle_gdn_final(controles[indice], camada.capacidadeRegistros);
+            if (guarda) {
+                (*configuracao.guardarCamada)(indice, EstadosGuarda::RECORRENCIA, PontoGuarda::FIM);
+                continuar_gdn_depois_da_guarda(GDN, controles[indice], camada.capacidadeRegistros, guarda, m - guarda, fluxo);
+                controles[indice] = prefill_recorrencias::controle_gdn_final(controles[indice], camada.capacidadeRegistros);
+            }
         }
         densa.peso = camada.saida.peso; densa.escala = camada.saida.escala; densa.x = atencao;
+        densa.passoX = 0;
         densa.pesoMXFP4 = camada.saida.pesoMXFP4; densa.escalaE8M0 = camada.saida.escalaE8M0;
         densa.pesoAB = nullptr; densa.escalaAB = nullptr; densa.inicioAB = 0; densa.linhasAB = 0;
         densa.n = dimensoes_modelo::OCULTO; densa.k = dimensoes_modelo::SAIDA_MISTURADOR; densa.saidaF32 = saida;
@@ -541,8 +647,9 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         const auto& camada = modelo.camadas[indice];
         for (uint32_t k = 0; k < subblocos; ++k) {
             passo(indice, k);
-            // Os estados da camada estão em G entre o sub-bloco que termina na guarda e o último.
-            if (configuracao.guardarCamada && k + 2 == subblocos) (*configuracao.guardarCamada)(indice);
+            // Os estados da camada estão no começo do último sub-bloco: a fronteira de 2048 ou a própria guarda.
+            if (configuracao.guardarCamada && k + 2 == subblocos && (configuracao.guardarInicioUltimo || !linhasAntesGuarda))
+                guardar_camada_inteira(indice, configuracao.guardarInicioUltimo ? PontoGuarda::FRONTEIRA : PontoGuarda::FIM);
             if (indice == CAMADA_PLE && k + 1 < subblocos) preparoEngram = preparar_engram(k + 1);
         }
         CursorTemporarios cursorMoE(areaMoE.first, areaMoE.second);
@@ -552,9 +659,13 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         moe_grande::enfileirar_roteador(trabalhoMoE.roteador, fluxo);
         const moe_grande::Entrada entradaMoE{entradaMoEN, trabalhoMoE.roteador.indices, trabalhoMoE.roteador.pesos,
                                              trabalhoMoE.roteador.compartilhado, n};
-        // MOE_M8C (propriedade do modelo): unifica a CSR só em blocos > 4096 (8k), onde 4 segmentos viram 1.
-        const bool usarM8C = propriedades_modelo::MOE_M8C && n > 4096u;
-        if (usarM8C) {
+        // MOE_M8C (propriedade do modelo): unifica a CSR só em blocos > 4096 (8k), onde 4 segmentos viram 1. Na linha que
+        // leva a cauda do prompt junto, só os blocos cheios contam, e a cauda fica num segmento dela: as mesmas rotas por
+        // especialista das duas linhas separadas.
+        const uint32_t linhasCheias = configuracao.guardarInicioUltimo ? uint32_t(linha(subblocos - 1)) : n;
+        const bool usarM8C = propriedades_modelo::MOE_M8C && linhasCheias > 4096u;
+        const uint32_t linhasSegmento = usarM8C ? linhasCheias : LINHAS_SUBBLOCO_M8B;
+        if (usarM8C && linhasCheias == n) {
             if (indice + 1 == CAMADA_PLE)
                 moe_grande::enfileirar(entradaMoE, trabalhoMoE.agrupamento, camada.especialistas,
                     trabalhoMoE.saidas, fluxo);
@@ -564,17 +675,17 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         } else {
             if (indice + 1 == CAMADA_PLE)
                 moe_grande::enfileirar_segmentos(entradaMoE, trabalhoMoE.agrupamento, camada.especialistas,
-                    trabalhoMoE.saidas, fluxo, LINHAS_SUBBLOCO_M8B);
+                    trabalhoMoE.saidas, fluxo, linhasSegmento);
             else
                 moe_grande::enfileirar_sem_combinacao_segmentos(entradaMoE, trabalhoMoE.agrupamento, camada.especialistas,
-                    trabalhoMoE.saidas, fluxo, LINHAS_SUBBLOCO_M8B);
+                    trabalhoMoE.saidas, fluxo, linhasSegmento);
         }
     }
     const uint32_t ultimo = subblocos - 1;
     const uint32_t* contadoresFinal = nullptr;
     for (uint32_t k = 0; k < subblocos; ++k) {
         const auto janela = planejar_janela_misturador_final(linhas(k));
-        contadoresFinal = combinar_MoE(k, modelo.finalHC.norma, true, janela.linhas);
+        contadoresFinal = combinar_MoE(k, modelo.finalHC.norma, true, janela.linhas, 0, linhas(k));
     }
     if (!configuracao.pularCabeca) {
         const uint32_t m = linhas(ultimo);
@@ -589,19 +700,13 @@ __attribute__((noinline)) inline ResultadoPrefill executar_prefill_M8B(const som
         auto* parciais = cursorCabeca.reservar<f3s::ResultadoCabeca>(configuracao.blocosCabeca);
         auto* contador = cursorCabeca.reservar<uint32_t>(1);
         auto* cabeca = cursorCabeca.reservar<f3s::ResultadoCabeca>(1);
-        prefill_denso::lancar_cabeca_prompt(int(m), configuracao.blocosCabeca, modelo.cabeca.peso,
-            modelo.cabeca.escala, entrada, parciais, planoCabeca.bytesParciais, contador, cabeca, fluxo,
-            megakernel::amostragem::sorteio_da_linha(configuracao.amostragem, 0u));
         // Com `top_p` ou `top_k`, o token sai dos logits do vocabulário inteiro; sem eles, a cabeça já sorteou.
         const bool cortes = megakernel::amostragem::tem_cortes_sorteio(configuracao.amostragem, uint32_t(dimensoes_modelo::VOCABULARIO));
         float* const dstLogits = configuracao.logitsUltimaLinha;
-        if (dstLogits || cortes) {
-            if (!dstLogits) throw std::runtime_error("M8B prefill sampling requires a logits scratch buffer");
-            materializar_logits_prefill<<<configuracao.blocosCabeca, f3s::CAB_BLOCO, 0, fluxo>>>(
-                reinterpret_cast<const uint8_t*>(modelo.cabeca.peso), modelo.cabeca.escala,
-                entrada + uint64_t(m - 1) * dimensoes_modelo::OCULTO, dstLogits);
-            moe_grande::exigir_HIP(hipGetLastError());
-        }
+        if (cortes && !dstLogits) throw std::runtime_error("M8B prefill sampling requires a logits scratch buffer");
+        prefill_denso::lancar_cabeca_prompt(int(m), configuracao.blocosCabeca, modelo.cabeca.peso,
+            modelo.cabeca.escala, entrada, parciais, planoCabeca.bytesParciais, contador, cabeca, fluxo,
+            megakernel::amostragem::sorteio_da_linha(configuracao.amostragem, 0u), dstLogits);
         if (cortes) {
             megakernel::amostragem::amostrar_vocab_unico_m16<<<dim3(1u), dim3(256u), 0, fluxo>>>(
                 dstLogits, uint32_t(dimensoes_modelo::VOCABULARIO), configuracao.amostragem,

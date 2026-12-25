@@ -24,9 +24,9 @@
 //   Só uma falha HIP dessa gravação envenena o objeto. O nível quente fica em memória do dispositivo, no banco que a
 //   sessão alocou. Depende do leitor JSON do host fino (host_win/json_minimo.h) e do hiprtc (hiprtc.lib, ligado por
 //   #pragma no Windows).
-//   As faltas de um passo grande são lidas em fatias contíguas paralelas (TabelaPLE::ler_linhas): cada fatia pede
-//   as próprias páginas e copia para a própria faixa do staging, então a fila de leitura do NVMe fica com várias
-//   requisições em voo e os bytes do staging são os mesmos da leitura serial.
+//   As faltas são lidas em lotes contíguos paralelos (TabelaPLE::ler_linhas): cada lote pede as próprias páginas e copia
+//   para a própria faixa do staging, então a fila de leitura do NVMe fica com várias requisições em voo e os bytes do
+//   staging são os mesmos da leitura serial.
 #pragma once
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -54,6 +54,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -64,6 +65,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -99,21 +101,22 @@ inline bool contem_nan_fp8_u64(uint64_t w) noexcept {
 }
 
 /**
- * Pool persistente de threads trabalhadoras para leitura fatiada de linhas PLE.
+ * Pool persistente de threads trabalhadoras para a leitura das linhas PLE em lotes.
  *
- * @llmdoc Elimina criação/destruição de até 63 std::thread + SetThreadPriority a cada bloco de prefill.
- *   Mantém as mesmas fatias [n·f/F, n·(f+1)/F) e propaga a exceção da menor fatia f em erro.
+ * @llmdoc Os lotes saem de um contador, tirados pelas trabalhadoras e também por quem chama. Com as páginas já em
+ *   memória, quem chama lê quase tudo antes de alguém acordar; com páginas frias, as trabalhadoras dividem a fila do SSD.
+ *   Uma trabalhadora que acorda depois do fim não participa, e ninguém espera por ela.
  */
 class PoolLeituraPLE {
 public:
     /**
      * Cria `num_trabalhadoras` threads persistentes prontas para despacho sem alocação.
      *
-     * @param num_trabalhadoras número de threads auxiliares (1..63; fatia 0 roda na thread chamadora)
+     * @param num_trabalhadoras número de threads auxiliares, além da thread chamadora
      * @throws std::runtime_error falha ao criar thread ou ajustar prioridade no Windows
      * @llmdoc No Windows, configura THREAD_PRIORITY_BELOW_NORMAL uma única vez na entrada de cada trabalhadora.
      */
-    explicit PoolLeituraPLE(size_t num_trabalhadoras) : erros_(num_trabalhadoras + 1) {
+    explicit PoolLeituraPLE(size_t num_trabalhadoras) {
         if (!num_trabalhadoras) return;
         std::vector<std::exception_ptr> errosInit(num_trabalhadoras);
         size_t prontasInit = 0;
@@ -141,7 +144,7 @@ public:
                         if (prontasInit == num_trabalhadoras) cvInit.notify_one();
                     }
                     if (falhou_init) return;
-                    laco_trabalhadora(idx);
+                    laco_trabalhadora();
                 });
             }
         } catch (...) {
@@ -165,85 +168,77 @@ public:
     ~PoolLeituraPLE() { encerrar(); }
 
     /**
-     * Executa `fn(f)` em paralelo para `f = 0 .. fatias - 1` (f = 0 na thread chamadora, 1..fatias-1 no pool).
+     * Executa `fn(lote)` para `lote = 0 .. lotes - 1`, na thread chamadora e em até `ajudantes` trabalhadoras.
      *
-     * @tparam Fn chamável `void(size_t f)`
-     * @param fatias total de fatias (2 .. trabalhadoras_.size() + 1)
-     * @param fn trabalho de cada fatia
+     * @tparam Fn chamável `void(size_t lote)`
+     * @param lotes total de lotes
+     * @param ajudantes máximo de trabalhadoras acordadas
+     * @param fn trabalho de cada lote
      * @return void
-     * @throws std::exception primeira exceção capturada em ordem crescente de fatia f
-     * @llmdoc Serializado por mutex_chamada_; aguarda todas as fatias antes de retornar ou relançar.
+     * @throws std::exception a do lote de menor índice entre os que falharam
+     * @llmdoc Serializado por mutex_chamada_. Todos os lotes terminam antes do retorno, também em erro. `fn` vive até
+     *   aqui porque a volta fecha as vagas e espera as trabalhadoras que já entraram.
      */
     template <class Fn>
-    void executar(size_t fatias, Fn&& fn) {
+    void executar(size_t lotes, size_t ajudantes, Fn&& fn) {
         std::lock_guard<std::mutex> travaChamada(mutex_chamada_);
-        if (fatias <= 1) {
-            fn(0);
-            return;
-        }
-        if (fatias > trabalhadoras_.size() + 1) {
-            throw std::runtime_error("PoolLeituraPLE: slices above the pool capacity");
-        }
-        std::fill(erros_.begin(), erros_.begin() + ptrdiff_t(fatias), nullptr);
-        auto thunk = [](void* ctx, size_t f) { (*static_cast<std::remove_reference_t<Fn>*>(ctx))(f); };
+        ajudantes = std::min({ajudantes, trabalhadoras_.size(), lotes ? lotes - 1 : 0});
         {
             std::lock_guard<std::mutex> trava(mutex_);
             fn_ctx_ = &fn;
-            fn_ptr_ = thunk;
-            fatias_ativas_ = fatias;
-            pendentes_ = fatias - 1;
-            ++geracao_;
+            fn_ptr_ = [](void* ctx, size_t lote) { (*static_cast<std::remove_reference_t<Fn>*>(ctx))(lote); };
+            lotes_ = lotes;
+            proximo_ = 0;
+            vagas_ = ajudantes;
         }
-        pedido_.notify_all();
-        try {
-            fn(0);
-        } catch (...) {
-            erros_[0] = std::current_exception();
-        }
-        {
-            std::unique_lock<std::mutex> trava(mutex_);
-            pronto_.wait(trava, [&]() { return pendentes_ == 0; });
-            fn_ctx_ = nullptr;
-            fn_ptr_ = nullptr;
-            fatias_ativas_ = 0;
-        }
-        for (size_t f = 0; f < fatias; ++f) {
-            if (erros_[f]) std::rethrow_exception(erros_[f]);
-        }
+        for (size_t i = 0; i < ajudantes; ++i) pedido_.notify_one();
+        consumir();
+        std::unique_lock<std::mutex> trava(mutex_);
+        vagas_ = 0;
+        pronto_.wait(trava, [&]() { return ativas_ == 0; });
+        if (erro_) std::rethrow_exception(std::exchange(erro_, nullptr));
     }
-
-    size_t capacidade_fatias() const noexcept { return trabalhadoras_.size() + 1; }
 
 private:
-    void laco_trabalhadora(size_t idx) {
-        uint64_t minha_geracao = 0;
-        for (;;) {
-            void* ctx = nullptr;
-            void (*fn)(void*, size_t) = nullptr;
-            bool participar = false;
-            {
-                std::unique_lock<std::mutex> trava(mutex_);
-                pedido_.wait(trava, [&]() { return parar_ || geracao_ != minha_geracao; });
-                if (parar_) return;
-                minha_geracao = geracao_;
-                if (idx < fatias_ativas_) {
-                    participar = true;
-                    ctx = fn_ctx_;
-                    fn = fn_ptr_;
-                }
-            }
-            if (participar) {
-                try {
-                    fn(ctx, idx);
-                } catch (...) {
-                    erros_[idx] = std::current_exception();
-                }
+    /**
+     * Tira lotes do contador até acabarem.
+     * @return void
+     * @llmdoc Exceção de um lote não para os outros: fica a do lote de menor índice, a mesma que a leitura serial daria.
+     */
+    void consumir() noexcept {
+        for (size_t lote; (lote = proximo_.fetch_add(1)) < lotes_;) {
+            try {
+                fn_ptr_(fn_ctx_, lote);
+            } catch (...) {
                 std::lock_guard<std::mutex> trava(mutex_);
-                if (--pendentes_ == 0) pronto_.notify_one();
+                if (!erro_ || lote < lote_erro_) { erro_ = std::current_exception(); lote_erro_ = lote; }
             }
         }
     }
 
+    /**
+     * Laço de uma trabalhadora: ocupa uma vaga do pedido em curso, lê lotes e avisa quem chamou.
+     * @return void
+     * @llmdoc Vaga e contagem de ativas mudam sob o mutex: depois de executar zerar as vagas, ninguém mais entra.
+     */
+    void laco_trabalhadora() {
+        std::unique_lock<std::mutex> trava(mutex_);
+        for (;;) {
+            pedido_.wait(trava, [&]() { return parar_ || vagas_; });
+            if (parar_) return;
+            --vagas_;
+            ++ativas_;
+            trava.unlock();
+            consumir();
+            trava.lock();
+            if (--ativas_ == 0) pronto_.notify_one();
+        }
+    }
+
+    /**
+     * Para e junta as trabalhadoras.
+     * @return void
+     */
     void encerrar() noexcept {
         {
             std::lock_guard<std::mutex> trava(mutex_);
@@ -261,12 +256,14 @@ private:
     std::condition_variable pedido_;
     std::condition_variable pronto_;
     std::vector<std::thread> trabalhadoras_;
-    std::vector<std::exception_ptr> erros_;
     void* fn_ctx_ = nullptr;
     void (*fn_ptr_)(void*, size_t) = nullptr;
-    size_t fatias_ativas_ = 0;
-    size_t pendentes_ = 0;
-    uint64_t geracao_ = 0;
+    size_t lotes_ = 0;                 ///< lotes do pedido em curso
+    std::atomic<size_t> proximo_{0};   ///< primeiro lote que ninguém pegou
+    size_t vagas_ = 0;                 ///< trabalhadoras que ainda podem entrar no pedido
+    size_t ativas_ = 0;                ///< trabalhadoras lendo lotes
+    std::exception_ptr erro_;          ///< falha do lote de menor índice
+    size_t lote_erro_ = 0;
     bool parar_ = false;
 };
 
@@ -688,70 +685,76 @@ public:
 #endif
     }
 
-    /** Linhas mínimas por fatia de ler_linhas: abaixo disso a leitura fica numa fatia só, na thread chamadora (decode). */
-    static constexpr size_t LINHAS_MINIMAS_POR_FATIA=256;
-    /** Fatias máximas de ler_linhas para saturar a fila de I/O aleatório 4 KiB de um NVMe Gen4/Gen5 (QD 32..64). */
-    static constexpr size_t FATIAS_MAXIMAS=64;
+    /** Leitura pequena (decode): até LINHAS_LEITURA_PEQUENA linhas, em lotes que caibam no tempo de um acordar. */
+    static constexpr size_t LINHAS_LEITURA_PEQUENA=128, LINHAS_LOTE_PEQUENO=4, AJUDANTES_LEITURA_PEQUENA=11;
+    /** Leitura grande (prefill): lotes que mantêm a fila de leitura aleatória do NVMe cheia. */
+    static constexpr size_t LINHAS_LOTE_GRANDE=32, AJUDANTES_LEITURA_GRANDE=63;
 
     /**
-     * Quantidade de fatias (threads, contando a chamadora) que ler_linhas usa para n linhas.
+     * Linhas por lote de ler_linhas.
      *
      * @param n linhas a ler
-     * @return size_t F = min(64, ⌈n/256⌉); 0 com n = 0
-     * @throws Nenhuma
-     * @llmdoc Única fonte da conta: ler_linhas a usa e a instrumentação do prefill (linha engram_leitura_linhas) a
-     *   publica, sem duplicar a regra.
+     * @return size_t linhas de cada lote; o último pode ter menos
      */
-    static size_t fatias_leitura(size_t n) noexcept {
-        return std::min(FATIAS_MAXIMAS,(n+LINHAS_MINIMAS_POR_FATIA-1)/LINHAS_MINIMAS_POR_FATIA);
+    static constexpr size_t linhas_por_lote(size_t n) noexcept {
+        return n<=LINHAS_LEITURA_PEQUENA ? LINHAS_LOTE_PEQUENO : LINHAS_LOTE_GRANDE;
     }
 
     /**
-     * Lê as linhas FP8 de n ids para o destino contíguo, em fatias paralelas.
+     * Quantidade de lotes em que ler_linhas divide n linhas.
+     *
+     * @param n linhas a ler
+     * @return size_t ⌈n / linhas_por_lote(n)⌉
+     * @llmdoc Única fonte da conta: ler_linhas a usa e a linha engram_leitura_linhas do prefill a publica.
+     */
+    static constexpr size_t lotes_leitura(size_t n) noexcept { return (n+linhas_por_lote(n)-1)/linhas_por_lote(n); }
+
+    /**
+     * Lê as linhas FP8 de n ids para o destino contíguo, em lotes paralelos.
      *
      * @param ids ids globais (as faltas do passo, em ordem crescente)
      * @param n quantidade
-     * @param destino n·160 bytes: a linha de ids[j] vai para destino + j·160
+     * @param destino n·LARGURA bytes: a linha de ids[j] vai para destino + j·LARGURA
      * @return void
      * @throws std::runtime_error: id fora das linhas lógicas, linha com código NaN, thread não criada ou prioridade da
-     *   thread leitora recusada pelo Windows; com mais de uma fatia em erro, sobe o da fatia de menor índice (a mesma
-     *   linha que a leitura serial recusaria primeiro)
-     * @llmdoc A leitura serial (um PrefetchVirtualMemory com todas as páginas e depois a cópia) deixava o NVMe com
-     *   poucas requisições em voo: ~500 ms por bloco de 2048 com 18–25 mil faltas (584). Aqui cada fatia contígua
-     *   [n·f/F, n·(f+1)/F) chama o próprio pre_carregar e copia as próprias linhas, cada thread na sua faixa do
-     *   destino; a fatia 0 roda na thread chamadora. Mesmos bytes e mesmas posições da leitura serial; só lê a vista
-     *   somente leitura e escreve faixas disjuntas do destino. F = fatias_leitura(n): passos pequenos (decode) seguem
-     *   numa fatia só, sem thread nova. Todas as threads terminam antes do retorno, também em erro.
-     *   As trabalhadoras (fatias 1..F−1) vêm do pool persistente `PoolLeituraPLE` (até 63 trabalhadoras + a thread
-     *   chamadora = até 64 fatias, sem teto por `hardware_concurrency()` porque o gargalo no prefill frio é a fila de
-     *   leitura aleatória 4 KiB do NVMe Gen4/Gen5, que satura em QD 32..64 com as threads bloqueadas em I/O). No Windows
-     *   as trabalhadoras do pool rodam em THREAD_PRIORITY_BELOW_NORMAL: no prefill a leitura corre junto da abertura do
-     *   bloco (estacionamento do draft-prefill, esperas HIP do HOST e do trabalhador E3), então abaixo do normal elas
-     *   cedem o núcleo na hora a quem acorda de uma espera e continuam mantendo a fila de I/O cheia no tempo ocioso. A
-     *   thread chamadora (fatia 0) não muda de prioridade. Prioridade não muda bytes, fatias nem a ordem de recusa.
+     *   thread leitora recusada pelo Windows; com mais de um lote em erro, sobe o de menor índice (a mesma linha que a
+     *   leitura serial recusaria primeiro)
+     * @llmdoc Um PrefetchVirtualMemory com todas as páginas lê quase uma de cada vez. Aqui cada lote pede as próprias
+     *   páginas e copia as próprias linhas para a sua faixa do destino, e o NVMe fica com dezenas de leituras em voo.
+     *   Mesmos bytes e mesmas posições da leitura serial. As trabalhadoras do pool ficam bloqueadas em E/S, por isso o
+     *   número delas não depende dos processadores, e no Windows rodam em THREAD_PRIORITY_BELOW_NORMAL: cedem o núcleo a
+     *   quem acorda de uma espera do HIP. A thread chamadora não muda de prioridade.
      */
     void ler_linhas(const int64_t* ids,size_t n,uint8_t* destino) const {
         if(!n) return;
-        const size_t fatias=fatias_leitura(n);
+        const size_t linhas=linhas_por_lote(n);
         /**
-         * Lê uma fatia contígua de ids.
-         * @param inicio primeiro índice da fatia
-         * @param fim índice depois do último
+         * Lê um lote contíguo de ids.
+         * @param lote índice do lote
          * @return void
          * @throws std::runtime_error os de copiar_linha
-         * @llmdoc Prefetch das páginas da fatia e cópia com recusa de NaN, na ordem dos índices.
+         * @llmdoc Pedido das páginas do lote e cópia com recusa de NaN, na ordem dos índices.
          */
-        const auto ler_fatia=[&](size_t inicio,size_t fim) {
+        auto ler_lote=[&](size_t lote) {
+            const size_t inicio=lote*linhas,fim=std::min(n,inicio+linhas);
             pre_carregar(ids+inicio,fim-inicio);
             for(size_t j=inicio;j<fim;++j) copiar_linha(ids[j],destino+j*LARGURA);
         };
-        if(fatias<=1) { ler_fatia(0,n); return; }
-        PoolLeituraPLE& pool=obter_pool();
-        const size_t fatias_ef=std::min(fatias,pool.capacidade_fatias());
-        pool.executar(fatias_ef,[&](size_t f) {
-            ler_fatia(n*f/fatias_ef,n*(f+1)/fatias_ef);
-        });
+        obter_pool().executar(lotes_leitura(n),n<=LINHAS_LEITURA_PEQUENA ? AJUDANTES_LEITURA_PEQUENA : AJUDANTES_LEITURA_GRANDE,
+                              ler_lote);
     }
+
+    /**
+     * Divide um trabalho de CPU com as threads da leitura.
+     * @tparam Fn chamável `void(size_t lote)`
+     * @param lotes total de lotes
+     * @param ajudantes máximo de trabalhadoras acordadas
+     * @param fn trabalho de cada lote
+     * @return void
+     * @throws std::exception os de PoolLeituraPLE::executar
+     */
+    template <class Fn>
+    void executar_lotes(size_t lotes,size_t ajudantes,Fn&& fn) const { obter_pool().executar(lotes,ajudantes,fn); }
 
 private:
     /** Tensor FP8 de um shard: arquivo, início do dado e linhas. */
@@ -769,12 +772,12 @@ private:
      *
      * @return PoolLeituraPLE& referência ao pool persistente
      * @throws std::runtime_error falha na criação das threads trabalhadoras
-     * @llmdoc Inicializado sob demanda com `FATIAS_MAXIMAS - 1` trabalhadoras (`THREAD_PRIORITY_BELOW_NORMAL` no Windows).
+     * @llmdoc Inicializado sob demanda com `AJUDANTES_LEITURA_GRANDE` trabalhadoras (`THREAD_PRIORITY_BELOW_NORMAL` no Windows).
      */
     PoolLeituraPLE& obter_pool() const {
         std::lock_guard<std::mutex> trava(mutex_pool_);
         if(!pool_) {
-            pool_=std::make_unique<PoolLeituraPLE>(FATIAS_MAXIMAS-1);
+            pool_=std::make_unique<PoolLeituraPLE>(AJUDANTES_LEITURA_GRANDE);
         }
         return *pool_;
     }
@@ -1005,12 +1008,17 @@ inline ContaNivelQuente dimensionar_nivel_quente(uint64_t reserva,uint64_t desej
  *   faltas·10 primeiros grupos são as linhas do staging (linha j nos bytes [160·j, 160·j + 160)), gravadas no slot
  *   destinos[j] (I32 logo depois das linhas) do nível quente; com ids não nulo, mais 3·n palavras de 4 B a partir do
  *   byte `tabela` do staging: as 2·n dos ids I64 e as n dos slots I32 da tabela do passo. Só cópia de bytes.
+ *   engram_gravar_passo_adiado(staging, pedido, volta, n, quente, ids, slots) faz a mesma cópia, mas é lançado antes de o
+ *   HOST saber o que gravar: espera o HOST publicar `volta` no pedido e só então lê dele as faltas e o byte da tabela.
+ *   Passado o prazo, sai e marca o pedido como anulado, para a GPU nunca ficar presa a um HOST que parou. Os grupos vencem
+ *   cada um por si; basta um para o passo não valer.
  */
 inline constexpr const char* FONTE_GRAVAR_PASSO = R"(
 struct alignas(16) Grupo { unsigned x, y, z, w; };
-extern "C" __global__ void engram_gravar_passo(const unsigned char* staging, unsigned faltas, unsigned n,
-                                               unsigned long long tabela, unsigned char* quente, unsigned* ids,
-                                               unsigned* slots) {
+struct Pedido { unsigned volta, faltas, anulado, reservado; unsigned long long tabela; };
+__device__ __forceinline__ void gravar(const unsigned char* staging, unsigned faltas, unsigned n,
+                                       unsigned long long tabela, unsigned char* quente, unsigned* ids,
+                                       unsigned* slots) {
     constexpr unsigned GRUPOS_LINHA = ENGRAM_LARGURA_BYTES / 16u;
     const unsigned grupos = faltas * GRUPOS_LINHA;
     const unsigned total = grupos + (ids ? 3u * n : 0u);
@@ -1025,6 +1033,27 @@ extern "C" __global__ void engram_gravar_passo(const unsigned char* staging, uns
             if (w < 2u * n) ids[w] = palavras[w]; else slots[w - 2u * n] = palavras[w];
         }
     }
+}
+extern "C" __global__ void engram_gravar_passo(const unsigned char* staging, unsigned faltas, unsigned n,
+                                               unsigned long long tabela, unsigned char* quente, unsigned* ids,
+                                               unsigned* slots) {
+    gravar(staging, faltas, n, tabela, quente, ids, slots);
+}
+extern "C" __global__ void engram_gravar_passo_adiado(const unsigned char* staging, Pedido* pedido, unsigned volta,
+                                                      unsigned n, unsigned char* quente, unsigned* ids, unsigned* slots) {
+    constexpr unsigned long long PRAZO = 20000000ull;  // 200 ms no relogio de 100 MHz
+    __shared__ bool entregue;
+    if (threadIdx.x == 0) {
+        const unsigned long long inicio = __builtin_readsteadycounter();
+        bool ok;
+        while (!(ok = __hip_atomic_load(&pedido->volta, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == volta) &&
+               __builtin_readsteadycounter() - inicio < PRAZO) __builtin_amdgcn_s_sleep(1);
+        if (!ok) __hip_atomic_store(&pedido->anulado, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        entregue = ok;
+    }
+    __syncthreads();
+    if (!entregue) return;
+    gravar(staging, pedido->faltas, n, pedido->tabela, quente, ids, slots);
 }
 )";
 
@@ -1094,6 +1123,20 @@ inline hipFunction_t funcao_gravar_passo() {
 }
 
 /**
+ * Kernel da gravação adiada, do mesmo módulo de funcao_gravar_passo.
+ *
+ * @return hipFunction_t engram_gravar_passo_adiado
+ * @throws std::runtime_error os de funcao_gravar_passo ou kernel ausente do módulo
+ */
+inline hipFunction_t funcao_gravar_passo_adiado() {
+    (void)funcao_gravar_passo();
+    hipFunction_t f=nullptr;
+    if(hipModuleGetFunction(&f,modulo_gravar_passo().modulo,"engram_gravar_passo_adiado")!=hipSuccess)
+        throw std::runtime_error("hipModuleGetFunction of the deferred Engram write");
+    return f;
+}
+
+/**
  * Descarrega o módulo hiprtc da gravação do passo (fim da troca do motor em DLL).
  *
  * @return bool true se havia módulo carregado e ele foi descarregado; false se o motor não chegou a compilar o kernel
@@ -1121,36 +1164,40 @@ public:
      * @param capacidade S slots (linhas de 160 B)
      * @param linhas_logicas linhas lógicas da tabela (tamanho do mapa direto)
      * @param gpu banco FP8 [S][160] na GPU, já zerado e de quem chama
-     * @param stagings quantidade K de stagings fixados no anel, um por vaga
-     * @throws std::runtime_error: capacidade 0 ou ≥ 2³¹ (o slot do device é I32), linhas, banco ou stagings inválidos, ou
-     *   falha do hiprtc no kernel de gravação do passo
+     * @param stagings vagas da sessão; o anel tem um lugar por vaga, e no mínimo STAGINGS_PREFILL
+     * @throws std::runtime_error: capacidade 0 ou ≥ 2³¹ (o slot do device é I32), linhas, banco ou stagings inválidos,
+     *   falha do hiprtc no kernel de gravação do passo ou falha da memória fixada, já com o que foi alocado liberado
      * @llmdoc O mapa direto custa 4 B por linha lógica (1,28 GB com a tabela inteira), e cada slot custa 16 B no host.
-     *   O anel de K stagings e K eventos evita que uma vaga espere a gravação da outra.
+     *   O anel de stagings e eventos evita que uma vaga, ou um sub-bloco do prefill, espere a gravação do anterior. Cada
+     *   lugar nasce com o tamanho do pior sub-bloco (4,7 MB com linhas de 128 B), para o pedido não alocar memória fixada.
      */
     NivelQuente(uint64_t capacidade,uint64_t linhas_logicas,uint8_t* gpu,size_t stagings):cap_(capacidade),gpu_(gpu) {
         if(!gpu) throw std::runtime_error("hot tier: null GPU bank");
         if(!capacidade || capacidade>=0x7fffffffull) throw std::runtime_error("hot tier: capacity outside [1, 2^31)");
         if(linhas_logicas>=SEM_SLOT) throw std::runtime_error("hot tier: logical rows beyond u32 id");
         if(stagings<1 || stagings>16) throw std::runtime_error("hot tier: stagings outside [1, 16]");
-        anel_.resize(stagings);
+        anel_.resize(std::max(stagings,STAGINGS_PREFILL));
         mapa_.assign(linhas_logicas,SEM_SLOT);
         id_.assign(capacidade,SEM_SLOT); anterior_.assign(capacidade,SEM_SLOT); proximo_.assign(capacidade,SEM_SLOT);
         passo_.assign(capacidade,0);
         gravar_=funcao_gravar_passo();
+        gravar_adiado_=funcao_gravar_passo_adiado();
+        try {
+            verificar(hipHostMalloc(reinterpret_cast<void**>(&pedido_),sizeof(PedidoAdiado),hipHostMallocMapped|hipHostMallocCoherent),
+                      "hipHostMalloc of the deferred Engram write");
+            *pedido_=PedidoAdiado{};
+            verificar(hipHostGetDevicePointer(reinterpret_cast<void**>(&pedido_gpu_),pedido_,0),
+                      "hipHostGetDevicePointer of the deferred Engram write");
+            for(size_t i=0;i<anel_.size();++i) reservar_staging_slot(i,bytes_staging(size_t(TOKENS_SUBBLOCO)*CABECAS,true));
+        } catch(...) { liberar();throw; }
     }
     NivelQuente(const NivelQuente&)=delete;
     NivelQuente& operator=(const NivelQuente&)=delete;
     /** Libera os stagings fixados do anel e os eventos.
      * @return void
-     * @llmdoc Sempre sincroniza todos os slots com gravação pendente antes de liberar eventos e stagings.
+     * @llmdoc Os passos estão em liberar, que o construtor também usa quando falha.
      */
-    ~NivelQuente() {
-        for(auto& s : anel_) {
-            if(s.pendente && s.evento) (void)hipEventSynchronize(s.evento);
-            if(s.evento) (void)hipEventDestroy(s.evento);
-            if(s.host) (void)hipHostFree(s.host);
-        }
-    }
+    ~NivelQuente() { liberar(); }
 
     /**
      * Consulta somente leitura se um id global já reside no nível quente.
@@ -1183,6 +1230,115 @@ public:
      */
     void proteger_desde(uint64_t passo) { protegido_desde_=passo; }
     static constexpr uint64_t SEM_PASSO=UINT64_MAX;  ///< nenhum passo protegido
+    /**
+     * Lança a gravação de um passo cujos ids o HOST ainda não conhece.
+     *
+     * @param n ids do passo
+     * @param ids_gpu destino I64 [n] na GPU
+     * @param slots_gpu destino I32 [n] na GPU
+     * @param fluxo stream do consumidor (o stream nulo é válido)
+     * @return void
+     * @throws std::runtime_error: outra gravação adiada em aberto, escritas pendentes em outro stream, passo maior que uma
+     *   gravação adiada, objeto envenenado ou falha HIP
+     * @llmdoc A GPU espera a entrega (entregar_adiada) dentro do lançamento. Quem abre tem de entregar ou desistir
+     *   (desistir_adiada) antes de qualquer espera pelo que está atrás dela na fila. O lugar do anel fica reservado, e
+     *   nenhum outro preparo pode vir no meio.
+     */
+    void abrir_adiada(size_t n,int64_t* ids_gpu,int32_t* slots_gpu,hipStream_t fluxo) {
+        if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
+        if(adiada_.aberta) throw std::runtime_error("hot tier: deferred write already open");
+        if(!n || n>IDS_ADIADA_MAX || !ids_gpu || !slots_gpu)
+            throw std::runtime_error("hot tier: deferred write outside the contract");
+        const bool algum_pendente=std::any_of(anel_.begin(),anel_.end(),[](const EntradaStaging& s) { return s.pendente; });
+        if(algum_pendente && ultimo_fluxo_pendente_!=fluxo)
+            throw std::runtime_error("hot tier: pending writes on another stream");
+        const size_t idx=proximo_slot_;
+        reservar_staging_slot(idx,bytes_staging(n,true));
+        concluir_slot(idx);
+        EntradaStaging& s=anel_[idx];
+        if(!s.evento)
+            verificar(hipEventCreateWithFlags(&s.evento,hipEventDisableTiming),"hipEventCreateWithFlags of the Engram write on the stream");
+        pedido_->anulado=0u;  // o último verify que o lê já terminou
+        const uint32_t volta=pedido_->volta+1u;
+        uint8_t* staging_gpu=s.gpu;
+        uint8_t* quente=gpu_;
+        uint32_t volta32=volta,n32=uint32_t(n);
+        uint32_t* ids32=reinterpret_cast<uint32_t*>(ids_gpu);
+        uint32_t* slots32=reinterpret_cast<uint32_t*>(slots_gpu);
+        void* args[]={&staging_gpu,&pedido_gpu_,&volta32,&n32,&quente,&ids32,&slots32};
+        const uint32_t blocos=uint32_t((n*(LARGURA/16)+3*n+255)/256);
+        verificar(hipModuleLaunchKernel(gravar_adiado_,blocos,1,1,256,1,1,0,fluxo,args,nullptr),
+                  "hipModuleLaunchKernel of the deferred Engram write");
+        adiada_={true,idx,n,volta};
+        const hipError_t r=hipEventRecord(s.evento,fluxo);
+        if(r!=hipSuccess) { envenenado_=true;desistir_adiada(); }
+        verificar(r,"hipEventRecord of the Engram step write on the stream");
+        s.pendente=true;
+        ultimo_fluxo_pendente_=fluxo;
+    }
+    /**
+     * Entrega à GPU o passo da gravação adiada: lê as faltas, atualiza o diretório e publica o pedido.
+     *
+     * @param ids ids globais do passo, na quantidade de abrir_adiada
+     * @param n quantidade
+     * @param tabela tabela FP8 (fonte das faltas)
+     * @return void
+     * @throws std::runtime_error: sem gravação aberta, quantidade diferente ou os de preparar e do diretório; a GPU
+     *   continua esperando, e o chamador desiste (desistir_adiada)
+     */
+    void entregar_adiada(const int64_t* ids,size_t n,const TabelaPLE& tabela) {
+        if(!adiada_.aberta || adiada_.n!=n) throw std::runtime_error("hot tier: delivery without a matching deferred write");
+        EntradaStaging& s=anel_[adiada_.indice];
+        s.pendente=false;  // a gravação em voo é a que espera esta entrega: o staging está livre
+        PreparoResolver p;
+        std::vector<int32_t> slots(n);
+        try {
+            p=preparar_no_slot(ids,n,tabela,true,adiada_.indice);
+            efetivar_diretorio(p,ids,n,slots.data(),true);
+        } catch(...) { s.pendente=true;throw; }
+        s.pendente=true;++s.geracao;
+        proximo_slot_=(adiada_.indice+1)%anel_.size();
+        pedido_->faltas=uint32_t(p.ids_faltas.size());pedido_->tabela=p.inicio_tabela;
+        adiada_.aberta=false;
+        __atomic_store_n(&pedido_->volta,adiada_.volta,__ATOMIC_RELEASE);
+    }
+    /**
+     * Solta a GPU de uma gravação adiada que não vai ter entrega.
+     * @return void
+     * @throws Não lança.
+     * @llmdoc Envenena o nível quente: a tabela do passo fica com o que estiver no staging, e o que foi lançado atrás dela não
+     *   tem resultado válido. Sem gravação aberta não faz nada.
+     */
+    void desistir_adiada() noexcept {
+        if(!adiada_.aberta) return;
+        envenenado_=true;adiada_.aberta=false;
+        std::memset(anel_[adiada_.indice].host,0,adiada_.n*12);
+        pedido_->faltas=0;pedido_->tabela=0;
+        __atomic_store_n(&pedido_->volta,adiada_.volta,__ATOMIC_RELEASE);
+    }
+    /**
+     * Diz, com o lote já concluído, se a GPU desistiu de esperar a última gravação adiada.
+     * @return bool verdadeiro quando o que foi lançado atrás dela não vale e o passo tem de ser refeito
+     * @throws Não lança.
+     */
+    bool adiada_vencida() const noexcept { return __atomic_load_n(&pedido_->anulado,__ATOMIC_ACQUIRE)!=0u; }
+    /**
+     * Grava as linhas e a tabela da gravação adiada que venceu, com a entrega que chegou tarde.
+     *
+     * @param ids_gpu destino I64 [n] na GPU, o de abrir_adiada
+     * @param slots_gpu destino I32 [n] na GPU, o de abrir_adiada
+     * @param fluxo stream do consumidor
+     * @return void
+     * @throws std::runtime_error falha HIP (envenena)
+     * @llmdoc O staging e o diretório estão prontos desde a entrega; só falta a GPU copiar. Contrato do chamador: o lote da
+     *   gravação vencida terminou, e nenhum outro preparo veio no meio. Desfaz a anulação antes de lançar.
+     */
+    void regravar_adiada(int64_t* ids_gpu,int32_t* slots_gpu,hipStream_t fluxo) {
+        pedido_->anulado=0u;
+        lancar_gravacao(anel_[adiada_.indice],pedido_->faltas,adiada_.n,pedido_->tabela,ids_gpu,slots_gpu,fluxo);
+    }
+    /** @return const uint32_t* endereço GPU da marca de passo anulado, válido enquanto o nível quente existir */
+    const uint32_t* anulado_gpu() const noexcept { return &pedido_gpu_->anulado; }
     /** @llmdoc Fase 1 do resolver concluída sem mutar o diretório: faltas em ordem de id e linhas já no staging. */
     struct PreparoResolver {
         const int64_t* ids=nullptr;      ///< ids do passo planejado (identidade conferida no efetivar)
@@ -1196,7 +1352,7 @@ public:
     };
 
     /**
-     * Reserva o staging do pior caso de um preparo do prefill grande.
+     * Reserva o staging do pior caso do próximo preparo do prefill grande.
      * @param n ids do bloco
      * @param com_tabela a tabela do passo vai para a GPU
      * @return void
@@ -1205,21 +1361,22 @@ public:
     void reservar_preparo(size_t n,bool com_tabela) {
         if(envenenado_) throw std::runtime_error("hot tier poisoned by previous HIP failure: the directory is not reliable");
         if(n>=(1ull<<28)) throw std::runtime_error("hot tier: step beyond the write's u32 indices");
-        // Prefill grande usa exclusivamente slot 0 para não multiplicar pico de memória fixada por K.
-        reservar_staging_slot(0,(uint64_t(n)*(LARGURA+4)+15)/16*16+(com_tabela ? uint64_t(n)*12 : 0));
+        reservar_staging_slot(proximo_slot_,bytes_staging(n,com_tabela));
     }
 
     /**
-     * Fase 1 do resolver no staging do prefill grande (slot 0).
+     * Fase 1 do resolver no próximo lugar do anel, o que reservar_preparo reservou.
      * @param ids ids globais do bloco
      * @param n quantidade
      * @param tabela tabela FP8
      * @param com_tabela a tabela do passo vai para a GPU
      * @return PreparoResolver
      * @throws std::runtime_error os de preparar_no_slot
+     * @llmdoc efetivar_no_fluxo avança o anel. Num lugar só, a leitura de um sub-bloco esperaria a placa rodar a camada 0
+     *   de toda a chamada até a gravação do sub-bloco anterior.
      */
     PreparoResolver preparar(const int64_t* ids,size_t n,const TabelaPLE& tabela,bool com_tabela) {
-        return preparar_no_slot(ids,n,tabela,com_tabela,0);
+        return preparar_no_slot(ids,n,tabela,com_tabela,proximo_slot_);
     }
 
     /**
@@ -1257,11 +1414,26 @@ public:
                 if(mapa_[size_t(id)]==SEM_SLOT) p.ids_faltas.push_back(id);
             }
         } else {
-            std::vector<int64_t> distintos(ids,ids+n);
-            std::sort(distintos.begin(),distintos.end());
-            distintos.erase(std::unique(distintos.begin(),distintos.end()),distintos.end());
-            if(distintos.size()>cap_) throw std::runtime_error("hot tier smaller than the step's distinct rows");
-            for(const int64_t id:distintos) if(mapa_[size_t(id)]==SEM_SLOT) p.ids_faltas.push_back(id);
+            // Bloco do prefill: ids[token·CABECAS + cabeça], e cada cabeça tem a sua faixa contígua da tabela. Ordenar as
+            // cabeças em paralelo e juntá-las na ordem dá a mesma lista que ordenar o bloco inteiro.
+            if(n%CABECAS) throw std::runtime_error("hot tier: step ids are not rows of all heads");
+            std::array<std::vector<int64_t>,CABECAS> faltas;
+            std::array<size_t,CABECAS> quantos{};
+            auto planejar_cabeca=[&](size_t c) {
+                std::vector<int64_t> da_cabeca(n/CABECAS);
+                for(size_t j=0;j<da_cabeca.size();++j) da_cabeca[j]=ids[j*CABECAS+c];
+                std::sort(da_cabeca.begin(),da_cabeca.end());
+                da_cabeca.erase(std::unique(da_cabeca.begin(),da_cabeca.end()),da_cabeca.end());
+                quantos[c]=da_cabeca.size();
+                const auto& k=tabela.constantes();
+                if(da_cabeca.front()<k.deslocamentos[c] || da_cabeca.back()>=k.deslocamentos[c]+k.tamanhos[c])
+                    throw std::runtime_error("hot tier: id outside the rows of its head");
+                for(const int64_t id:da_cabeca) if(mapa_[size_t(id)]==SEM_SLOT) faltas[c].push_back(id);
+            };
+            tabela.executar_lotes(CABECAS,CABECAS-1,planejar_cabeca);
+            if(std::accumulate(quantos.begin(),quantos.end(),size_t(0))>cap_)
+                throw std::runtime_error("hot tier smaller than the step's distinct rows");
+            for(const auto& da_cabeca:faltas) p.ids_faltas.insert(p.ids_faltas.end(),da_cabeca.begin(),da_cabeca.end());
         }
         const size_t f=p.ids_faltas.size();
         p.inicio_tabela=(uint64_t(f)*(LARGURA+4)+15)/16*16;  // linhas [f][160], destinos u32 [f], tabela
@@ -1290,7 +1462,7 @@ public:
                                int32_t* slots_gpu,hipStream_t fluxo) {
         if((ids_gpu==nullptr)!=(slots_gpu==nullptr))
             throw std::runtime_error("hot tier: step table with only one of the destinations");
-        // No B4 (anel_.size() > 1), rotaciona o slot para eliminar hipEventSynchronize entre vagas.
+        // O anel tem sempre STAGINGS_PREFILL lugares ou mais: rotacionar evita esperar a gravação do passo anterior.
         const size_t idx=proximo_slot_;
         const auto p=preparar_no_slot(ids,n,tabela,ids_gpu!=nullptr,idx);
         efetivar_no_fluxo(p,ids,n,slots,ids_gpu,slots_gpu,fluxo);
@@ -1338,14 +1510,71 @@ public:
         if(algum_pendente && ultimo_fluxo_pendente_!=fluxo)
             throw std::runtime_error("hot tier: pending writes on another stream");
         concluir_slot(p.indice_staging);
-        const std::vector<int64_t>& ids_faltas=p.ids_faltas;
-        const size_t f=ids_faltas.size();
+        const size_t f=p.ids_faltas.size();
         const bool gravar=f || ids_gpu;
-        const uint64_t inicio_tabela=p.inicio_tabela;
         if(gravar && !slotSt.evento)
             verificar(hipEventCreateWithFlags(&slotSt.evento,hipEventDisableTiming),
                       "hipEventCreateWithFlags of the Engram write on the stream");
-        // Fase 2: efetivar o diretório (nada lança daqui até a gravação).
+        efetivar_diretorio(p,ids,n,slots,ids_gpu!=nullptr);
+        // Fase 3: um lançamento grava as linhas das faltas e a tabela do passo; falha HIP envenena.
+        if(gravar) {
+            lancar_gravacao(slotSt,uint32_t(f),n,p.inicio_tabela,ids_gpu,slots_gpu,fluxo);
+            proximo_slot_=(p.indice_staging+1)%anel_.size();
+        }
+    }
+
+private:
+    struct EntradaStaging;
+    /**
+     * Lança a gravação de um staging já pronto e marca o lugar do anel como pendente.
+     *
+     * @param s staging com as linhas em falta, os destinos e a tabela do passo
+     * @param faltas linhas em falta
+     * @param n ids do passo
+     * @param inicio_tabela byte da tabela do passo no staging
+     * @param ids_gpu destino I64 [n] na GPU, ou nullptr sem tabela do passo
+     * @param slots_gpu destino I32 [n] na GPU, nulo junto com ids_gpu
+     * @param fluxo stream do consumidor
+     * @return void
+     * @throws std::runtime_error falha HIP no lançamento ou no evento (envenena)
+     */
+    void lancar_gravacao(EntradaStaging& s,uint32_t faltas,size_t n,uint64_t inicio_tabela,int64_t* ids_gpu,int32_t* slots_gpu,
+                         hipStream_t fluxo) {
+        const uint64_t grupos=uint64_t(faltas)*(LARGURA/16)+(ids_gpu ? 3*uint64_t(n) : 0);
+        uint8_t* staging_gpu=s.gpu;
+        uint32_t n32=uint32_t(n);
+        unsigned long long tabela_bytes=inicio_tabela;
+        uint8_t* quente=gpu_;
+        uint32_t* ids32=reinterpret_cast<uint32_t*>(ids_gpu);
+        uint32_t* slots32=reinterpret_cast<uint32_t*>(slots_gpu);
+        void* args[]={&staging_gpu,&faltas,&n32,&tabela_bytes,&quente,&ids32,&slots32};
+        const uint32_t blocos=uint32_t(std::min<uint64_t>((grupos+255)/256,64));
+        hipError_t r=hipModuleLaunchKernel(gravar_,blocos,1,1,256,1,1,0,fluxo,args,nullptr);
+        if(r!=hipSuccess) envenenado_=true;
+        verificar(r,"hipModuleLaunchKernel of the Engram step write");
+        r=hipEventRecord(s.evento,fluxo);
+        if(r!=hipSuccess) envenenado_=true;
+        verificar(r,"hipEventRecord of the Engram step write on the stream");
+        s.pendente=true;
+        ++s.geracao;
+        ultimo_fluxo_pendente_=fluxo;
+    }
+    /**
+     * Efetiva no diretório o passo de um preparo e completa o staging com os destinos e a tabela do passo.
+     *
+     * @param p preparo dos mesmos ids, sem outro resolver no meio
+     * @param ids ids globais do passo
+     * @param n quantidade
+     * @param slots saída [n]: slot de cada id
+     * @param com_tabela a tabela do passo vai para a GPU
+     * @return void
+     * @throws std::runtime_error cauda do passo ou de um passo protegido (envenena: o diretório já mudou)
+     * @llmdoc A regra do LRU está em efetivar_no_fluxo. Só estado do HOST: quem chama lança ou solta a gravação.
+     */
+    void efetivar_diretorio(const PreparoResolver& p,const int64_t* ids,size_t n,int32_t* slots,bool com_tabela) {
+        EntradaStaging& slotSt=anel_[p.indice_staging];
+        const std::vector<int64_t>& ids_faltas=p.ids_faltas;
+        const size_t f=ids_faltas.size();
         ++passo_atual_;
         uint32_t* destinos=f ? reinterpret_cast<uint32_t*>(slotSt.host+uint64_t(f)*LARGURA) : nullptr;  // slot da linha j
         // 2a: todo acerto do passo é marcado e vai para a frente antes da primeira falta, para que nenhuma falta despeje
@@ -1377,35 +1606,24 @@ public:
             passo_[s]=passo_atual_; slots[i]=int32_t(s);
             destinos[std::lower_bound(ids_faltas.begin(),ids_faltas.end(),id)-ids_faltas.begin()]=s;
         }
-        if(ids_gpu) {
-            std::memcpy(slotSt.host+inicio_tabela,ids,n*8);
-            std::memcpy(slotSt.host+inicio_tabela+uint64_t(n)*8,slots,n*4);
-        }
-        // Fase 3: um lançamento grava as linhas das faltas e a tabela do passo; falha HIP envenena.
-        if(gravar) {
-            const uint64_t grupos=uint64_t(f)*(LARGURA/16)+(ids_gpu ? 3*uint64_t(n) : 0);
-            uint8_t* staging_gpu=slotSt.gpu;
-            uint32_t faltas32=uint32_t(f), n32=uint32_t(n);
-            unsigned long long tabela_bytes=inicio_tabela;
-            uint8_t* quente=gpu_;
-            uint32_t* ids32=reinterpret_cast<uint32_t*>(ids_gpu);
-            uint32_t* slots32=reinterpret_cast<uint32_t*>(slots_gpu);
-            void* args[]={&staging_gpu,&faltas32,&n32,&tabela_bytes,&quente,&ids32,&slots32};
-            const uint32_t blocos=uint32_t(std::min<uint64_t>((grupos+255)/256,64));
-            hipError_t r=hipModuleLaunchKernel(gravar_,blocos,1,1,256,1,1,0,fluxo,args,nullptr);
-            if(r!=hipSuccess) envenenado_=true;
-            verificar(r,"hipModuleLaunchKernel of the Engram step write");
-            r=hipEventRecord(slotSt.evento,fluxo);
-            if(r!=hipSuccess) envenenado_=true;
-            verificar(r,"hipEventRecord of the Engram step write on the stream");
-            slotSt.pendente=true;
-            ++slotSt.geracao;
-            ultimo_fluxo_pendente_=fluxo;
-            proximo_slot_=(p.indice_staging+1)%anel_.size();
+        if(com_tabela) {
+            std::memcpy(slotSt.host+p.inicio_tabela,ids,n*8);
+            std::memcpy(slotSt.host+p.inicio_tabela+uint64_t(n)*8,slots,n*4);
         }
     }
+    static constexpr size_t STAGINGS_PREFILL=4;      ///< sub-blocos cheios da maior chamada do prefill (8.192 tokens)
+    static constexpr uint32_t TOKENS_SUBBLOCO=2048;  ///< tokens do maior preparo do prefill
 
-private:
+    /**
+     * Bytes do staging de n ids no pior caso, com todas as linhas em falta.
+     * @param n ids do passo
+     * @param com_tabela a tabela do passo vai para a GPU
+     * @return uint64_t linhas e destinos, alinhados a 16, mais a tabela
+     */
+    static constexpr uint64_t bytes_staging(size_t n,bool com_tabela) {
+        return (uint64_t(n)*(LARGURA+4)+15)/16*16+(com_tabela ? uint64_t(n)*12 : 0);
+    }
+
     /** Um staging fixado e mapeado do anel, com o evento da última gravação que o lê. */
     struct EntradaStaging {
         uint8_t* host=nullptr;
@@ -1451,7 +1669,32 @@ private:
     uint32_t cabeca_=SEM_SLOT, cauda_=SEM_SLOT;  ///< mais recente e menos recente
     uint8_t* gpu_=nullptr;                       ///< banco da sessão
     hipFunction_t gravar_=nullptr;               ///< engram_gravar_passo (funcao_gravar_passo)
+    hipFunction_t gravar_adiado_=nullptr;        ///< engram_gravar_passo_adiado (funcao_gravar_passo_adiado)
+    /** Pedido que a GPU lê na gravação adiada, em memória do HOST coerente (mesma forma do Pedido do kernel). */
+    struct PedidoAdiado { uint32_t volta=0,faltas=0,anulado=0,reservado=0; uint64_t tabela=0; };
+    static constexpr size_t IDS_ADIADA_MAX=size_t(TOKENS_PASSO_MAX)*CABECAS;  ///< maior passo de uma gravação adiada
+    PedidoAdiado* pedido_=nullptr;               ///< memória do HOST
+    PedidoAdiado* pedido_gpu_=nullptr;           ///< a mesma memória, vista da GPU
+    /** Gravação adiada mais recente. */
+    struct GravacaoAdiada { bool aberta=false; size_t indice=0,n=0; uint32_t volta=0; } adiada_;
     uint64_t protegido_desde_=SEM_PASSO;         ///< passo mais antigo cujas linhas não podem perder o slot
+
+    /**
+     * Libera a memória fixada e os eventos que existirem.
+     * @return void
+     * @throws Não lança.
+     * @llmdoc Só o destrutor e o construtor que falha chamam, então o objeto não é usado depois. Sempre sincroniza os slots com
+     *   gravação pendente antes de liberar eventos e stagings.
+     */
+    void liberar() noexcept {
+        desistir_adiada();
+        for(auto& s : anel_) {
+            if(s.pendente && s.evento) (void)hipEventSynchronize(s.evento);
+            if(s.evento) (void)hipEventDestroy(s.evento);
+            if(s.host) (void)hipHostFree(s.host);
+        }
+        if(pedido_) (void)hipHostFree(pedido_);
+    }
 
     /**
      * Garante staging fixado e mapeado no slot `idx` do anel com pelo menos `bytes`.
@@ -1570,6 +1813,29 @@ inline void preparar_passo_no_fluxo(const TabelaPLE& tabela,NivelQuente& quente,
     const auto ids=ids_do_passo(tabela,tokens,total_tokens,inicios,requisicoes,contextos,eos,ids_gpu,slots_gpu);
     std::vector<int32_t> slots(ids.size());
     quente.resolver_no_fluxo(ids.data(),ids.size(),slots.data(),tabela,ids_gpu,slots_gpu,fluxo);
+}
+
+/**
+ * Entrega o passo da gravação adiada: ids n-gram, slots e linhas em falta.
+ *
+ * @param tabela tabela FP8
+ * @param quente nível quente com a gravação adiada aberta para estes tokens
+ * @param tokens tokens do passo
+ * @param total_tokens tokens do passo
+ * @param inicios [requisicoes + 1] início de cada requisição em tokens
+ * @param requisicoes requisições
+ * @param contextos [requisicoes][2] tokens anteriores (o mais antigo primeiro)
+ * @param eos token de fim de sequência
+ * @param ids_gpu destino I64 da tabela do passo (só conferido não nulo)
+ * @param slots_gpu destino I32 da tabela do passo (só conferido não nulo)
+ * @return void
+ * @throws std::runtime_error: os de ids_do_passo e os de NivelQuente::entregar_adiada
+ */
+inline void entregar_passo_adiado(const TabelaPLE& tabela,NivelQuente& quente,const int64_t* tokens,size_t total_tokens,
+                                  const int32_t* inicios,uint32_t requisicoes,const int64_t* contextos,int64_t eos,
+                                  const int64_t* ids_gpu,const int32_t* slots_gpu) {
+    const auto ids=ids_do_passo(tabela,tokens,total_tokens,inicios,requisicoes,contextos,eos,ids_gpu,slots_gpu);
+    quente.entregar_adiada(ids.data(),ids.size(),tabela);
 }
 
 }  // namespace megakernel::engram

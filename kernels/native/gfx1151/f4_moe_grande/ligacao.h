@@ -8,8 +8,9 @@
  * @package megakernel.native.gfx1151.f4_moe_grande
  * @llmdoc Não aloca memória e não sincroniza implicitamente: o chamador deve concluir antes de
  *   consumir/publicar a saída.
- *   A projeção do roteador do prefill varre os tokens em macro-blocos residentes no MALL (projetar_roteador) e absorve
- *   o gate do especialista compartilhado e a cópia FP16 permutada (projetar_compartilhado_copia_prefill); a cauda
+ *   A projeção do roteador do prefill varre os tokens em macro-blocos residentes no MALL (projetar_roteador), reparte
+ *   pesos e ativações pela LDS da CTA e absorve o gate do especialista compartilhado e a cópia FP16 permutada
+ *   (projetar_compartilhado_copia_prefill); a cauda
  *   (fechar_roteador_onda) executa candidato::cauda com uma onda por token só sobre os logits.
  */
 #pragma once
@@ -72,196 +73,101 @@ constexpr uint32_t LINHAS_ONDA_PREFILL = 8;
 constexpr uint32_t TOKENS_ONDA_PREFILL = 8;
 /** Acumuladores FP32 por lane (um por par linha × token da onda). */
 constexpr uint32_t ACUMULADORES_PREFILL = LINHAS_ONDA_PREFILL * TOKENS_ONDA_PREFILL;
-/** Ondas da CTA no eixo das linhas; as outras ondas repartem os tokens (2 × 2 com 128 threads). */
+/** Ondas da CTA no eixo das linhas; as outras ondas repartem os tokens. */
 constexpr uint32_t ONDAS_LINHAS_PREFILL = 2;
 /** Ondas da CTA no eixo dos tokens. */
-constexpr uint32_t ONDAS_TOKENS_PREFILL = TAMANHO_BLOCO / 32 / ONDAS_LINHAS_PREFILL;
+constexpr uint32_t ONDAS_TOKENS_PREFILL = 2;
+/** Ondas da CTA da projeção. */
+constexpr uint32_t ONDAS_ROTEADOR_PREFILL = ONDAS_LINHAS_PREFILL * ONDAS_TOKENS_PREFILL;
+/** Threads da CTA da projeção. */
+constexpr uint32_t TAMANHO_BLOCO_ROTEADOR = 32 * ONDAS_ROTEADOR_PREFILL;
 /** Linhas de W_gate por CTA (grupo de linhas). */
 constexpr uint32_t LINHAS_BLOCO_PREFILL = ONDAS_LINHAS_PREFILL * LINHAS_ONDA_PREFILL;
 /** Tokens por CTA (grupo de tokens, dentro de um ladrilho de 64). */
 constexpr uint32_t TOKENS_BLOCO_PREFILL = ONDAS_TOKENS_PREFILL * TOKENS_ONDA_PREFILL;
 /** Grupos de linhas de W_gate. */
 constexpr uint32_t GRUPOS_LINHAS_PREFILL = ROTEADOS / LINHAS_BLOCO_PREFILL;
-/** Grupos de linhas de W_gate mais 1 grupo extra por bloco de 16 tokens para gate compartilhado + cópia FP16. */
-constexpr uint32_t GRUPOS_LINHAS_TOTAIS_PREFILL = GRUPOS_LINHAS_PREFILL + 1;
-/** Grupos de tokens por ladrilho de 64 tokens. */
-constexpr uint32_t GRUPOS_TOKENS_LADRILHO_PREFILL = 64 / TOKENS_BLOCO_PREFILL;
-/** Grupos de tokens de um macro-bloco (128 × 16 = 2.048 tokens, <= 10,5 MB de h residentes nos 32 MB do MALL). */
-constexpr uint32_t MACRO_GRUPOS_TOKENS_PREFILL = 128;
-/** Grupos de linhas de uma faixa da grade: a faixa de W (128 linhas, 640 KB) fica no L2 enquanto os tokens passam. */
-constexpr uint32_t GRUPOS_FAIXA_PREFILL = 8;
-/** Palavras de 32 bits (2 BF16) por metade de carga b128: a posição c é lida em duas metades b64. */
-constexpr uint32_t PALAVRAS_METADE_PREFILL = 2;
-/** Cargas b128 por lane numa linha de 2560 BF16 (10 × 32 lanes × 8 elementos). */
+/** Grupos de tokens de um macro-bloco (2.048 tokens, <= 10,5 MB de h residentes nos 32 MB do MALL). */
+constexpr uint32_t MACRO_GRUPOS_TOKENS_PREFILL = 2048 / TOKENS_BLOCO_PREFILL;
+/** Grupos de linhas de uma faixa da grade: a faixa de W (128 linhas, até 640 KB) fica no L2 enquanto os tokens passam. */
+constexpr uint32_t GRUPOS_FAIXA_PREFILL = 128 / LINHAS_BLOCO_PREFILL;
+/** Cargas b128 por lane numa linha de BF16 (32 lanes × 8 elementos). */
 constexpr uint32_t CARGAS_LINHA_PREFILL = OCULTO / (32 * 8);
 /** Bytes de uma linha de W_gate ou de um token de h (BF16). */
 constexpr uint32_t BYTES_LINHA_PREFILL = OCULTO * 2;
-/** Ondas por SIMD pedidas ao alocador na projeção (teto de 1536/8 = 192 VGPRs), a ocupação da base final-10. */
+/** Ondas por SIMD pedidas ao alocador na projeção (teto de 1536/8 = 192 VGPRs). */
 constexpr uint32_t ONDAS_SIMD_ROTEADOR_PREFILL = 8;
-static_assert(TAMANHO_BLOCO / 32 == ONDAS_LINHAS_PREFILL * ONDAS_TOKENS_PREFILL && 64 % TOKENS_BLOCO_PREFILL == 0 &&
-              MACRO_GRUPOS_TOKENS_PREFILL % GRUPOS_TOKENS_LADRILHO_PREFILL == 0 &&
-              ROTEADOS % LINHAS_BLOCO_PREFILL == 0 && GRUPOS_LINHAS_PREFILL % GRUPOS_FAIXA_PREFILL == 0 &&
+/** Linhas de W_gate e tokens de h na LDS da CTA. */
+constexpr uint32_t ENTRADAS_LDS_PREFILL = LINHAS_BLOCO_PREFILL + TOKENS_BLOCO_PREFILL;
+/** Entradas da LDS que cada onda traz da memória global. */
+constexpr uint32_t ENTRADAS_ONDA_PREFILL = ENTRADAS_LDS_PREFILL / ONDAS_ROTEADOR_PREFILL;
+static_assert(64 % TOKENS_BLOCO_PREFILL == 0 && ROTEADOS % LINHAS_BLOCO_PREFILL == 0 &&
+              GRUPOS_LINHAS_PREFILL % GRUPOS_FAIXA_PREFILL == 0 && ENTRADAS_LDS_PREFILL % ONDAS_ROTEADOR_PREFILL == 0 &&
               ACUMULADORES_PREFILL == 64 && OCULTO % (32 * 8) == 0 && CARGAS_LINHA_PREFILL >= 1,
-              "prefill projection: 2x2 waves of 8x8, whole 64-token tile in groups and macro-blocks, whole ranges");
+              "prefill projection: waves of 8x8, whole 64-token tile in groups, whole ranges and whole rows per wave");
 
-/**
- * Grupos de tokens de 16 de todos os ladrilhos (o último ladrilho também conta 4 grupos).
- * @param tokens tokens do bloco
- * @return ladrilhos × GRUPOS_TOKENS_LADRILHO_PREFILL
- * @llmdoc Grupos além de m no último ladrilho existem na grade e saem sem trabalho.
- */
-__host__ __device__ constexpr uint32_t grupos_tokens_prefill(uint32_t tokens) {
-    return (tokens + 63) / 64 * GRUPOS_TOKENS_LADRILHO_PREFILL;
-}
+/** Uma carga b128 de cada entrada da CTA, com as metades b64 separadas: [metade][entrada][lane]. */
+using LDSRoteadorPrefill = uint2[2][ENTRADAS_LDS_PREFILL][32];
+/** Bloco de 32 registradores vizinhos em FP32. */
+typedef float Registradores32F __attribute__((ext_vector_type(32)));
+/** Bloco de 16 registradores vizinhos em FP32. */
+typedef float Registradores16F __attribute__((ext_vector_type(16)));
+/** Bloco de 32 registradores vizinhos de palavras BF16. */
+typedef uint32_t Registradores32U __attribute__((ext_vector_type(32)));
 
 /**
  * CTAs da grade 1D do projetar_roteador (projeção de W_gate + gate compartilhado e cópia FP16).
  * @param tokens tokens do bloco
- * @return GRUPOS_LINHAS_TOTAIS_PREFILL × grupos_tokens_prefill(tokens)
- * @llmdoc Usado pelo enfileirar_roteador; cada grupo de 16 tokens recebe GRUPOS_LINHAS_PREFILL CTAs de W_gate e 1 CTA
- *   de gate compartilhado + cópia FP16 dentro do mesmo macro-bloco de 2.048 tokens.
+ * @return (GRUPOS_LINHAS_PREFILL + 1) por grupo de TOKENS_BLOCO_PREFILL tokens
+ * @throws Não lança.
+ * @llmdoc Cada grupo de tokens recebe GRUPOS_LINHAS_PREFILL CTAs de W_gate e 1 CTA de gate compartilhado + cópia FP16.
  */
 __host__ __device__ constexpr uint32_t blocos_projecao_prefill(uint32_t tokens) {
-    return GRUPOS_LINHAS_TOTAIS_PREFILL * grupos_tokens_prefill(tokens);
+    return (tokens + TOKENS_BLOCO_PREFILL - 1) / TOKENS_BLOCO_PREFILL * (GRUPOS_LINHAS_PREFILL + 1);
 }
 
-/**
- * Elemento i (0..3) de uma metade b64 de carga b128 de BF16, estendido a FP32.
- * @param v metade (palavras x, y = elementos 4p..4p+3 da carga)
- * @param i posição na metade, constante depois do desenrolar
- * @return o mesmo operando FP32 de candidato::acumular_b128 (lo << 16 nos pares, hi & 0xffff0000 nos ímpares)
- * @llmdoc A extensão BF16 → FP32 é exata; só muda quantas vezes cada carga é estendida.
- */
-__device__ __forceinline__ float elemento_metade(const uint2& v, uint32_t i) {
-    const uint32_t palavra = (i >> 1) == 0 ? v.x : v.y;
-    return __uint_as_float((i & 1u) ? (palavra & 0xffff0000u) : (palavra << 16));
-}
+// Texto da soma de 8 × 8 em VOPD. Registradores fixos: acumuladores [linha][token] em v64..v127, metades b64 em v128..v159
+// e v160..v191 (linha ou token k em 2k e 2k + 1), elemento estendido em v46..v61 (8 pesos e 8 valores de h).
+// O par de fmaf perde ciclos quando um banco (índice módulo 4) tem três leituras: a base 46 deixa o h de cada par em
+// bancos diferentes dos acumuladores dele.
+// MK395_ROTEADOR_PARES: linhas J e J + 1 com todos os tokens do elemento.
+#define MK395_ROTEADOR_PARES(J)                                                                    \
+    ".irp t,0,2,4,6\n"                                                                             \
+    "v_dual_fmac_f32 v[64+8*" J "+\\t], v[46+" J "], v[54+\\t] :: v_dual_fmac_f32 v[73+8*" J "+\\t], v[47+" J "], v[55+\\t]\n" \
+    "v_dual_fmac_f32 v[72+8*" J "+\\t], v[47+" J "], v[54+\\t] :: v_dual_fmac_f32 v[65+8*" J "+\\t], v[46+" J "], v[55+\\t]\n" \
+    ".endr\n"
+// MK395_ROTEADOR_ELEMENTO: as 16 extensões BF16 → FP32 (OP) da palavra que começa em S e as 64 fmaf do elemento.
+#define MK395_ROTEADOR_ELEMENTO(OP, S)                                                             \
+    ".irp k,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n" OP ", v[" S "+2*\\k]\n.endr\n"                 \
+    MK395_ROTEADOR_PARES("0") MK395_ROTEADOR_PARES("2") MK395_ROTEADOR_PARES("4") MK395_ROTEADOR_PARES("6")
+// MK395_ROTEADOR_PALAVRA: elemento da parte baixa e depois o da parte alta (máscara em %7) da palavra em S.
+#define MK395_ROTEADOR_PALAVRA(S)                                                                  \
+    MK395_ROTEADOR_ELEMENTO("v_lshlrev_b32_e32 v[46+\\k], 16", S)                                   \
+    MK395_ROTEADOR_ELEMENTO("v_and_b32_e32 v[46+\\k], %7", S)
 
 /**
- * Cargas de uma metade da posição c: as 8 linhas de peso e os 8 tokens de h da onda.
- * @llmdoc Um dos dois jogos de registradores do laço de c em escores_prefill.
- */
-struct MetadeRoteadorPrefill {
-    uint2 peso[LINHAS_ONDA_PREFILL];
-    uint2 h[TOKENS_ONDA_PREFILL];
-};
-
-/**
- * Inícios (uniformes na onda) das 8 linhas de W_gate e dos 8 tokens de h da onda.
- * @llmdoc Base uniforme + deslocamento de 32 bits da lane: as cargas saem na forma global_load v, v_desl, s[base].
- */
-struct BasesRoteadorPrefill {
-    const unsigned char* peso[LINHAS_ONDA_PREFILL];
-    const unsigned char* h[TOKENS_ONDA_PREFILL];
-};
-
-/**
- * Carga b64 da global como leitura atômica relaxada de escopo de onda.
- * @param base início uniforme da linha ou do token
- * @param deslocamento bytes a partir da base (por lane), múltiplo de 16
- * @param parte 0 ou 8: metade do b128 (constante depois do desenrolar)
- * @return as duas palavras (x no endereço menor)
- * @llmdoc No gfx11 a leitura relaxada de escopo de onda é o mesmo global_load_b64, sem bits de cache. Ser atômica
- *   impede o InstCombine de juntar a carga do fim da volta com a do prólogo num load depois do phi (o que trazia o
- *   pedido da metade seguinte para o topo da volta, colado à espera vmcnt(0)). A parte entra como deslocamento à
- *   parte do ponteiro (imediato da instrução), não somada ao deslocamento de 32 bits da lane.
- */
-__device__ __forceinline__ uint2 carregar_b64_prefill(const unsigned char* base, uint32_t deslocamento, uint32_t parte) {
-    const unsigned char* endereco = base + deslocamento;
-    const unsigned long long v = __hip_atomic_load(reinterpret_cast<const unsigned long long*>(endereco + parte),
-                                                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WAVEFRONT);
-    return make_uint2(uint32_t(v), uint32_t(v >> 32));
-}
-
-/**
- * Pede as cargas b64 da metade `metade` (0..19) da linha: elementos 4·metade..4·metade+3 de cada lane.
- * @param destino jogo que recebe as cargas
- * @param bases inícios uniformes das linhas e dos tokens da onda
- * @param deslocamentoLane 16 × lane
- * @param metade índice da metade na linha: posição c = metade / 2, parte = metade % 2
+ * Acumula uma carga b128 (8 elementos) de 8 linhas de W_gate e 8 tokens de h nos 64 logits da onda.
+ * @param s0 acumuladores das linhas 0..3, [linha][token], atualizados
+ * @param s1 acumuladores das linhas 4..7, atualizados
+ * @param baixa metade b64 dos elementos 0..3: 8 linhas de peso e depois 8 tokens, duas palavras cada
+ * @param alta metade b64 dos elementos 4..7, no mesmo arranjo
  * @return void
- * @llmdoc Só cargas, sem espera: o consumo fica para depois da outra metade. O b64 da lane na metade (c, p) começa
- *   no byte 16·(32c + lane) + 8p da linha, o mesmo b128 de candidato::escores lido em duas vezes.
+ * @throws Não lança.
+ * @llmdoc 256 pares VOPD de fmaf e 128 extensões, com os registradores escolhidos à mão: o compilador deixa metade das
+ *   fmaf sem par e põe três operandos no mesmo banco. Por acumulador entram os elementos 0..7 em ordem, uma
+ *   fmaf(peso, h, s) por elemento: a mesma sequência de candidato::acumular_b128, logo os mesmos bits.
  */
-__device__ __forceinline__ void pedir_metade_prefill(MetadeRoteadorPrefill& destino, const BasesRoteadorPrefill& bases,
-                                                     uint32_t deslocamentoLane, uint32_t metade) {
-    const uint32_t deslocamento = deslocamentoLane + (metade >> 1) * 512, parte = (metade & 1u) * 8;
-#pragma unroll
-    for (uint32_t j = 0; j < LINHAS_ONDA_PREFILL; ++j)
-        destino.peso[j] = carregar_b64_prefill(bases.peso[j], deslocamento, parte);
-#pragma unroll
-    for (uint32_t t = 0; t < TOKENS_ONDA_PREFILL; ++t)
-        destino.h[t] = carregar_b64_prefill(bases.h[t], deslocamento, parte);
+__device__ __forceinline__ void acumular_carga_prefill(Registradores32F& s0, Registradores32F& s1,
+                                                       const Registradores32U& baixa, const Registradores32U& alta) {
+    Registradores16F estendidos;
+    asm(MK395_ROTEADOR_PALAVRA("128") MK395_ROTEADOR_PALAVRA("129")
+        MK395_ROTEADOR_PALAVRA("160") MK395_ROTEADOR_PALAVRA("161")
+        : "={v[64:95]}"(s0), "={v[96:127]}"(s1), "=&{v[46:61]}"(estendidos)
+        : "0"(s0), "1"(s1), "{v[128:159]}"(baixa), "{v[160:191]}"(alta), "s"(0xffff0000u));
 }
-
-/** Valores estendidos por elemento da metade: as 8 linhas de peso e depois os 8 tokens de h. */
-constexpr uint32_t VALORES_ELEMENTO_VAZAO = LINHAS_ONDA_PREFILL + TOKENS_ONDA_PREFILL;
-/** Elementos (BF16) de cada lane numa metade b64. */
-constexpr uint32_t ELEMENTOS_METADE_VAZAO = 2 * PALAVRAS_METADE_PREFILL;
-/** Grupos de ordem no fonte por elemento: cada grupo junta 2 quadras (8 fmaf) e 2 extensões do elemento seguinte. */
-constexpr uint32_t GRUPOS_ELEMENTO_VAZAO = 8;
-
-/**
- * Valor v (0..15) do elemento i da metade, estendido a FP32: v < 8 é a linha de peso v, v ≥ 8 é o token v − 8.
- * @param cargas jogo da metade
- * @param i elemento na metade (0..3), constante depois do desenrolar
- * @param v índice do valor, constante depois do desenrolar
- * @return o mesmo operando FP32 de elemento_metade
- * @llmdoc Só reorganiza qual extensão sai em qual ponto do escalonamento; a extensão é a de elemento_metade.
- */
-__device__ __forceinline__ float valor_elemento_vazao(const MetadeRoteadorPrefill& cargas, uint32_t i, uint32_t v) {
-    return v < LINHAS_ONDA_PREFILL ? elemento_metade(cargas.peso[v], i)
-                                   : elemento_metade(cargas.h[v - LINHAS_ONDA_PREFILL], i);
-}
-
-/**
- * Acumula uma metade nos 64 logits da onda, com a extensão do elemento seguinte intercalada às fmaf do atual.
- * @param s acumuladores [linha][token], atualizados
- * @param cargas jogo da metade
- * @return void
- * @llmdoc Os elementos i = 0..3 da metade entram em ordem; em cada um, as 16 quadras (2 linhas × 2 tokens, em ordem
- *   cruzada: fmaf vizinhas não dividem peso nem x; s[j][t] = fmaf(peso_j[i], h_t[i], s[j][t])) saem na mesma
- *   região de escalonamento que as 16 extensões (v_lshlrev/v_and) do elemento i + 1, com uma barreira só no fim do
- *   elemento (barreira por grupo de 8 fmaf deixa poucas parelhas sem conflito de banco e as fmaf saem simples). As extensões só existem no
- *   slot Y do VOPD; ao lado das fmaf, saem como
- *   v_dual_fmac :: v_dual_lshlrev/and em vez de instruções simples. Por acumulador, os elementos 8c+4p+i entram em
- *   ordem crescente de i, uma fmaf por elemento, e a metade p = 0 antes da 1: a mesma sequência de fmaf de
- *   candidato::acumular_b128. Os valores vivos são os de 2 elementos. Os 64 acumuladores são independentes entre si.
- */
-__device__ __forceinline__ void acumular_metade_vazao(float (&s)[LINHAS_ONDA_PREFILL][TOKENS_ONDA_PREFILL],
-                                                      const MetadeRoteadorPrefill& cargas) {
-    float atual[VALORES_ELEMENTO_VAZAO];
-#pragma unroll
-    for (uint32_t v = 0; v < VALORES_ELEMENTO_VAZAO; ++v) atual[v] = valor_elemento_vazao(cargas, 0, v);
-    __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-    for (uint32_t i = 0; i < ELEMENTOS_METADE_VAZAO; ++i) {
-        float seguinte[VALORES_ELEMENTO_VAZAO];
-        const float* peso = atual;
-        const float* x = atual + LINHAS_ONDA_PREFILL;
-#pragma unroll
-        for (uint32_t g = 0; g < GRUPOS_ELEMENTO_VAZAO; ++g) {
-            if (i + 1 < ELEMENTOS_METADE_VAZAO) {
-                seguinte[2 * g] = valor_elemento_vazao(cargas, i + 1, 2 * g);
-                seguinte[2 * g + 1] = valor_elemento_vazao(cargas, i + 1, 2 * g + 1);
-            }
-#pragma unroll
-            for (uint32_t k = 2 * g; k < 2 * g + 2; ++k) {
-                // quadra k na ordem cruzada: t em passos de 2 por fora, j em passos de 2 por dentro
-                const uint32_t t = 2 * (k / (LINHAS_ONDA_PREFILL / 2)), j = 2 * (k % (LINHAS_ONDA_PREFILL / 2));
-                s[j][t] = fmaf(peso[j], x[t], s[j][t]);
-                s[j + 1][t + 1] = fmaf(peso[j + 1], x[t + 1], s[j + 1][t + 1]);
-                s[j + 1][t] = fmaf(peso[j + 1], x[t], s[j + 1][t]);
-                s[j][t + 1] = fmaf(peso[j], x[t + 1], s[j][t + 1]);
-            }
-        }
-        __builtin_amdgcn_sched_barrier(0);
-        if (i + 1 < ELEMENTOS_METADE_VAZAO) {
-#pragma unroll
-            for (uint32_t v = 0; v < VALORES_ELEMENTO_VAZAO; ++v) atual[v] = seguinte[v];
-        }
-    }
-}
+#undef MK395_ROTEADOR_PALAVRA
+#undef MK395_ROTEADOR_ELEMENTO
+#undef MK395_ROTEADOR_PARES
 
 /**
  * Um passo da soma transposta: o par de lanes l, l ^ D junta grupos de D lanes em grupos de 2D.
@@ -270,10 +176,11 @@ __device__ __forceinline__ void acumular_metade_vazao(float (&s)[LINHAS_ONDA_PRE
  * @param v somas parciais da lane; depois do passo, v[0..N/2) válidos
  * @param lane lane da onda
  * @return void
+ * @throws Não lança.
  * @llmdoc A lane com o bit D apagado fica com v[q] e a com o bit aceso com v[q + N/2]; cada uma manda à parceira a
  *   metade que não fica. O nó novo é sempre (parcial do grupo de lanes mais baixo) + (parcial do grupo mais alto),
  *   o mesmo nó, com o mesmo operando à esquerda, que somar_grupo<32> forma na lane 0. A troca é a própria
- *   f3moe::trocar_xor<D> (DPP row_xmask ou v_permlanex16). Molde: a soma transposta da r58 (moe-resto-r1).
+ *   f3moe::trocar_xor<D> (DPP row_xmask ou v_permlanex16).
  */
 template <uint32_t D, uint32_t N>
 __device__ __forceinline__ void somar_transposto_passo(float (&v)[ACUMULADORES_PREFILL], uint32_t lane) {
@@ -288,72 +195,91 @@ __device__ __forceinline__ void somar_transposto_passo(float (&v)[ACUMULADORES_P
 }
 
 /**
- * Escores de 8 linhas × 8 tokens de uma onda, com reúso de h e do peso.
- * @param e entrada do ladrilho (h BF16 [m][2560], W_gate, trabalho com logits)
+ * Escores de LINHAS_BLOCO_PREFILL linhas × TOKENS_BLOCO_PREFILL tokens de uma CTA, 8 × 8 por onda.
+ * @param e entrada do ladrilho (h BF16 [m][OCULTO], W_gate, trabalho com logits)
  * @param m tokens do ladrilho (1..64)
- * @param t0 primeiro token da onda no ladrilho (< m)
- * @param r0 primeira linha de W_gate da onda
+ * @param t0 primeiro token da CTA no ladrilho (< m)
+ * @param r0 primeira linha de W_gate da CTA
+ * @param lds carga b128 corrente de todas as entradas da CTA
  * @return void
- * @llmdoc As 20 metades da linha (posição c = metade / 2) andam em dois jogos de registradores: a metade seguinte é pedida
- *   antes de acumular a atual (laço c = 0..8; a posição 9 fica fora dele e só pede a metade 19, sem reler nada).
- *   Por (linha, token) o acumulador começa em 0, recebe c = 0..9 em ordem e, em cada c,
- *   fmaf(peso, x, s) nos elementos 8c..8c+7 da lane na ordem de acumular_b128; depois a soma entre lanes forma os
- *   mesmos nós de f3moe::somar_grupo<32> (somar_transposto_passo, D = 1..16), e a lane l fica com os logits
- *   k = 2·inverso5(l) + {0, 1}, k = linha·8 + token: a mesma sequência de operações FP32 da F3, logo os mesmos bits.
- *   Tokens além de m leem o token m − 1 (endereço válido) e não gravam. Sem LDS e sem barreira. O acumulador de cada
- *   metade é acumular_metade_vazao.
+ * @throws Não lança.
+ * @llmdoc Cada linha de W_gate e cada token de h é lido da memória global por uma onda só e chega às outras pela LDS:
+ *   metade das leituras que as ondas fariam sozinhas. Na volta c, a onda pede a carga c + 1, passa a barreira (a carga
+ *   c está na LDS), copia a sua parte para os registradores, passa a segunda barreira (ninguém mais lê a LDS), soma a
+ *   carga c e grava a c + 1 por cima. Com um conjunto só na LDS cabem oito ondas por SIMD.
+ *   Por (linha, token) o acumulador começa em 0 e recebe os elementos 8c..8c + 7 da lane em ordem
+ *   (acumular_carga_prefill); depois a soma entre lanes forma os mesmos nós de f3moe::somar_grupo<32>
+ *   (somar_transposto_passo, D = 1..16), e a lane l fica com os logits k = 2·inverso5(l) + {0, 1}, k = linha·8 + token:
+ *   a mesma sequência de operações FP32 de candidato, logo os mesmos bits. Tokens além de m leem o token m − 1
+ *   (endereço válido) e não gravam.
  */
-__device__ __forceinline__ void escores_prefill(const ::roteador::EntradaRoteador& e, uint32_t m, uint32_t t0,
-                                                uint32_t r0) {
-    const uint32_t lane = threadIdx.x % 32, deslocamentoLane = 16 * lane;
-    float* lg = candidato::logits(e);
-    BasesRoteadorPrefill bases;
+__device__ __forceinline__ void escores_prefill(const ::roteador::EntradaRoteador& e, uint32_t m, uint32_t t0, uint32_t r0,
+                                                LDSRoteadorPrefill& lds) {
+    const uint32_t lane = threadIdx.x % 32, onda = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
+    const uint32_t minhas = onda * ENTRADAS_ONDA_PREFILL;
+    const unsigned char* bases[ENTRADAS_ONDA_PREFILL];
 #pragma unroll
-    for (uint32_t j = 0; j < LINHAS_ONDA_PREFILL; ++j)
-        // o min (sempre r0 + j, pois r0 ≤ ROTEADOS − 8) impede o compilador de juntar as 8 linhas numa base só com
-        // deslocamentos constantes de 5 120 B, fora do alcance do imediato, o que montava endereços de 64 bits em VGPR
-        bases.peso[j] = reinterpret_cast<const unsigned char*>(e.w_gate) +
-                        size_t(min(r0 + j, ROTEADOS - 1)) * BYTES_LINHA_PREFILL;
-#pragma unroll
-    for (uint32_t t = 0; t < TOKENS_ONDA_PREFILL; ++t)
-        bases.h[t] = reinterpret_cast<const unsigned char*>(e.h) + size_t(min(t0 + t, m - 1)) * BYTES_LINHA_PREFILL;
-    float s[LINHAS_ONDA_PREFILL][TOKENS_ONDA_PREFILL];
-#pragma unroll
-    for (uint32_t j = 0; j < LINHAS_ONDA_PREFILL; ++j)
-#pragma unroll
-        for (uint32_t t = 0; t < TOKENS_ONDA_PREFILL; ++t) s[j][t] = 0.f;
-    MetadeRoteadorPrefill primeira, segunda;
-    pedir_metade_prefill(primeira, bases, deslocamentoLane, 0);
-#pragma unroll 1
-    for (uint32_t c = 0; c + 1 < CARGAS_LINHA_PREFILL; ++c) {
-        pedir_metade_prefill(segunda, bases, deslocamentoLane, 2 * c + 1);
-        // barreira de escalonamento: o pedido fica antes das fmaf da outra metade (o escalonador o descia até a
-        // espera para poupar registradores)
-        __builtin_amdgcn_sched_barrier(0);
-        acumular_metade_vazao(s,primeira);
-        pedir_metade_prefill(primeira, bases, deslocamentoLane, 2 * c + 2);
-        __builtin_amdgcn_sched_barrier(0);
-        acumular_metade_vazao(s,segunda);
+    for (uint32_t i = 0; i < ENTRADAS_ONDA_PREFILL; ++i) {
+        const uint32_t k = minhas + i;
+        bases[i] = k < LINHAS_BLOCO_PREFILL
+            ? reinterpret_cast<const unsigned char*>(e.w_gate) + size_t(r0 + k) * BYTES_LINHA_PREFILL
+            : reinterpret_cast<const unsigned char*>(e.h) +
+                  size_t(min(t0 + k - LINHAS_BLOCO_PREFILL, m - 1)) * BYTES_LINHA_PREFILL;
     }
-    // última posição (c = 9) fora do laço: só a metade 19 a pedir, sem reler nenhuma metade
-    pedir_metade_prefill(segunda, bases, deslocamentoLane, 2 * CARGAS_LINHA_PREFILL - 1);
-    __builtin_amdgcn_sched_barrier(0);
-    acumular_metade_vazao(s,primeira);
-    __builtin_amdgcn_sched_barrier(0);
-    acumular_metade_vazao(s,segunda);
+    uint4 cargas[ENTRADAS_ONDA_PREFILL];
+    const auto pedir = [&](uint32_t c) __attribute__((always_inline)) {
+#pragma unroll
+        for (uint32_t i = 0; i < ENTRADAS_ONDA_PREFILL; ++i)
+            cargas[i] = *reinterpret_cast<const uint4*>(bases[i] + (16 * lane + 512 * c));
+    };
+    const auto repartir = [&]() __attribute__((always_inline)) {
+#pragma unroll
+        for (uint32_t i = 0; i < ENTRADAS_ONDA_PREFILL; ++i) {
+            lds[0][minhas + i][lane] = make_uint2(cargas[i].x, cargas[i].y);
+            lds[1][minhas + i][lane] = make_uint2(cargas[i].z, cargas[i].w);
+        }
+    };
+    const uint32_t linhaOnda = onda % ONDAS_LINHAS_PREFILL * LINHAS_ONDA_PREFILL;
+    const uint32_t tokenOnda = onda / ONDAS_LINHAS_PREFILL * TOKENS_ONDA_PREFILL;
+    const auto metade = [&](uint32_t parte) __attribute__((always_inline)) {
+        Registradores32U r;
+#pragma unroll
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint2 peso = lds[parte][linhaOnda + k][lane];
+            const uint2 h = lds[parte][LINHAS_BLOCO_PREFILL + tokenOnda + k][lane];
+            r[2 * k] = peso.x, r[2 * k + 1] = peso.y, r[16 + 2 * k] = h.x, r[17 + 2 * k] = h.y;
+        }
+        return r;
+    };
+    Registradores32F s0, s1;
+#pragma unroll
+    for (uint32_t i = 0; i < 32; ++i) s0[i] = s1[i] = 0.f;
+    pedir(0);
+    repartir();
+#pragma unroll 1
+    for (uint32_t c = 0; c < CARGAS_LINHA_PREFILL; ++c) {
+        if (c + 1 < CARGAS_LINHA_PREFILL) pedir(c + 1);
+        barreira_lds();
+        const Registradores32U baixa = metade(0), alta = metade(1);
+        barreira_lds();
+        acumular_carga_prefill(s0, s1, baixa, alta);
+        if (c + 1 < CARGAS_LINHA_PREFILL) repartir();
+    }
+    if (t0 + tokenOnda >= m) return;
     float v[ACUMULADORES_PREFILL];
 #pragma unroll
-    for (uint32_t i = 0; i < ACUMULADORES_PREFILL; ++i) v[i] = s[i / TOKENS_ONDA_PREFILL][i % TOKENS_ONDA_PREFILL];
+    for (uint32_t i = 0; i < ACUMULADORES_PREFILL; ++i) v[i] = i < 32 ? s0[i] : s1[i - 32];
     somar_transposto_passo<1, 64>(v, lane);
     somar_transposto_passo<2, 32>(v, lane);
     somar_transposto_passo<4, 16>(v, lane);
     somar_transposto_passo<8, 8>(v, lane);
     somar_transposto_passo<16, 4>(v, lane);
+    float* lg = candidato::logits(e);
     const uint32_t base = 2 * (__builtin_bitreverse32(lane) >> 27);
 #pragma unroll
     for (uint32_t q = 0; q < 2; ++q) {
-        const uint32_t k = base + q, linha = k / TOKENS_ONDA_PREFILL, token = t0 + k % TOKENS_ONDA_PREFILL;
-        if (token < m) lg[size_t(token) * ROTEADOS + r0 + linha] = v[q];
+        const uint32_t k = base + q, linha = k / TOKENS_ONDA_PREFILL, token = t0 + tokenOnda + k % TOKENS_ONDA_PREFILL;
+        if (token < m) lg[size_t(token) * ROTEADOS + r0 + linhaOnda + linha] = v[q];
     }
 }
 
@@ -372,14 +298,14 @@ __device__ __forceinline__ uint16_t* copia_ativacao_FP16(const Roteador& r) {
 }
 
 /**
- * Calcula a sigmoid do especialista compartilhado e grava a cópia FP16 permutada para até 16 tokens de um grupo.
+ * Calcula a sigmoid do especialista compartilhado e grava a cópia FP16 permutada dos tokens de um grupo.
  * @param r descritor do roteador
  * @param token0 índice global do primeiro token do grupo (< r.tokens, múltiplo de TOKENS_BLOCO_PREFILL)
  * @param m tokens válidos do grupo (1..TOKENS_BLOCO_PREFILL)
  * @return void
- * @llmdoc Executado pelo grupo de linha extra de projetar_roteador enquanto o macro-bloco de 2.048 tokens de h está
- *   quente no MALL. A linha de r.matriz_compartilhada é carregada uma vez nos registradores da onda e reutilizada nos
- *   até 4 tokens atribuídos à onda (j = onda, onda + 4, ...). Por token, a cadeia de CARGAS_LINHA_PREFILL cargas b128,
+ * @throws Não lança.
+ * @llmdoc A linha de r.matriz_compartilhada é carregada uma vez nos registradores da onda e reutilizada nos tokens
+ *   dela (j = onda, onda + ONDAS_ROTEADOR_PREFILL, ...). Por token, a cadeia de CARGAS_LINHA_PREFILL cargas b128,
  *   candidato::acumular_b128, converter_bloco, f3moe::somar_grupo<32> e 1/(1+expf(-acumulado)) é idêntica (δ = 0).
  */
 __device__ __forceinline__ void projetar_compartilhado_copia_prefill(const Roteador& r, uint32_t token0, uint32_t m) {
@@ -391,7 +317,7 @@ __device__ __forceinline__ void projetar_compartilhado_copia_prefill(const Rotea
     uint4 pesos_reg[CARGAS_LINHA_PREFILL];
 #pragma unroll
     for (uint32_t c = 0; c < CARGAS_LINHA_PREFILL; ++c) pesos_reg[c] = pesos[c * 32 + lane];
-    for (uint32_t j = onda; j < m; j += TAMANHO_BLOCO / 32) {
+    for (uint32_t j = onda; j < m; j += ONDAS_ROTEADOR_PREFILL) {
         const uint4* __restrict__ const x = reinterpret_cast<const uint4*>(base_x + size_t(token0 + j) * OCULTO);
         uint4* __restrict__ const copia = reinterpret_cast<uint4*>(base_copia + size_t(token0 + j) * PASSO_ATIVACAO_FP16);
         uint4 blocos[CARGAS_LINHA_PREFILL];
@@ -409,44 +335,36 @@ __device__ __forceinline__ void projetar_compartilhado_copia_prefill(const Rotea
 }
 
 /**
- * Projeta todos os ladrilhos de tokens em macro-blocos de 2.048 tokens, absorvendo gate compartilhado e cópia FP16.
+ * Projeta todos os ladrilhos de tokens em macro-blocos de 2.048 tokens, com o gate compartilhado e a cópia FP16.
  * @param r roteador com trabalho reservado
  * @return void
- * @llmdoc Grade blocos_projecao_prefill(tokens). Os grupos de 16 tokens são particionados em macro-blocos de até
- *   MACRO_GRUPOS_TOKENS_PREFILL (2.048 tokens, <= 10,5 MB de h residentes nos 32 MB do MALL). Dentro de cada
- *   macro-bloco, varrem-se primeiro as faixas de GRUPOS_FAIXA_PREFILL grupos de linhas de W_gate (128 linhas no L2
- *   enquanto os tokens do macro-bloco passam) e, em seguida, 1 CTA por grupo de 16 tokens que executa
- *   projetar_compartilhado_copia_prefill reutilizando h quente no MALL. Mesma cadeia FP32 por logit (escores_prefill)
- *   e por gate compartilhado (δ = 0), eliminando 3 releituras DRAM de h nas faixas de W_gate e a 5ª leitura na cauda.
+ * @throws Não lança.
+ * @llmdoc Grade blocos_projecao_prefill(tokens). Dentro de cada macro-bloco (h residente no MALL), varrem-se faixas de
+ *   GRUPOS_FAIXA_PREFILL grupos de linhas de W_gate, que ficam no L2 enquanto os tokens passam. Na primeira faixa, cada
+ *   grupo de tokens começa pela CTA de projetar_compartilhado_copia_prefill, que só usa a memória: ela corre ao lado das
+ *   projeções, que só usam a conta, e deixa o h do grupo no L2 para elas. Mesma cadeia FP32 por logit (escores_prefill)
+ *   e por gate compartilhado (δ = 0).
  */
-static __global__ __launch_bounds__(TAMANHO_BLOCO, ONDAS_SIMD_ROTEADOR_PREFILL) void projetar_roteador(Roteador r) {
-    const uint32_t totalGruposTokens = grupos_tokens_prefill(r.tokens);
-    const uint32_t ctasMacroCheio = MACRO_GRUPOS_TOKENS_PREFILL * GRUPOS_LINHAS_TOTAIS_PREFILL;
-    const uint32_t macro = blockIdx.x / ctasMacroCheio;
-    const uint32_t idxNoMacro = blockIdx.x % ctasMacroCheio;
-    const uint32_t gtBase = macro * MACRO_GRUPOS_TOKENS_PREFILL;
-    const uint32_t gtMacro = min(MACRO_GRUPOS_TOKENS_PREFILL, totalGruposTokens - gtBase);
-    const uint32_t ctasProjecaoMacro = gtMacro * GRUPOS_LINHAS_PREFILL;
-    if (idxNoMacro >= ctasProjecaoMacro) {
-        const uint32_t grupoTokens = gtBase + (idxNoMacro - ctasProjecaoMacro);
+static __global__ __launch_bounds__(TAMANHO_BLOCO_ROTEADOR, ONDAS_SIMD_ROTEADOR_PREFILL) void projetar_roteador(Roteador r) {
+    __shared__ LDSRoteadorPrefill lds;
+    constexpr uint32_t CTAS_MACRO = MACRO_GRUPOS_TOKENS_PREFILL * (GRUPOS_LINHAS_PREFILL + 1);
+    constexpr uint32_t CTAS_PRIMEIRA = GRUPOS_FAIXA_PREFILL + 1;  // por grupo de tokens: a cópia e a primeira faixa
+    const uint32_t primeiroGrupo = blockIdx.x / CTAS_MACRO * MACRO_GRUPOS_TOKENS_PREFILL, indice = blockIdx.x % CTAS_MACRO;
+    const uint32_t grupos = min(MACRO_GRUPOS_TOKENS_PREFILL,
+                                (r.tokens + TOKENS_BLOCO_PREFILL - 1) / TOKENS_BLOCO_PREFILL - primeiroGrupo);
+    uint32_t grupoTokens = primeiroGrupo + indice / CTAS_PRIMEIRA, grupoLinhas = indice % CTAS_PRIMEIRA - 1;
+    if (indice >= grupos * CTAS_PRIMEIRA) {
+        const uint32_t resto = indice - grupos * CTAS_PRIMEIRA, porFaixa = grupos * GRUPOS_FAIXA_PREFILL;
+        grupoTokens = primeiroGrupo + resto % porFaixa / GRUPOS_FAIXA_PREFILL;
+        grupoLinhas = (1 + resto / porFaixa) * GRUPOS_FAIXA_PREFILL + resto % GRUPOS_FAIXA_PREFILL;
+    } else if (indice % CTAS_PRIMEIRA == 0) {
         const uint32_t token0 = grupoTokens * TOKENS_BLOCO_PREFILL;
-        if (token0 >= r.tokens) return;
-        const uint32_t mGrupo = min(TOKENS_BLOCO_PREFILL, r.tokens - token0);
-        projetar_compartilhado_copia_prefill(r, token0, mGrupo);
+        projetar_compartilhado_copia_prefill(r, token0, min(TOKENS_BLOCO_PREFILL, r.tokens - token0));
         return;
     }
-    const uint32_t porFaixa = GRUPOS_FAIXA_PREFILL * gtMacro;
-    const uint32_t faixa = idxNoMacro / porFaixa, resto = idxNoMacro % porFaixa;
-    const uint32_t grupoTokens = gtBase + resto / GRUPOS_FAIXA_PREFILL;
-    const uint32_t grupoLinhas = faixa * GRUPOS_FAIXA_PREFILL + resto % GRUPOS_FAIXA_PREFILL;
-    const uint32_t ladrilho = grupoTokens / GRUPOS_TOKENS_LADRILHO_PREFILL;
-    const uint32_t m = min(64u, r.tokens - ladrilho * 64);
-    const uint32_t onda = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
-    const uint32_t t0 = grupoTokens % GRUPOS_TOKENS_LADRILHO_PREFILL * TOKENS_BLOCO_PREFILL +
-                        onda / ONDAS_LINHAS_PREFILL * TOKENS_ONDA_PREFILL;
-    if (t0 >= m) return;
-    const uint32_t r0 = grupoLinhas * LINHAS_BLOCO_PREFILL + onda % ONDAS_LINHAS_PREFILL * LINHAS_ONDA_PREFILL;
-    escores_prefill(entrada_ladrilho(r, ladrilho), m, t0, r0);
+    const uint32_t token0 = grupoTokens * TOKENS_BLOCO_PREFILL, ladrilho = token0 / 64;
+    escores_prefill(entrada_ladrilho(r, ladrilho), min(64u, r.tokens - ladrilho * 64), token0 % 64,
+                    grupoLinhas * LINHAS_BLOCO_PREFILL, lds);
 }
 
 /** Tokens por CTA da cauda por onda: um por onda; divide 64, então o grupo nunca cruza ladrilhos. */
@@ -500,7 +418,7 @@ inline void enfileirar_roteador(Roteador r, hipStream_t fluxo) {
     exigir_ponteiro(r.indices,4); exigir_ponteiro(r.pesos,4); exigir_ponteiro(r.compartilhado,4);
     exigir_ponteiro(r.trabalho,16);
     if(r.bytes_trabalho < o.trabalho_roteador) throw std::invalid_argument("Large MoE: insufficient router work");
-    hipLaunchKernelGGL(projetar_roteador,dim3(blocos_projecao_prefill(r.tokens)),dim3(TAMANHO_BLOCO),0,fluxo,r);
+    hipLaunchKernelGGL(projetar_roteador,dim3(blocos_projecao_prefill(r.tokens)),dim3(TAMANHO_BLOCO_ROTEADOR),0,fluxo,r);
     exigir_HIP(hipGetLastError());
     const uint32_t grupos = (r.tokens+TOKENS_GRUPO_CAUDA-1)/TOKENS_GRUPO_CAUDA;
     hipLaunchKernelGGL(fechar_roteador_onda,dim3(grupos),dim3(TAMANHO_BLOCO),0,fluxo,r);
@@ -623,6 +541,8 @@ inline void enfileirar_agrupamento_segmentos(Entrada e, Agrupamento a, hipStream
     const Dimensoes d = exigir_agrupamento(e,a);
     if(a.capacidade_faixas < capacidade_faixas_segmentos(e.tokens, tokensSegmento))
         throw std::invalid_argument("Large MoE: range capacity smaller than the segmented CSR's");
+    if((e.tokens - 1) / tokensSegmento >= SEGMENTOS_MAXIMOS)
+        throw std::invalid_argument("Large MoE: too many CSR segments");
     hipLaunchKernelGGL(contar_rotas,dim3(d.grupos),dim3(TAMANHO_BLOCO),0,fluxo,e,a); exigir_HIP(hipGetLastError());
     hipLaunchKernelGGL(prefixar_grupos_preparar_faixas_segmentos,dim3(1),dim3(TAMANHO_BLOCO_FAIXAS),0,fluxo,e,a,
         tokensSegmento / TOKENS_POR_GRUPO);
@@ -721,6 +641,24 @@ inline GradeAritmetica obter_grade_aritmetica() {
 }
 
 /**
+ * Aponta o bilhete e a lista de faixas da porta para o trecho livre das parcelas.
+ * @param tokens tokens do bloco
+ * @param s saídas com as parcelas reservadas
+ * @param a agrupamento, com a capacidade de faixas; recebe bilhete_porta e faixas_porta
+ * @return void
+ * @throws std::invalid_argument se a lista não couber antes da cópia FP16 da entrada
+ * @llmdoc Os dois são gravados pela CSR (dispersar_rotas e prefixar_grupos_preparar_faixas) e lidos só pela porta.
+ */
+inline void ligar_controle_porta(uint32_t tokens, const Saidas& s, Agrupamento& a) {
+    const size_t lista = deslocamento_faixas_porta(tokens);
+    if(lista * sizeof(float) + size_t(a.capacidade_faixas) * sizeof(FaixaEspecialista) > deslocamento_ativacao_FP16(tokens))
+        throw std::invalid_argument("Large MoE: gate range list overlaps the FP16 copy of the input");
+    a.bilhete_porta = reinterpret_cast<uint32_t*>(
+        s.parcelas + deslocamento_contadores_acumulador(tokens)) + size_t(tokens) * BLOCOS_ACUMULADOR + 1u;
+    a.faixas_porta = reinterpret_cast<FaixaEspecialista*>(s.parcelas + lista);
+}
+
+/**
  * Enfileira porta/expansão e redução GPU sobre a CSR já enfileirada.
  * @param e entradas do bloco
  * @param a CSR produzida por enfileirar_agrupamento
@@ -730,7 +668,8 @@ inline GradeAritmetica obter_grade_aritmetica() {
  * @return void
  * @throws std::invalid_argument em ponteiro fora do contrato
  * @throws std::runtime_error em falha HIP de lançamento ou de leitura dos atributos
- * @llmdoc Porta e redução calculam K completo numa CTA por item, sem mudar a ordem das somas.
+ * @llmdoc Porta e redução calculam K completo numa CTA por item, sem mudar a ordem das somas. A porta recebe a lista
+ *   de faixas própria (faixas_porta); a redução, a lista por especialista crescente.
  *   Confere antes de lançar o acumulador que o lançador escolheu (exigir_acumulador_reducao).
  */
 inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, hipStream_t fluxo) {
@@ -738,7 +677,10 @@ inline void enfileirar_aritmetica(Entrada e, Agrupamento a, Bancos b, Saidas s, 
     exigir_aritmetica(b,s);
     exigir_acumulador_reducao(e,a,s);
     exigir_ponteiro(a.bilhete_porta,4);
-    hipLaunchKernelGGL(calcular_porta_expansao,dim3(grade.portaExpansao),dim3(TAMANHO_BLOCO_PORTA),0,fluxo,e,a,b,s);
+    exigir_ponteiro(a.faixas_porta,16);
+    Agrupamento porta = a;
+    porta.faixas = a.faixas_porta;
+    hipLaunchKernelGGL(calcular_porta_expansao,dim3(grade.portaExpansao),dim3(TAMANHO_BLOCO_PORTA),0,fluxo,e,porta,b,s);
     exigir_HIP(hipGetLastError());
     hipLaunchKernelGGL(calcular_reducao,dim3(grade.reducao),dim3(TAMANHO_BLOCO_REDUCAO),0,fluxo,a,b,s);
     exigir_HIP(hipGetLastError());
@@ -766,8 +708,7 @@ inline void enfileirar_sem_combinacao(Entrada e, Agrupamento a, Bancos b, Saidas
     (void)exigir_agrupamento(e,a);
     exigir_aritmetica(b,s);
     (void)obter_grade_aritmetica();
-    a.bilhete_porta = reinterpret_cast<uint32_t*>(
-        s.parcelas + deslocamento_contadores_acumulador(e.tokens)) + size_t(e.tokens) * BLOCOS_ACUMULADOR + 1u;
+    ligar_controle_porta(e.tokens,s,a);
     enfileirar_agrupamento(e,a,fluxo);
     enfileirar_aritmetica(e,a,b,s,fluxo);
 }
@@ -813,8 +754,7 @@ inline void enfileirar_sem_combinacao_segmentos(Entrada e, Agrupamento a, Bancos
     (void)exigir_agrupamento(e,a);
     exigir_aritmetica(b,s);
     (void)obter_grade_aritmetica();
-    a.bilhete_porta = reinterpret_cast<uint32_t*>(
-        s.parcelas + deslocamento_contadores_acumulador(e.tokens)) + size_t(e.tokens) * BLOCOS_ACUMULADOR + 1u;
+    ligar_controle_porta(e.tokens,s,a);
     enfileirar_agrupamento_segmentos(e,a,fluxo,tokensSegmento);
     enfileirar_aritmetica(e,a,b,s,fluxo);
 }

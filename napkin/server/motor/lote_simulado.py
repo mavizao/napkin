@@ -11,9 +11,9 @@ Responsabilidades:
   justaposto, que os testes conferem comparando lote e lote 1.
 - Prefixo por vaga (o HOST com `lote_prefixo_reaproveitado=vaga`): prontidão com ` prefixo=vaga` no fim
   (`linha_prontidao`), `entrar ... reaproveitar=<G> fnv=<hex>` conferido contra o prefixo guardado na vaga (recusa limpa
-  com G ou fnv divergentes), plano de toda requisição pelo `plano_prefill_reaproveitado` (linha cortada na guarda),
-  prefixo guardado depois da linha `bloco` que termina na guarda e descartado quando a primeira linha de uma
-  requisição de base 0 é aceita.
+  com G ou fnv divergentes), plano de toda requisição pelo `plano_prefill_reaproveitado`, prefixo guardado depois da
+  linha `bloco` que termina na guarda ou passa por ela e descartado quando a primeira linha de uma requisição de base 0
+  é aceita.
 - Com `respostas` (dublê dos testes), a resposta de uma sequência pode ser fixada por uma função do prompt, para o
   motor real em lote dos testes gerar um texto escolhido (por exemplo `<tool_call>`); continua função só do prompt.
 - Com `imagem_linhas_max` (o HOST da V3 com `imagem_linhas_max=<N>` no argv; referência em Python do contrato de
@@ -644,7 +644,7 @@ class ResidenteLoteSimulado:
             estado["semente"] = semente_da_sequencia(estado["prompt"])
             estado["resposta"] = self._resposta(estado["prompt"])
         if len(tokens) > 1:
-            self._publicar("engram_leitura_linhas requisicao=0 posicao=%d faltas=%d fatias=16 seq=%d"
+            self._publicar("engram_leitura_linhas requisicao=0 posicao=%d faltas=%d lotes=16 seq=%d"
                            % (posicao, faltas_simuladas(semente_da_sequencia(tokens), posicao), vaga))
         if not completo and partes[0] == "bloco":
             return "argmax %d 1" % vaga

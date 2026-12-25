@@ -38,6 +38,7 @@ def test_fronteira_absoluta_do_ngram():
     assert recibo["error"] is None
     assert [(p["start"], p["end"]) for p in recibo["per_chunk"]] == [(2, 5)]
     ids = sorted({r for i in (2, 3, 4) for r in engram.ids_ngram_token(constantes, *tokens[i-2:i+1], eos=0)})
-    mapa.faixas.assert_called_once_with(ids)
+    mapa.faixas.assert_called_once()
+    assert mapa.faixas.call_args.args[0].tolist() == ids
     with pytest.raises(ValueError, match="suffix"):
         aquecedor.iniciar(tokens, [5], base=2)

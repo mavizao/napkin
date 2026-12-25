@@ -8,7 +8,7 @@ Responsabilidades:
   contexto {EOS, EOS} antes do token 0, que é o `contexto_` inicial da requisição no modo serve).
 - Converter os ids em faixas de páginas de 4 KiB dos shards e pedir essas páginas ao sistema, sem copiar nada:
   `PrefetchVirtualMemory` sobre uma vista só leitura no Windows (o mesmo pedido de `TabelaPLE::pre_carregar`) e
-  `posix_fadvise(WILLNEED)` fora dele, em até 64 fatias paralelas com prioridade abaixo do normal.
+  `posix_fadvise(WILLNEED)` fora dele, em até 16 fatias paralelas com prioridade abaixo do normal.
 - Conduzir, numa thread por requisição, o pré-aquecimento pedaço a pedaço: o pedaço i só começa quando o servidor
   libera, ao enviar a linha do pedaço i − ADIANTE_PEDACOS (ou na abertura, para os pedaços 0..ADIANTE_PEDACOS), e
   devolver um recibo por pedaço.
@@ -34,9 +34,14 @@ from __future__ import annotations
 import json
 import os
 import struct
+import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
 
 CABECAS = 16
 CABECAS_POR_ORDEM = 8
@@ -46,7 +51,8 @@ PAGINA = 4096
 PREFIXO = "model.language_model.layers.1.ple.ple_embedding."
 CABECALHO_MAXIMO = 64 << 20
 MASCARA_64 = (1 << 64) - 1
-FATIAS_MAXIMAS = 64
+TOKENS_SUBBLOCO = 2048
+FATIAS_MAXIMAS = 16
 FAIXAS_MINIMAS_POR_FATIA = 256
 # @llmdoc Pedaços pré-aquecidos à frente do pedaço que a GPU está rodando. Com 1, na abertura da troca os pedaços 0 e 1
 #   são liberados (o preparo da troca, de 16 a 30 s [M, SERVIDOR-HTTP-1170], cobre os dois) e, ao enviar a linha do
@@ -87,6 +93,28 @@ class ConstantesPLE:
         self.linhas = linhas
 
 
+def pode_preaquecer(pasta: str | os.PathLike) -> bool:
+    """Diz se há o que pré-aquecer: o checkpoint tem a tabela n-gram da PLE e o NumPy está instalado.
+
+    @param pasta pasta do checkpoint.
+    @return bool falso no Mistral 5, que não tem Engram, em pasta sem índice, que o motor recusa ao carregar, e sem NumPy.
+    @throws OSError índice ilegível.
+    @llmdoc Procura o nome do shard 0 no texto do índice, sem interpretar o JSON. O NumPy só é importado nos modelos com a
+            tabela, e aqui, para o caminho de texto carregar sem ele. Sem NumPy, avisa no stderr: o motor lê as mesmas
+            linhas sozinho, só que mais tarde.
+    """
+    indice = Path(pasta) / "model.safetensors.index.json"
+    if not indice.is_file() or PREFIXO + "ngram_embedding.shard_0.weight" not in indice.read_text(encoding="utf-8"):
+        return False
+    try:
+        import numpy  # noqa: F401
+    except ImportError as erro:
+        print("napkin: Engram prewarm is off because NumPy cannot be imported (%s); long new prompts may start slower"
+              % erro, file=sys.stderr, flush=True)
+        return False
+    return True
+
+
 def _com_sinal(valor: int) -> int:
     """Lê 64 bits sem sinal como inteiro com sinal (complemento de dois).
 
@@ -113,7 +141,7 @@ def ids_ngram_token(k: ConstantesPLE, anterior2: int, anterior1: int, token: int
             deslocamento. Quando anterior1 é EOS, o termo de ordem 1 já vale EOS·m1, como no HOST.
     """
     if token < 0 or anterior1 < 0 or anterior2 < 0:
-        raise ValueError("token n-gram negativo")
+        raise ValueError("negative n-gram token")
     m0, m1, m2 = (m & MASCARA_64 for m in k.multiplicadores)
     misto = (token * m0) & MASCARA_64
     misto ^= (anterior1 * m1) & MASCARA_64
@@ -126,7 +154,7 @@ def ids_ngram_token(k: ConstantesPLE, anterior2: int, anterior1: int, token: int
     return ids
 
 
-def ids_ngram_trecho(k: ConstantesPLE, tokens: list[int], inicio: int, fim: int, eos: int) -> list[int]:
+def ids_ngram_trecho(k: ConstantesPLE, tokens: list[int], inicio: int, fim: int, eos: int) -> np.ndarray:
     """Ids n-gram distintos, em ordem crescente, dos tokens [inicio, fim) do prompt.
 
     @param k constantes do hash.
@@ -134,19 +162,30 @@ def ids_ngram_trecho(k: ConstantesPLE, tokens: list[int], inicio: int, fim: int,
     @param inicio primeiro token do trecho.
     @param fim um depois do último token do trecho.
     @param eos token que interrompe o n-grama.
-    @return list[int] ids distintos ordenados.
-    @throws ValueError trecho vazio ou fora do prompt; os de ids_ngram_token.
-    @llmdoc Os anteriores vêm do próprio prompt; antes do token 0 o contexto é {EOS, EOS}, o `contexto_` com que o
-            modo serve abre a requisição (modo_serve.h). Como os ids de uma posição só dependem dela e das duas
-            anteriores, o resultado é o mesmo da partição do HOST em linhas, sub-blocos e recortes de 64.
+    @return np.ndarray ids I64 distintos ordenados.
+    @throws ValueError trecho vazio ou fora do prompt, ou token negativo.
+    @llmdoc A conta de ids_ngram_token no trecho inteiro de uma vez: em Python puro, um bloco de 2.048 tokens prenderia o
+            GIL por dezenas de ms, enquanto as outras vagas decodificam. Os anteriores vêm do próprio prompt; antes do
+            token 0 o contexto é {EOS, EOS}, o `contexto_` com que o modo serve abre a requisição (modo_serve.h). Como os
+            ids de uma posição só dependem dela e das duas anteriores, o resultado é o mesmo da partição do HOST em
+            linhas, sub-blocos e recortes de 64.
     """
+    import numpy as np
+
     if not 0 <= inicio < fim <= len(tokens):
         raise ValueError("n-gram span outside the prompt: [%d, %d) of %d" % (inicio, fim, len(tokens)))
-    distintos = set()
-    for j in range(inicio, fim):
-        distintos.update(ids_ngram_token(k, tokens[j - 2] if j >= 2 else eos, tokens[j - 1] if j >= 1 else eos,
-                                         tokens[j], eos))
-    return sorted(distintos)
+    trecho = np.array([eos] * max(0, 2 - inicio) + tokens[max(0, inicio - 2):fim], dtype=np.int64)
+    if trecho.min() < 0:
+        raise ValueError("negative n-gram token")
+    anterior2, anterior1, token = (trecho[d:d + fim - inicio].astype(np.uint64) for d in range(3))
+    m0, m1, m2 = (np.uint64(m & MASCARA_64) for m in k.multiplicadores)
+    tamanhos, deslocamentos = np.array(k.tamanhos, np.int64), np.array(k.deslocamentos, np.int64)
+    bigrama = token * m0 ^ anterior1 * m1
+    vivo = (anterior1 != eos) & (anterior2 != eos)
+    trigrama = bigrama ^ np.where(vivo, anterior2, np.uint64(eos)) * m2
+    ids = [misto.view(np.int64)[:, None] % tamanhos[parte] + deslocamentos[parte]
+           for misto, parte in ((bigrama, slice(CABECAS_POR_ORDEM)), (trigrama, slice(CABECAS_POR_ORDEM, CABECAS)))]
+    return np.unique(np.concatenate(ids, axis=None))
 
 
 def ler_cabecalho_shard(caminho: Path) -> dict:
@@ -303,30 +342,31 @@ class MapaTabelaPLE:
         arquivo, inicio, _ = self.shards[shard]
         return arquivo, inicio + linha * self.largura
 
-    def faixas(self, ids: list[int]) -> tuple[list[tuple[int, int, int]], int]:
+    def faixas(self, ids: np.ndarray) -> tuple[np.ndarray, int]:
         """Faixas de páginas de 4 KiB que contêm as linhas dos ids.
 
-        @param ids ids globais.
-        @return tuple (lista de (arquivo, deslocamento da primeira página, bytes) em ordem, total de páginas distintas).
-        @throws ValueError os de localizar.
+        @param ids ids globais (I64).
+        @return tuple (I64 [faixas][3] de arquivo, deslocamento da primeira página e bytes, em ordem; páginas distintas).
+        @throws ValueError id fora das linhas lógicas ou além do shard, como em localizar.
         @llmdoc Uma linha de `self.largura` bytes que cruza bordas de página leva todas as páginas abrangidas, como em
                 `TabelaPLE::pre_carregar`; páginas repetidas saem uma vez e páginas vizinhas do mesmo arquivo viram uma
                 faixa só.
         """
-        paginas = set()
-        for identificador in ids:
-            arquivo, deslocamento = self.localizar(identificador)
-            primeira = deslocamento // PAGINA
-            ultima = (deslocamento + self.largura - 1) // PAGINA
-            for pagina in range(primeira, ultima + 1):
-                paginas.add((arquivo, pagina))
-        faixas = []
-        for arquivo, pagina in sorted(paginas):
-            if faixas and faixas[-1][0] == arquivo and faixas[-1][1] + faixas[-1][2] == pagina:
-                faixas[-1][2] += 1
-            else:
-                faixas.append([arquivo, pagina, 1])
-        return [(a, p * PAGINA, n * PAGINA) for a, p, n in faixas], len(paginas)
+        import numpy as np
+
+        ids = np.asarray(ids, np.int64)
+        for extremo in (ids.min(), ids.max()):
+            self.localizar(int(extremo))
+        arquivo, inicio, _ = np.array(self.shards, np.int64)[ids // self.linhas_shard].T
+        deslocamento = inicio + ids % self.linhas_shard * self.largura
+        primeira, ultima = deslocamento // PAGINA, (deslocamento + self.largura - 1) // PAGINA
+        # Arquivo nos bits altos, com um vão entre arquivos: páginas de arquivos diferentes nunca são vizinhas.
+        chaves = np.unique(np.concatenate([(arquivo << 40 | primeira + d)[primeira + d <= ultima]
+                                           for d in range(int((ultima - primeira).max()) + 1)]))
+        comecos = np.flatnonzero(np.diff(chaves, prepend=-2) != 1)
+        quantidades = np.diff(comecos, append=len(chaves))
+        faixas = np.stack([chaves[comecos] >> 40, (chaves[comecos] & (1 << 40) - 1) * PAGINA, quantidades * PAGINA], 1)
+        return faixas, len(chaves)
 
 
 class PedidoPaginasWin32:
@@ -413,18 +453,20 @@ class PedidoPaginasWin32:
         if not self._api.SetThreadPriority(self._api.GetCurrentThread(), -1):
             raise OSError(self._ctypes.get_last_error(), "SetThreadPriority")
 
-    def pedir(self, faixas: list[tuple[int, int, int]]) -> int:
+    def pedir(self, faixas: np.ndarray) -> int:
         """Pede ao sistema as páginas das faixas numa chamada só.
 
-        @param faixas (arquivo, deslocamento, bytes).
+        @param faixas I64 [n][3] de arquivo, deslocamento e bytes.
         @return int 0 com o pedido aceito, ou o código Win32 da recusa (consultiva, como no HOST).
         @llmdoc Uma chamada de PrefetchVirtualMemory por fatia, como a de `TabelaPLE::pre_carregar`.
         """
-        entradas = (self._FaixaMemoria * len(faixas))()
-        for posicao, (arquivo, deslocamento, tamanho) in enumerate(faixas):
-            entradas[posicao].VirtualAddress = self._vistas[arquivo][2] + deslocamento
-            entradas[posicao].NumberOfBytes = tamanho
-        if self._api.PrefetchVirtualMemory(self._api.GetCurrentProcess(), len(faixas), entradas, 0):
+        import numpy as np
+
+        bases = np.array([base for _arquivo, _mapa, base in self._vistas], np.int64)
+        # WIN32_MEMORY_RANGE_ENTRY são dois inteiros de 64 bits: endereço e bytes.
+        entradas = np.stack([bases[faixas[:, 0]] + faixas[:, 1], faixas[:, 2]], 1)
+        ponteiro = entradas.ctypes.data_as(self._ctypes.POINTER(self._FaixaMemoria))
+        if self._api.PrefetchVirtualMemory(self._api.GetCurrentProcess(), len(faixas), ponteiro, 0):
             return 0
         return self._ctypes.get_last_error() or -1
 
@@ -470,14 +512,14 @@ class PedidoPaginasPOSIX:
         @llmdoc Mantém a interface.
         """
 
-    def pedir(self, faixas: list[tuple[int, int, int]]) -> int:
+    def pedir(self, faixas: np.ndarray) -> int:
         """Pede as páginas das faixas.
 
-        @param faixas (arquivo, deslocamento, bytes).
+        @param faixas I64 [n][3] de arquivo, deslocamento e bytes.
         @return int 0, ou o errno da primeira recusa (consultiva).
         @llmdoc Uma chamada de posix_fadvise por faixa.
         """
-        for arquivo, deslocamento, tamanho in faixas:
+        for arquivo, deslocamento, tamanho in faixas.tolist():
             try:
                 os.posix_fadvise(self._descritores[arquivo], deslocamento, tamanho, os.POSIX_FADV_WILLNEED)
             except OSError as erro:
@@ -499,15 +541,15 @@ def fatias_pedido(n: int) -> int:
     """Quantidade de fatias paralelas para n faixas.
 
     @param n faixas a pedir.
-    @return int min(64, ⌈n/256⌉); 0 com n = 0.
-    @llmdoc A regra de `TabelaPLE::fatias_leitura`, aplicada às faixas.
+    @return int min(16, ⌈n/256⌉); 0 com n = 0.
+    @llmdoc Com 16 pedidos juntos o NVMe já chega perto do limite dele; mais threads só disputariam o GIL.
     """
     if n <= 0:
         return 0
     return min(FATIAS_MAXIMAS, -(-n // FAIXAS_MINIMAS_POR_FATIA))
 
 
-def pedir_em_fatias(pedido, faixas: list[tuple[int, int, int]]) -> tuple[int, int, int]:
+def pedir_em_fatias(pedido, faixas: np.ndarray) -> tuple[int, int, int]:
     """Pede as faixas em fatias contíguas paralelas e espera todas.
 
     @param pedido PedidoPaginasWin32 ou PedidoPaginasPOSIX.
@@ -659,7 +701,8 @@ class PreaquecimentoRequisicao:
         """Corpo da thread: espera a liberação de cada pedaço, calcula os ids e pede as páginas.
 
         @return None
-        @llmdoc Não lança: o erro fica em `erro` do recibo e a thread termina.
+        @llmdoc Não lança: o erro fica em `erro` do recibo e a thread termina. Pede um sub-bloco de 2.048 tokens por
+                vez, na ordem em que o motor lê, e o recibo soma os sub-blocos do pedaço.
         """
         try:
             self._pedido.baixar_prioridade()
@@ -669,16 +712,24 @@ class PreaquecimentoRequisicao:
                         self._condicao.wait()
                     if self._cancelado:
                         return
-                comeco = self._agora_ms()
-                ids = ids_ngram_trecho(self._mapa.constantes, self._tokens, inicio, fim, self._mapa.eos)
-                faixas, paginas = self._mapa.faixas(ids)
-                calculado = self._agora_ms()
-                fatias, recusadas, codigo = pedir_em_fatias(self._pedido, faixas)
-                self._recibos.append({
-                    "index": indice, "start": inicio, "end": fim, "distinct_ids": len(ids), "pages": paginas,
-                    "ranges": len(faixas), "slices": fatias, "refused_slices": recusadas, "refusal_code": codigo,
-                    "released_ms": round(self._liberacoes_ms[indice], 3), "start_ms": round(comeco, 3),
-                    "ids_ms": round(calculado - comeco, 3), "end_ms": round(self._agora_ms(), 3)})
+                recibo = {"index": indice, "start": inicio, "end": fim, "distinct_ids": 0, "pages": 0, "ranges": 0,
+                          "slices": 0, "refused_slices": 0, "refusal_code": 0,
+                          "released_ms": round(self._liberacoes_ms[indice], 3), "start_ms": round(self._agora_ms(), 3),
+                          "ids_ms": 0.0}
+                for parte in range(inicio, fim, TOKENS_SUBBLOCO):
+                    if self._cancelado:
+                        return
+                    comeco = self._agora_ms()
+                    ids = ids_ngram_trecho(self._mapa.constantes, self._tokens, parte, min(fim, parte + TOKENS_SUBBLOCO),
+                                           self._mapa.eos)
+                    faixas, paginas = self._mapa.faixas(ids)
+                    recibo["ids_ms"] = round(recibo["ids_ms"] + self._agora_ms() - comeco, 3)
+                    fatias, recusadas, codigo = pedir_em_fatias(self._pedido, faixas)
+                    for campo, valor in (("distinct_ids", len(ids)), ("pages", paginas), ("ranges", len(faixas)),
+                                         ("slices", fatias), ("refused_slices", recusadas)):
+                        recibo[campo] += valor
+                    recibo["refusal_code"] = codigo or recibo["refusal_code"]
+                self._recibos.append({**recibo, "end_ms": round(self._agora_ms(), 3)})
         except Exception as erro:
             self._erro = "%s: %s" % (type(erro).__name__, erro)
 
@@ -686,7 +737,7 @@ class PreaquecimentoRequisicao:
 class PreaquecimentoEngram:
     """Pré-aquecimento Engram do servidor: mapa da tabela e vistas abertas uma vez, uma thread por requisição.
 
-    @llmdoc Criado uma vez pelo MotorReal com `preaquecer_engram` ligado; as vistas ficam abertas até `fechar` (no fim
+    @llmdoc Criado uma vez pelo MotorReal quando o checkpoint tem a tabela; as vistas ficam abertas até `fechar` (no fim
             do processo, se ninguém chamar).
     """
 
@@ -697,7 +748,7 @@ class PreaquecimentoEngram:
         @param pedido injeção para provas; padrão PedidoPaginasWin32 no Windows e PedidoPaginasPOSIX fora dele.
         @return None
         @throws os de MapaTabelaPLE e do pedido de páginas.
-        @llmdoc Falha aqui é erro de configuração e sobe para a requisição que pediu o primeiro uso.
+        @llmdoc A falha sobe para o MotorReal, que desliga o pré-aquecimento e segue com a requisição.
         """
         self.mapa = MapaTabelaPLE(pasta_pesos)
         if pedido is not None:

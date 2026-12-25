@@ -241,6 +241,21 @@ extern "C" MK_API int mk_lote_concluir(void* ptr, uint64_t stream) {
     return chamada(ptr, [&](Sessao& s) { concluir_lote(s, stream); });
 }
 
+/**
+ * Encerra um lote aberto cujo fim o chamador já viu, sem esperar a GPU.
+ *
+ * @param ptr sessão
+ * @param stream stream do lote
+ * @return int 0 em sucesso
+ * @llmdoc Só estado HOST. O chamador responde por ter visto o último lançamento do lote terminar.
+ */
+extern "C" MK_API int mk_lote_encerrar(void* ptr, uint64_t stream) {
+    return chamada(ptr, [&](Sessao& s) {
+        exigir(s.lote.ativo && !s.lote.fechado && s.lote.stream == stream, "End without an open batch in this stream");
+        s.lote = Sessao::LoteReplays{};
+    });
+}
+
 /** @param ptr sessão @return const char* última mensagem de erro */
 extern "C" MK_API const char* mk_erro(void* ptr) {
     return ptr ? static_cast<Sessao*>(ptr)->erro.c_str() : erro_criacao.c_str();

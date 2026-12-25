@@ -57,23 +57,25 @@ static __global__ void __launch_bounds__(256) dflash2_capturar_tap_hc_mean_bf16(
 }
 
 /**
- * Captura um tap direto `hc_mix` BF16 `[M, H]` para a fatia `tap_idx` de `taps_brutos [M, 5*H]`.
+ * Captura um tap direto `hc_mix` BF16 `[M, passo]` para a fatia `tap_idx` de `taps_brutos [M, 5*H]`.
  *
- * @param hc_mix saída misturada de atenção BF16 `[M, H]`
+ * @param hc_mix saída misturada de atenção BF16 `[M, passo]`
  * @param taps_brutos destino BF16 `[M, 5*H]`
  * @param tap_idx índice da fatia em `0..4`
  * @param M número de linhas
+ * @param passo elementos entre linhas de `hc_mix`, múltiplo de 8
  * @return void
  * @llmdoc Grid `(M)` × `256`. Usado na captura de cauda do prefill no Qwen4 nas camadas `{20, 24, 28, 32, 36}`.
  */
 static __global__ void __launch_bounds__(256) dflash2_capturar_tap_mix_bf16(const uint16_t* __restrict__ hc_mix,
                                                                             uint16_t* __restrict__ taps_brutos,
                                                                             int tap_idx,
-                                                                            int M) {
+                                                                            int M,
+                                                                            int passo) {
     const int m = int(blockIdx.x);
     if (m >= M) return;
     constexpr int N_U4 = OCULTO_DF2 / 8;
-    const uint4* src = reinterpret_cast<const uint4*>(hc_mix + size_t(m) * size_t(OCULTO_DF2));
+    const uint4* src = reinterpret_cast<const uint4*>(hc_mix + size_t(m) * size_t(passo));
     uint4* dst = reinterpret_cast<uint4*>(taps_brutos + size_t(m) * size_t(DIM_CONTEXTO_DF2) +
                                           size_t(tap_idx) * size_t(OCULTO_DF2));
     for (int v = int(threadIdx.x); v < N_U4; v += 256) dst[v] = src[v];

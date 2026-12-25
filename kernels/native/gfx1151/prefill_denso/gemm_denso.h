@@ -25,9 +25,9 @@
  *   N256 com o epílogo F32 linear.
  * - na instância F32_QSA_BLOCADA 128x256x64/S1 (entrada QSA M2048), repetir o laço da entrada GDN N256, com o
  *   epílogo blocado QSA de sempre.
- * - na instância HC_CIMA 128x256x64/S1 (HC cima M2048), repetir o laço da entrada GDN N256, com o epílogo do
- *   quarteto de sempre, pedindo o normado dos dois fragmentos de tokens antes da primeira gravação e trocando as
- *   palavras entre vias vizinhas por DPP em vez de ds_bpermute.
+ * - na instância HC_CIMA 128x256x64/S1 (HC cima M2048), repetir o laço da entrada GDN N256 aberto por inteiro, pedir
+ *   o normado em duas metades durante os dois últimos passos de K e trocar as palavras entre vias vizinhas por DPP;
+ * - calcular as sigmoides do HC cima sem as guardas de faixa nem a divisão genérica (sigmoide_exata).
  *
  * @package megakernel.native.gfx1151.prefill_denso
  * @llmdoc LDS dupla em
@@ -42,7 +42,7 @@
  *   O HC baixo e as saídas F32 S1 pedem as cargas globais com dois passos de
  *   antecedência, em dois jogos de registradores, e sincronizam o passo com uma barreira que ordena só a LDS.
  *   O HC cima segue com um passo de antecedência e __syncthreads, salvo a instância 128x256x64 (HC cima N256),
- *   que usa o laço da entrada GDN N256.
+ *   que usa o laço da entrada GDN N256, aberto por inteiro porque o K do HC cima é fixo no modelo.
  *   No K64 com essa pré-carga, os fragmentos de LDS do par (subpasso, fragmento B) seguinte são pedidos antes dos
  *   WMMA do par corrente, em dois jogos de registradores. O HC cima 128x128 faz o mesmo no K32 e guarda B num
  *   banco único da LDS, reciclado por uma barreira só de LDS entre os WMMA e a gravação do passo seguinte, pede A e
@@ -305,6 +305,31 @@ __device__ __forceinline__ uint32_t palavra_via_vizinha_HC_cima(uint32_t palavra
 }
 
 /**
+ * Calcula 1 / (1 + exp(-valor)) com os bits de `1.0f / (1.0f + __builtin_expf(-valor))` na faixa das portas do HC.
+ * @param valor argumento F32 da sigmoide.
+ * @return sigmoide F32; os limites da igualdade estão em @llmdoc.
+ * @throws Não lança.
+ * @llmdoc A exponencial é a mesma redução do LLVM (produto por log2(e) em duas partes, resto somado antes de
+ *   v_exp_f32, ldexp pelo inteiro), sem as duas guardas de faixa: abaixo da faixa a exponencial some na soma com 1 e
+ *   acima dela o ldexp já dá infinito. O divisor é sempre pelo menos 1, então o recíproco dispensa v_div_scale,
+ *   v_div_fmas e v_div_fixup: v_rcp_f32 mais um passo de Newton com FMA, e v_div_fixup_f32 só leva o divisor infinito a zero.
+ *   Conferida em todos os F32 de módulo até 2,9e9: igual, salvo entre -88,73 e -87,3365, onde devolve zero no lugar de
+ *   um subnormal menor que 1,2e-38. A contração fica desligada para o compilador não fundir as subtrações.
+ */
+__device__ __forceinline__ float sigmoide_exata(float valor) {
+    #pragma clang fp contract(off)
+    const float x = -valor;
+    const float produto = x * 0x1.715476p+0f;
+    const float resto = __builtin_fmaf(x, 0x1.4ae0bep-26f, __builtin_fmaf(x, 0x1.715476p+0f, -produto));
+    const float inteiro = __builtin_rintf(produto);
+    const float fracao = produto - inteiro;
+    const float exponencial = __builtin_ldexpf(__builtin_amdgcn_exp2f(fracao + resto), int(inteiro));
+    const float divisor = 1.0f + exponencial;
+    const float inicial = __builtin_amdgcn_rcpf(divisor);
+    return __builtin_amdgcn_div_fixupf(__builtin_fmaf(__builtin_fmaf(-divisor, inicial, 1.0f), inicial, inicial), divisor, 1.0f);
+}
+
+/**
  * Publica uma saída densa ou um canal do HC baixo.
  * @tparam MODO epílogo, exceto HC cima que fecha quarteto no kernel.
  * @param p bancos e forma.
@@ -409,7 +434,7 @@ constexpr bool ladrilho_N256_K64_denso(int linhas, int colunas, int passoK, Modo
  *   Em todas as instâncias 128x256x64 (HC_CIMA, F32, F32_GDN_BLOCADA e F32_QSA_BLOCADA, tanto INT8 quanto PESO_MXFP4,
  *   16 ondas por CTA), 8 ondas por SIMD fixam o teto de 192 VGPR e preservam 2 CTAs por WGP (131072 / 65536 = 2):
  *   com FRAGMENTOS_ANTECIPADOS e A_POR_FRAGMENTO, as variantes N256 compilam em 176 VGPR (PESO_MXFP4) e 188–189 VGPR
- *   (INT8), com 0 B/lane de spill; HC_CIMA_N256 permanece fora de FRAGMENTOS_ANTECIPADOS em 192 VGPR.
+ *   (INT8), com 0 B/lane de spill; HC_CIMA_N256, com o normado pedido durante o laço, também cabe no teto.
  */
 constexpr int ondas_minimas_denso(int linhas, int colunas, int passoK, ModoSaidaDensa modo) {
     return banco_unico_HC_cima_denso(linhas, colunas, modo) ? 10 :
@@ -449,8 +474,8 @@ __device__ __forceinline__ void esperar_jogo_anterior_denso() {
 }
 
 /**
- * Muda a prioridade de emissão da onda no árbitro do SIMD, só no HC baixo.
- * @tparam MODO epílogo da instância; nas demais o corpo é vazio.
+ * Muda a prioridade de emissão da onda no árbitro do SIMD, no HC baixo, nas instâncias N256 e nas 64x128 com passo K32.
+ * @tparam ATIVA verdadeiro nessas instâncias; nas demais o corpo é vazio.
  * @tparam PRIORIDADE 2 na gravação da LDS do passo seguinte, 0 (a de sempre) depois da barreira.
  * @return Nada.
  * @throws Não lança.
@@ -458,12 +483,13 @@ __device__ __forceinline__ void esperar_jogo_anterior_denso() {
  *   conversão INT8→BF16 e o ds_store do passo s+1, que liberam a barreira do CTA, esperavam na fila de emissão atrás
  *   dos WMMA das outras ondas do SIMD (81, 51, 45… tiques por instrução, contra ~3 sem disputa). Com prioridade 2 da
  *   espera até a barreira, a gravação passa à frente dos WMMA de quem ainda está no meio do passo, em particular os
- *   do outro CTA residente. Só escalonamento: nenhum valor, registrador, espera ou ordem de memória muda.
+ *   do outro CTA residente. Nas instâncias N256, com duas CTAs de 16 ondas por WGP, a gravação disputa a emissão do
+ *   mesmo jeito. Só escalonamento: nenhum valor, registrador, espera ou ordem de memória muda.
  */
-template <ModoSaidaDensa MODO, int PRIORIDADE>
+template <bool ATIVA, int PRIORIDADE>
 __device__ __forceinline__ void priorizar_gravacao_denso() {
     static_assert(PRIORIDADE >= 0 && PRIORIDADE <= 3, "s_setprio accepts 0 to 3");
-    if constexpr (MODO == ModoSaidaDensa::HC_BAIXO) __builtin_amdgcn_s_setprio(PRIORIDADE);
+    if constexpr (ATIVA) __builtin_amdgcn_s_setprio(PRIORIDADE);
 }
 
 /**
@@ -527,7 +553,7 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   O HC cima 128x128 fica no texto anterior: com o 2º jogo ele passava de 191 para 207 VGPR e caía de 8 para 7 ondas.
  *   O HC cima 128x256x64 (HC_CIMA_N256) usa a pré-carga dupla do laço da entrada GDN N256.
  *   K64 com PRECARGA_DUPLA (saídas K64 INT8 128x128 e as instâncias N256 F32, F32_GDN_BLOCADA e F32_QSA_BLOCADA em
- *   INT8 e PESO_MXFP4, exceto HC_CIMA_N256), FRAGMENTOS_ANTECIPADOS: no ISA anterior os 4 fragmentos B de
+ *   INT8 e PESO_MXFP4, e o HC_CIMA_N256), FRAGMENTOS_ANTECIPADOS: no ISA anterior os 4 fragmentos B de
  *   cada subpasso passavam pelos mesmos 8 VGPR, cada um lido, esperado com lgkmcnt(0) e consumido por 2 WMMA antes
  *   do próximo ser pedido (lgkm 28,6% do laço na 956). Agora os operandos do par seguinte saem antes dos WMMA do par
  *   corrente (com A_POR_FRAGMENTO nas instâncias N256, inclusive PESO_MXFP4); só a primeira leitura de cada estágio,
@@ -561,8 +587,8 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   Na etapa dupla K64, quatro subpassos K16 mantêm o mesmo acumulador
  *   entre si, na ordem k crescente, sem dividir K em parciais. Cada estágio recebe
  *   os bytes de dois K32. A próxima publicação ocorre no outro estágio; as duas
- *   barreiras do laço desenrolado passam a cobrir K128. Na etapa dupla 128x128 e em HC_CIMA_N256 conserva-se o laço de
- *   subpassos simples; nas instâncias N256 (F32, F32_GDN_BLOCADA e F32_QSA_BLOCADA, INT8 e PESO_MXFP4) usa-se
+ *   barreiras do laço desenrolado passam a cobrir K128. Na etapa dupla 128x128 conserva-se o laço de
+ *   subpassos simples; nas instâncias N256 (HC_CIMA, F32, F32_GDN_BLOCADA e F32_QSA_BLOCADA, INT8 e PESO_MXFP4) usa-se
  *   FRAGMENTOS_ANTECIPADOS com A_POR_FRAGMENTO sob o teto de 8 ondas/SIMD (<= 192 VGPR).
  *   Na instância N256, cada painel A alimenta quatro grupos N. A tem dois
  *   estágios; B tem um banco e só é sobrescrito após a barreira de reciclagem.
@@ -617,6 +643,13 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   na 128x128x32, e cada elemento sai como total * escala na mesma posição: bits iguais. Na última coluna de
  *   ladrilhos (canais 13824..13951) as ondas com n0 + wn·64 ≥ p.n não calculam (ativa falso), passam pelas mesmas
  *   barreiras e o epílogo não grava canal ≥ p.n; as cargas de B dessas linhas são limitadas ao canal p.n − 1.
+ *   PAR ADIADO (ENTRADA_QSA_N256): os dois últimos WMMA de cada passo saem no começo do passo seguinte, com os
+ *   operandos já em registradores, enquanto chegam as primeiras leituras da LDS. A onda chega antes à barreira que
+ *   libera a gravação. Cada acumulador recebe os mesmos WMMA na mesma ordem em K: bits iguais.
+ *   BLOCOS_DEFASADOS (todas as N256, menos a entrada QSA, e as F32 64x128 com passo K32): cada WGP tem dois blocos
+ *   nas N256 e até cinco nas 64x128. Com a mesma prioridade eles andam juntos, chegam juntos ao epílogo e deixam as
+ *   SIMD paradas enquanto a saída é gravada. Parte dos blocos roda os WMMA com prioridade 1 e se adianta, e a
+ *   gravação de uns corre junto com os WMMA dos outros. Só escalonamento: nenhum valor, registrador vetorial, espera ou ordem de memória muda.
  *   HC_CIMA_N256 (gemm_denso_blocos<128,256,64,4,1,HC_CIMA>, para o HC cima M2048): entra em ETAPA_DUPLA_GDN, PRECARGA_DUPLA e, por NT 256, em REUSO_ATIVACAO_GDN, CARGA_BUFFER_GDN,
  *   ULTIMA_VOLTA_SEM_RECARGA e DESQUANT_MAGICA_GDN; laço, LDS (A em dois estágios, B num banco), pré-carga, cargas e
  *   conversão dos pesos são os da entrada GDN N256, e BANCO_UNICO_HC_CIMA (o caminho K32 do 128x128) fica falso. As
@@ -629,10 +662,15 @@ __device__ __forceinline__ void priorizar_gravacao_denso() {
  *   como nos dez passos K32 da 128x128; o epílogo do quarteto (escalas 4·d + r, normado, sigmoides, cadeia fmaf e
  *   arredondamento) é o mesmo texto sobre os mesmos acumuladores e não lê a LDS: bits iguais. As 40 colunas de
  *   ladrilhos de N10240 são inteiras, então todas as ondas estão ativas.
- *   NORMADO_ANTECIPADO (epílogo do HC_CIMA_N256): o epílogo do quarteto lê as escalas e as
- *   palavras de normado dos dois fragmentos de tokens antes do 1º fragmento gravar, e a troca XOR1 sai por DPP
- *   (palavra_via_vizinha_HC_cima). As contas e as gravações são as do texto de sempre, na mesma ordem; o HOST exige
- *   normado e saidaBF16 disjuntos, então antecipar as cargas não muda nenhum valor lido.
+ *   NORMADO_ANTECIPADO (HC_CIMA_N256): o normado e as escalas do epílogo são pedidos durante o laço de K, um
+ *   fragmento de 16 tokens antes de cada um dos dois últimos estágios (pedirNormado), depois das cargas de A e B desses
+ *   estágios. A leitura do normado corre junto com os WMMA, e as duas metades evitam que as cargas pequenas da outra
+ *   CTA do WGP esperem atrás de uma rajada de 32. O laço sai aberto por inteiro (K = HC_POSTO), e por isso a inserção de
+ *   esperas do LLVM conta cada carga com exatidão, sem os s_waitcnt explícitos. A troca XOR1 sai por DPP
+ *   (palavra_via_vizinha_HC_cima) e um v_perm põe o canal da via na metade alta. Carga e gravação usam descritores com
+ *   limite no último token: além dele a carga devolve zero e a gravação é descartada, no lugar da guarda m < p.m. O HOST
+ *   exige normado e saidaBF16 disjuntos, então antecipar as cargas não muda nenhum valor lido. As contas são as de
+ *   sempre, na mesma ordem, com sigmoide_exata no lugar da divisão sobre a exponencial.
  */
 template <int MT, int NT, int KT, int FN, int S, ModoSaidaDensa MODO, bool PROPRIO = false, bool PESO_MXFP4 = false>
 __global__ void __launch_bounds__(limite_threads_denso(32 * (MT / 32) * (NT / (16 * FN))),
@@ -672,6 +710,11 @@ gemm_denso_blocos(const ParametrosDensos p) {
         "blocked projections use the 128x256x64 tile and the 64x128x32 tail");
     constexpr bool REUSO_ATIVACAO_GDN = ETAPA_DUPLA_GDN;
     constexpr bool ULTIMA_VOLTA_SEM_RECARGA = REUSO_ATIVACAO_GDN;
+    // Peças finas e caudas F32: ladrilho 64x128 com passo K32, até cinco blocos por WGP.
+    constexpr bool PECA_FINA_K32 = MT == 64 && KT == 32 && S == 1 && MODO != ModoSaidaDensa::HC_CIMA;
+    constexpr bool GRAVACAO_PRIORITARIA = REUSO_ATIVACAO_GDN || MODO == ModoSaidaDensa::HC_BAIXO || PECA_FINA_K32;
+    // Os blocos residentes de um WGP andam em prioridades diferentes, para não gravarem a saída ao mesmo tempo.
+    constexpr bool BLOCOS_DEFASADOS = (REUSO_ATIVACAO_GDN && !ENTRADA_QSA_N256) || PECA_FINA_K32;
     constexpr bool BANCO_UNICO_HC_CIMA = banco_unico_HC_cima_denso(MT, NT, MODO);
     constexpr bool DESQUANT_MAGICA_GDN = !PESO_MXFP4 &&
         ((!PROPRIO && S == 1 && (REUSO_ATIVACAO_GDN ||
@@ -727,13 +770,13 @@ gemm_denso_blocos(const ParametrosDensos p) {
         MODO == ModoSaidaDensa::HC_BAIXO;
 #if defined(__HIP_DEVICE_COMPILE__)
     constexpr bool CARGA_BUFFER_GDN = ETAPA_DUPLA_GDN;
-    [[maybe_unused]] __amdgpu_buffer_rsrc_t recursoA, recursoB, recursoE;
+    [[maybe_unused]] __amdgpu_buffer_rsrc_t recursoA, recursoB, recursoE, recursoNormado, recursoSaida;
     if constexpr (CARGA_BUFFER_GDN) {
         // V# RDNA3: buffer linear com stride 0, formato 32_UINT, seleção de canais identidade e limite bruto em bytes.
         constexpr uint32_t FORMATO_U32 = 20u << 12, CANAIS_IDENTIDADE = 0xfacu, LIMITE_BRUTO = 3u << 28;
         constexpr uint32_t CAMPOS_RECURSO = FORMATO_U32 | CANAIS_IDENTIDADE | LIMITE_BRUTO;
         recursoA = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(p.x), 0,
-            uint32_t(p.m) * uint32_t(p.k) * uint32_t(sizeof(uint16_t)), CAMPOS_RECURSO);
+            uint32_t(p.m) * uint32_t(p.passoX) * uint32_t(sizeof(uint16_t)), CAMPOS_RECURSO);
         if constexpr (PESO_MXFP4) {
             recursoB = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.pesoMXFP4), 0,
                 uint32_t((nEfetivo + 15) >> 4) * uint32_t(passoLadrilhoB), CAMPOS_RECURSO);
@@ -743,12 +786,19 @@ gemm_denso_blocos(const ParametrosDensos p) {
             recursoB = __builtin_amdgcn_make_buffer_rsrc(const_cast<int8_t*>(p.peso), 0,
                 uint32_t(p.n) * uint32_t(passoLinhaB), CAMPOS_RECURSO);
         }
+        if constexpr (HC_CIMA_N256) {
+            // Os limites terminam no último token: a carga além dele devolve zero e a gravação além dele é descartada.
+            recursoNormado = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(p.normado), 0,
+                uint32_t(p.m) * uint32_t(dimensoes_modelo::PASSO_NORMADO * sizeof(uint16_t)), CAMPOS_RECURSO);
+            recursoSaida = __builtin_amdgcn_make_buffer_rsrc(p.saidaBF16, 0,
+                uint32_t(p.m) * uint32_t(p.passoSaidaBF16) * uint32_t(sizeof(uint16_t)), CAMPOS_RECURSO);
+        }
     }
 #else
     constexpr bool CARGA_BUFFER_GDN = false;
 #endif
-    // O HC baixo lê o banco normado, que tem folga entre tokens; nas outras projeções as linhas de x são seguidas.
-    const int passoX = MODO == ModoSaidaDensa::HC_BAIXO ? dimensoes_modelo::PASSO_NORMADO : p.k;
+    // O HC baixo lê o banco normado; nas outras projeções o passo das linhas de x vem do lançamento.
+    const int passoX = MODO == ModoSaidaDensa::HC_BAIXO ? dimensoes_modelo::PASSO_NORMADO : p.passoX;
     const uint16_t* fontesA[APT];
     [[maybe_unused]] const int8_t* fontesB[N_B_INT8];
     [[maybe_unused]] uint32_t deslocamentosA[APT], deslocamentosB[N_B_INT8];
@@ -763,7 +813,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
     #pragma unroll
     for (int u = 0; u < APT; ++u) {
         const int q = tid + u * THREADS;
-        usaA[u] = q < PEDACOS_A;
+        usaA[u] = HC_CIMA_N256 || q < PEDACOS_A;
         const int indice = usaA[u] ? q : 0, linha = indice / C, pedaco = indice % C;
         fontesA[u] = p.x + size_t(menor_denso(m0 + linha, p.m - 1)) * passoX + kInicial + pedaco * 8;
         if constexpr (ORIGEM_UNIFORME || CARGA_BUFFER_GDN || BANCO_UNICO_HC_CIMA)
@@ -818,7 +868,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
         #pragma unroll
         for (int u = 0; u < BPT; ++u) {
             const int q = tid + u * THREADS;
-            usaB[u] = q < UNIDADES_B;
+            usaB[u] = HC_CIMA_N256 || q < UNIDADES_B;
             const int indice = usaB[u] ? q : 0, linha = indice / (C / 2), par = indice % (C / 2);
             const int linhaPeso = QUARTETO ? 4 * ((linha >> 6) * 16 + (linha & 15)) + ((linha >> 4) & 3) : linha;
             fontesB[u] = p.peso + size_t(menor_denso(n0 + linhaPeso, p.n - 1)) * passoLinhaB + kInicial + par * 16;
@@ -1116,15 +1166,16 @@ gemm_denso_blocos(const ParametrosDensos p) {
         }
     };
     constexpr bool FRAGMENTOS_ANTECIPADOS = (PRECARGA_DUPLA && KT == 64 && !ETAPA_DUPLA_GDN && !PESO_MXFP4) ||
-        (REUSO_ATIVACAO_GDN && !HC_CIMA_N256) || BANCO_UNICO_HC_CIMA || MODO == ModoSaidaDensa::HC_BAIXO;
+        REUSO_ATIVACAO_GDN || BANCO_UNICO_HC_CIMA || MODO == ModoSaidaDensa::HC_BAIXO;
     /**
      * Acumula os WMMA de um estágio da LDS.
      * @param estagio zero ou um.
      * @return Nada.
      * @throws Não lança.
      * @llmdoc SUB subpassos de 16 colunas; em cada um, FM fragmentos de A e FN de B, na ordem de sempre.
-     *   Com FRAGMENTOS_ANTECIPADOS (K64 128x128 INT8 com PRECARGA_DUPLA sem etapa dupla, as instâncias N256
-     *   REUSO_ATIVACAO_GDN exceto HC_CIMA_N256 em INT8 e PESO_MXFP4, o HC cima 128x128 em K32 com B em banco único
+     *   A entrada QSA N256 não passa por aqui: tem bloco próprio, com `calcularAdiando`.
+     *   Com FRAGMENTOS_ANTECIPADOS (K64 128x128 INT8 com PRECARGA_DUPLA sem etapa dupla, as demais instâncias N256
+     *   REUSO_ATIVACAO_GDN em INT8 e PESO_MXFP4, o HC cima 128x128 em K32 com B em banco único
      *   ou o HC_BAIXO), os SUB*FN pares (subpasso, fragmento B) viram uma
      *   sequência em que os operandos do par seguinte são pedidos à LDS antes dos FM WMMA do par corrente: dois jogos
      *   de A (alternam por subpasso) e dois de B (alternam por par). Os endereços, os operandos de cada WMMA e a
@@ -1143,8 +1194,8 @@ gemm_denso_blocos(const ParametrosDensos p) {
             const uint16_t* baseB = lds + 2 * MT * KT + (B_BANCO_UNICO ? 0 : estagio * NT * KT);
             if constexpr (FRAGMENTOS_ANTECIPADOS) {
                 constexpr int PARES = SUB * FN;
-                constexpr bool A_POR_FRAGMENTO = BANCO_UNICO_HC_CIMA ||
-                    (REUSO_ATIVACAO_GDN && !HC_CIMA_N256) || MODO == ModoSaidaDensa::HC_BAIXO;
+                constexpr bool A_POR_FRAGMENTO = BANCO_UNICO_HC_CIMA || REUSO_ATIVACAO_GDN ||
+                    MODO == ModoSaidaDensa::HC_BAIXO;
                 // Máscaras de classe de instrução do __builtin_amdgcn_sched_group_barrier (contrato do LLVM AMDGPU).
                 constexpr int WMMA_GRUPO = 0x008, LEITURA_LDS_GRUPO = 0x100;
                 Curto16 jogosA[2][FM], jogosB[2];
@@ -1219,7 +1270,191 @@ gemm_denso_blocos(const ParametrosDensos p) {
             }
         }
     };
-    if constexpr (PRECARGA_DUPLA) {
+    // Cada fila de 20 blocos seguidos ocupa uma vaga em cada um dos 20 WGPs. O valor só escolhe a prioridade.
+    [[maybe_unused]] const bool adiantado = (blockIdx.x / uint32_t(VAGAS_N256_DENSO / 2)) & 1;
+    /**
+     * Devolve a onda à prioridade do bloco dela depois de uma gravação na LDS.
+     * @return Nada.
+     * @throws Não lança.
+     * @llmdoc Prioridade 0; com BLOCOS_DEFASADOS, 1 nos blocos adiantados. A gravação na LDS e o epílogo usam 2, então
+     *   nenhuma das duas metades atrasa a barreira da outra.
+     */
+    auto retomarPrioridade = [&]() {
+        priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 0>();
+        if constexpr (BLOCOS_DEFASADOS)
+            if (adiantado) __builtin_amdgcn_s_setprio(1);
+    };
+    if constexpr (BLOCOS_DEFASADOS) retomarPrioridade();
+    // Cargas do epílogo do HC cima N256: 32 palavras de normado e um vetor com as quatro escalas.
+    [[maybe_unused]] uint32_t palavrasNormado[HC_CIMA_N256 ? FM : 1][8][2];
+    [[maybe_unused]] Real4 escalasQuarteto;
+    /**
+     * Pede em registradores uma metade do normado do epílogo do HC cima N256 e, na primeira, também as escalas.
+     * @param f fragmento de 16 tokens, zero ou um.
+     * @return Nada.
+     * @throws Não lança.
+     * @llmdoc Cada via lê dois canais vizinhos dos ramos da sua paridade, para os 16 tokens dela. O deslocamento por via é
+     *   um só; token e par de ramos entram pelo deslocamento uniforme do descritor.
+     */
+    auto pedirNormado = [&](int f) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (HC_CIMA_N256) {
+            const int d = (n0 >> 2) + wn * 16 + colunaLane;
+            if (f == 0) escalasQuarteto = *reinterpret_cast<const Real4*>(p.escala + 4 * d);
+            const uint32_t porVia = (uint32_t(m0 + wm * 32 + metade) * uint32_t(dimensoes_modelo::PASSO_NORMADO) +
+                uint32_t((lane & 1) * dimensoes_modelo::OCULTO + (d & ~1))) * uint32_t(sizeof(uint16_t));
+            #pragma unroll
+            for (int v = 0; v < 8; ++v)
+                #pragma unroll
+                for (int g = 0; g < 2; ++g)
+                    palavrasNormado[f][v][g] = __builtin_amdgcn_raw_buffer_load_b32(recursoNormado, porVia,
+                        uint32_t((f * 16 + 2 * v) * dimensoes_modelo::PASSO_NORMADO + 2 * g * dimensoes_modelo::OCULTO) *
+                            uint32_t(sizeof(uint16_t)), 0);
+        }
+#endif
+    };
+    if constexpr (HC_CIMA_N256) {
+        // Bloco próprio, com a contagem de passos do modelo: aberto por inteiro, dá ao LLVM a conta exata de cada carga.
+        constexpr int PASSOS = int(dimensoes_modelo::HC_POSTO) / KT;
+        static_assert(PASSOS >= 2, "HC up N256 needs at least one pair of K steps");
+        carregarJogo(registrosA, registrosB, 0);
+        carregarJogo(segundoA, segundoB, 1);
+        gravar(0);
+        sincronizar_lds_denso();
+        #pragma unroll
+        for (int passo = 0; passo + 1 < PASSOS; passo += 2) {
+            const bool haSeguinte = passo + 2 < PASSOS, ultimaVolta = passo + 3 >= PASSOS;
+            if (haSeguinte) carregarJogo(registrosA, registrosB, passo + 2);
+            if (ultimaVolta) pedirNormado(0);
+            calcular(0);
+            sincronizar_lds_denso();
+            priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 2>();
+            gravarSegundo(1);
+            sincronizar_lds_denso();
+            retomarPrioridade();
+            if (passo + 3 < PASSOS) carregarJogo(segundoA, segundoB, passo + 3);
+            if (ultimaVolta) pedirNormado(1);
+            calcular(1);
+            if (haSeguinte) {
+                sincronizar_lds_denso();
+                priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 2>();
+                gravar(0);
+                sincronizar_lds_denso();
+                retomarPrioridade();
+            }
+        }
+        if constexpr (PASSOS % 2 != 0) calcular(0);
+    } else if constexpr (ENTRADA_QSA_N256) {
+        // Bloco próprio: o último par de WMMA de cada passo fica em registradores e sai no começo do passo seguinte.
+        constexpr int PARES = SUB * FN;
+        // Máscaras de classe de instrução do __builtin_amdgcn_sched_group_barrier (contrato do LLVM AMDGPU).
+        constexpr int WMMA_GRUPO = 0x008, LEITURA_LDS_GRUPO = 0x100;
+        static_assert(FM == 2 && SUB % 2 == 0 && PARES % 2 == 0, "the deferred pair always sits in operand set 1");
+        Curto16 operandosA[2][FM], operandosB[2];
+        operandosA[1][0] = operandosA[1][1] = Curto16{};
+        operandosB[1] = Curto16{};
+        /**
+         * Calcula um dos dois WMMA do último par do passo anterior, com os operandos já em registradores.
+         * @param f fragmento de 16 tokens, zero ou um.
+         * @return Nada.
+         * @throws Não lança.
+         * @llmdoc Não lê a LDS, então pode sair depois da barreira que libera o banco. No primeiro passo os operandos são
+         *   zero e o acumulador, também zero, não muda.
+         */
+        auto concluirPar = [&](int f) {
+            acc[f][FN - 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(operandosA[1][f], operandosB[1], acc[f][FN - 1]);
+        };
+        /**
+         * Acumula um estágio da LDS, menos o último par, e conclui o par que o passo anterior deixou.
+         * @param estagio zero ou um.
+         * @return Nada.
+         * @throws Não lança.
+         * @llmdoc Mesmos endereços, operandos e ordem por acumulador de `calcular`. O par adiado sai entre as primeiras
+         *   leituras da LDS deste passo, que sem ele ficariam sem WMMA na frente, e a barreira do fim do passo chega dois
+         *   WMMA mais cedo. O asm vazio impede que a leitura do fragmento 1 de A suba acima do WMMA que libera os
+         *   registradores dela.
+         */
+        auto calcularAdiando = [&](int estagio) {
+            if (!ativa) return;
+            const uint16_t* baseA = lds + estagio * MT * KT;
+            const uint16_t* baseB = lds + 2 * MT * KT;
+            const auto lerA = [&](int f, int sub) {
+                return fragmento_denso<KT>(baseA, wm * 32 + f * 16 + colunaLane, sub);
+            };
+            const auto lerB = [&](int t, int sub) {
+                return fragmento_denso<KT>(baseB, wn * 16 * FN + t * 16 + colunaLane, sub);
+            };
+            operandosA[0][0] = lerA(0, 0);
+            operandosB[0] = lerB(0, 0);
+            concluirPar(0);
+            asm volatile("" ::: "memory");
+            operandosA[0][1] = lerA(1, 0);
+            concluirPar(1);
+            #pragma unroll
+            for (int par = 0; par + 1 < PARES; ++par) {
+                const int sub = par / FN, t = par % FN, subSeguinte = (par + 1) / FN, tSeguinte = (par + 1) % FN;
+                if (tSeguinte == 0) operandosA[subSeguinte & 1][0] = lerA(0, subSeguinte);
+                operandosB[(par + 1) & 1] = lerB(tSeguinte, subSeguinte);
+                #pragma unroll
+                for (int f = 0; f < FM; ++f) {
+                    acc[f][t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(operandosA[sub & 1][f], operandosB[par & 1],
+                        acc[f][t]);
+                    if (tSeguinte == 0 && f == 0) operandosA[subSeguinte & 1][1] = lerA(1, subSeguinte);
+                }
+            }
+            // Ordem imposta ao escalonador. Na abertura (par -1, o adiado) e em cada virada de subpasso: 4 leituras (A 0 e
+            // B), um WMMA, as 2 leituras de A 1 e o outro WMMA. Nos demais pares: 2 leituras (B seguinte) e os FM WMMA.
+            #pragma unroll
+            for (int par = -1; par + 1 < PARES; ++par) {
+                if ((par + 1) % FN == 0) {
+                    __builtin_amdgcn_sched_group_barrier(LEITURA_LDS_GRUPO, 4, 0);
+                    __builtin_amdgcn_sched_group_barrier(WMMA_GRUPO, 1, 0);
+                    __builtin_amdgcn_sched_group_barrier(LEITURA_LDS_GRUPO, 2, 0);
+                    __builtin_amdgcn_sched_group_barrier(WMMA_GRUPO, 1, 0);
+                } else {
+                    __builtin_amdgcn_sched_group_barrier(LEITURA_LDS_GRUPO, 2, 0);
+                    __builtin_amdgcn_sched_group_barrier(WMMA_GRUPO, FM, 0);
+                }
+            }
+        };
+        carregarJogo(registrosA, registrosB, 0);
+        #pragma unroll
+        for (int t = 0; t < FN; ++t)
+            escalasAntecipadas[t] = p.escala[menor_denso(n0 + wn * 16 * FN + t * 16 + colunaLane, p.n - 1)];
+        carregarJogo(segundoA, segundoB, passos > 1 ? 1 : 0);
+        esperar_jogo_anterior_denso<CARGAS_EM_VOO>();
+        gravar(0);
+        sincronizar_lds_denso();
+        int passo = 0;
+        for (; passo + 1 < passos; passo += 2) {
+            // Condição uniforme (passo e passos escalares): falsa só na última volta, que não pede nem grava nada novo.
+            const bool pedeProximo = passo + 2 < passos;
+            if (pedeProximo) carregarJogo(registrosA, registrosB, passo + 2);
+            calcularAdiando(0);
+            sincronizar_lds_denso();
+            priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 2>();
+            if (pedeProximo) esperar_jogo_anterior_denso<CARGAS_EM_VOO>();
+            else esperar_jogo_anterior_denso<0>();
+            gravarSegundo(1);
+            sincronizar_lds_denso();
+            priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 0>();
+            if (pedeProximo) carregarJogo(segundoA, segundoB, menor_denso(passo + 3, passos - 1));
+            calcularAdiando(1);
+            if (pedeProximo) {
+                sincronizar_lds_denso();
+                priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 2>();
+                esperar_jogo_anterior_denso<CARGAS_EM_VOO>();
+                gravar(0);
+                sincronizar_lds_denso();
+                priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 0>();
+            }
+        }
+        if (passo < passos) calcularAdiando(0);
+        if (ativa) {
+            #pragma unroll
+            for (int f = 0; f < FM; ++f) concluirPar(f);
+        }
+    } else if constexpr (PRECARGA_DUPLA) {
         // Toda meia volta pede um jogo inteiro, sem desvio: perto do fim do trecho o pedido repete o último passo
         // (endereço válido, valor nunca gravado), e a espera vmcnt(CARGAS_EM_VOO) deixa pronto o jogo anterior.
         // Com ULTIMA_VOLTA_SEM_RECARGA a última volta não pede nada e espera vmcnt(0) pelo jogo em voo.
@@ -1247,12 +1482,12 @@ gemm_denso_blocos(const ParametrosDensos p) {
             }
             calcular(0);
             if constexpr (REUSO_ATIVACAO_GDN) sincronizar_lds_denso();
-            priorizar_gravacao_denso<MODO, 2>();
+            priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 2>();
             if (pedeProximo) esperar_jogo_anterior_denso<CARGAS_EM_VOO>();
             else esperar_jogo_anterior_denso<0>();
             gravarSegundo(1);
             sincronizar_lds_denso();
-            priorizar_gravacao_denso<MODO, 0>();
+            retomarPrioridade();
             if (pedeProximo) {
                 if constexpr (PESO_MXFP4)
                     carregarJogoMXFP4(segundoA, segundoBMX, segundoEMX, menor_denso(passo + 3, passos - 1));
@@ -1265,11 +1500,11 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 if (passo + 2 < passos) sincronizar_lds_denso();
             }
             if (pedeProximo) {
-                priorizar_gravacao_denso<MODO, 2>();
+                priorizar_gravacao_denso<GRAVACAO_PRIORITARIA, 2>();
                 esperar_jogo_anterior_denso<CARGAS_EM_VOO>();
                 if (passo + 2 < passos) gravar(0);
                 sincronizar_lds_denso();
-                priorizar_gravacao_denso<MODO, 0>();
+                retomarPrioridade();
             }
         }
         if (passo < passos) {
@@ -1310,6 +1545,8 @@ gemm_denso_blocos(const ParametrosDensos p) {
             __syncthreads();
         }
     }
+    // O epílogo passa à frente dos WMMA do outro bloco do WGP: quem termina antes libera a vaga antes.
+    if constexpr (BLOCOS_DEFASADOS) __builtin_amdgcn_s_setprio(2);
     constexpr int POR_THREAD = FM * FN * 8;
     /**
      * Localiza quatro acumuladores contíguos do parcial de uma thread.
@@ -1353,66 +1590,30 @@ gemm_denso_blocos(const ParametrosDensos p) {
     }
     if constexpr (QUARTETO) {
         if constexpr (HC_CIMA_N256) {
-            // Normado antecipado: todas as cargas do epílogo antes da 1ª gravação.
-            // Nesta instância onda, via, wm, wn, colunaLane e metade são as do prólogo (sem o asm da 128x128).
             const int d = (n0 >> 2) + wn * 16 + colunaLane;
-            const int paridadeVia = lane & 1;
-            const int canalPar = d & ~1;
-            float escalas[4];
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) escalas[r] = p.escala[4 * d + r];
-            uint32_t palavrasProprias[FM][8][2];
+            // Seletores do v_perm: levam à metade alta o canal desta via, tirado da própria palavra ou da vizinha.
+            const bool viaImpar = lane & 1;
+            const uint32_t seletorPar = viaImpar ? 0x07060c0cu : 0x01000c0cu;
+            const uint32_t seletorImpar = viaImpar ? 0x03020c0cu : 0x05040c0cu;
+            [[maybe_unused]] const uint32_t porVia = (uint32_t(m0 + wm * 32 + metade) * uint32_t(p.passoSaidaBF16) +
+                uint32_t(d)) * uint32_t(sizeof(uint16_t));
             #pragma unroll
             for (int f = 0; f < FM; ++f)
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
-                    const uint16_t* normado = p.normado +
-                        size_t(menor_denso(m0 + wm * 32 + f * 16 + 2 * v + metade, p.m - 1)) *
-                        dimensoes_modelo::PASSO_NORMADO + canalPar;
+                    float soma = 0.0f;
                     #pragma unroll
-                    for (int grupoRamos = 0; grupoRamos < 2; ++grupoRamos) {
-                        uint16_t parCanais[2];
-                        __builtin_memcpy(parCanais, normado + (2 * grupoRamos + paridadeVia) * dimensoes_modelo::OCULTO,
-                                         sizeof(parCanais));
-                        palavrasProprias[f][v][grupoRamos] = uint32_t(parCanais[0]) | (uint32_t(parCanais[1]) << 16);
+                    for (int r = 0; r < 4; ++r) {
+                        const uint32_t propria = palavrasNormado[f][v][r >> 1];
+                        const float valor = __builtin_bit_cast(float, __builtin_amdgcn_perm(
+                            palavra_via_vizinha_HC_cima(propria), propria, (r & 1) ? seletorImpar : seletorPar));
+                        soma = __builtin_fmaf(valor, sigmoide_exata(acc[f][r][v] * escalasQuarteto[r]), soma);
                     }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_raw_buffer_store_b16(arredondar_denso(soma * 0.25f), recursoSaida, porVia,
+                        uint32_t((f * 16 + 2 * v) * p.passoSaidaBF16) * uint32_t(sizeof(uint16_t)), 0);
+#endif
                 }
-            #pragma unroll
-            for (int f = 0; f < FM; ++f) {
-                uint16_t bitsNormado[8][4];
-                #pragma unroll
-                for (int v = 0; v < 8; ++v)
-                    #pragma unroll
-                    for (int grupoRamos = 0; grupoRamos < 2; ++grupoRamos) {
-                        const uint32_t palavraPropria = palavrasProprias[f][v][grupoRamos];
-                        const uint32_t palavraVizinha = palavra_via_vizinha_HC_cima(palavraPropria);
-                        const uint32_t palavraPar = paridadeVia == 0 ? palavraPropria : palavraVizinha;
-                        const uint32_t palavraImpar = paridadeVia == 0 ? palavraVizinha : palavraPropria;
-                        bitsNormado[v][2 * grupoRamos] = uint16_t((palavraPar >> (16 * paridadeVia)) & 0xffffu);
-                        bitsNormado[v][2 * grupoRamos + 1] = uint16_t((palavraImpar >> (16 * paridadeVia)) & 0xffffu);
-                    }
-                float sigmoides[4][8];
-                #pragma unroll
-                for (int r = 0; r < 4; ++r)
-                    #pragma unroll
-                    for (int v = 0; v < 8; ++v) {
-                        const float valor = acc[f][r][v] * escalas[r];
-                        sigmoides[r][v] = 1.0f / (1.0f + __builtin_expf(-valor));
-                    }
-                #pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    const int m = m0 + wm * 32 + f * 16 + 2 * v + metade;
-                    float valores[4];
-                    #pragma unroll
-                    for (int r = 0; r < 4; ++r)
-                        valores[r] = __builtin_bit_cast(float, uint32_t(bitsNormado[v][r]) << 16);
-                    float soma = __builtin_fmaf(valores[0], sigmoides[0][v], 0.0f);
-                    #pragma unroll
-                    for (int r = 1; r < 4; ++r) soma = __builtin_fmaf(valores[r], sigmoides[r][v], soma);
-                    if (m < p.m)
-                        p.saidaBF16[size_t(m) * dimensoes_modelo::OCULTO + d] = arredondar_denso(soma * 0.25f);
-                }
-            }
             return;
         }
         // Invariantes por item no HC cima 128x128: o índice da thread passa por um asm volatile vazio depois do laço K
@@ -1458,7 +1659,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 #pragma unroll
                 for (int v = 0; v < 8; ++v) {
                     const float valor = acc[f][r][v] * escalas[r];
-                    sigmoides[r][v] = 1.0f / (1.0f + __builtin_expf(-valor));
+                    sigmoides[r][v] = sigmoide_exata(valor);
                 }
             #pragma unroll
             for (int v = 0; v < 8; ++v) {
@@ -1470,7 +1671,7 @@ gemm_denso_blocos(const ParametrosDensos p) {
                 float soma = __builtin_fmaf(valores[0], sigmoides[0][v], 0.0f);
                 #pragma unroll
                 for (int r = 1; r < 4; ++r) soma = __builtin_fmaf(valores[r], sigmoides[r][v], soma);
-                if (m < p.m) p.saidaBF16[size_t(m) * dimensoes_modelo::OCULTO + d] = arredondar_denso(soma * 0.25f);
+                if (m < p.m) p.saidaBF16[size_t(m) * size_t(p.passoSaidaBF16) + d] = arredondar_denso(soma * 0.25f);
             }
         }
     } else {

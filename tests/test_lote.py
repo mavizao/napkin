@@ -298,7 +298,7 @@ class TestesProtocolo(unittest.TestCase):
         """Com `seq`, só contam as linhas que terminam em ` seq=<s>`."""
         texto = ("mtp verificado posicao=10 drafts_aceitos=2 comprometidos=3 limite=4 seq=0\n"
                  "mtp verificado posicao=20 drafts_aceitos=3 comprometidos=4 limite=4 seq=1\n"
-                 "engram_leitura_linhas requisicao=0 posicao=0 faltas=7 fatias=16 seq=1\n"
+                 "engram_leitura_linhas requisicao=0 posicao=0 faltas=7 lotes=16 seq=1\n"
                  "mtp verificado posicao=13 drafts_aceitos=1 comprometidos=2 limite=4 seq=0\n")
         vaga0, vaga1 = extrair_metricas_stderr(texto, 0), extrair_metricas_stderr(texto, 1)
         self.assertEqual((vaga0["mtp_drafts_aceitos"], vaga0["mtp_verificacoes"], vaga0["engram_faltas"]),
@@ -657,7 +657,7 @@ class TestesCondutorDireto(unittest.TestCase):
         self.assertEqual(len(corridas), len(set(corridas)), "interleaved prompt lines: %r" % ordem)
         for vaga in longas:
             indices = [i for i, v in prompt if v == vaga]
-            self.assertEqual(len(indices), 4)
+            self.assertEqual(len(indices), 3)
             self.assertTrue(any(linhas[k].startswith("mtp_lote ") for k in range(indices[0], indices[-1])),
                             "no decode between the prompt lines of slot %d" % vaga)
 

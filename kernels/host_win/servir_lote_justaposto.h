@@ -589,8 +589,9 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     }
     sequencia_lote_stderr=-1;
     // Banco do prefixo guardado de cada vaga (antes do nível quente).
+    GuardaPrefixoHIP::BancoEspera esperaPrefixo;
     std::vector<std::unique_ptr<GuardaPrefixoHIP>> guardasPrefixo;
-    for(auto& q:seqs) guardasPrefixo.push_back(std::make_unique<GuardaPrefixoHIP>(h,F1.ls,q.v.at(s1).end));
+    for(auto& q:seqs) guardasPrefixo.push_back(std::make_unique<GuardaPrefixoHIP>(h,F1.ls,q.v.at(s1).end,esperaPrefixo));
     // Banco do draft-prefill estacionado, comum às vagas. O protocolo libera o estacionamento só para a vaga sozinha e
     // adia só as últimas linhas que cabem nele (planoTexto.estacionamento_sozinha; ServeLoteJustaposto::atender_prompt).
     reservaGrande.reservar_residuo_draft(h,o.contexto,o.prefill_pedaco_M8B);

@@ -265,11 +265,11 @@ class TestesHashEMapa(unittest.TestCase):
         partes = set()
         for inicio, fim in ((0, 1), (1, 2), (2, 2048), (2048, 4096), (4096, 5000)):
             partes.update(pe.ids_ngram_trecho(k, tokens, inicio, fim, EOS_SINTETICO))
-        self.assertEqual(sorted(partes), todo)
+        self.assertEqual(sorted(partes), todo.tolist())
         primeiro = pe.ids_ngram_token(k, EOS_SINTETICO, EOS_SINTETICO, tokens[0], EOS_SINTETICO)
-        self.assertEqual(pe.ids_ngram_trecho(k, tokens, 0, 1, EOS_SINTETICO), sorted(set(primeiro)))
+        self.assertEqual(pe.ids_ngram_trecho(k, tokens, 0, 1, EOS_SINTETICO).tolist(), sorted(set(primeiro)))
         fronteira = pe.ids_ngram_token(k, tokens[2046], tokens[2047], tokens[2048], EOS_SINTETICO)
-        self.assertEqual(pe.ids_ngram_trecho(k, tokens, 2048, 2049, EOS_SINTETICO), sorted(set(fronteira)))
+        self.assertEqual(pe.ids_ngram_trecho(k, tokens, 2048, 2049, EOS_SINTETICO).tolist(), sorted(set(fronteira)))
         for inicio, fim in ((0, 0), (-1, 3), (10, 5001)):
             with self.assertRaises(ValueError):
                 pe.ids_ngram_trecho(k, tokens, inicio, fim, EOS_SINTETICO)
@@ -295,7 +295,7 @@ class TestesHashEMapa(unittest.TestCase):
         cruza = next(i for i in range(30000) if (inicio_0 + i * 160) // 4096 != (inicio_0 + i * 160 + 159) // 4096)
         faixas, paginas = self.mapa.faixas([cruza])
         self.assertEqual(paginas, 2)
-        self.assertEqual(faixas, [(0, (inicio_0 + cruza * 160) // 4096 * 4096, 8192)])
+        self.assertEqual(faixas.tolist(), [[0, (inicio_0 + cruza * 160) // 4096 * 4096, 8192]])
         faixas, paginas = self.mapa.faixas(list(range(0, 1000)) + [60001, 60001])
         total_paginas = sum(b for _, _, b in faixas) // 4096
         self.assertEqual(total_paginas, paginas)
@@ -344,7 +344,7 @@ class TestesHashEMapa(unittest.TestCase):
                          if (inicio_0 + i * 128) // 4096 != (inicio_0 + i * 128 + 127) // 4096)
             faixas_c, paginas_c = mapa_128.faixas([cruza])
             self.assertEqual(paginas_c, 2)
-            self.assertEqual(faixas_c, [(0, (inicio_0 + cruza * 128) // 4096 * 4096, 8192)])
+            self.assertEqual(faixas_c.tolist(), [[0, (inicio_0 + cruza * 128) // 4096 * 4096, 8192]])
             pre = pe.PreaquecimentoEngram(pasta_128)
             try:
                 self.assertEqual(pre.mapa.largura, 128)
@@ -389,7 +389,7 @@ class TestesHashEMapa(unittest.TestCase):
             esperado_pags = (desl_larga + 8192 - 1) // 4096 - (desl_larga // 4096) + 1
             faixas_l, paginas_l = mapa_larga.faixas([0])
             self.assertEqual(paginas_l, esperado_pags)
-            self.assertEqual(faixas_l, [(0, (desl_larga // 4096) * 4096, esperado_pags * 4096)])
+            self.assertEqual(faixas_l.tolist(), [[0, (desl_larga // 4096) * 4096, esperado_pags * 4096]])
 
     def test_fatias_e_pedacos_do_plano(self):
         """Regra das fatias e pedaços derivados dos planos reais de linhas de até 8192."""
@@ -405,14 +405,14 @@ class TestesHashEMapa(unittest.TestCase):
         self.assertEqual(pe.fatias_pedido(1), 1)
         self.assertEqual(pe.fatias_pedido(256), 1)
         self.assertEqual(pe.fatias_pedido(257), 2)
-        self.assertEqual(pe.fatias_pedido(10 ** 6), 64)
-        self.assertEqual(pedacos(30000), [(0, 8192), (8192, 16384), (16384, 24576), (24576, 28672), (28672, 30000)])
+        self.assertEqual(pe.fatias_pedido(10 ** 6), 16)
+        self.assertEqual(pedacos(30000), [(0, 8192), (8192, 16384), (16384, 24576), (24576, 30000)])
         self.assertEqual(pedacos(24586), [(0, 8192), (8192, 16384), (16384, 24586)])
-        self.assertEqual(pedacos(8000), [(0, 6144), (6144, 8000)])
+        self.assertEqual(pedacos(8000), [(0, 8000)])
         self.assertEqual(pedacos(10), [])
 
     def test_pedir_em_fatias_paralelo_e_erros(self):
-        """pedir_em_fatias particiona em 2 e 64 fatias, conta recusas, propaga erro de f>=1 e junta em falha de start.
+        """pedir_em_fatias particiona em 2 e 16 fatias, conta recusas, propaga erro de f>=1 e junta em falha de start.
 
         @return None
         @llmdoc Exercita o caminho paralelo real (257 e 20.000 faixas não contíguas), propagação do erro da menor fatia
@@ -420,7 +420,7 @@ class TestesHashEMapa(unittest.TestCase):
         """
         self.assertEqual(pe.pedir_em_fatias(PedidoGravador(), []), (0, 0, 0))
 
-        for total_faixas, fatias_esperadas in ((257, 2), (20000, 64)):
+        for total_faixas, fatias_esperadas in ((257, 2), (20000, 16)):
             faixas = [(0, i * 8192, 4096) for i in range(total_faixas)]
             trava = threading.Lock()
             recebidas: list[tuple[int, int, int]] = []
@@ -442,9 +442,9 @@ class TestesHashEMapa(unittest.TestCase):
                         recebidas.extend(fatia)
                     primeiro_idx = fatia[0][1] // 8192
                     if total_faixas == 20000:
-                        if primeiro_idx == 20000 * 3 // 64:
+                        if primeiro_idx == 20000 * 3 // 16:
                             return 1455
-                        if primeiro_idx == 20000 * 60 // 64:
+                        if primeiro_idx == 20000 * 12 // 16:
                             return 87
                     return 0
 
@@ -575,10 +575,10 @@ class TestesThreadDaRequisicao(unittest.TestCase):
         for i, item in enumerate(recibo["per_chunk"]):
             self.assertEqual(item["index"], i)
             self.assertLessEqual(item["released_ms"], item["start_ms"])
-            esperado = pe.ids_ngram_trecho(self.mapa.constantes, self.tokens, item["start"], item["end"],
-                                           self.mapa.eos)
-            self.assertEqual(item["distinct_ids"], len(esperado))
-            self.assertEqual(item["pages"], self.mapa.faixas(esperado)[1])
+            esperado = [pe.ids_ngram_trecho(self.mapa.constantes, self.tokens, p, min(p + 2048, item["end"]),
+                                            self.mapa.eos) for p in range(item["start"], item["end"], 2048)]
+            self.assertEqual(item["distinct_ids"], sum(map(len, esperado)))
+            self.assertEqual(item["pages"], sum(self.mapa.faixas(e)[1] for e in esperado))
             self.assertEqual(item["refused_slices"], 0)
         self.assertEqual(recibo["per_chunk"][0]["released_ms"], 0.0)
         self.assertEqual(recibo["per_chunk"][1]["released_ms"], 0.0)

@@ -25,6 +25,7 @@
  */
 #pragma once
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <iterator>
 #include <stdexcept>
@@ -463,19 +464,26 @@ constexpr uint32_t THREADS_COMBINACAO_FUNDIDA = 256;
  *   0 B/lane de spill), e usa acessos não temporais em RESIDUO_A para preservar p.normado no MALL de 32 MB.
  */
 constexpr int ONDAS_SIMD_COMBINACAO_FUNDIDA = 16;
+/**
+ * @llmdoc CTAs de combinar_residuo_adiado_normar_HC: uma por WGP, 160 das 1.280 vagas de onda da placa. A combinação é
+ *   limitada pela banda e já enche o barramento com elas; as vagas que sobram recebem o GEMM que o executor M8B lança ao
+ *   lado, sem bit de barreira.
+ */
+constexpr uint32_t CTAS_COMBINACAO_FUNDIDA = 20;
 
 /**
  * Resíduo da atenção adiado + acumulador MoE + combinação HC + norma HC seguinte de um token, num kernel só.
  * @param p x (resíduo antes da atenção, regravado no lugar), y_bloco (saída F32 da atenção), inject (logits da
  *   injeção do MoE), x_saida (o mesmo endereço de x), w_norma (peso da norma seguinte) e normado; carimbos não é lido
  * @param fatoresAtencao fatores F32 [M][4] da injeção da atenção gravados por hc_normar_adiando_residuo_pares
- * @param parcelas acumulador F32 [M][2560] no começo da área de parcelas do MoE
+ * @param parcelas acumulador F32 [M][PASSO_ACUMULADOR] no começo da área de parcelas do MoE
  * @param erro latch de erro de dado do MoE
+ * @param tokens linhas a tratar, a partir da primeira de cada banco
  * @param contadores contadores split-K do HC baixo do misturador seguinte, zerados pelo bloco 0
  * @param quantidadeContadores quantos contadores zerar
  * @return void
  * @throws Não lança no device; o HOST confere forma e disjunção antes do lançamento.
- * @llmdoc Grade (M), 256 threads; a thread t trata as
+ * @llmdoc Grade de até CTAS_COMBINACAO_FUNDIDA CTAs de 256 threads; a CTA c trata as linhas c, c + grade, c + 2·grade. A thread t trata as
  *   colunas d = t + 256e (e = 0..9) dos 4 ramos do token. Primeiro refaz x' = fmaf(yAtencao, fatorAtencao, x), a
  *   mesma FMA com os mesmos três F32 da norma adiada (logo os bits do x' que o controle gravava em RESIDUO_B), e
  *   depois combina o MoE e normaliza com x' no lugar do resíduo relido: fmaf(yMoE, fator, x'),
@@ -490,7 +498,7 @@ static __global__ void __launch_bounds__(THREADS_COMBINACAO_FUNDIDA)
 __attribute__((amdgpu_waves_per_eu(ONDAS_SIMD_COMBINACAO_FUNDIDA, ONDAS_SIMD_COMBINACAO_FUNDIDA)))
 combinar_residuo_adiado_normar_HC(
     const f3_qsahc::ParamHCNorma p, const float* __restrict__ fatoresAtencao, const float* __restrict__ parcelas,
-    const uint32_t* erro, uint32_t* contadores, uint32_t quantidadeContadores) {
+    const uint32_t* erro, uint32_t tokens, uint32_t* contadores, uint32_t quantidadeContadores) {
     using f3_qsahc::HIDDEN;
     using f3_qsahc::HC;
     constexpr int POR = HIDDEN / int(THREADS_COMBINACAO_FUNDIDA);
@@ -503,60 +511,63 @@ combinar_residuo_adiado_normar_HC(
     __shared__ float parciais[HC][8];
     __shared__ float lds_fat_at[HC];
     __shared__ float lds_fat_moe[HC];
-    const uint32_t m = blockIdx.x;
     const int t = int(threadIdx.x);
-    if (t < HC) {
-        lds_fat_at[t] = fatoresAtencao[m * HC + t];
-        float logit = p.inject[m * HC + t];
-        // O logit é uniforme no bloco: sem isto o compilador faz a expansão do expf na SALU, com outros arredondamentos.
-        asm volatile("" : "+v"(logit));
-        lds_fat_moe[t] = fator_injecao_HC(logit);
-    }
-    __syncthreads();
-    float v[HC][POR];
-#pragma unroll
-    for (int e = 0; e < POR; ++e) {
-        const float a_e = p.y_bloco[size_t(m) * HIDDEN + t + 256 * e];
-#pragma unroll
-        for (int r = 0; r < HC; ++r) {
-            const float x_ant = __builtin_nontemporal_load(&p.x[(size_t(m) * HC + r) * HIDDEN + t + 256 * e]);
-            v[r][e] = fmaf(a_e, lds_fat_at[r], x_ant);
+    for (uint32_t m = blockIdx.x; m < tokens; m += gridDim.x) {
+        // Separa a leitura das parciais e dos fatores da linha anterior da gravação dos da linha nova.
+        __syncthreads();
+        if (t < HC) {
+            lds_fat_at[t] = fatoresAtencao[m * HC + t];
+            float logit = p.inject[m * HC + t];
+            // O logit é uniforme no bloco: sem isto o compilador faz a expansão do expf na SALU, com outros arredondamentos.
+            asm volatile("" : "+v"(logit));
+            lds_fat_moe[t] = fator_injecao_HC(logit);
         }
-    }
-    __builtin_amdgcn_sched_barrier(0);
-    float soma[HC];
-#pragma unroll
-    for (int r = 0; r < HC; ++r) soma[r] = 0.0f;
-#pragma unroll
-    for (int e = 0; e < POR; ++e) {
-        const float y_e = parcelas[size_t(m) * moe_grande::OCULTO + t + 256 * e];
-#pragma unroll
-        for (int r = 0; r < HC; ++r) {
-            const size_t base = (size_t(m) * HC + r) * HIDDEN;
-            v[r][e] = fmaf(y_e, lds_fat_moe[r], v[r][e]);
-            __builtin_nontemporal_store(v[r][e], &p.x_saida[base + t + 256 * e]);
-            soma[r] += v[r][e] * v[r][e];
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < HC; ++r) {
-        const float s = f3_qsahc::soma_wave32(soma[r]);
-        if ((t & 31) == 0) parciais[r][t >> 5] = s;
-    }
-    __syncthreads();
-    const float* __restrict__ const w_norma = p.w_norma;
-    uint16_t* __restrict__ const normado = p.normado;
-#pragma unroll
-    for (int r = 0; r < HC; ++r) {
-        const size_t base = size_t(m) * dimensoes_modelo::PASSO_NORMADO + r * HIDDEN;
-        float s = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) s += parciais[r][w];
-        const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
+        __syncthreads();
+        float v[HC][POR];
 #pragma unroll
         for (int e = 0; e < POR; ++e) {
-            const float w_e = w_norma[r * HIDDEN + t + 256 * e];
-            normado[base + t + 256 * e] = f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_e));
+            const float a_e = p.y_bloco[size_t(m) * HIDDEN + t + 256 * e];
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                const float x_ant = __builtin_nontemporal_load(&p.x[(size_t(m) * HC + r) * HIDDEN + t + 256 * e]);
+                v[r][e] = fmaf(a_e, lds_fat_at[r], x_ant);
+            }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        float soma[HC];
+#pragma unroll
+        for (int r = 0; r < HC; ++r) soma[r] = 0.0f;
+#pragma unroll
+        for (int e = 0; e < POR; ++e) {
+            const float y_e = parcelas[size_t(m) * moe_grande::PASSO_ACUMULADOR + t + 256 * e];
+#pragma unroll
+            for (int r = 0; r < HC; ++r) {
+                const size_t base = (size_t(m) * HC + r) * HIDDEN;
+                v[r][e] = fmaf(y_e, lds_fat_moe[r], v[r][e]);
+                __builtin_nontemporal_store(v[r][e], &p.x_saida[base + t + 256 * e]);
+                soma[r] += v[r][e] * v[r][e];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            const float s = f3_qsahc::soma_wave32(soma[r]);
+            if ((t & 31) == 0) parciais[r][t >> 5] = s;
+        }
+        __syncthreads();
+        const float* __restrict__ const w_norma = p.w_norma;
+        uint16_t* __restrict__ const normado = p.normado;
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            const size_t base = size_t(m) * dimensoes_modelo::PASSO_NORMADO + r * HIDDEN;
+            float s = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) s += parciais[r][w];
+            const float rr = rsqrtf(s / float(HIDDEN) + f3_qsahc::EPS);
+#pragma unroll
+            for (int e = 0; e < POR; ++e) {
+                const float w_e = w_norma[r * HIDDEN + t + 256 * e];
+                normado[base + t + 256 * e] = f3_qsahc::f32_para_bf16(v[r][e] * rr * (1.0f + w_e));
+            }
         }
     }
 }
@@ -568,7 +579,7 @@ combinar_residuo_adiado_normar_HC(
  * @param fatoresAtencao fatores da injeção da atenção gravados pela norma adiada da mesma camada
  * @param tokens linhas do bloco externo
  * @param capacidades capacidades reais dos spans HC
- * @param parcelas área de parcelas do MoE, com o acumulador [M][2560] no começo
+ * @param parcelas área de parcelas do MoE, com o acumulador [M][PASSO_ACUMULADOR] no começo
  * @param erro latch de erro de dado do MoE
  * @param contadoresHCBaixo contadores split-K do HC baixo que o chamador enfileira logo depois
  * @param quantidadeContadores quantidade de contadores (pelo menos 1)
@@ -601,8 +612,9 @@ inline void enfileirar_combinacao_residuo_adiado_normar_HC(const f3_qsahc::Param
         {erro, sizeof(uint32_t)}, {parametros.normado, multiplicar_bytes(tokens, dimensoes_modelo::PASSO_NORMADO * 2)},
         {contadoresHCBaixo, uint64_t(quantidadeContadores) * sizeof(uint32_t)}};
     exigir_intervalos_disjuntos(intervalos, std::size(intervalos), "deferred prefill combination");
-    hipLaunchKernelGGL(combinar_residuo_adiado_normar_HC, dim3(tokens), dim3(THREADS_COMBINACAO_FUNDIDA), 0, stream,
-                       parametros, fatoresAtencao, parcelas, erro, contadoresHCBaixo, quantidadeContadores);
+    hipLaunchKernelGGL(combinar_residuo_adiado_normar_HC, dim3(std::min(tokens, CTAS_COMBINACAO_FUNDIDA)),
+                       dim3(THREADS_COMBINACAO_FUNDIDA), 0, stream, parametros, fatoresAtencao, parcelas, erro, tokens,
+                       contadoresHCBaixo, quantidadeContadores);
     const hipError_t erroHIP = hipGetLastError();
     if (erroHIP != hipSuccess)
         throw std::runtime_error(std::string("deferred prefill combination: ") + hipGetErrorString(erroHIP));

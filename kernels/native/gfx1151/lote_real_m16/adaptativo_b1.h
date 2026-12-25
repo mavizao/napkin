@@ -5,7 +5,7 @@
  * - executar PLE conv+residual T = 8, recorrência GDN ReplaySSM T = 8 (anel 16 com preservação segura da cauda
  *   u = 5..7 para publicação pós-verify), cadeia QSA T = 8 na mesma vaga (máximo reuso L2), argmax + verificação MTP
  *   até 7 bônus e publicação variável de PLE (1..8) + cauda do anel GDN (quando comprometidos >= 6);
- * - reutilizar integralmente os kernels M = 8 (V = 2, VALU sem LDS/NT, triagem 2-planos e roteador fundido δ = 0) já
+ * - reutilizar integralmente os kernels M = 8 (V = 2, VALU sem LDS/NT, triagem de 2 bits e roteador fundido δ = 0) já
  *   compilados de densas_hc_m16.h, recorrencias_m16.h, moe_m16.h e cabeca_triagem_m16.h para projeções densas, HC,
  *   indexador QSA, MoE e cabeça lm_head.
  *
@@ -116,19 +116,29 @@ __global__ void __launch_bounds__(256) ple_conv_residual_adaptativo_b1(BancoAdap
     }
 }
 
-/** Rascunho LDS da recorrência GDN para T = 8 (22,8 KiB LDS -> >= 2 blocos/CU). */
-struct GdnColunasLDSAdaptT8 {
-    float parcial_kv[4][32];
-    float parcial_o[4][32];
-    float k_reg[16][128];
-    float erro_reg[16][32];
-    float decai_reg[16];
+/** Registros que o passo de oito tokens pode achar no anel: w + ADAPT_T8 <= CAP. */
+inline constexpr int ADAPT_GDN_REGISTROS = 8;
+
+/**
+ * Rascunho LDS de 32 colunas V na recorrência GDN de oito tokens.
+ *
+ * @llmdoc parcial_kv alterna entre duas cópias: a do token u só é regravada em u + 2, depois da barreira de u + 1, a que
+ *   toda onda chega já tendo lido a do token u.
+ */
+struct GdnColunasAdaptT8 {
+    float parcial_kv[2][4][32];
+    float parcial_o[ADAPT_T8][4][32];
+    float v_soma[ADAPT_T8][32];
+    float v_porta[ADAPT_T8][32];
+};
+
+/** Rascunho LDS da recorrência GDN de oito tokens: q e k da cabeça e os quatro grupos de 32 colunas V (37.248 B). */
+struct alignas(16) GdnCabecaLDSAdaptT8 {
     float q_tok[ADAPT_T8][128];
     float k_tok[ADAPT_T8][128];
     float red_tok[ADAPT_T8][8];
-    float v_tok[ADAPT_T8][32];
-    float a_tok[ADAPT_T8][32];
-    float b_tok[ADAPT_T8][32];
+    float soma_o[ADAPT_T8][GDN_GRUPOS_POR_CABECA];
+    GdnColunasAdaptT8 col[GDN_GRUPOS_POR_CABECA];
 };
 
 /**
@@ -142,223 +152,212 @@ struct GdnColunasLDSAdaptT8 {
  * @param a_log_peso L<LL>.gdn.a_log F32 [48]
  * @param dt_bias_peso L<LL>.gdn.dt_bias F32 [48]
  * @param normw_peso L<LL>.gdn.norma F32 [128]
- * @param parcial_sai rascunho F32 [48][4][8][33] (cabe em arena_.gdn_parcial)
- * @param bilhetes contadores [GDN_CABECAS_V] de gdn_ultimo_da_cabeca_m16, em alocação própria
  * @param saida destino BF16 [8][GDN_DIM_V]
  * @return void
- * @llmdoc Grid (GDN_CABECAS_V · 4) × 128. Mesma ordem exata FP32 de gdn_recorrencia_lote_m16; grava u = 0..4 no anel de 8 e u = 5..7
- *   em gdn_cauda_anel para publicação pós-verify quando comprometidos >= 6 (preserva hist[0..2] intacto para
- *   comprometidos ∈ 1..5). Como lá, cada bloco calcula os próprios q e k, só o primeiro bloco da cabeça K grava
- *   anel, cauda e registros de k (posições disjuntas das lidas, com w + 8 <= CAP), e o último bloco da cabeça V faz a
- *   porta.
+ * @llmdoc Grid (GDN_CABECAS_V) × 512: um grupo de 16 ondas por cabeça V. A onda (g, parte) cuida das colunas 32g..32g+31 e
+ *   das linhas de k 32·parte..32·parte+31. As ondas de g = 0 calculam q e as de g = 1 calculam k, para as 16. A conv de v e
+ *   a soma final da saída se dividem por parte, dois tokens cada, e os escalares de cada token (normas, decaimento e beta)
+ *   saem de uma conta só, um token por via: a volta de cada token fica com o estado e uma barreira. O estado é lido e
+ *   gravado sem ocupar a L2, e todos os pedidos saem antes da primeira espera.
+ *   Mesma ordem exata FP32 de gdn_recorrencia_lote_m16. Grava u = 0..4 no anel de 8 e u = 5..7 em gdn_cauda_anel para
+ *   publicação pós-verify quando comprometidos >= 6 (preserva hist[0..2] intacto para comprometidos ∈ 1..5). Só a primeira
+ *   cabeça V de cada cabeça K grava anel, cauda e registros de k (posições disjuntas das lidas, com w + 8 <= CAP).
  */
-__global__ void __launch_bounds__(128) gdn_recorrencia_adaptativo_b1(BancoAdaptativoB1 banco,
+__global__ void __launch_bounds__(512) gdn_recorrencia_adaptativo_b1(BancoAdaptativoB1 banco,
                                                                      int camada_gdn,
                                                                      const float* __restrict__ proj,
                                                                      const float* __restrict__ peso_conv,
                                                                      const float* __restrict__ a_log_peso,
                                                                      const float* __restrict__ dt_bias_peso,
                                                                      const float* __restrict__ normw_peso,
-                                                                     float* parcial_sai,
-                                                                     uint32_t* bilhetes,
                                                                      uint16_t* __restrict__ saida) {
     using namespace ::f3_gdn;
-    __shared__ GdnColunasLDSAdaptT8 lds;
-    const int hg = int(blockIdx.x);
-    const int h = hg >> 2;
-    const int g = hg & 3;
+    constexpr int CANAIS = dimensoes_modelo::GDN_CANAIS_CONV;
+    __shared__ GdnCabecaLDSAdaptT8 lds;
+    const int h = int(blockIdx.x);
     const int tid = int(threadIdx.x);
     const int l = tid & 31;
-    const int parte = tid >> 5;
+    const int parte = (tid >> 5) & 3;
+    const int g = tid >> 7;
+    const int canal_k = tid & 127;
     const int j = 32 * g + l;
+    GdnColunasAdaptT8& col = lds.col[g];
     const int cap = banco.cap_gdn;
     const int32_t* cv = banco.ent->gdn_controle[camada_gdn];
     const int ini = cv[0], w = cv[1], modo = cv[2], p = cv[3];
 
     const int kh = h / dimensoes_modelo::GDN_V_POR_QK;
     float* kreg = banco.vaga.gdn_kreg[camada_gdn] + size_t(kh) * cap * 128;
-    const size_t rg = size_t(h) * 4 + g;
+    const size_t rg = size_t(h) * GDN_GRUPOS_POR_CABECA + g;
     float* ckpt = banco.vaga.gdn_ckpt[camada_gdn] + rg * 128 * 32 + size_t(parte * 32) * 32 + l;
     float* ereg = banco.vaga.gdn_erro[camada_gdn] + rg * cap * 32;
-    float* dreg = banco.vaga.gdn_decai[camada_gdn] + rg * cap;
-    float* parcial = parcial_sai + rg * ADAPT_T8 * GDN_PARCIAL_GRUPO;
-
+    float* dreg = banco.vaga.gdn_decai[camada_gdn] + size_t(__builtin_amdgcn_readfirstlane(int(rg))) * cap;
     const int canal_v = 2 * DK + h * DIM + j;
-    float* anel = banco.vaga.gdn_anel[camada_gdn] + size_t(canal_v) * GDN_ANEL;
-    float* cauda = banco.gdn_cauda_anel + size_t(camada_gdn) * ADAPT_GDN_CAUDA_U * dimensoes_modelo::GDN_CANAIS_CONV;
+    float* anel = banco.vaga.gdn_anel[camada_gdn];
+    float* cauda = banco.gdn_cauda_anel + size_t(camada_gdn) * ADAPT_GDN_CAUDA_U * CANAIS;
 
-    float hist[3], wc[4];
+    float S[32];
 #pragma unroll
-    for (int i = 0; i < 3; ++i) hist[i] = anel[(p + i) & (GDN_ANEL - 1)];
-    {
-        const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal_v) * 4);
-        wc[0] = w4.x;
-        wc[1] = w4.y;
-        wc[2] = w4.z;
-        wc[3] = w4.w;
+    for (int i = 0; i < 32; ++i) S[i] = __builtin_nontemporal_load(ckpt + i * 32);
+    float erro_reg[ADAPT_GDN_REGISTROS];
+#pragma unroll
+    for (int r = 0; r < ADAPT_GDN_REGISTROS; ++r) erro_reg[r] = ereg[gdn_pos_m16(ini, r < w ? r : 0, cap) * 32 + l];
+
+    // Conv de v dos tokens u0 e u0 + 1: entradas u0 - 3..u0 + 1, com as negativas no anel.
+    const int u0 = 2 * parte;
+    float v_ent[5];
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const int u = u0 - 3 + i;
+        const float* de = u < 0 ? anel + indice_anel_conv(canal_v, p + 3 + u) : proj + size_t(u) * GDN_LINHAS_ENTRADA + canal_v;
+        v_ent[i] = *de;
     }
-
-    float k_reg_l[16], erro_reg_l[4];
+    const float4 w4_v = *reinterpret_cast<const float4*>(peso_conv + size_t(canal_v) * 4);
+    // Via u (0..7): a e b do token u.
+    const float a_ent = proj[size_t(l & 7) * GDN_LINHAS_ENTRADA + GDN_LINHA_A + h];
+    const float b_ent = proj[size_t(l & 7) * GDN_LINHAS_ENTRADA + GDN_LINHA_B + h];
+    const float a_log = a_log_peso[h];
+    const float dtb = dt_bias_peso[h];
+    const float normw = normw_peso[j];
+    float z_ent[2];
 #pragma unroll
-    for (int r = 0; r < 16; ++r) k_reg_l[r] = kreg[gdn_pos_m16(ini, r < w ? r : 0, cap) * 128 + tid];
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        const int idx = tid + 128 * m;
-        const int r = idx >> 5;
-        erro_reg_l[m] = ereg[gdn_pos_m16(ini, r < w ? r : 0, cap) * 32 + (idx & 31)];
-    }
-    const float decai_reg_l = dreg[gdn_pos_m16(ini, tid < w ? tid : 0, cap)];
+    for (int i = 0; i < 2; ++i) z_ent[i] = proj[size_t(u0 + i) * GDN_LINHAS_ENTRADA + GDN_LINHA_Z + h * DIM + j];
 
-    // Cada wave (parte = 0..3) carrega 2 tokens: u0 = parte e u1 = parte + 4.
-    const int u0 = parte;
-    const int u1 = parte + 4;
-    const float* pw0 = proj + size_t(u0) * GDN_LINHAS_ENTRADA;
-    const float* pw1 = proj + size_t(u1) * GDN_LINHAS_ENTRADA;
-    const float v_ent0 = pw0[canal_v], a_ent0 = pw0[GDN_LINHA_A + h], b_ent0 = pw0[GDN_LINHA_B + h];
-    const float v_ent1 = pw1[canal_v], a_ent1 = pw1[GDN_LINHA_A + h], b_ent1 = pw1[GDN_LINHA_B + h];
-
-    const bool grava_qk = hg % int(GDN_GRUPOS_POR_CABECA * dimensoes_modelo::GDN_V_POR_QK) == 0;
-    float qk_tok_l[2][ADAPT_T8];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const int canal = q * DK + kh * DIM + tid;
-        float* anel_qk = banco.vaga.gdn_anel[camada_gdn] + size_t(canal) * GDN_ANEL;
+    const int pos_base = gdn_pos_m16(ini, w, cap);
+    if (g < 2) {
+        const bool grava = h % dimensoes_modelo::GDN_V_POR_QK == 0;
+        const int canal = g * DK + kh * DIM + canal_k;
         const float4 w4 = *reinterpret_cast<const float4*>(peso_conv + size_t(canal) * 4);
         const float wc_qk[4] = {w4.x, w4.y, w4.z, w4.w};
         float hist_qk[3], ent_qk[ADAPT_T8];
 #pragma unroll
-        for (int i = 0; i < 3; ++i) hist_qk[i] = anel_qk[(p + i) & (GDN_ANEL - 1)];
+        for (int i = 0; i < 3; ++i) hist_qk[i] = anel[indice_anel_conv(canal, p + i)];
 #pragma unroll
         for (int u = 0; u < ADAPT_T8; ++u) ent_qk[u] = proj[size_t(u) * GDN_LINHAS_ENTRADA + canal];
 #pragma unroll
-        for (int u = 0; u < ADAPT_T8; ++u) qk_tok_l[q][u] = gdn_conv_m16(hist_qk, wc_qk, ent_qk[u]);
-        if (grava_qk) {
+        for (int u = 0; u < ADAPT_T8; ++u) {
+            const float x = gdn_conv_m16(hist_qk, wc_qk, ent_qk[u]);
+            (g ? lds.k_tok : lds.q_tok)[u][canal_k] = x;
+            const float s = somar_onda(gdn_quadrado_m16(x));
+            if (!l) lds.red_tok[u][2 * parte + g] = s;
+            if (grava && g) kreg[gdn_pos_m16(pos_base, u, cap) * 128 + canal_k] = x;
+        }
+        if (grava) {
 #pragma unroll
-            for (int u = 0; u < 5; ++u) anel_qk[(p + 3 + u) & (GDN_ANEL - 1)] = ent_qk[u];
+            for (int u = 0; u < 5; ++u) anel[indice_anel_conv(canal, p + 3 + u)] = ent_qk[u];
 #pragma unroll
-            for (int u = 5; u < ADAPT_T8; ++u)
-                cauda[size_t(u - 5) * dimensoes_modelo::GDN_CANAIS_CONV + canal] = ent_qk[u];
+            for (int u = 5; u < ADAPT_T8; ++u) cauda[size_t(u - 5) * CANAIS + canal] = ent_qk[u];
         }
     }
-    const float(&q_tok_l)[ADAPT_T8] = qk_tok_l[0];
-    const float(&k_tok_l)[ADAPT_T8] = qk_tok_l[1];
-    if (grava_qk) {
+    {
+        const float wc[4] = {w4_v.x, w4_v.y, w4_v.z, w4_v.w};
+        float hist[3] = {v_ent[0], v_ent[1], v_ent[2]};
 #pragma unroll
-        for (int u = 0; u < ADAPT_T8; ++u) kreg[((ini + w + u) % cap) * 128 + tid] = k_tok_l[u];
-    }
-    const float a_log = a_log_peso[h];
-    const float dtb = dt_bias_peso[h];
-
-    float S[32];
-#pragma unroll
-    for (int i = 0; i < 32; ++i) S[i] = ckpt[i * 32];
-
-#pragma unroll
-    for (int r = 0; r < 16; ++r) lds.k_reg[r][tid] = k_reg_l[r];
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        const int idx = tid + 128 * m;
-        lds.erro_reg[idx >> 5][idx & 31] = erro_reg_l[m];
-    }
-    if (tid < 16) lds.decai_reg[tid] = decai_reg_l;
-    lds.v_tok[u0][l] = v_ent0;
-    lds.a_tok[u0][l] = a_ent0;
-    lds.b_tok[u0][l] = b_ent0;
-    lds.v_tok[u1][l] = v_ent1;
-    lds.a_tok[u1][l] = a_ent1;
-    lds.b_tok[u1][l] = b_ent1;
-
-#pragma unroll
-    for (int u = 0; u < ADAPT_T8; ++u) {
-        lds.q_tok[u][tid] = q_tok_l[u];
-        lds.k_tok[u][tid] = k_tok_l[u];
-        const float sq = somar_onda(gdn_quadrado_m16(q_tok_l[u]));
-        const float sk = somar_onda(gdn_quadrado_m16(k_tok_l[u]));
-        if (!l) {
-            lds.red_tok[u][2 * parte] = sq;
-            lds.red_tok[u][2 * parte + 1] = sk;
+        for (int i = 0; i < 2; ++i) {
+            const int u = u0 + i;
+            float soma, porta;
+            gdn_conv_fatores_m16(hist, wc, v_ent[3 + i], soma, porta);
+            col.v_soma[u][l] = soma;
+            col.v_porta[u][l] = porta;
+            float* para = u < 5 ? anel + indice_anel_conv(canal_v, p + 3 + u) : cauda + size_t(u - 5) * CANAIS + canal_v;
+            *para = v_ent[3 + i];
         }
     }
-    // u0 = 0..3 -> anel; u1 = 4 -> anel, u1 = 5..7 -> gdn_cauda_anel.
-    anel[(p + 3 + u0) & (GDN_ANEL - 1)] = v_ent0;
-    if (u1 == 4) {
-        anel[(p + 3 + 4) & (GDN_ANEL - 1)] = v_ent1;
-    } else {
-        cauda[size_t(u1 - 5) * dimensoes_modelo::GDN_CANAIS_CONV + canal_v] = v_ent1;
+
+    gdn_refazer_registros_m16(S, kreg, dreg, erro_reg, ini, w, cap, parte);
+    if (modo == 1) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) __builtin_nontemporal_store(S[i], ckpt + i * 32);
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-#pragma unroll 1
-    for (int r = 0; r < w; ++r) {
-        const float decai = lds.decai_reg[r];
-        const float erro = lds.erro_reg[r][l];
-        const float* k = lds.k_reg[r] + parte * 32;
+    // Via u (0..7): escalares do token u.
+    float2 n2 = {0.f, 0.f};
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            S[i] *= decai;
-            S[i] = __builtin_fmaf(k[i], erro, S[i]);
-        }
+    for (int i = 0; i < 4; ++i) {
+        n2.x += lds.red_tok[l & 7][2 * i];
+        n2.y += lds.red_tok[l & 7][2 * i + 1];
     }
-    if (modo == 1) {
-#pragma unroll
-        for (int i = 0; i < 32; ++i) ckpt[i * 32] = S[i];
-    }
-
+    const float escala_q = 0.08838834764831845f / sqrtf(n2.x + 1e-6f);
+    const float escala_k_via = 1.f / sqrtf(n2.y + 1e-6f);
     const float decaimento_base = -__expf(a_log);
+    const float gg = decaimento_base * softplus(a_ent + dtb);
+    const float decai_via = __expf(gg);
+    const float beta_via = sigmoide(b_ent);
+    if (!parte && l < ADAPT_T8) dreg[gdn_pos_m16(pos_base, l, cap)] = decai_via;
+    const auto da_via = [](float x, int i) {
+        return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), i));
+    };
+
 #pragma unroll 1
     for (int u = 0; u < ADAPT_T8; ++u) {
-        const float vv = gdn_conv_m16(hist, wc, lds.v_tok[u][l]);
-        float2 n2 = {0.f, 0.f};
+        const float decai = da_via(decai_via, u), beta = da_via(beta_via, u), escala_k = da_via(escala_k_via, u);
+        const float v_soma = col.v_soma[u][l], v_porta = col.v_porta[u][l];
+        const float4* kf4 = reinterpret_cast<const float4*>(lds.k_tok[u] + parte * 32);
+        const float4* qf4 = reinterpret_cast<const float4*>(lds.q_tok[u] + parte * 32);
+        float4 k4[8], q4[8];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            n2.x += lds.red_tok[u][2 * i];
-            n2.y += lds.red_tok[u][2 * i + 1];
-        }
-        const float escala_q = 0.08838834764831845f / sqrtf(n2.x + 1e-6f);
-        const float escala_k = 1.f / sqrtf(n2.y + 1e-6f);
-        const float gg = decaimento_base * softplus(lds.a_tok[u][l] + dtb);
-        const float beta = sigmoide(lds.b_tok[u][l]);
-        const float decai = __expf(gg);
-        const float* kf = lds.k_tok[u] + parte * 32;
-        const float* qf = lds.q_tok[u] + parte * 32;
+        for (int q = 0; q < 8; ++q) k4[q] = kf4[q];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) q4[q] = qf4[q];
         float kv = 0.f;
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            S[i] *= decai;
-            kv = __builtin_fmaf(S[i], kf[i], kv);
+        for (int q = 0; q < 8; ++q) {
+            S[4 * q + 0] *= decai;
+            kv = __builtin_fmaf(S[4 * q + 0], k4[q].x, kv);
+            S[4 * q + 1] *= decai;
+            kv = __builtin_fmaf(S[4 * q + 1], k4[q].y, kv);
+            S[4 * q + 2] *= decai;
+            kv = __builtin_fmaf(S[4 * q + 2], k4[q].z, kv);
+            S[4 * q + 3] *= decai;
+            kv = __builtin_fmaf(S[4 * q + 3], k4[q].w, kv);
         }
-        lds.parcial_kv[parte][l] = kv;
+        col.parcial_kv[u & 1][parte][l] = kv;
         asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
         kv = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) kv += lds.parcial_kv[i][l];
-        const float erro_k = (vv - kv * escala_k) * beta * escala_k;
-        if (!parte) {
-            const int pos = (ini + w + u) % cap;
-            ereg[pos * 32 + l] = erro_k;
-            if (!l) dreg[pos] = decai;
-        }
+        for (int i = 0; i < 4; ++i) kv += col.parcial_kv[u & 1][i][l];
+        const float erro_k = __builtin_fmaf(v_soma, v_porta, -ple_mul(kv, escala_k)) * beta * escala_k;
+        if (!parte) ereg[gdn_pos_m16(pos_base, u, cap) * 32 + l] = erro_k;
         float o = 0.f;
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            S[i] = __builtin_fmaf(kf[i], erro_k, S[i]);
-            o = __builtin_fmaf(S[i], qf[i], o);
+        for (int q = 0; q < 8; ++q) {
+            S[4 * q + 0] = __builtin_fmaf(k4[q].x, erro_k, S[4 * q + 0]);
+            o = __builtin_fmaf(S[4 * q + 0], q4[q].x, o);
+            S[4 * q + 1] = __builtin_fmaf(k4[q].y, erro_k, S[4 * q + 1]);
+            o = __builtin_fmaf(S[4 * q + 1], q4[q].y, o);
+            S[4 * q + 2] = __builtin_fmaf(k4[q].z, erro_k, S[4 * q + 2]);
+            o = __builtin_fmaf(S[4 * q + 2], q4[q].z, o);
+            S[4 * q + 3] = __builtin_fmaf(k4[q].w, erro_k, S[4 * q + 3]);
+            o = __builtin_fmaf(S[4 * q + 3], q4[q].w, o);
         }
-        lds.parcial_o[parte][l] = o;
-        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-        o = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) o += lds.parcial_o[i][l];
-        o *= escala_q;
-        if (!parte) {
-            const float s = somar_onda(gdn_quadrado_m16(o));
-            parcial[u * GDN_PARCIAL_GRUPO + l] = o;
-            if (!l) parcial[u * GDN_PARCIAL_GRUPO + 32] = s;
-        }
+        col.parcial_o[u][parte][l] = o;
     }
-    if (gdn_ultimo_da_cabeca_m16(bilhetes + h, reinterpret_cast<uint32_t*>(lds.parcial_kv[0])))
-        gdn_porta_cabeca_m16<ADAPT_T8>(parcial_sai + size_t(h) * GDN_GRUPOS_POR_CABECA * ADAPT_T8 * GDN_PARCIAL_GRUPO,
-                                       proj + GDN_LINHA_Z + h * DIM, normw_peso, saida + h * DIM);
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+    float o_tok[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int u = u0 + i;
+        float o = 0.f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) o += col.parcial_o[u][q][l];
+        o *= da_via(escala_q, __builtin_amdgcn_readfirstlane(u));
+        o_tok[i] = o;
+        const float s = somar_onda(gdn_quadrado_m16(o));
+        if (!l) lds.soma_o[u][g] = s;
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int u = u0 + i;
+        float media = 0.f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) media += lds.soma_o[u][q];
+        media *= 1.f / DIM;
+        const float val = o_tok[i] * rsqrtf(media + 1e-6f) * normw * sigmoide(z_ent[i]);
+        saida[size_t(u) * dimensoes_modelo::GDN_DIM_V + h * DIM + j] = f32_para_bf16(val);
+    }
 }
 
 /**
@@ -400,76 +399,14 @@ __global__ void __launch_bounds__(32) qsa_preparar_adaptativo_b1(BancoAdaptativo
 }
 
 /**
- * Atenção parcial QSA para T = 8 tokens consecutivos da mesma vaga (δ = 0 em BF16, reuso máximo do KV cache em L2).
- *
- * @tparam KV_FP8 false = padrão BF16 (δ = 0); true = modo opt-in OCP FP8 E4M3FN
- * @param banco descritor da vaga
- * @param camada_qsa índice compacto da camada QSA (0..11)
- * @param qsa_q Q BF16 [8][6144]
- * @param qsa_ids ids I32 [8][2051]
- * @param qsa_contagem contagem I32 [8]
- * @param qsa_parc_o parciais O F32 [8][2][65][12][256]
- * @param qsa_parc_ml parciais ML F32 [8][2][65][12][2]
- * @return void
- * @llmdoc Grid (17, 2) × 128. Os 8 tokens consecutivos da vaga compartilham quase 100% das páginas KV no L2.
- */
-template <bool KV_FP8 = false>
-__global__ void __launch_bounds__(128, 1) qsa_atender_adaptativo_b1(BancoAdaptativoB1 banco,
-                                                                    int camada_qsa,
-                                                                    const uint16_t* __restrict__ qsa_q,
-                                                                    const int32_t* __restrict__ qsa_ids,
-                                                                    const int32_t* __restrict__ qsa_contagem,
-                                                                    float* __restrict__ qsa_parc_o,
-                                                                    float* __restrict__ qsa_parc_ml) {
-    namespace q3 = ::megakernel::f3_qsahc;
-    __shared__ __attribute__((aligned(16))) uint16_t q_lds[q3::TILE][PASSO_Q_LDS_M16];
-
-    const int pb = int(blockIdx.x) * q3::ONDAS_ATENCAO;
-    const int g = int(blockIdx.y);
-    const int onda = int(threadIdx.x >> 5);
-
-    int max_tiles = 0;
-#pragma unroll
-    for (int t = 0; t < ADAPT_T8; ++t) {
-        const int tt = (qsa_contagem[t] + q3::TILE - 1) / q3::TILE;
-        if (tt > max_tiles) max_tiles = tt;
-    }
-    if (pb * QSA_TILES_POR_PARTE_VERIFY >= max_tiles) return;
-
-    q3::ParamAtencao p{};
-    p.q = qsa_q;
-    p.cache_k = banco.vaga.qsa_k_cache[camada_qsa];
-    p.cache_v = banco.vaga.qsa_v_cache[camada_qsa];
-    p.escala_k = banco.vaga.qsa_k_escala[camada_qsa];
-    p.escala_v = banco.vaga.qsa_v_escala[camada_qsa];
-    p.tabela = banco.vaga.qsa_tabela;
-    p.passo_tabela = 0;
-    p.ids = qsa_ids;
-    p.contagem = qsa_contagem;
-    p.tiles_por_parte = QSA_TILES_POR_PARTE_VERIFY;
-    p.partes = QSA_PARTES_VERIFY;
-    p.parc_o = qsa_parc_o;
-    p.parc_ml = qsa_parc_ml;
-
-#pragma unroll 1
-    for (int t = 0; t < ADAPT_T8; ++t) {
-        const int tiles_t = (qsa_contagem[t] + q3::TILE - 1) / q3::TILE;
-        if (pb * QSA_TILES_POR_PARTE_VERIFY >= tiles_t) continue;
-        qsa_copiar_q_lote_m16(p, q_lds, g, t);
-        __syncthreads();
-        if (pb + onda < QSA_PARTES_VERIFY)
-            qsa_atencao_onda_rajada<KV_FP8>(p, q_lds, pb + onda, g, t);
-        __syncthreads();
-    }
-}
-
-/**
- * Grava argmax e verificação MTP de T = 8 tokens (âncora + 7 propostas) a partir da saída direta de cabeca_refino.
+ * Grava argmax e verificação MTP de T = 8 tokens (âncora + 7 propostas) a partir dos resultados do refino da cabeça.
  *
  * @param banco descritor com ent->tokens, ent->limite_n e sai
- * @param saida resultados [8] produzidos por f3s::cabeca_refino<8, false>
+ * @param saida resultados [8] gravados por cabeca_refino_valu_lote_m16<2>
  * @return void
- * @llmdoc Grid (1) × 32 (1 wave32). Mesma regra exata de argmax_verificar_mtp_adaptativo_b1 sem varrer 320 parciais.
+ * @llmdoc Grid (1) × 32 (1 wave32). A proposta da posição p + 1 vale se for igual ao argmax da posição p. mtp_tokens recebe
+ *   os argmax até a primeira diferença, inclusive, e -1 depois dela; a última posição só recebe o seu argmax se todas as
+ *   propostas valerem. num_bonus é o índice do último token gravado, e comprometidos é num_bonus + 1, entre 1 e limite_n.
  */
 __global__ void __launch_bounds__(32) argmax_verificar_mtp_triagem_adaptativo_b1(
     BancoAdaptativoB1 banco,
@@ -603,10 +540,10 @@ __global__ void __launch_bounds__(256) publicar_gdn_anel_adaptativo_b1(BancoAdap
     if (canal >= uint32_t(dimensoes_modelo::GDN_CANAIS_CONV)) return;
     const int ig = int(blockIdx.y);
     const int p = banco.ent->gdn_controle[ig][3];
-    float* anel = banco.vaga.gdn_anel[ig] + size_t(canal) * GDN_ANEL;
+    float* anel = banco.vaga.gdn_anel[ig];
     const float* cauda = banco.gdn_cauda_anel + size_t(ig) * ADAPT_GDN_CAUDA_U * dimensoes_modelo::GDN_CANAIS_CONV;
     for (int u = 5; u < n; ++u) {
-        anel[(p + 3 + u) & (GDN_ANEL - 1)] = cauda[size_t(u - 5) * dimensoes_modelo::GDN_CANAIS_CONV + canal];
+        anel[f3_gdn::indice_anel_conv(int(canal), p + 3 + u)] = cauda[size_t(u - 5) * dimensoes_modelo::GDN_CANAIS_CONV + canal];
     }
 }
 

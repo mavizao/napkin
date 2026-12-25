@@ -93,11 +93,6 @@ template <int D> __device__ __forceinline__ float trocar_xor(float v) {
         return __int_as_float(__builtin_amdgcn_permlanex16(i, i, 0x76543210u, 0xfedcba98u, false, false));
 }
 
-/** Versão inteira de trocar_xor. @param v valor @return valor da lane l ^ D @llmdoc Mesmo caminho DPP/permlanex16. */
-template <int D> __device__ __forceinline__ int trocar_xor_int(int v) {
-    return __float_as_int(trocar_xor<D>(__int_as_float(v)));
-}
-
 /**
  * Soma em borboleta sobre grupos de L lanes alinhados.
  *
@@ -207,7 +202,9 @@ template <bool NT = true> __device__ __forceinline__ uint32_t carregar_escala(co
 /**
  * Geometria de uma matriz de expert lida por L lanes por linha.
  *
- * @llmdoc K = entrada (elementos), LINHAS = saída. T passos por lane, W linhas por ladrilho de wave.
+ * @llmdoc K = entrada (elementos), LINHAS = saída. T passos por lane, W linhas por ladrilho de wave. O peso
+ *     fica em trechos de 4 KiB (Qwen4) ou 5 KiB (Flash-Next): um ladrilho com L = 8 (gate e up) ou dois com L = 4
+ *     (down). No Qwen4, os passos ficam girados dentro do trecho (desl_passo). A escala não gira.
  */
 template <int K_, int LINHAS_, int L_> struct Geometria {
     static constexpr int K = K_;
@@ -219,10 +216,43 @@ template <int K_, int LINHAS_, int L_> struct Geometria {
     static constexpr int N_LAD = LINHAS / W;
     static_assert(G % L == 0 && 32 % L == 0 && LINHAS % W == 0, "geometria");
     static_assert(LINHAS * K / 2 == BYTES_PESO, "matrix bytes");
+    static constexpr int LAD_TRECHO = 8 / L;           ///< ladrilhos por trecho
+    static constexpr int PASSOS_TRECHO = T * LAD_TRECHO;  ///< passos de 512 B por trecho (8 no Qwen4, 10 no Flash-Next)
+    static_assert(8 % L == 0 && N_LAD % LAD_TRECHO == 0, "stretch");
+    static constexpr bool GIRA_PASSOS = (PASSOS_TRECHO & (PASSOS_TRECHO - 1)) == 0;  ///< passos girados: só no trecho de 4 KiB
 
-    /** Deslocamento do peso (linha, g). @param linha linha @param g grupo @return bytes @llmdoc Ladrilho. */
+    /**
+     * Deslocamento de um passo de 512 B do peso dentro do trecho.
+     *
+     * @param trecho índice do trecho na matriz (ladrilho / LAD_TRECHO)
+     * @param passo passo lógico dentro do trecho (ladrilho % LAD_TRECHO · T + g / L)
+     * @return bytes desde o começo do trecho
+     * @llmdoc Com GIRA_PASSOS, o trecho r guarda o passo t na posição (t + r) % PASSOS_TRECHO. As waves andam juntas em K e
+     *     cada uma lê outro trecho: sem o giro, todas pedem o mesmo pedaço de cada 4 KiB ao mesmo tempo, e a leitura da
+     *     memória cai de 164 para 125 GB/s. O trecho de 5 KiB não é potência de dois: as leituras já se espalham, e o
+     *     giro só custaria conta de endereço. A mesma regra está em ladrilhar_bloco (host_win/leiaute_pesos.h).
+     */
+    __device__ __forceinline__ static uint32_t desl_passo(uint32_t trecho, uint32_t passo) {
+        if constexpr (GIRA_PASSOS) return (passo + trecho) % uint32_t(PASSOS_TRECHO) * 512u;
+        else return passo * 512u;
+    }
+
+    /**
+     * Deslocamento de um passo de 512 B do peso dentro da matriz.
+     *
+     * @param ladrilho índice do ladrilho na matriz (linha / W)
+     * @param passo passo lógico dentro do ladrilho (g / L)
+     * @return bytes desde o começo da matriz
+     * @llmdoc Começo do trecho mais desl_passo.
+     */
+    __device__ __forceinline__ static uint32_t desl_ladrilho(uint32_t ladrilho, uint32_t passo) {
+        const uint32_t trecho = ladrilho / uint32_t(LAD_TRECHO);
+        return trecho * uint32_t(PASSOS_TRECHO * 512) + desl_passo(trecho, ladrilho % uint32_t(LAD_TRECHO) * uint32_t(T) + passo);
+    }
+
+    /** Deslocamento do peso (linha, g). @param linha linha @param g grupo @return bytes @llmdoc desl_ladrilho e a lane. */
     __device__ __forceinline__ static uint32_t desl_peso(int linha, int g) {
-        return uint32_t(linha / W) * (T * 512) + uint32_t(g / L) * 512 + uint32_t((linha % W) * L + g % L) * 16;
+        return desl_ladrilho(uint32_t(linha / W), uint32_t(g / L)) + uint32_t((linha % W) * L + g % L) * 16;
     }
     /** Deslocamento da escala (linha, g). @param linha linha @param g grupo @return bytes @llmdoc idem. */
     __device__ __forceinline__ static uint32_t desl_escala(int linha, int g) {
@@ -255,153 +285,6 @@ __device__ __forceinline__ uint32_t soma_prefixa_onda(uint32_t valor, int lane) 
     valor += uint32_t(__builtin_amdgcn_update_dpp(0, int(valor), 0x118, 0xf, 0xf, false));
     const uint32_t linha0 = __builtin_amdgcn_readlane(valor, 15);
     return lane >= 16 ? valor + linha0 : valor;
-}
-
-/**
- * Corpo do top-k e da tabela de slots: um bloco de 32 waves, wave w trata os tokens w e w + 32.
- *
- * @param logits FP32 [M][LINHAS_ROUTER] (roteados e gate do compartilhado)
- * @param M tokens (1..M_MAX)
- * @param tab tabela de slots de saída
- * @return void
- * @llmdoc Bloco de 1024 threads. A lane l guarda os experts l + 32j (j < 16). Softmax FP32 (expf), 10 rodadas de
- *     máximo por (prob, menor índice) com borboleta de 5 passos (DPP row_xmask 1/2/4/8 + permlanex16), o vencedor
- *     vira −1. União: máscara de 64 bits por expert (ds_or_b64), compactação pela wave 0 com ballot de 32 em 16
- *     blocos (ordem crescente de id) e soma prefixa dos n_tok por DPP; o compartilhado é o último slot com os M
- *     tokens. Por fim cada (token, escolha) grava sua posição no slot (popcount da máscara abaixo do token) e a
- *     linha compacta da combinação, tudo em paralelo. Os logits vêm direto do GL2 por
- *     __hip_atomic_load (escopo agent), sem a cópia intermediária de 32,8 KiB em LDS. O logit do compartilhado é pedido
- *     junto com os dos roteados, e as máscaras da wave 0 saem todas antes da primeira espera.
- */
-__device__ void corpo_topk(const float* __restrict__ logits, int M, TabelaSlots* __restrict__ tab) {
-    auto ler_lg = [](const float* p) -> float {
-        return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    };
-    __shared__ unsigned long long mascara[N_EXPERTS];
-    __shared__ int16_t slot_de[N_EXPERTS];
-    __shared__ uint32_t base_de[SLOTS_MAX];
-    __shared__ int ids_l[M_MAX][TOPK];
-    __shared__ float pesos_l[M_MAX][TOPK];
-    __shared__ float gate_l[M_MAX];
-    __shared__ uint32_t n_l;
-    const int onda = threadIdx.x / 32, lane = threadIdx.x % 32;
-    for (int i = threadIdx.x; i < N_EXPERTS; i += blockDim.x) mascara[i] = 0;
-    __syncthreads();
-    for (int m = onda; m < M; m += blockDim.x / 32) {
-        const float* lg = logits + size_t(m) * LINHAS_ROUTER;
-        float v[N_EXPERTS / 32];
-        float mx = -INFINITY;
-        const float lg_compartilhado = ler_lg(&lg[N_EXPERTS]);
-#pragma unroll
-        for (int j = 0; j < N_EXPERTS / 32; ++j) {
-            v[j] = ler_lg(&lg[lane + 32 * j]);
-            mx = fmaxf(mx, v[j]);
-        }
-        mx = fmaxf(mx, trocar_xor<1>(mx));
-        mx = fmaxf(mx, trocar_xor<2>(mx));
-        mx = fmaxf(mx, trocar_xor<4>(mx));
-        mx = fmaxf(mx, trocar_xor<8>(mx));
-        mx = fmaxf(mx, trocar_xor<16>(mx));
-        float soma = 0.f;
-#pragma unroll
-        for (int j = 0; j < N_EXPERTS / 32; ++j) {
-            v[j] = expf(v[j] - mx);
-            soma += v[j];
-        }
-        soma = somar_grupo<32>(soma);
-#pragma unroll
-        for (int j = 0; j < N_EXPERTS / 32; ++j) v[j] = v[j] / soma;
-        float escolhido_v[TOPK];
-        int escolhido_i[TOPK];
-        float soma_top = 0.f;
-#pragma unroll
-        for (int k = 0; k < TOPK; ++k) {
-            float bv = v[0];
-            int bi = lane;
-#pragma unroll
-            for (int j = 1; j < N_EXPERTS / 32; ++j)
-                if (v[j] > bv) { bv = v[j]; bi = lane + 32 * j; }
-#define F3MOE_PASSO(D)                                                     \
-            {                                                              \
-                const float ov = trocar_xor<D>(bv);                        \
-                const int oi = trocar_xor_int<D>(bi);                      \
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } \
-            }
-            F3MOE_PASSO(1) F3MOE_PASSO(2) F3MOE_PASSO(4) F3MOE_PASSO(8) F3MOE_PASSO(16)
-#undef F3MOE_PASSO
-            escolhido_v[k] = bv;
-            escolhido_i[k] = bi;
-            soma_top += bv;
-#pragma unroll
-            for (int j = 0; j < N_EXPERTS / 32; ++j)
-                if (bi == lane + 32 * j) v[j] = -1.f;
-        }
-#pragma unroll
-        for (int k = 0; k < TOPK; ++k) {
-            if (lane == k) {
-                const float p = escolhido_v[k] / soma_top;
-                ids_l[m][k] = escolhido_i[k];
-                pesos_l[m][k] = p;
-                atomicOr(&mascara[escolhido_i[k]], 1ull << m);
-            }
-        }
-        if (lane == 0) gate_l[m] = 1.f / (1.f + expf(-lg_compartilhado));
-    }
-    __syncthreads();
-    if (onda == 0) {
-        uint32_t n = 0, base = 0;
-        unsigned long long mascara_via[N_EXPERTS / 32];
-#pragma unroll
-        for (int q = 0; q < N_EXPERTS / 32; ++q) mascara_via[q] = mascara[q * 32 + lane];
-#pragma unroll
-        for (int q = 0; q < N_EXPERTS / 32; ++q) {
-            const int e = q * 32 + lane;
-            const unsigned long long mk = mascara_via[q];
-            const uint32_t c = __popcll(mk);
-            const uint32_t bal = __builtin_amdgcn_ballot_w32(mk != 0);
-            const uint32_t pos = n + __builtin_amdgcn_mbcnt_lo(bal, 0);
-            const uint32_t inc = soma_prefixa_onda(c, lane);
-            if (mk != 0) {
-                Slot& s = tab->slot[pos];
-                s.expert = e;
-                s.n_tok = c;
-                s.base = base + inc - c;
-                slot_de[e] = int16_t(pos);
-                base_de[pos] = base + inc - c;
-            }
-            n += __popc(bal);
-            base += __builtin_amdgcn_readlane(inc, 31);
-        }
-        if (lane == 0) {
-            Slot& s = tab->slot[n];
-            s.expert = COMPARTILHADO;
-            s.n_tok = M;
-            s.base = base;
-            base_de[n] = base;
-            tab->n_slots = n + 1;
-            tab->n_compactos = base + M;
-            n_l = n;
-        }
-    }
-    __syncthreads();
-    const uint32_t n = n_l;
-    for (int i = threadIdx.x; i < M * TOPK; i += blockDim.x) {
-        const int m = i / TOPK, k = i % TOPK;
-        const int e = ids_l[m][k];
-        const int s = slot_de[e];
-        const uint32_t pos = __popcll(mascara[e] & ((1ull << m) - 1ull));
-        tab->slot[s].tok[pos] = uint8_t(m);
-        tab->slot[s].coef[pos] = pesos_l[m][k];
-        int ordem = 0;  // posição do expert entre as 10 escolhas do token em ordem crescente de id (a da referência)
-        for (int k2 = 0; k2 < TOPK; ++k2) ordem += ids_l[m][k2] < e;
-        tab->linha[m][ordem] = base_de[s] + pos;
-    }
-    for (int m = threadIdx.x; m < M; m += blockDim.x) {
-        tab->slot[n].tok[m] = uint8_t(m);
-        tab->slot[n].coef[m] = gate_l[m];
-        tab->linha[m][TOPK] = base_de[n] + m;
-        tab->n_linhas[m] = LINHAS_TOKEN;
-    }
 }
 
 typedef _Float16 meio16 __attribute__((ext_vector_type(16)));

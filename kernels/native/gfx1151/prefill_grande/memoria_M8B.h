@@ -2,7 +2,8 @@
  * Partição do prompt e plano de arena do executor de prefill M8B (MoE de N linhas, passos de até 2048 linhas).
  *
  * Responsabilidades:
- * - partir o prefixo do prefill grande em sub-blocos de 2048 linhas mais a cauda, como a produção parte em blocos;
+ * - partir o prefixo do prefill grande em sub-blocos de 2048 linhas mais a cauda, como a produção parte em blocos, e dizer
+ *   em que linha do último cai a guarda do prefixo;
  * - dimensionar os bancos persistentes de N linhas, os bancos do passo (um sub-bloco por vez, coloridos por fases como
  *   o plano por fases da produção) e a área do MoE de N linhas com a capacidade de faixas da CSR por segmentos;
  * - provar, pela mesma conferência de vidas do plano por fases, que nenhum par simultâneo sobrepõe bytes;
@@ -45,18 +46,23 @@ struct ParticaoPrefillM8B {
 };
 
 /**
- * Parte uma chamada que guarda o prefixo no meio: uma fronteira de sub-bloco cai na guarda.
+ * Parte uma chamada que guarda o prefixo no meio do último sub-bloco, ou no começo dele.
  * @param linhas tokens da chamada
  * @param corte linhas antes da guarda
- * @return ParticaoPrefillM8B com sub-blocos cheios, a sobra até a guarda e a cauda depois dela
- * @throws std::invalid_argument guarda a menos de 65 linhas do começo ou do fim, ou cauda acima de um sub-bloco
- * @llmdoc Nenhum sub-bloco fica com menos de 65 linhas, porque abaixo de 33 a atenção usa outra divisão em partes: a
- *   sobra curta toma 64 linhas do sub-bloco cheio anterior, que fica com 1984 (inicio_subbloco_M8B).
+ * @return ParticaoPrefillM8B com sub-blocos cheios e um último de 65 a 2048 linhas, que contém a guarda
+ * @throws std::invalid_argument guarda a menos de 65 linhas do começo ou do fim, ou antes do último sub-bloco
+ * @llmdoc A guarda não corta sub-bloco: densas, normas, atenção e PLE rodam uma vez, e só a recorrência GDN para nela
+ *   (linhas_antes_da_guarda_M8B). Nenhum sub-bloco fica com menos de 65 linhas, porque abaixo de 33 a atenção usa outra
+ *   divisão em partes: o último curto toma 64 linhas do cheio anterior, que fica com 1984 (inicio_subbloco_M8B).
  */
 inline ParticaoPrefillM8B particionar_na_guarda_M8B(uint32_t linhas, uint32_t corte) {
-    if (corte <= RESTO_MAXIMO_M8B || linhas <= corte + RESTO_MAXIMO_M8B || linhas - corte > LINHAS_SUBBLOCO_M8B)
+    if (corte <= RESTO_MAXIMO_M8B || linhas <= corte + RESTO_MAXIMO_M8B)
         throw std::invalid_argument("M8B prefix guard too close to an end of the call");
-    return {linhas, (corte + LINHAS_SUBBLOCO_M8B - 1) / LINHAS_SUBBLOCO_M8B + 1, linhas - corte, 0, corte};
+    const uint32_t subblocos = (linhas + LINHAS_SUBBLOCO_M8B - 1) / LINHAS_SUBBLOCO_M8B;
+    uint32_t ultimo = linhas - (subblocos - 1) * LINHAS_SUBBLOCO_M8B;
+    if (subblocos > 1 && ultimo <= RESTO_MAXIMO_M8B) ultimo += RESTO_MAXIMO_M8B;
+    if (corte < linhas - ultimo) throw std::invalid_argument("M8B prefix guard before the last sub-block");
+    return {linhas, subblocos, ultimo, 0, corte};
 }
 
 /**
@@ -106,17 +112,35 @@ inline void conferir_particao_M8B(const ParticaoPrefillM8B& particao) {
  * Primeira linha do sub-bloco k em todos os bancos persistentes.
  * @param particao partição conferida
  * @param k índice do sub-bloco, de 0 a K (K dá o total de linhas)
- * @return uint32_t 2048·k; com a guarda no meio, a linha dela no último, e 64 a menos no anterior quando a sobra até a
- *   guarda teria menos de 65 linhas
+ * @return uint32_t 2048·k; no último, as linhas dele a menos que o total (64 antes de 2048·k quando ele tomou linhas)
  * @throws std::invalid_argument k fora de 0..K
  */
 inline uint32_t inicio_subbloco_M8B(const ParticaoPrefillM8B& particao, uint32_t k) {
     if (k > particao.subblocos) throw std::invalid_argument("M8B sub-block outside the partition");
     if (k == particao.subblocos) return particao.tokens;
-    if (particao.corte && k + 1 == particao.subblocos) return particao.corte;
-    const uint32_t sobra = particao.corte % LINHAS_SUBBLOCO_M8B;
-    const bool emprestar = particao.corte > LINHAS_SUBBLOCO_M8B && sobra && sobra <= RESTO_MAXIMO_M8B;
-    return k * LINHAS_SUBBLOCO_M8B - (emprestar && k + 2 == particao.subblocos ? RESTO_MAXIMO_M8B : 0u);
+    return k + 1 == particao.subblocos ? particao.tokens - particao.linhasUltimo : k * LINHAS_SUBBLOCO_M8B;
+}
+
+/**
+ * Linhas do último sub-bloco antes da guarda do prefixo.
+ * @param particao partição conferida
+ * @return uint32_t 0 sem guarda ou com ela no começo do sub-bloco; senão, onde a recorrência GDN dele para
+ * @throws Não lança.
+ * @llmdoc Com a guarda no começo do sub-bloco, os estados já estão nela quando ele começa, e a recorrência não se divide.
+ */
+inline uint32_t linhas_antes_da_guarda_M8B(const ParticaoPrefillM8B& particao) {
+    return particao.corte ? particao.corte - (particao.tokens - particao.linhasUltimo) : 0u;
+}
+
+/**
+ * Vezes que a recorrência GDN publica o estado numa chamada: uma por sub-bloco e outra na guarda dentro do último.
+ * @param particao partição conferida
+ * @return uint32_t aplicações de controle_gdn_final na chamada
+ * @throws Não lança.
+ * @llmdoc O HOST refaz com ela o controle de cada camada nas guardas: o do fim tem uma publicação a menos que o da chamada.
+ */
+inline uint32_t publicacoes_GDN_M8B(const ParticaoPrefillM8B& particao) {
+    return particao.subblocos + (linhas_antes_da_guarda_M8B(particao) ? 1u : 0u);
 }
 
 /**
@@ -256,20 +280,22 @@ inline PlanoMemoriaM8B planejar_memoria_M8B(const ParticaoPrefillM8B& particao, 
     registrar(BancoM8B::ENGRAM_IDS, "ENGRAM_IDS_N", multiplicar_bytes(n, 16 * 8), todas);
     registrar(BancoM8B::ENGRAM_SLOTS, "ENGRAM_SLOTS_N", multiplicar_bytes(n, 16 * 4), todas);
     registrar(BancoM8B::ERRO_MOE, "ERRO_MOE", 4, todas);
+    // A segunda faixa da combinação e o HC dela rodam depois do começo da entrada densa: NORMADO, HC_BAIXO e TEMP_HC
+    // vivem também em DENSA_ENTRADA.
     registrar(BancoM8B::NORMADO, "NORMADO", multiplicar_bytes(m, dimensoes_modelo::PASSO_NORMADO * 2),
-        fases({F::NORMA_ATENCAO, F::MISTURADOR_ATENCAO, F::ATUALIZAR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE,
+        fases({F::NORMA_ATENCAO, F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::ATUALIZAR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE,
                F::NORMA_FINAL, F::MISTURADOR_FINAL}));
     // A segunda metade da entrada GDN lê ENTRADA_DENSA na recorrência.
-    registrar(BancoM8B::ENTRADA_DENSA, "ENTRADA_DENSA", multiplicar_bytes(m, dimensoes_modelo::OCULTO * 2),
+    registrar(BancoM8B::ENTRADA_DENSA, "ENTRADA_DENSA", multiplicar_bytes(m, dimensoes_modelo::PASSO_ENTRADA_DENSA * 2),
         fases({F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::RECORRENCIA, F::MISTURADOR_FINAL, F::CABECA}));
     registrar(BancoM8B::HC_BAIXO, "HC_BAIXO", multiplicar_bytes(m, dimensoes_modelo::HC_POSTO * 2),
-        fases({F::MISTURADOR_ATENCAO, F::MISTURADOR_MOE, F::MISTURADOR_FINAL}));
+        fases({F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::MISTURADOR_MOE, F::MISTURADOR_FINAL}));
     registrar(BancoM8B::PROJECAO, "PROJECAO", multiplicar_bytes(m, dimensoes_modelo::PROJECAO_ENTRADA_LINHAS * 4),
         fases({F::DENSA_ENTRADA, F::RECORRENCIA}));
     registrar(BancoM8B::ATENCAO, "ATENCAO", multiplicar_bytes(m, dimensoes_modelo::SAIDA_MISTURADOR * 2),
         fases({F::RECORRENCIA, F::DENSA_SAIDA}));
     registrar(BancoM8B::TEMP_HC, "TEMP_HC", std::max(cheio.HC, ultimo.HC),
-        fases({F::MISTURADOR_ATENCAO, F::MISTURADOR_MOE, F::COMBINAR_MOE, F::MISTURADOR_FINAL}));
+        fases({F::MISTURADOR_ATENCAO, F::DENSA_ENTRADA, F::MISTURADOR_MOE, F::COMBINAR_MOE, F::MISTURADOR_FINAL}));
     registrar(BancoM8B::TEMP_RECORRENCIAS, "TEMP_RECORRENCIAS", std::max(cheio.recorrencias, ultimo.recorrencias),
         bit_fase(F::RECORRENCIA));
     registrar(BancoM8B::TEMP_PLE, "TEMP_PLE", std::max(cheio.PLE, ultimo.PLE), bit_fase(F::PLE));

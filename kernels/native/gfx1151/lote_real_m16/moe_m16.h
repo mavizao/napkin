@@ -15,6 +15,8 @@
  * - executar down W4A16 num único kernel híbrido (5/4 KiB LDS em V = 1, 10/8 KiB no VALU, 20 KiB com MOE_WMMA<V>):
  *     * anel vd[5] com pré-carga it + 1 + leiaute LDS transposto L = 4 sem conflito de banco, até 8 tokens por vez;
  *     * n >= 9 com MOE_WMMA<V>: WMMA 16×16×16 FP16→FP32 com h inteiro na LDS;
+ * - no Qwen4 (MOE_FUNDIDO), executar gate+up e down num lançamento só (`moe_fundido_lote_m16`), com fila de trabalho comum,
+ *   no lugar dos dois kernels acima, que ficam com o Flash-Next; `lancar_experts_moe_m16` escolhe pelo modelo;
  * - entregar y_slot quente no cache L2 para consumo fundido por hc_combinar_normar_pos_moe_lote_m16 (zero moe_combinar,
  *   zero atomicAdd FP32 B6.3c).
  *
@@ -25,6 +27,7 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include "aquecer_codigo.h"
 #include "memoria_m16.h"
 #include "../f3_moe/moe_w4a16_device.h"
 #include "../f3_saida/w8a16_device.h"
@@ -37,12 +40,18 @@ namespace megakernel::lote_real_m16 {
 template <int V>
 inline constexpr bool MOE_WMMA = V >= 3 && propriedades_modelo::VERIFY_DENSAS_WMMA;
 
+/** No Qwen4, gate+up e down são um lançamento só (moe_fundido_lote_m16); no Flash-Next, x não cabe na LDS e são dois. */
+inline constexpr bool MOE_FUNDIDO = !propriedades_modelo::VERIFY_DENSAS_WMMA;
+
 /** Passos de um slot no gate+up: cada um são 4 ladrilhos, um por wave do grupo de trabalho. */
 inline constexpr uint32_t PASSOS_MOE_GU = uint32_t(f3moe::Geometria<f3moe::OCULTO, f3moe::INTER, 8>::N_LAD / f3moe::ONDAS);
 /** Passos de um slot no down. */
 inline constexpr uint32_t PASSOS_MOE_DOWN = uint32_t(f3moe::Geometria<f3moe::INTER, f3moe::OCULTO, 4>::N_LAD / f3moe::ONDAS);
 /** Linhas de saída que o WMMA calcula de uma vez no grupo de trabalho (16 por wave). */
 inline constexpr uint32_t LINHAS_WMMA_MOE = 64u;
+/** Cargas de 4 KiB que cobrem o código do gate+up: ele cresce com os passos por linha do modelo e com os ramos de mais vagas. */
+template <int V>
+inline constexpr int CARGAS_CODIGO_GU = f3moe::OCULTO > 2048 ? (V == 1 ? 10 : 16) : (V == 1 ? 7 : 11);
 /** Grupos de trabalho do gate+up e do down: 5 em cada um dos 20 WGPs. */
 inline constexpr uint32_t GRADE_MOE = 100u;
 
@@ -65,27 +74,184 @@ __device__ __forceinline__ uint32_t moe_custo_slot(uint32_t n) {
 }
 
 /**
- * Grava o custo acumulado dos slots para a divisão do gate+up e do down em fatias iguais.
+ * Soma prefixa exclusiva de dois inteiros por via no grupo de trabalho, com os dois totais.
  *
- * @tparam V número de vagas do conjunto (1..4)
- * @param tab TabelaSlots já construída por f3moe::corpo_topk
- * @param custos destino do custo acumulado
- * @return void
- * @llmdoc Só a wave 0 trabalha, 32 slots por vez: soma prefixa na wave mais o total dos blocos anteriores. As
- *   entradas depois do último slot recebem o total.
+ * @tparam ONDAS ondas do grupo de trabalho, de 1 a 32
+ * @param v parcelas da via
+ * @param lds uma posição por onda na LDS, livre até a barreira seguinte do chamador
+ * @param total saída: somas do grupo, em todas as vias
+ * @return uint2 somas das vias anteriores
+ * @llmdoc Uma barreira só, entre a soma de cada onda e a leitura das somas pelas outras.
  */
-template <int V>
-__device__ __forceinline__ void moe_acumular_custos(const f3moe::TabelaSlots* __restrict__ tab, CustosMoE* __restrict__ custos) {
-    if (threadIdx.x >= 32u) return;
-    const uint32_t slots = tab->n_slots, lane = threadIdx.x;
-    uint32_t anterior = 0u;
+template <int ONDAS>
+__device__ __forceinline__ uint2 moe_prefixo_duplo(uint2 v, uint2 (&lds)[ONDAS], uint2& total) {
+    const int lane = threadIdx.x & 31, onda = threadIdx.x >> 5;
+    const uint32_t a = f3moe::soma_prefixa_onda(v.x, lane), b = f3moe::soma_prefixa_onda(v.y, lane);
+    if (lane == 31) lds[onda] = make_uint2(a, b);
+    __syncthreads();
+    const uint2 s = lane < ONDAS ? lds[lane] : make_uint2(0u, 0u);
+    uint2 antes = make_uint2(0u, 0u);
+    total = make_uint2(0u, 0u);
 #pragma unroll
-    for (uint32_t bloco = 0u; bloco < uint32_t(ENTRADAS_CUSTO_MOE<V>); bloco += 32u) {
-        const uint32_t s = bloco + lane;
-        const uint32_t custo = s < slots ? moe_custo_slot<V>(tab->slot[s].n_tok) : 0u;
-        const uint32_t soma = f3moe::soma_prefixa_onda(custo, int(lane));
-        if (s < uint32_t(ENTRADAS_CUSTO_MOE<V>)) custos->ate[s] = anterior + soma - custo;
-        anterior += __builtin_amdgcn_readlane(soma, 31);
+    for (int w = 0; w < ONDAS; ++w) {
+        const uint32_t x = __builtin_amdgcn_readlane(s.x, w), y = __builtin_amdgcn_readlane(s.y, w);
+        if (w < onda) { antes.x += x; antes.y += y; }
+        total.x += x; total.y += y;
+    }
+    return make_uint2(antes.x + a - v.x, antes.y + b - v.y);
+}
+
+/**
+ * Top-k, tabela de slots e custo acumulado do passo, num grupo de trabalho de 8 ondas que roda depois de todos os logits.
+ *
+ * @tparam M tokens do passo (1..16)
+ * @tparam V vagas do verify, que escolhem o custo de cada slot; 0 no rascunho, que não divide o MoE por custo
+ * @param logits F32 [M][LINHAS_ROUTER], gravados de forma coerente pelos outros grupos
+ * @param tab TabelaSlots de saída
+ * @param custos custo acumulado de saída; não é lido nem gravado com V = 0
+ * @return void
+ * @llmdoc Softmax FP32, TOPK rodadas de máximo com desempate pelo menor índice, slots em ordem crescente de expert e o
+ *   compartilhado por último. Este trecho roda sozinho
+ *   na placa e com o código frio, então o que conta é a corrente em série e o tamanho do código: as rodadas são um laço, a
+ *   união dos experts é feita por todas as vias (uma por expert) e o custo sai dos registradores, sem reler a tabela.
+ *   custos->ate[s] é a soma dos custos dos slots anteriores a s; depois do último slot, é o total. Com MOE_FUNDIDO não há
+ *   custo: a mesma área é a FilaMoE, que sai zerada.
+ */
+template <int M, int V>
+__device__ __forceinline__ void moe_topk_tabela_custos(const float* __restrict__ logits, f3moe::TabelaSlots* __restrict__ tab,
+                                                       CustosMoE* __restrict__ custos) {
+    using namespace f3moe;
+    constexpr int ONDAS = 8, VIAS = 32 * ONDAS, POR_VIA = N_EXPERTS / 32;
+    static_assert(N_EXPERTS % VIAS == 0 && TOPK <= 32 && M * TOPK <= VIAS && ENTRADAS_CUSTO_MOE<V> <= VIAS, "one work-group covers the step");
+    static_assert(V == 0 || M == TOKENS_POR_VAGA * V, "the verify step has four tokens per slot");
+    const auto custear = [](uint32_t n_tok) __attribute__((always_inline)) -> uint32_t {
+        if constexpr (V > 0) return moe_custo_slot<V>(n_tok);
+        else return 0u;
+    };
+    __shared__ uint32_t mascara[N_EXPERTS];  // tokens que escolheram o expert
+    __shared__ uint32_t lugar[N_EXPERTS];    // slot nos 16 bits baixos, primeira linha compacta nos altos
+    __shared__ int ids_l[M][TOPK];
+    __shared__ float pesos_l[M][TOPK];
+    __shared__ float gate_l[M];
+    __shared__ uint2 somas[N_EXPERTS / VIAS][ONDAS];
+    const int tid = int(threadIdx.x), onda = tid >> 5, lane = tid & 31;
+#pragma unroll
+    for (int i = tid; i < N_EXPERTS; i += VIAS) mascara[i] = 0u;
+    __syncthreads();
+#pragma unroll 1
+    for (int m = onda; m < M; m += ONDAS) {
+        const float* lg = logits + size_t(m) * LINHAS_ROUTER;
+        float v[POR_VIA];
+        const float lg_compartilhado = f3s::ler_coerente(&lg[N_EXPERTS]);
+#pragma unroll
+        for (int j = 0; j < POR_VIA; ++j) v[j] = f3s::ler_coerente(&lg[lane + 32 * j]);
+        float mx = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < POR_VIA; ++j) mx = fmaxf(mx, v[j]);
+        mx = fmaxf(mx, trocar_xor<1>(mx));
+        mx = fmaxf(mx, trocar_xor<2>(mx));
+        mx = fmaxf(mx, trocar_xor<4>(mx));
+        mx = fmaxf(mx, trocar_xor<8>(mx));
+        mx = fmaxf(mx, trocar_xor<16>(mx));
+        float soma = 0.0f;
+#pragma unroll
+        for (int j = 0; j < POR_VIA; ++j) {
+            v[j] = expf(v[j] - mx);
+            soma += v[j];
+        }
+        soma = somar_grupo<32>(soma);
+#pragma unroll
+        for (int j = 0; j < POR_VIA; ++j) v[j] = v[j] / soma;
+        float prob = 0.0f, soma_top = 0.0f;
+        int expert = 0;
+#pragma unroll 1
+        for (int k = 0; k < TOPK; ++k) {
+            float bv = v[0];
+            int bi = lane;
+#pragma unroll
+            for (int j = 1; j < POR_VIA; ++j)
+                if (v[j] > bv) { bv = v[j]; bi = lane + 32 * j; }
+            float mb = bv;
+            mb = fmaxf(mb, trocar_xor<1>(mb));
+            mb = fmaxf(mb, trocar_xor<2>(mb));
+            mb = fmaxf(mb, trocar_xor<4>(mb));
+            mb = fmaxf(mb, trocar_xor<8>(mb));
+            mb = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(fmaxf(mb, trocar_xor<16>(mb))), 0));
+            // Entre as vias empatadas no máximo, vale o menor índice.
+            uint32_t vias = __builtin_amdgcn_ballot_w32(bv == mb);
+            int vencedor = __builtin_amdgcn_readlane(bi, __builtin_ctz(vias | 0x80000000u));
+            for (vias &= vias - 1u; vias; vias &= vias - 1u)
+                vencedor = min(vencedor, int(__builtin_amdgcn_readlane(bi, __builtin_ctz(vias))));
+            if (lane == k) { prob = mb; expert = vencedor; }
+            soma_top += mb;
+#pragma unroll
+            for (int j = 0; j < POR_VIA; ++j)
+                if (vencedor == lane + 32 * j) v[j] = -1.0f;
+        }
+        const float peso = prob / soma_top, gate = 1.0f / (1.0f + expf(-lg_compartilhado));
+        if (lane < TOPK) {
+            ids_l[m][lane] = expert;
+            pesos_l[m][lane] = peso;
+            atomicOr(&mascara[expert], 1u << m);
+        }
+        if (lane == 0) gate_l[m] = gate;
+    }
+    __syncthreads();
+    uint2 antes = make_uint2(0u, 0u);  // x: slots nos 16 bits baixos e linhas compactas nos altos; y: custo
+#pragma unroll
+    for (int q = 0; q < N_EXPERTS / VIAS; ++q) {
+        const int e = q * VIAS + tid;
+        const uint32_t n_tok = __popc(mascara[e]), custo = n_tok ? custear(n_tok) : 0u;
+        uint2 total;
+        uint2 aqui = moe_prefixo_duplo<ONDAS>(make_uint2(n_tok ? (1u | (n_tok << 16)) : 0u, custo), somas[q], total);
+        aqui.x += antes.x;
+        aqui.y += antes.y;
+        if (n_tok) {
+            const uint32_t pos = aqui.x & 0xffffu;
+            Slot& s = tab->slot[pos];
+            s.expert = e;
+            s.n_tok = n_tok;
+            s.base = aqui.x >> 16;
+            if constexpr (V > 0 && !MOE_FUNDIDO) custos->ate[pos] = aqui.y;
+            lugar[e] = aqui.x;
+        }
+        antes.x += total.x;
+        antes.y += total.y;
+    }
+    const uint32_t n = antes.x & 0xffffu, base = antes.x >> 16;
+    if constexpr (V > 0 && MOE_FUNDIDO) {
+        constexpr int PALAVRAS = 4 + ENTRADAS_CUSTO_MOE<V>;  // o bilhete, a reserva e os contadores
+        static_assert(PALAVRAS <= VIAS, "one work-group clears the queue");
+        if (tid < PALAVRAS) reinterpret_cast<uint32_t*>(custos)[tid] = 0u;
+    } else if constexpr (V > 0) {
+        if (uint32_t(tid) >= n && tid < ENTRADAS_CUSTO_MOE<V>)
+            custos->ate[tid] = uint32_t(tid) == n ? antes.y : antes.y + custear(uint32_t(M));
+    }
+    if (tid == 0) {
+        Slot& s = tab->slot[n];
+        s.expert = COMPARTILHADO;
+        s.n_tok = M;
+        s.base = base;
+        tab->n_slots = n + 1u;
+        tab->n_compactos = base + M;
+    }
+    __syncthreads();
+    if (tid < M * TOPK) {
+        const int m = tid / TOPK, k = tid % TOPK, e = ids_l[m][k];
+        const uint32_t l = lugar[e], pos = __popc(mascara[e] & ((1u << m) - 1u));
+        Slot& s = tab->slot[l & 0xffffu];
+        s.tok[pos] = uint8_t(m);
+        s.coef[pos] = pesos_l[m][k];
+        int ordem = 0;  // posição do expert entre as escolhas do token, em ordem crescente de índice
+#pragma unroll
+        for (int k2 = 0; k2 < TOPK; ++k2) ordem += ids_l[m][k2] < e;
+        tab->linha[m][ordem] = (l >> 16) + pos;
+    }
+    if (tid < M) {
+        tab->slot[n].tok[tid] = uint8_t(tid);
+        tab->slot[n].coef[tid] = gate_l[tid];
+        tab->linha[tid][TOPK] = base + tid;
+        tab->n_linhas[tid] = LINHAS_TOKEN;
     }
 }
 
@@ -321,7 +487,8 @@ __device__ __forceinline__ void moe_pontuar_linha_roteador_m16(const uint4* w, c
  * @llmdoc Grid (N_EXPERTS / 8 + 1) × 256 (65 blocos em Flash-Next, 33 em Qwen4): cada bloco calcula 8 experts (1 por
  *   wave32) com leitura non-temporal dos pesos BF16 e 0 B de LDS de logits (remove os 32,8 KiB de logits_coh[16][513]
  *   que limitavam a ocupação em B=4). Todos os blocos convertem uma fatia de x -> x_fp16 antes de f3s::ultimo_bloco, e
- *   o último bloco executa f3moe::corpo_topk lendo logits direto do GL2 em registradores.
+ *   o último bloco executa moe_topk_tabela_custos lendo logits direto do GL2 em registradores. O fim roda num bloco só,
+ *   por isso o código dele vai para a L2 logo no início (CodigoAquecido).
  */
 template <int V>
 __global__ void __launch_bounds__(256) moe_roteador_topk_fundido_lote_m16(const uint16_t* __restrict__ x,
@@ -339,6 +506,7 @@ __global__ void __launch_bounds__(256) moe_roteador_topk_fundido_lote_m16(const 
     constexpr int U4_KT = KT / 8;
 
     __shared__ bool ultimo;
+    const CodigoAquecido<3> codigo;
 
     const int tid = int(threadIdx.x);
     const int onda = tid >> 5;
@@ -380,11 +548,10 @@ __global__ void __launch_bounds__(256) moe_roteador_topk_fundido_lote_m16(const 
         x_fp16[idx] = moe_bf16_para_fp16_perm(x_u4[idx]);
     }
 
+    codigo.soltar();
     if (!f3s::ultimo_bloco(ticket, &ultimo)) return;
 
-    f3moe::corpo_topk(logits, M, tab);
-    __syncthreads();
-    moe_acumular_custos<V>(tab, custos);
+    moe_topk_tabela_custos<M, V>(logits, tab, custos);
 }
 
 /**
@@ -472,7 +639,8 @@ __device__ __forceinline__ void moe_carregar_x_fatia256_wmma(uint4 (*dst)[32],
  * @param h saída FP16 [n_compactos][640] permutada
  * @return void
  * @llmdoc Grid (GRADE_MOE) × 128, 20 KiB LDS em union. Cada bloco calcula uma fatia de mesmo custo
- *   (moe_percorrer_fatia). Cada linha de saída é somada sempre na mesma ordem, seja qual for o corte (δ = 0).
+ *   (moe_percorrer_fatia). Cada linha de saída é somada sempre na mesma ordem, seja qual for o corte (δ = 0). O código vai
+ *   para a L2 logo no início (CodigoAquecido).
  */
 template <int V>
 __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::BancoExperts b,
@@ -489,6 +657,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
         uint4 v8_meia[8][NB / 2];   // 20.480 B / 16.384 B (VALU 5..8 meia-linha K/2 transposta L = 8, 0 B extras)
         uint4 wm[2][16][32];        // 16.384 B (WMMA n >= 9 streaming KT = 256 buffer duplo em V >= 3)
     } lds;
+    const CodigoAquecido<CARGAS_CODIGO_GU<V>> codigo;
 
     static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0");
     constexpr uint32_t NUM_SB_MOE = (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
@@ -514,12 +683,13 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
             constexpr uint32_t PASSO_W_IT = uint32_t(f3moe::ONDAS * Geo::T) * 512u;
             const uint32_t lad_ini = uint32_t(passo_ini * f3moe::ONDAS + onda);
             uint32_t off_w = lad_ini * (uint32_t(Geo::T) * 512u) + uint32_t(lane) * 16u;
+            uint32_t lad = __builtin_amdgcn_readfirstlane(lad_ini);  // ladrilho da wave, em SGPR
 
             uint4 v[Geo::T];
             uint32_t e[Geo::T];
             int ln = int(lad_ini) * Geo::W + sub;
 #pragma unroll
-            for (int q = 0; q < Geo::T; ++q) v[q] = f3moe::carregar_peso(gw + off_w + uint32_t(q) * 512u);
+            for (int q = 0; q < Geo::T; ++q) v[q] = f3moe::carregar_peso(gw + Geo::desl_passo(lad, q) + off_w);
             mxfp4_delta_e8m0::ler_escalas_onda32_lote_delta_e8m0<NUM_SB_MOE, Geo::T>(
                 b.gate_s, exp_w32_s + __builtin_amdgcn_readfirstlane(off_w >> 9), (off_w >> 4) & 31u, e);
 #pragma unroll 1
@@ -536,7 +706,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                     uint32_t pp[16];
                     f3moe::desquantizar_grupo(v[q], pp);
                     const float fg = f3moe::escala_grupo(e[q]);
-                    v[q] = f3moe::carregar_peso(uw + off_w + uint32_t(q) * 512u);
+                    v[q] = f3moe::carregar_peso(uw + Geo::desl_passo(lad, q) + off_w);
                     const int desl_lds = moe_grupo_lds<8>(q, lado);
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
@@ -556,7 +726,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                     uint32_t pp[16];
                     f3moe::desquantizar_grupo(v[q], pp);
                     const float fu = f3moe::escala_grupo(e[q]);
-                    if (ha_prox) v[q] = f3moe::carregar_peso(gw + off_w_prox + uint32_t(q) * 512u);
+                    if (ha_prox) v[q] = f3moe::carregar_peso(gw + Geo::desl_passo(lad + uint32_t(f3moe::ONDAS), q) + off_w_prox);
                     const int desl_lds = moe_grupo_lds<8>(q, lado);
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
@@ -580,6 +750,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                         b.gate_s, exp_w32_s + __builtin_amdgcn_readfirstlane(off_w_prox >> 9), (off_w >> 4) & 31u, e);
                 }
                 off_w = off_w_prox;
+                lad += uint32_t(f3moe::ONDAS);
                 ln += f3moe::ONDAS * Geo::W;
             }
             __syncthreads();
@@ -593,6 +764,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                 const uint32_t lad_ini = uint32_t(passo_ini * f3moe::ONDAS + onda);
                 uint32_t off_w = lad_ini * (uint32_t(Geo::T) * 512u) + uint32_t(lane) * 16u;
                 uint32_t w32_s = __builtin_amdgcn_readfirstlane(exp_w32_s + lad_ini * uint32_t(Geo::T));
+                uint32_t lad = __builtin_amdgcn_readfirstlane(lad_ini);  // ladrilho da wave, em SGPR
                 int ln = int(lad_ini) * Geo::W + sub;
 
                 // A segunda metade de um slot com mais de 8 tokens vem logo depois da primeira: os pesos ainda estão no cache.
@@ -606,7 +778,6 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
 
 #pragma unroll 1
                     for (int meia = 0; meia < 2; ++meia) {
-                        const uint32_t off_w_m = off_w + uint32_t(meia * TH) * 512u;
                         const uint32_t w32_m = w32_s + uint32_t(meia * TH);
 
                         moe_carregar_x_meia_transposto_l8(lds.v8_meia, x_fp16, sl->tok + t0, n, meia);
@@ -615,7 +786,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                         uint4 vm[TH];
                         uint32_t em[TH];
 #pragma unroll
-                        for (int q = 0; q < TH; ++q) vm[q] = f3moe::carregar_peso(gw + off_w_m + uint32_t(q) * 512u);
+                        for (int q = 0; q < TH; ++q) vm[q] = f3moe::carregar_peso(gw + Geo::desl_passo(lad, meia * TH + q) + off_w);
                         mxfp4_delta_e8m0::ler_escalas_onda32_lote_delta_e8m0<NUM_SB_MOE, TH>(b.gate_s, w32_m, uint32_t(lane), em);
                         const auto pf_u_m = mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<NUM_SB_MOE, TH>(b.up_s, w32_m);
 #pragma unroll
@@ -623,7 +794,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                             uint32_t pp[16];
                             f3moe::desquantizar_grupo(vm[q], pp);
                             const float fg = f3moe::escala_grupo(em[q]);
-                            vm[q] = f3moe::carregar_peso(uw + off_w_m + uint32_t(q) * 512u);
+                            vm[q] = f3moe::carregar_peso(uw + Geo::desl_passo(lad, meia * TH + q) + off_w);
                             const int desl_lds = moe_grupo_lds<8>(q, lado);
 #pragma unroll 4
                             for (int j = 0; j < 8; ++j)
@@ -663,6 +834,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
                     ++it;
                     off_w += PASSO_W_IT;
                     w32_s += PASSO_W32_IT;
+                    lad += uint32_t(f3moe::ONDAS);
                     ln += f3moe::ONDAS * Geo::W;
                 }
             } else if constexpr (MOE_WMMA<V>) {
@@ -695,7 +867,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
 
 #pragma unroll 1
                     for (int step = 0; step < PASSOS_K; ++step) {
-                        const uint32_t step_w = base_w + uint32_t(step) * 512u;
+                        const uint32_t step_w = base_w + Geo::desl_passo(uint32_t(ln / Geo::W), uint32_t(step));
                         const uint32_t step_s = base_s + uint32_t(step) * 32u;
                         if (step + 1 < PASSOS_K) moe_carregar_x_fatia256_wmma(lds.wm[(step + 1) & 1], x_fp16, sl->tok, n_total, step + 1);
                         const uint4 (*xs)[32] = lds.wm[step & 1];
@@ -745,6 +917,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
             }
         }
     });
+    codigo.soltar();
 }
 
 /**
@@ -758,7 +931,8 @@ __global__ void __launch_bounds__(128) moe_gate_up_hibrido_lote_m16(f3moe::Banco
  * @param y_slot saída F32 [n_compactos][2560] (consumida direto do L2 por hc_combinar_normar_pos_moe_lote_m16)
  * @return void
  * @llmdoc Grid (GRADE_MOE) × 128. Cada bloco calcula uma fatia de mesmo custo (moe_percorrer_fatia). A LDS tem
- *   só as linhas de h que o maior slot da variante usa de uma vez: 4 com uma vaga, 8 no VALU e 16 no WMMA.
+ *   só as linhas de h que o maior slot da variante usa de uma vez: 4 com uma vaga, 8 no VALU e 16 no WMMA. O código vai
+ *   para a L2 logo no início (CodigoAquecido).
  */
 template <int V>
 __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(6)))
@@ -771,6 +945,7 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
     constexpr int NB = f3moe::INTER / 8;  // 80 (Flash-Next) ou 64 (Qwen4)
 
     __shared__ __attribute__((aligned(16))) uint4 lds[MOE_WMMA<V> ? 16 : V == 1 ? 4 : 8][NB];
+    const CodigoAquecido<V == 1 ? 3 : 7> codigo;
 
     static_assert((f3moe::BYTES_ESCALA % 256) == 0, "BYTES_ESCALA must be a multiple of 256 for Delta-E8M0");
     constexpr uint32_t NUM_SB_MOE = (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
@@ -798,23 +973,22 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
 #pragma unroll
             for (int j = 0; j < 4; ++j) cf[j] = (j < n_total) ? sl->coef[j] : 0.0f;
 
-            constexpr uint32_t PASSO_W_IT = uint32_t(f3moe::ONDAS * Geo::T) * 512u;
             constexpr uint32_t PASSO_S_IT = uint32_t(f3moe::ONDAS * Geo::T) * 32u;
             const uint32_t lad_ini = uint32_t(passo_ini * f3moe::ONDAS + onda);
-            uint32_t off_w = lad_ini * (uint32_t(Geo::T) * 512u) + uint32_t(lane) * 16u;
+            uint32_t lad = __builtin_amdgcn_readfirstlane(lad_ini);  // ladrilho da wave, em SGPR
             uint32_t off_s = lad_ini * (uint32_t(Geo::T) * 32u) + uint32_t(lane);
 
             uint4 vd[Geo::T];
             uint32_t ed[Geo::T];
             int ln = int(lad_ini) * Geo::W + sub;
 #pragma unroll
-            for (int q = 0; q < Geo::T; ++q) vd[q] = f3moe::carregar_peso(dw + off_w + uint32_t(q) * 512u);
+            for (int q = 0; q < Geo::T; ++q) vd[q] = f3moe::carregar_peso(dw + Geo::desl_ladrilho(lad, q) + uint32_t(lane) * 16u);
             mxfp4_delta_e8m0::ler_escalas_onda32_lote_delta_e8m0<NUM_SB_MOE, Geo::T>(
                 b.down_s, exp_w32_s + __builtin_amdgcn_readfirstlane(off_s >> 5), off_s & 31u, ed);
 #pragma unroll 1
             for (int it = passo_ini; it < passo_fim; ++it) {
                 const bool ha_prox = (it + 1 < passo_fim);
-                off_w += PASSO_W_IT;
+                lad += uint32_t(f3moe::ONDAS);
                 off_s += PASSO_S_IT;
                 float ad[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 mxfp4_delta_e8m0::PrefetchOnda32DeltaE8M0<NUM_SB_MOE, Geo::T> pf_d_prox{};
@@ -827,7 +1001,7 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                     uint32_t pd[16];
                     f3moe::desquantizar_grupo(vd[q], pd);
                     const float fd = f3moe::escala_grupo(ed[q]);
-                    if (ha_prox) vd[q] = f3moe::carregar_peso(dw + off_w + uint32_t(q) * 512u);
+                    if (ha_prox) vd[q] = f3moe::carregar_peso(dw + Geo::desl_ladrilho(lad, q) + uint32_t(lane) * 16u);
                     const int desl_lds = moe_grupo_lds<4>(q, lado);
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
@@ -864,17 +1038,19 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                     __syncthreads();
 
                     uint32_t off_s = lad_ini * (uint32_t(Geo::T) * 32u) + uint32_t(lane);
+                    uint32_t lad = __builtin_amdgcn_readfirstlane(lad_ini);  // ladrilho da wave, em SGPR
                     uint4 vd[Geo::T];
                     uint32_t ed[Geo::T];
                     int ln = int(lad_ini) * Geo::W + sub;
 #pragma unroll
-                    for (int q = 0; q < Geo::T; ++q) vd[q] = f3moe::carregar_peso(dw + (off_s << 4) + uint32_t(q) * 512u);
+                    for (int q = 0; q < Geo::T; ++q) vd[q] = f3moe::carregar_peso(dw + Geo::desl_ladrilho(lad, q) + uint32_t(lane) * 16u);
                     mxfp4_delta_e8m0::ler_escalas_onda32_lote_delta_e8m0<NUM_SB_MOE, Geo::T>(
                         b.down_s, exp_w32_s + __builtin_amdgcn_readfirstlane(off_s >> 5), off_s & 31u, ed);
 #pragma unroll 1
                     for (int it = passo_ini; it < passo_fim; ++it) {
                         const bool ha_prox = (it + 1 < passo_fim);
                         off_s += PASSO_S_IT;
+                        lad += uint32_t(f3moe::ONDAS);
                         float ad[8];
 #pragma unroll
                         for (int j = 0; j < 8; ++j) ad[j] = 0.0f;
@@ -888,7 +1064,7 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                             uint32_t pd[16];
                             f3moe::desquantizar_grupo(vd[q], pd);
                             const float fd = f3moe::escala_grupo(ed[q]);
-                            if (ha_prox) vd[q] = f3moe::carregar_peso(dw + (off_s << 4) + uint32_t(q) * 512u);
+                            if (ha_prox) vd[q] = f3moe::carregar_peso(dw + Geo::desl_ladrilho(lad, q) + uint32_t(lane) * 16u);
                             const int desl_lds = moe_grupo_lds<4>(q, lado);
 #pragma unroll
                             for (int j = 0; j < 8; ++j)
@@ -933,13 +1109,11 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                     const int r0 = linha + onda * 16;
                     const int ln = r0 + (lane & 15);
                     const int linha_esc = r0 + (((lane & 15) + (lane >> 4)) & 15);
-                    const uint32_t base_w = uint32_t(ln / Geo::W) * (uint32_t(Geo::T) * 512u) +
-                                            uint32_t((ln % Geo::W) * Geo::L) * 16u;
                     const uint32_t base_s = uint32_t(linha_esc / Geo::W) * (uint32_t(Geo::T) * 32u) +
                                             uint32_t((linha_esc % Geo::W) * Geo::L);
                     f3moe::real8 cd = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-                    uint4 vd_p = f3moe::carregar_peso<false>(dw + base_w);
+                    uint4 vd_p = f3moe::carregar_peso<false>(dw + Geo::desl_peso(ln, 0));
                     uint32_t ed_p = ler_ds_arb(base_s);
 #pragma unroll 1
                     for (int g = 0; g < Geo::G; ++g) {
@@ -947,7 +1121,7 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
                         const uint32_t ed = ed_p;
                         if (g + 1 < Geo::G) {
                             const uint32_t gp = uint32_t(g + 1);
-                            vd_p = f3moe::carregar_peso<false>(dw + base_w + (gp >> 2) * 512u + (gp & 3u) * 16u);
+                            vd_p = f3moe::carregar_peso<false>(dw + Geo::desl_peso(ln, g + 1));
                             ed_p = ler_ds_arb(base_s + (gp >> 2) * 32u + (gp & 3u));
                         }
                         uint32_t pd[16];
@@ -967,6 +1141,331 @@ moe_down_hibrido_lote_m16(f3moe::BancoExperts b,
             }
         }
     });
+    codigo.soltar();
+}
+
+/**
+ * Forma do MoE fundido com V vagas.
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @llmdoc A LDS do grupo guarda x inteiro (4 KiB por token) e depois h, uma parte por onda, com as linhas de um bloco de
+ *   tokens. A grade ocupa os 128 KiB de LDS de cada um dos 20 WGPs com 1, 2 e 4 vagas.
+ */
+template <int V>
+struct FormaMoEFundido {
+    static constexpr int ONDAS = V <= 2 ? 4 : 8;              ///< ondas por grupo de trabalho
+    static constexpr int BLOCO = V == 1 ? 4 : 8;              ///< tokens calculados por passada sobre os pesos
+    static constexpr int BLOCOS = V <= 2 ? 1 : 2;             ///< passadas no slot com todos os tokens
+    static constexpr int LINHAS_X = V <= 2 ? 4 * V : 16;      ///< linhas de x na LDS
+    static constexpr uint32_t GRADE = V <= 2 ? 80u : 40u;     ///< grupos de trabalho do lançamento
+    static constexpr int CARGAS_CODIGO = V == 1 ? 8 : 11;  ///< cargas de 4 KiB que cobrem o código
+};
+
+/** Cabeçalho de um slot e os seus tokens, lidos pela via escalar. */
+template <int V>
+struct SlotEscalar {
+    uint32_t expert, n_tok, base, tok[V];
+
+    /**
+     * Lê o slot s da tabela.
+     *
+     * @param tab TabelaSlots do passo
+     * @param s índice do slot, igual em toda a onda
+     * @return SlotEscalar<V>
+     * @llmdoc A tabela foi escrita pelo lançamento anterior e não muda neste: pode vir do cache escalar.
+     */
+    __device__ __forceinline__ static SlotEscalar ler(const f3moe::TabelaSlots* tab, uint32_t s) {
+        const auto p = __builtin_bit_cast(mxfp4_delta_e8m0::PtrConstU32DeltaE8M0, &tab->slot[__builtin_amdgcn_readfirstlane(s)]);
+        SlotEscalar r{};
+        r.expert = p[0];
+        r.n_tok = p[1];
+        r.base = p[2];
+#pragma unroll
+        for (int k = 0; k < V; ++k) r.tok[k] = p[4 + k];
+        return r;
+    }
+};
+
+/**
+ * Contagem de tokens de uma passada, escondida do compilador.
+ *
+ * @param n tokens da passada, igual em toda a onda
+ * @return int o mesmo valor
+ * @llmdoc Se o compilador souber que há ao menos um token, ele adianta as leituras da LDS do primeiro em todos os passos
+ *   da linha e derrama registradores.
+ */
+__device__ __forceinline__ int moe_contagem_opaca(int n) {
+    n = __builtin_amdgcn_readfirstlane(n);
+    asm volatile("" : "+s"(n));
+    return n;
+}
+
+/**
+ * gate+up e down do MoE W4A16 num lançamento só, com a fila de trabalho comum a todas as ondas.
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @param b banco de experts MXFP4 (leiaute ladrilho, escalas Delta-E8M0)
+ * @param tab TabelaSlots unificada dos M = 4·V tokens
+ * @param fila bilhete e contadores, zerados pelo roteador
+ * @param x_fp16 ativação FP16 permutada U4 [4·V][OCULTO/8]
+ * @param h área de trabalho FP16 [n_compactos][INTER] permutada: saída do gate+up e entrada do down
+ * @param y_slot saída F32 [n_compactos][OCULTO] (consumida direto do L2 por hc_combinar_normar_pos_moe_lote_m16)
+ * @return void
+ * @llmdoc Cada onda tira um bilhete por vez: primeiro os ladrilhos do gate+up, em ordem de slot, depois os do down, de
+ *   dois em dois. O bilhete seguinte e os pesos dele são pedidos antes de acabar o atual, inclusive na passagem do gate+up
+ *   para o down, e assim a memória não esvazia. O down de um slot espera prontos[s] chegar a todos os ladrilhos do
+ *   gate+up. Não há impasse: quem tem bilhete do gate+up já está na placa e nunca espera pelo down. Cada linha de saída
+ *   é somada inteira por uma onda, na ordem dos kernels separados (δ = 0). Gate e up dividem o mesmo laço, para o código
+ *   ser menor.
+ */
+template <int V>
+__global__ void __launch_bounds__(FormaMoEFundido<V>::ONDAS * 32) moe_fundido_lote_m16(f3moe::BancoExperts b,
+                                                                                       const f3moe::TabelaSlots* __restrict__ tab,
+                                                                                       FilaMoE* __restrict__ fila,
+                                                                                       const uint4* __restrict__ x_fp16,
+                                                                                       _Float16* __restrict__ h,
+                                                                                       float* __restrict__ y_slot) {
+    using Forma = FormaMoEFundido<V>;
+    using GeoG = f3moe::Geometria<f3moe::OCULTO, f3moe::INTER, 8>;
+    using GeoD = f3moe::Geometria<f3moe::INTER, f3moe::OCULTO, 4>;
+    constexpr int NBX = f3moe::OCULTO / 8, NBH = f3moe::INTER / 8, T = GeoG::T, TD = GeoD::T, BT = Forma::BLOCO;
+    static_assert(T == 2 * TD, "two down tiles must match one gate tile");
+    constexpr uint32_t E32 = uint32_t(f3moe::BYTES_ESCALA / 32), LG = uint32_t(GeoG::N_LAD), LD = uint32_t(GeoD::N_LAD / 2);
+    constexpr uint32_t NUM_SB_MOE = (uint32_t(f3moe::N_EXPERTS + 1) * uint32_t(f3moe::BYTES_ESCALA)) / 256u;
+    constexpr uint32_t THREADS = uint32_t(Forma::ONDAS) * 32u;
+
+    __shared__ __attribute__((aligned(16))) union {
+        uint4 x[Forma::LINHAS_X][NBX];
+        uint4 h[Forma::ONDAS][BT][NBH];
+    } lds;
+    static_assert(sizeof(lds.h) <= sizeof(lds.x), "h must fit in the LDS area of x");
+
+    const CodigoAquecido<Forma::CARGAS_CODIGO> codigo;
+    const uint32_t onda = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const auto pedir = [&]() __attribute__((always_inline)) -> uint32_t {
+        return lane == 0u ? __hip_atomic_fetch_add(&fila->bilhete, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : 0u;
+    };
+    const auto entregar = [&](uint32_t s) __attribute__((always_inline)) {
+        if (lane == 0u) __hip_atomic_fetch_add(&fila->prontos[s], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    };
+    uint32_t seguinte = pedir();
+    const uint32_t slots = __builtin_bit_cast(mxfp4_delta_e8m0::PtrConstU32DeltaE8M0, tab)[0];
+    const uint32_t total_g = slots * LG, total = total_g + slots * LD;
+
+    // Trecho de um bilhete: slot, peso (4 KiB por onda) e posição das escalas.
+    SlotEscalar<V> prox{};
+    uint32_t s_prox = 0u, l_prox = 0u, w32_prox = 0u;
+    const uint8_t* w_prox = b.gate_w;
+    const auto localizar = [&](uint32_t t) __attribute__((always_inline)) {
+        const bool gu = t < total_g;
+        const uint32_t i = gu ? t : t - total_g;
+        s_prox = gu ? i / LG : i / LD;
+        l_prox = gu ? i % LG : i % LD;
+        prox = SlotEscalar<V>::ler(tab, s_prox);
+        w_prox = (gu ? b.gate_w : b.down_w) + size_t(prox.expert) * f3moe::BYTES_PESO + l_prox * uint32_t(T * 512);
+        w32_prox = prox.expert * E32 + l_prox * uint32_t(T);
+    };
+    uint4 v[T];
+    uint32_t e[T];
+    mxfp4_delta_e8m0::PrefetchOnda32DeltaE8M0<NUM_SB_MOE, T> pf{};
+
+    for (uint32_t i = threadIdx.x; i < uint32_t(4 * V * NBX); i += THREADS) {
+        lds.x[i / uint32_t(NBX)][moe_posicao_lds<8>(i % uint32_t(NBX))] = x_fp16[i];
+    }
+    uint32_t t = __builtin_amdgcn_readfirstlane(seguinte);
+    if (t < total) {
+        localizar(t);
+        pf = mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<NUM_SB_MOE, T>(t < total_g ? b.gate_s : b.down_s, w32_prox);
+#pragma unroll
+        for (int q = 0; q < T; ++q) v[q] = f3moe::carregar_peso(w_prox + GeoG::desl_passo(l_prox, q) + lane * 16u);
+    }
+    __syncthreads();
+    codigo.soltar();
+
+    if (t < total_g) {
+        const int lado = int(lane & 7u), sub = int(lane >> 3);
+        float g[Forma::BLOCOS][BT];
+        uint32_t anterior = ~0u;
+        SlotEscalar<V> sl = prox;
+        uint32_t s = s_prox, l = l_prox, w32 = w32_prox;
+#pragma unroll 1
+        for (uint32_t meia = 0u;; meia ^= 1u) {
+            const bool eh_up = __builtin_amdgcn_readfirstlane(meia) != 0u;
+            pf.decodificar_todos(eh_up ? b.up_s : b.gate_s, w32, lane, e);
+            bool ha = true;
+            const uint8_t* w_seg;
+            uint32_t giro_seg;
+            if (!eh_up) {
+                // O up do mesmo ladrilho; o bilhete seguinte sai agora e só é lido na outra metade.
+                seguinte = pedir();
+                w_seg = b.up_w + size_t(sl.expert) * f3moe::BYTES_PESO + l * uint32_t(T * 512);
+                giro_seg = l;
+                pf = mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<NUM_SB_MOE, T>(b.up_s, w32);
+            } else {
+                // O h do ladrilho anterior já saiu há meio ladrilho: a espera da liberação é curta.
+                if (anterior != ~0u) entregar(anterior);
+                t = __builtin_amdgcn_readfirstlane(seguinte);
+                ha = t < total;
+                if (ha) {
+                    localizar(t);
+                    pf = mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<NUM_SB_MOE, T>(t < total_g ? b.gate_s : b.down_s, w32_prox);
+                }
+                w_seg = w_prox;
+                giro_seg = l_prox;
+            }
+            const int pos = f3moe::posicao_permutada(int(l) * GeoG::W + sub);
+            // Só o conjunto de 3 ou 4 vagas tem slot com mais tokens que o bloco: os pesos ficam nos registradores.
+            const int n_total = int(sl.n_tok);
+#pragma unroll 1
+            for (int bloco = 0; bloco < Forma::BLOCOS && bloco * BT < n_total; ++bloco) {
+                const int t0 = bloco * BT;
+                const int n = moe_contagem_opaca(min(BT, n_total - t0));
+                const bool pede = ha && t0 + BT >= n_total;
+                const uint4* xj[BT];
+#pragma unroll
+                for (int j = 0; j < BT; ++j) {
+                    const uint32_t quatro = Forma::BLOCOS > 1 && bloco > 0 ? sl.tok[(BT + j) / 4 % V] : sl.tok[j / 4];
+                    xj[j] = &lds.x[(quatro >> (8 * (j & 3))) & uint32_t(Forma::LINHAS_X - 1)][lado];
+                }
+                float a[BT];
+#pragma unroll
+                for (int j = 0; j < BT; ++j) a[j] = 0.0f;
+#pragma unroll
+                for (int q = 0; q < T; ++q) {
+                    uint32_t pp[16];
+                    f3moe::desquantizar_grupo(v[q], pp);
+                    const float f = f3moe::escala_grupo(e[q]);
+                    if (pede) v[q] = f3moe::carregar_peso(w_seg + GeoG::desl_passo(giro_seg, q) + lane * 16u);
+#pragma unroll
+                    for (int j = 0; j < BT; ++j)
+                        if (j < n) a[j] = fmaf(moe_produto_grupo_passo<8>(pp, xj[j] + 32 * q), f, a[j]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+#pragma unroll
+                for (int j = 0; j < BT; ++j) {
+                    if (j < n) {
+                        const float r = f3moe::somar_grupo<8>(a[j]);
+                        float& gj = Forma::BLOCOS > 1 && bloco > 0 ? g[Forma::BLOCOS - 1][j] : g[0][j];
+                        if (!eh_up) {
+                            gj = r;
+                        } else if (lado == 0) {
+                            const float vg = gj;
+                            h[size_t(sl.base + uint32_t(t0 + j)) * f3moe::INTER + pos] = (_Float16)(vg / (1.0f + expf(-vg)) * r);
+                        }
+                    }
+                }
+            }
+            if (eh_up) {
+                anterior = s;
+                if (t >= total_g) break;
+                sl = prox;
+                s = s_prox;
+                l = l_prox;
+                w32 = w32_prox;
+            }
+        }
+        entregar(anterior);
+    }
+
+    // As ondas do grupo deixam de usar x antes de a LDS receber h.
+    asm volatile("" : : : "memory");
+    __builtin_amdgcn_s_barrier();
+    asm volatile("" : : : "memory");
+    if (t >= total) return;
+
+    const int lado = int(lane & 3u), sub = int(lane >> 2);
+    uint32_t carregado = ~0u;
+    float cf[BT];
+#pragma unroll 1
+    for (;;) {
+        seguinte = pedir();
+        const SlotEscalar<V> sl = prox;
+        const uint32_t s = s_prox, l = l_prox;
+        const int n_total = int(sl.n_tok);
+        // Só espera na troca de slot: todo o gate+up dele tem de estar em h.
+        if (carregado / uint32_t(Forma::BLOCOS) != s) {
+            while (__hip_atomic_load(&fila->prontos[s], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != LG) __builtin_amdgcn_s_sleep(1);
+        }
+        pf.decodificar_todos(b.down_s, w32_prox, lane, e);
+        t = __builtin_amdgcn_readfirstlane(seguinte);
+        const bool ha = t < total;
+        if (ha) {
+            localizar(t);
+            pf = mxfp4_delta_e8m0::preparar_onda32_lote_delta_e8m0<NUM_SB_MOE, T>(b.down_s, w32_prox);
+        }
+#pragma unroll 1
+        for (int bloco = 0; bloco < Forma::BLOCOS && bloco * BT < n_total; ++bloco) {
+            const int t0 = bloco * BT;
+            const int n = moe_contagem_opaca(min(BT, n_total - t0));
+            const bool pede = ha && t0 + BT >= n_total;
+            const uint32_t chave = s * uint32_t(Forma::BLOCOS) + uint32_t(bloco);
+            if (carregado != chave) {
+                carregado = chave;
+                const uint4* hm = reinterpret_cast<const uint4*>(h + size_t(sl.base + uint32_t(t0)) * f3moe::INTER);
+                for (int k = int(lane); k < n * NBH; k += 32) lds.h[onda][k / NBH][moe_posicao_lds<4>(uint32_t(k % NBH))] = hm[k];
+                __builtin_amdgcn_wave_barrier();
+#pragma unroll
+                for (int j = 0; j < BT; ++j) cf[j] = j < n ? tab->slot[s].coef[t0 + j] : 0.0f;
+            }
+            float a[2][BT];
+#pragma unroll
+            for (int j = 0; j < BT; ++j) a[0][j] = a[1][j] = 0.0f;
+#pragma unroll
+            for (int q = 0; q < T; ++q) {
+                uint32_t pd[16];
+                f3moe::desquantizar_grupo(v[q], pd);
+                const float f = f3moe::escala_grupo(e[q]);
+                if (pede) v[q] = f3moe::carregar_peso(w_prox + GeoD::desl_passo(l_prox, q) + lane * 16u);
+                const int desl_lds = moe_grupo_lds<4>(q % TD, lado);
+#pragma unroll
+                for (int j = 0; j < BT; ++j)
+                    if (j < n) a[q / TD][j] = fmaf(moe_produto_grupo_passo<4>(pd, &lds.h[onda][j][desl_lds]), f, a[q / TD][j]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t ln = (2u * l + uint32_t(p)) * uint32_t(GeoD::W) + uint32_t(sub);
+#pragma unroll
+                for (int j = 0; j < BT; ++j) {
+                    if (j < n) {
+                        const float val = f3moe::somar_grupo<4>(a[p][j]);
+                        if (lado == 0) y_slot[size_t(sl.base + uint32_t(t0 + j)) * f3moe::OCULTO + ln] = cf[j] * val;
+                    }
+                }
+            }
+        }
+        if (!ha) break;
+    }
+}
+
+/**
+ * Lança os experts do MoE de uma camada: o kernel fundido no Qwen4, os dois separados no Flash-Next.
+ *
+ * @tparam V número de vagas do conjunto (1..4)
+ * @tparam Checar função que recebe o nome do lançamento e lança exceção se ele falhou
+ * @param fluxo fluxo HIP do passo (ou da captura do grafo)
+ * @param banco banco de experts da camada
+ * @param arena arena do verify, com a tabela, a divisão do trabalho e x já escritos pelo roteador
+ * @param checar conferência chamada depois de cada lançamento
+ * @return void
+ * @throws std::runtime_error pela conferência, se um lançamento falhar
+ */
+template <int V, class Checar>
+inline void lancar_experts_moe_m16(hipStream_t fluxo, const f3moe::BancoExperts& banco, const ArenaVerifyM16& arena, const Checar& checar) {
+    if constexpr (MOE_FUNDIDO) {
+        using Forma = FormaMoEFundido<V>;
+        hipLaunchKernelGGL((moe_fundido_lote_m16<V>), dim3(Forma::GRADE), dim3(uint32_t(Forma::ONDAS) * 32u), 0, fluxo,
+                           banco, arena.moe_tabela, reinterpret_cast<FilaMoE*>(arena.moe_custos), arena.moe_x_fp16, arena.moe_h,
+                           arena.moe_y_slot);
+        checar("moe_fundido");
+    } else {
+        hipLaunchKernelGGL((moe_gate_up_hibrido_lote_m16<V>), dim3(GRADE_MOE), dim3(128), 0, fluxo,
+                           banco, arena.moe_tabela, arena.moe_custos, arena.moe_x_fp16, arena.moe_h);
+        checar("moe_gate_up_hibrido");
+        hipLaunchKernelGGL((moe_down_hibrido_lote_m16<V>), dim3(GRADE_MOE), dim3(128), 0, fluxo,
+                           banco, arena.moe_tabela, arena.moe_custos, arena.moe_h, arena.moe_y_slot);
+        checar("moe_down_hibrido");
+    }
 }
 
 }  // namespace megakernel::lote_real_m16

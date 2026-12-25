@@ -1248,6 +1248,7 @@ extern "C" MK395_M5_EXPORTAR int mk395_motor_executar(const megakernel::host_win
 #include "estado_vaga_qwen_hip.h"
 #include "modo_serve.h"
 #include "lote_justaposto.h"
+#include "vigia_lote.h"
 #include "radix_prefixo_hip.h"
 #include "carimbo_parede_HOST.h"
 #include "fronteira_prefill_E3.h"
@@ -2067,6 +2068,30 @@ public:
         engram::preparar_passo_no_fluxo(*tabela_,*quente_,tokens.data(),uint32_t(tokens.size()),inicios,1,contexto.data(),eos_,
                                         reinterpret_cast<int64_t*>(ids_),reinterpret_cast<int32_t*>(slots_),nullptr);
     }
+    /** @copydoc ExecutorServe::abrir_engram_adiado @llmdoc No stream nulo, atrás do que já está na fila. */
+    void abrir_engram_adiado(uint32_t tokens) override {
+        if(!tabela_ || !quente_ || !ids_ || !slots_) throw std::runtime_error("Engram step without a table, hot tier or bindings");
+        quente_->abrir_adiada(size_t(tokens)*engram::CABECAS,reinterpret_cast<int64_t*>(ids_),reinterpret_cast<int32_t*>(slots_),nullptr);
+    }
+    /** @copydoc ExecutorServe::entregar_engram_adiado @llmdoc Espera antes a leitura antecipada em curso. */
+    void entregar_engram_adiado(const std::vector<int64_t>& tokens,const std::array<int64_t,2>& contexto) override {
+        if(!tabela_ || !quente_) throw std::runtime_error("Engram step without a table, hot tier or bindings");
+        if(leitorEngram_) leitorEngram_->aguardar();
+        const int32_t inicios[2]={0,int32_t(tokens.size())};
+        engram::entregar_passo_adiado(*tabela_,*quente_,tokens.data(),tokens.size(),inicios,1,contexto.data(),eos_,
+                                      reinterpret_cast<int64_t*>(ids_),reinterpret_cast<int32_t*>(slots_));
+    }
+    /** @copydoc ExecutorServe::desistir_engram_adiado */
+    void desistir_engram_adiado() noexcept override { if(quente_) quente_->desistir_adiada(); }
+    /** @copydoc ExecutorServe::engram_adiado_vencido */
+    bool engram_adiado_vencido() const noexcept override { return quente_ && quente_->adiada_vencida(); }
+    /** @copydoc ExecutorServe::regravar_engram_adiado @llmdoc No stream nulo. */
+    void regravar_engram_adiado() override {
+        if(!quente_ || !ids_ || !slots_) throw std::runtime_error("Engram step without a table, hot tier or bindings");
+        quente_->regravar_adiada(reinterpret_cast<int64_t*>(ids_),reinterpret_cast<int32_t*>(slots_),nullptr);
+    }
+    /** @copydoc ExecutorServe::engram_anulado_gpu */
+    const uint32_t* engram_anulado_gpu() const noexcept override { return quente_ ? quente_->anulado_gpu() : nullptr; }
     /**
      * @copydoc ExecutorServe::antecipar_engram_bloco
      * @throws std::runtime_error: executor sem tabela ou nível quente, forma do n-grama ou falha da leitura anterior
@@ -2105,11 +2130,27 @@ private:
 };
 
 /**
+ * Grava na memória do HOST o número do lote que terminou.
+ *
+ * @param marca palavra em memória HOST coerente
+ * @param lote número do lote
+ * @return void
+ * @llmdoc É o último lançamento do lote. A gravação com `release` deixa visível ao HOST, antes da marca, tudo o que os
+ *   lançamentos anteriores gravaram.
+ */
+static __global__ void __launch_bounds__(32) marcar_fim_lote_hip(uint32_t* marca,uint32_t lote) {
+    if(threadIdx.x==0u) __atomic_store_n(marca,lote,__ATOMIC_RELEASE);
+}
+
+/**
  * Lote HIP do decode MTP: memória HOST fixada do passo e a fronteira mk_lote_iniciar/mk_lote_concluir no stream nulo.
  *
  * @llmdoc As escritas e leituras do passo saem da AreaFixadaDecodeMTP, alocada por hipHostMalloc, então são assíncronas
  *   de fato. O stream é o nulo, em que todos os executores dedicados lançam. O laço pode fechar o lote antes (fechar:
  *   mk_lote_fechar e envio sem espera) e concluí-lo só na linha `mtp` seguinte (DRAFTS-ANTECIPADOS).
+ *   VIGIA-DO-FIM: acordar da cerca do runtime custa mais de cem microssegundos, com a GPU parada até o HOST lançar os drafts.
+ *   Num lote ainda aberto a GPU grava uma marca no fim, e o HOST dorme até perto do fim previsto (PrevisaoEspera) e vigia
+ *   a marca só no trecho final.
  */
 class LoteDecodeMTPHIP final : public LoteDecodeMTP {
 public:
@@ -2117,13 +2158,20 @@ public:
      * Reserva a memória HOST fixada do passo.
      *
      * @param h sessão
-     * @throws std::runtime_error: hipHostMalloc recusado
-     * @llmdoc Não aloca memória de dispositivo (~200 KiB HOST fixados, fora do orçamento do Engram).
+     * @throws std::runtime_error: hipHostMalloc ou temporizador recusado
+     * @llmdoc Não aloca memória de dispositivo (~200 KiB HOST fixados, fora do orçamento do Engram). Mede aqui o atraso do
+     *   despertar desta máquina com alguns sonos de 1 ms; depois, cada sono do decode o mede de novo.
      */
     explicit LoteDecodeMTPHIP(Host& h):h_(h) {
+        for(size_t i=0;i<JanelaMedidas::TAMANHO;++i)
+            previsao_.anotar_atraso(soneca_.dormir_ate(Soneca::Relogio::now()+std::chrono::milliseconds(1)));
         void* bloco=nullptr;
         HIPW(hipHostMalloc(&bloco,sizeof(AreaFixadaDecodeMTP),hipHostMallocDefault));
         area_=new(bloco) AreaFixadaDecodeMTP();
+        void* marca=nullptr;
+        const auto estado=hipHostMalloc(&marca,sizeof(uint32_t),hipHostMallocCoherent);
+        if(estado!=hipSuccess) { (void)hipHostFree(area_);HIPW(estado); }
+        marca_=new(marca) uint32_t(0u);
     }
     LoteDecodeMTPHIP(const LoteDecodeMTPHIP&)=delete;
     LoteDecodeMTPHIP& operator=(const LoteDecodeMTPHIP&)=delete;
@@ -2140,6 +2188,7 @@ public:
             const auto estado=hipStreamSynchronize(nullptr);
             if(areasAuxiliares_.empty() || estado==hipSuccess) {
                 for(void* area:areasAuxiliares_) (void)hipHostFree(area);
+                (void)hipHostFree(marca_);
                 (void)hipHostFree(area_);
             } else std::fprintf(stderr,"B4 batch pinned areas retained: %s\n",hipGetErrorString(estado));
         }
@@ -2160,16 +2209,46 @@ public:
     void iniciar() override {
         if(aberto_) throw std::runtime_error("MTP decode batch already open");
         mk(mk_lote_iniciar(h_.s,0),h_.s,"mk_lote_iniciar(decode MTP)");
-        aberto_=true;
+        aberto_=true;fechado_=false;trabalho_=0;
+        inicio_=Soneca::Relogio::now();
     }
+    /** @copydoc LoteDecodeMTP::definir_trabalho */
+    void definir_trabalho(uint64_t assinatura) noexcept override { trabalho_=assinatura; }
+    /** @copydoc LoteDecodeMTP::marcar_fim */
+    void marcar_fim() override {
+        lancar_marca();
+        marcaNaFila_=true;
+    }
+    /** @copydoc LoteDecodeMTP::esquecer_marca @llmdoc A marca seguinte tem outro número: a esquecida não se confunde com ela. */
+    void esquecer_marca() noexcept override { marcaNaFila_=false; }
     /**
      * @copydoc LoteDecodeMTP::concluir
-     * @llmdoc Conclusão no stream nulo (mk_lote_concluir).
+     * @llmdoc Um lote fechado espera o evento dele (mk_lote_concluir). Um lote aberto com previsão vigia a marca
+     *   (vigiar_fim); sem previsão, ou com a marca fora do trecho previsto, espera a cerca do stream nulo. Só o lote aberto
+     *   anota a duração, que alimenta a previsão seguinte. O lote cujo trabalho já estava na fila (marcar_fim) tem previsão
+     *   própria, porque a duração dele conta da abertura, depois de a GPU já ter começado.
      */
     void concluir() override {
         if(!aberto_) throw std::runtime_error("MTP decode batch completion without an open batch");
         aberto_=false;
+        const bool marcado=!fechado_ && std::exchange(marcaNaFila_,false);
+        if(marcado) trabalho_=TRABALHO_ADIANTADO;
+        const auto trecho=fechado_ ? std::nullopt : previsao_.prever(trabalho_);
+        bool visto=false;
+        try {
+            if(trecho && !marcado) lancar_marca();
+            visto=trecho && vigiar_fim(*trecho);
+        }
+        catch(...) {
+            (void)mk_lote_concluir(h_.s,0);  // o lote fecha também em erro; vale a primeira falha
+            throw;
+        }
+        if(visto) {
+            mk(mk_lote_encerrar(h_.s,0),h_.s,"mk_lote_encerrar(decode MTP)");
+            return;
+        }
         mk(mk_lote_concluir(h_.s,0),h_.s,"mk_lote_concluir(decode MTP)");
+        if(!fechado_) previsao_.anotar_duracao(trabalho_,decorrido_us());
     }
     /**
      * @copydoc LoteDecodeMTP::fechar
@@ -2180,6 +2259,7 @@ public:
     void fechar() override {
         if(!aberto_) throw std::runtime_error("MTP decode batch close without an open batch");
         mk(mk_lote_fechar(h_.s,0),h_.s,"mk_lote_fechar(decode MTP)");
+        fechado_=true;
         megakernel::prefill_denso::enviar_fluxo_sem_espera(nullptr);
     }
     /** @copydoc LoteDecodeMTP::aberto */
@@ -2188,10 +2268,58 @@ public:
     AreaFixadaDecodeMTP& area() override { return *area_; }
 
 private:
+    /** @return double microssegundos desde a abertura do lote */
+    double decorrido_us() const { return std::chrono::duration<double,std::micro>(Soneca::Relogio::now()-inicio_).count(); }
+    /**
+     * Enfileira uma marca nova no stream nulo e o envia à GPU.
+     * @return void
+     * @throws std::runtime_error lançamento recusado
+     */
+    void lancar_marca() {
+        hipLaunchKernelGGL(marcar_fim_lote_hip,dim3(1),dim3(32),0,nullptr,marca_,++lote_);
+        HIPW(hipGetLastError());
+#if defined(_WIN32)
+        megakernel::prefill_denso::enviar_fluxo_sem_espera(nullptr);  // no Linux o lançamento já toca a fila da placa
+#endif
+    }
+    /**
+     * Dorme até o começo do trecho previsto e vigia a última marca até o fim dele.
+     * @param trecho trecho previsto, contado da abertura do lote
+     * @return bool true se a marca apareceu; false se o lote passou do trecho, e o chamador espera a cerca
+     * @throws std::runtime_error sono recusado
+     * @llmdoc Se a marca já está lá ao acordar, a duração verdadeira é desconhecida: anota o começo do trecho, e a previsão
+     *   seguinte acorda mais cedo.
+     */
+    bool vigiar_fim(const PrevisaoEspera::Trecho& trecho) {
+        const auto visto=[&] { return __atomic_load_n(marca_,__ATOMIC_ACQUIRE)==lote_; };
+        if(decorrido_us()<trecho.inicio_us) {
+            const auto inicio=std::chrono::duration<double,std::micro>(trecho.inicio_us);
+            previsao_.anotar_atraso(soneca_.dormir_ate(inicio_+std::chrono::duration_cast<Soneca::Relogio::duration>(inicio)));
+            if(visto()) {
+                previsao_.anotar_duracao(trabalho_,trecho.inicio_us);
+                return true;
+            }
+        }
+        while(!visto()) {
+            if(decorrido_us()>trecho.fim_us) return false;
+            __builtin_ia32_pause();
+        }
+        previsao_.anotar_duracao(trabalho_,decorrido_us());
+        return true;
+    }
+
     Host& h_;
     AreaFixadaDecodeMTP* area_=nullptr;  ///< memória HOST fixada (hipHostMalloc), viva até o destrutor
     std::vector<void*> areasAuxiliares_;  ///< áreas privadas das vagas
-    bool aberto_=false;
+    bool aberto_=false,fechado_=false;
+    uint32_t* marca_=nullptr;             ///< memória HOST coerente: número do último lote que a GPU terminou
+    uint32_t lote_=0;                     ///< número da última marca lançada
+    bool marcaNaFila_=false;              ///< marcar_fim lançou a marca do próximo lote
+    static constexpr uint64_t TRABALHO_ADIANTADO=~uint64_t(0);  ///< assinatura do lote que espera a marca de marcar_fim
+    uint64_t trabalho_=0;                 ///< assinatura do lote aberto (definir_trabalho)
+    Soneca::Relogio::time_point inicio_;  ///< abertura do lote
+    Soneca soneca_;
+    PrevisaoEspera previsao_;
 };
 
 /**
@@ -2435,9 +2563,17 @@ std::shared_ptr<prefill_grande::npu::CoordenadorPrefillE3> criar_plug_prefill_E3
  *   antes do Engram, como os demais da rota grande (o nível quente usa a memória medida depois de todos).
  */
 class GuardaPrefixoHIP final : public GuardaPrefixoServe {
-    /** Um estado e a sua cópia no banco. */
-    struct Copia { uint64_t vivo=0,banco=0,bytes=0; std::string nome; uint32_t camada=0; };
+public:
+    /** Banco de espera comum às vagas: os estados da guarda perto do fim enquanto o banco da vaga tem os da fronteira. */
+    struct BancoEspera {
+        uint64_t endereco=0,bytes=0;
+        const GuardaPrefixoHIP* dona=nullptr;  ///< vaga cujos estados estão nele; nulo = nenhuma
+    };
+private:
+    /** Um estado, a sua cópia no banco da vaga e o deslocamento dela no banco de espera. */
+    struct Copia { uint64_t vivo=0,banco=0,bytes=0; std::string nome; uint32_t camada=0; uint64_t espera=0; bool PLE=false; };
     std::vector<Copia> copias_;
+    BancoEspera& espera_;
     uint64_t bytesBanco_=0;
     bool guardado_=false;
 public:
@@ -2455,9 +2591,12 @@ public:
      * @param h sessão proprietária das alocações
      * @param ls ligações do target M1
      * @param enderecos endereços vinculados do target M1 (Programa::end)
-     * @throws std::runtime_error estado sem endereço ou sem camada no nome, nenhum estado a guardar ou alocação recusada
+     * @param espera banco de espera das vagas, vivo enquanto este existir; a primeira vaga o reserva
+     * @throws std::runtime_error estado sem endereço ou sem camada no nome, nenhum estado a guardar, vagas com estados de
+     *   tamanhos diferentes ou alocação recusada
      */
-    GuardaPrefixoHIP(Host& h,const std::vector<Ligacao>& ls,const std::vector<uint64_t>& enderecos) {
+    GuardaPrefixoHIP(Host& h,const std::vector<Ligacao>& ls,const std::vector<uint64_t>& enderecos,BancoEspera& espera)
+        : espera_(espera) {
         size_t caches=0;
         for(const auto& l:ls) {
             if(l.categoria!="estado") continue;
@@ -2470,10 +2609,16 @@ public:
             unsigned camada=0;
             if(std::sscanf(l.nome.c_str(),"L%2u.",&camada)!=1 || camada>=dimensoes_modelo::CAMADAS)
                 throw std::runtime_error("saved prefix state without a layer: "+l.nome);
-            copias_.push_back({vivo,banco,l.bytes,l.nome,camada});
+            copias_.push_back({vivo,banco,l.bytes,l.nome,camada,bytesBanco_,l.nome.find(".ple.")!=std::string::npos});
             bytesBanco_+=bytes;
         }
         if(copias_.empty() || !caches) throw std::runtime_error("saved prefix without recurrence states or without QSA caches in the target");
+        if(!espera_.endereco) {
+            espera_.endereco=mk_alocar(h.s,bytesBanco_);
+            if(!espera_.endereco) throw std::runtime_error(std::string("saved prefix waiting bank: ")+mk_erro(h.s));
+            espera_.bytes=bytesBanco_;
+        }
+        if(espera_.bytes!=bytesBanco_) throw std::runtime_error("saved prefix waiting bank with another size");
         std::printf("serve reserve_prefix_saved_before_engram=%llu states=%zu caches_QSA_outside=%zu\n",
             (unsigned long long)bytesBanco_,copias_.size(),caches);
         std::fflush(stdout);
@@ -2495,11 +2640,25 @@ public:
      * @copydoc GuardaPrefixoServe::guardar_camada
      * @throws std::runtime_error falha HIP no enfileiramento de uma cópia
      */
-    void guardar_camada(uint32_t camada) override {
+    void guardar_camada(uint32_t camada,bool PLE,bool emEspera) override {
         for(const auto& c:copias_)
-            if(c.camada==camada)
-                HIPW(hipMemcpyAsync(reinterpret_cast<void*>(c.banco),reinterpret_cast<const void*>(c.vivo),size_t(c.bytes),
-                                    hipMemcpyDeviceToDevice,nullptr));
+            if(c.camada==camada && c.PLE==PLE)
+                HIPW(hipMemcpyAsync(reinterpret_cast<void*>(emEspera ? espera_.endereco+c.espera : c.banco),
+                                    reinterpret_cast<const void*>(c.vivo),size_t(c.bytes),hipMemcpyDeviceToDevice,nullptr));
+        if(emEspera) espera_.dona=this;
+        else guardado_=true;
+    }
+    /**
+     * @copydoc GuardaPrefixoServe::promover_espera
+     * @throws std::runtime_error espera com estados de outra vaga, falha HIP na sincronização ou no enfileiramento
+     */
+    void promover_espera() override {
+        if(espera_.dona!=this) throw std::runtime_error("saved prefix waiting bank belongs to another slot");
+        for(const auto& c:copias_)
+            HIPW(hipMemcpyAsync(reinterpret_cast<void*>(c.banco),reinterpret_cast<const void*>(espera_.endereco+c.espera),
+                                size_t(c.bytes),hipMemcpyDeviceToDevice,nullptr));
+        HIPW(hipDeviceSynchronize());
+        espera_.dona=nullptr;
         guardado_=true;
     }
     /**

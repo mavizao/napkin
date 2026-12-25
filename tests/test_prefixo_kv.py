@@ -79,23 +79,25 @@ class TestPlano(unittest.TestCase):
         self.assertEqual(guarda_prefixo(30000), 28672)
 
     def test_plano_com_pedacos(self):
-        """Pedaço de 8192: linhas até a guarda e a cauda numa linha.
+        """Pedaço de 8192: linhas cheias e a cauda na mesma linha dos últimos blocos cheios.
 
         @return None
         @llmdoc Turno 3 do desenho da prova (30000 tokens) desde 0 e desde 16384.
         """
         self.assertEqual(plano_prefill_reaproveitado(30000, 0, 8192),
-                         [(0, 8192), (8192, 8192), (16384, 8192), (24576, 4096), (28672, 1328)])
-        self.assertEqual(plano_prefill_reaproveitado(30000, 16384, 8192), [(16384, 8192), (24576, 4096), (28672, 1328)])
+                         [(0, 8192), (8192, 8192), (16384, 8192), (24576, 5424)])
+        self.assertEqual(plano_prefill_reaproveitado(30000, 16384, 8192), [(16384, 8192), (24576, 5424)])
 
-    def test_plano_sem_pedacos_corta_na_guarda(self):
-        """Linha única (capacidade = prefixo): o corte na guarda separa a cauda.
+    def test_plano_sem_pedacos(self):
+        """Linha única (capacidade = prefixo): só a cauda sem lugar para a guarda fina vai separada.
 
         @return None
-        @llmdoc Sem o corte, a linha única levaria a cauda junto e a partição mudaria entre os braços.
+        @llmdoc 145 tokens depois do último múltiplo de 2048 é a menor cauda que sempre tem a guarda fina.
         """
         self.assertEqual(plano_prefill_reaproveitado(8232, 0, 8232), [(0, 8192), (8192, 40)])
-        self.assertEqual(plano_prefill_reaproveitado(16684, 8192, 16684), [(8192, 8192), (16384, 300)])
+        self.assertEqual(plano_prefill_reaproveitado(8336, 0, 16384), [(0, 8192), (8192, 144)])
+        self.assertEqual(plano_prefill_reaproveitado(8337, 0, 16384), [(0, 8337)])
+        self.assertEqual(plano_prefill_reaproveitado(16684, 8192, 16684), [(8192, 8492)])
 
     def test_cauda_em_passos(self):
         """Cauda abaixo de 16 vai em passos M1.

@@ -8,10 +8,11 @@
 //
 // @package megakernel.native.gfx1151.modelos
 // @llmdoc Só constantes, sem código, e fora da gramática que o leitor Python de `dimensoes_modelo.h` lê (este arquivo
-//     não é lido por ele). Cada propriedade é um bool constexpr derivado do MODELO_ID; quem usa testa com
+//     não é lido por ele). Cada propriedade deriva do MODELO_ID; quem escolhe caminho por um bool testa com
 //     `if constexpr`, e o caminho desligado não gera código.
 #pragma once
 
+#include <cstdint>
 #include "../dimensoes_modelo.h"
 
 namespace propriedades_modelo {
@@ -33,5 +34,27 @@ inline constexpr int MODO_MXFP4_RAPIDO = FLASH_NEXT ? 6 : 3;
 
 /** @llmdoc O `--fast` do modelo requantiza a entrada da GDN e as densas da QSA. */
 inline constexpr bool ENTRADAS_MXFP4 = MODO_MXFP4_RAPIDO == 6;
+
+/**
+ * Colunas que a triagem de 2 bits das cabeças do alvo e do rascunho soma com o peso exato, em ordem crescente.
+ *
+ * @tparam MODELO MODELO_ID
+ * @llmdoc As de maior energia média nos estados finais capturados do modelo. A lista muda quantas linhas o refino refaz, não o valor
+ *   que ele calcula.
+ */
+template <int MODELO>
+struct ColunasExatasCabeca;
+
+/** Colunas do qwen3.8-flash-next. */
+template <>
+struct ColunasExatasCabeca<1> {
+    static constexpr uint16_t LISTA[16] = {88, 181, 490, 634, 723, 1027, 1303, 1391, 1413, 1820, 2028, 2187, 2190, 2213, 2234, 2442};
+};
+
+/** Colunas do qwen4-35b-a3b. */
+template <>
+struct ColunasExatasCabeca<2> {
+    static constexpr uint16_t LISTA[16] = {375, 382, 425, 504, 867, 966, 999, 1014, 1031, 1131, 1237, 1343, 1381, 1627, 1728, 1812};
+};
 
 }  // namespace propriedades_modelo

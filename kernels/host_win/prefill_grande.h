@@ -219,7 +219,7 @@ inline void vincular_destinos_engram_prefill(PreparoEngramPrefillGrande& preparo
  *   gravação entra no stream do prefill antes da PLE enfileirada a seguir e o LRU corre enquanto a camada 0
  *   ainda roda na GPU; o bloco anterior terminou com hipStreamSynchronize no concluir, então nenhum leitor do
  *   nível quente está em voo (contrato de NivelQuente::efetivar_no_fluxo).
- *   Depois da fase 1 publica no stderr a linha engram_leitura_linhas (janela da thread auxiliar, faltas e fatias),
+ *   Depois da fase 1 publica no stderr a linha engram_leitura_linhas (janela da thread auxiliar, faltas e lotes),
  *   só instrumentação, sem efeito sobre bytes ou ordem.
  */
 inline void publicar_engram_prefill(PreparoEngramPrefillGrande& preparo,
@@ -231,10 +231,10 @@ inline void publicar_engram_prefill(PreparoEngramPrefillGrande& preparo,
     if (!preparo.instantesLeitura) throw std::runtime_error("prefill Engram without row read timestamps");
     const auto& leitura = *preparo.instantesLeitura;
     if (std::fprintf(stderr, "engram_leitura_linhas requisicao=%llu posicao=%lld inicio_preparar_HOST_ns=%llu "
-            "fim_preparar_HOST_ns=%llu faltas=%zu fatias=%zu escopo=thread_auxiliar_preparar_com_plano_e_linhas%s\n",
+            "fim_preparar_HOST_ns=%llu faltas=%zu lotes=%zu escopo=thread_auxiliar_preparar_com_plano_e_linhas%s\n",
             (unsigned long long)pedido.requisicao, (long long)pedido.posicao, (unsigned long long)leitura[0],
             (unsigned long long)leitura[1], planejado.ids_faltas.size(),
-            engram::TabelaPLE::fatias_leitura(planejado.ids_faltas.size()), marca_sequencia_stderr()) < 0)
+            engram::TabelaPLE::lotes_leitura(planejado.ids_faltas.size()), marca_sequencia_stderr()) < 0)
         throw std::runtime_error("engram_leitura_linhas line cannot be published");
     const size_t n = preparo.ids.size();
     if (n != prefill_grande::multiplicar_bytes(pedido.quantidade, engram::CABECAS))
