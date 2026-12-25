@@ -40,11 +40,23 @@ scheduler are its own.
 
 ## Speed
 
+NAPKIN v2.7.0 makes the two Qwen models faster. In **tokens per second**, v2.6.1 → **v2.7.0**:
+
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+| :--- | ---: | ---: |
+| **Prefill**, 4k prompt | 1,345 → **1,602** | 2,717 → **3,306** |
+| **Prefill**, longer prompt | 1,443 → **1,637** (32k, with the NPU) | 2,881 → **3,334** (8k) |
+| **Decode**, new text | 46.6 → **54.3** | 76.7 → **101.8** |
+| **Decode**, text that repeats the prompt | 124.1 → **133.8** | 226.4 → **280.9** |
+
+<sub>Ryzen AI Max+ 395 at 85 W, Windows 11, <code>--fast</code>, 4 slots, <code>temperature 0</code>, one request, median of two alternated runs. Every case is in
+[BENCHMARKS.md](BENCHMARKS.md#126-v270-vs-v261-the-two-qwen-models-windows-11-85-w).</sub>
+
+**The three models in long conversations**, measured on v2.6.0 with other prompts and settings, so do not compare the two tables:
+
 <p align="center">
   <img src="assets/charts/00_v2.6.0_tok_s.png" alt="Tokens per second of NAPKIN v2.5.0 and v2.6.0 on the three models" width="100%">
 </p>
-
-NAPKIN v2.6.0, in **tokens per second**:
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 | :--- | ---: | ---: | ---: |

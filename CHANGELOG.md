@@ -2,6 +2,52 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 2.7.0 (2026-12-25)
+
+The two Qwen models read and write faster. No weight, quantization or number of experts changed. Two engine packages are
+new: `engine-qwen4-35b-a3b-v8` and `engine-qwen3.8-flash-next-v8`. Mistral 5 Nano keeps `engine-mistral-5-nano-v8` and its
+speed.
+
+### Before you update
+
+- **Stop the resident, then run `git pull`, the installer and `napkin pull all`, and load the weights again.** Qwen4-35B-A3B
+  has a new order of the expert weights in GPU memory, and the new engine refuses weights loaded by an older resident. The
+  weights are not downloaded again. See [Updating](README.md#updating).
+
+### Speed
+
+Tokens per second on Windows 11, `--fast`, 4 slots, `temperature 0`, 85 W, one request, against 2.6.1 in alternated runs.
+Each number is the median of two runs:
+
+| | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| Prefill, 4k prompt | 1,345 → 1,602 | 2,717 → 3,306 |
+| Prefill, longer prompt | 1,443 → 1,637 (32k, with the NPU) | 2,881 → 3,334 (8k) |
+| Decode, new text | 46.6 → 54.3 | 76.7 → 101.8 |
+| Decode, text that repeats the prompt | 124.1 → 133.8 | 226.4 → 280.9 |
+
+With `logprobs`, Qwen4-35B-A3B decodes at 43.3 tokens per second, and 2.6.1 at 29.6. Every case, with its conditions, is in
+Section 12.6 of [BENCHMARKS.md](BENCHMARKS.md).
+
+In the tests, both models wrote the same text as 2.6.1, at `temperature 0` and at `temperature 0.7` with four seeds. The
+exception is Qwen4-35B-A3B with `logprobs`: 2.6.1 could write a text different from the one without `logprobs`. Now the two
+are the same.
+
+### Engine
+
+- **Prefill of the Qwen models:** new kernels for the experts, the GDN recurrence and the attention, dense tiles split by size,
+  and more kernels that run at the same time.
+- **Decode of the Qwen models:** the products of the experts run in one kernel. The `lm_head` triage reads 1-bit and then 2-bit
+  weights before the exact logits. With one request, the step that checks the drafts waits on the GPU queue before the
+  drafts end.
+- **The CPU watches the end of each decode step** instead of sleeping, so the next one starts sooner. This keeps one CPU core
+  busy for about 5% of the time while a request decodes.
+
+### Server
+
+- On the Qwen models, the server always asks the system for the Engram pages of a new prompt before the engine needs them. If
+  the table cannot be opened, the server prints a warning and the request goes on.
+
 ## 2.6.1 (2026-12-24)
 
 Scanned PDF files and the right thinking levels for each model. The engines did not change: the engine packages of 2.6.0

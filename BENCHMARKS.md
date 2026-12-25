@@ -4,7 +4,8 @@
 
 | Numbers | Version | Section |
 | :--- | :--- | :--- |
-| **The three models today, in tokens per second** | **v2.6.0** and v2.5.0 | [12.5](#125-v260-vs-v250-windows-11-85-w) |
+| **The two Qwen models today, in tokens per second** | **v2.7.0** and v2.6.1 | [12.6](#126-v270-vs-v261-the-two-qwen-models-windows-11-85-w) |
+| The three models in long conversations, and Mistral 5 Nano today | v2.6.0 and v2.5.0 | [12.5](#125-v260-vs-v250-windows-11-85-w) |
 | Mistral 5 Nano, one slot and several slots, `--fast` and Normal, images | v2.5.0 and v2.4.0 | [12.3](#123-mistral-5-nano-nemochonk-nano-95b-a7b-preview-at-85-w) |
 | Qwen3.8-Flash-Next in 144 combinations of mode, slots, context and workload | v1.0.0 | [2](#2-executive-summary--cold-prefill-throughput-avg-toks) to 9 |
 | Qwen4-35B-A3B, Normal and `--fast` | v1.0.0 | [12.1 and 12.2](#121-qwen4-35b-a3b-cold-prefill--resident-weights-reference) |
@@ -527,7 +528,7 @@ Aggregate throughput across **4 concurrent requests** running simultaneously (`t
 | **Quantization & Scale Compression** | **Normal `INT8` Dense** & **Opt-in `MK395_GDN_MXFP4=6` (`--fast`)** + **Lossless `Delta-E8M0` v2.2** SMEM MoE scale compression | Cuts dense & MoE DRAM reads while shrinking 144 MoE scale banks by **−2.88 GiB** (`δ = 0` bit-exact) via `address_space(4)` scalar K$ prefetch in SGPRs. |
 | **Heterogeneous NPU + iGPU Prefill** | **XDNA 2 NPU E3 Bridge (`NPU_entrada`)** + **`128×256×64` WMMA (`Occ=8`)** + **`f4_moe_grande` VOPD (`Occ=8..10`)** + **`hipExtAnyOrderLaunch` GDN overlap** | Runs NPU prefill projections concurrently with RDNA 3.5 CUs; `pularCabeca` skips `finalHC + lm_head` on intermediate chunks; adaptive `2,048`-token slicing protects concurrent decode latency. |
 | **3-Tier Speculative Decoding (`B=1`)** | **Counter-Aware `Prompt Lookup`** (`n`-gram suffix disambiguation) + **`DFlash2 T=8` (`γ=7`)** 5-layer MXFP4 Split-K4 block-diffusion drafter + **`MTP k=3`** | Fills `8`-token WMMA verification tiles (`verify_t8`) in a single target forward pass; fused 5-tap target capture inside `densa_hc_cima` feeds `DFlash2` with zero extra launches. |
-| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **2-Plane WMMA `lm_head` Triage (`cabeca_triagem_wmma`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `683` Flash-Next, `631` Qwen4, and `109` Mistral 5 Nano compiled `gfx1151` engine kernels on Windows (**`0 B/lane` spill**), pruning vocabulary evaluation in 2 planes (`T = 0`) and amortizing MoE expert reads across concurrent slots. |
+| **Multi-Slot HIP Graph Serving (`B=1..4`)** | **Pre-captured Native `HIP Graphs`** (`J1`, `J2`, `J3`, `J4` sub-batching) + **1-Bit and 2-Bit `lm_head` Triage with Exact Refinement (`cabeca_triagem_m16.h`)** + **16 KiB Sliced-LDS `qsa_selecionar` (`Occ=14`)** | Eliminates host kernel-launch overhead across `683` Flash-Next, `631` Qwen4, and `109` Mistral 5 Nano compiled `gfx1151` engine kernels on Windows (**`0 B/lane` spill**), computing exact logits only for the vocabulary rows that survive a statistical triage (greedy, or sampling without `top_p` and `top_k`) and amortizing MoE expert reads across concurrent slots. |
 | **Memory & Prefix Reuse** | **Shared Unified-Memory `Radix Prefix Cache`** (checkpoints at `2,048`-token boundaries and near the end of each prompt) + **16M/10.5M-row `Engram/PLE` GPU Hot Tier** with async CPU prewarm | Restores recurrent DeltaNet + QSA KV states in `O(1)` D2D copies (`δ = 0`) on multi-turn chats while keeping host-RAM `n`-gram lookups off the critical GPU path. |
 
 ---
@@ -896,11 +897,50 @@ The decode speed depends on the text: when the answer repeats parts of the conve
 
 Normal mode, the HTTP server and the time with cold files are not in this comparison. Qwen3.8-Flash-Next was not measured with new `4k` prompts.
 
+### 12.6 v2.7.0 vs v2.6.1, the two Qwen models (Windows 11, `85 W`)
+
+**Qwen4-35B-A3B**
+
+Conditions: `--fast`, `4` slots of `65,536` tokens, GPU only, `temperature 0`, one request, with the prefix cache off. The same prompts run on both versions, so the Engram rows are already in the file cache of Windows. The prompts have `3,782` and `7,703` tokens (essay) and `3,844` and `7,724` tokens (copy). The answer has `128` tokens, or `64` with one token per step. Each number is the median of two runs, in **tokens per second**, without a confidence interval, and the two versions ran in alternation. The speed of the machine can change by about `4%` between runs at different times, so read small differences as noise.
+
+- **Essay:** the model writes new text. **Copy:** it repeats a part of the prompt, so almost all the drafted tokens are accepted.
+- **One token per step** is the path of requests with `logprobs`. **Four** is the usual step. **Production** also uses steps of eight tokens when the drafts allow it.
+
+| Tokens per step | Text | Prefill `4k` | Prefill `8k` | Decode `4k` | Decode `8k` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| One | Essay | 2,716 → **3,274** | 2,860 → **3,330** | 29.6 → **43.3** | 29.4 → **42.8** |
+| One | Copy | 2,789 → **3,479** | 2,912 → **3,319** | 29.7 → **44.7** | 29.4 → **44.1** |
+| Four | Essay | 2,718 → **3,212** | 2,851 → **3,325** | 75.3 → **98.9** | 82.9 → **107.8** |
+| Four | Copy | 2,782 → **3,410** | 2,899 → **3,358** | 226.8 → **276.2** | 218.5 → **271.3** |
+| Production | Essay | 2,717 → **3,306** | 2,881 → **3,334** | 76.7 → **101.8** | 83.6 → **109.8** |
+| Production | Copy | 2,807 → **3,420** | 2,882 → **3,388** | 226.4 → **280.9** | 220.2 → **270.8** |
+
+With four requests of `4k` at the same time, the four prefills take `6,186` and `6,206 ms` in v2.6.1 and `5,051` and `5,229 ms` in v2.7.0. The decode after them takes `1,947` and `1,931 ms` in v2.6.1 and `1,608` and `1,515 ms` in v2.7.0.
+
+The text is the same with one, four and eight tokens per step, and with two or four requests at the same time. In v2.6.1, one token per step could write another text.
+
+**Qwen3.8-Flash-Next**
+
+This model uses a part of the same kernels. The conditions are the same, but the answer always has `128` tokens and the prefill with the NPU is measured alone. Each cell has the two runs of the version. The runs of v2.6.1 differ by up to `11%`, so read the size of the gain with care.
+
+| Measure | Text | v2.6.1 | v2.7.0 |
+| :--- | :--- | ---: | ---: |
+| Prefill `4k`, GPU only | Essay | 1,298 and 1,393 | **1,629** and **1,575** |
+| Prefill `4k`, GPU only | Copy | 1,323 and 1,416 | **1,656** and **1,583** |
+| Prefill `4k`, with the NPU | Essay | 1,283 and 1,422 | **1,583** and **1,526** |
+| Prefill `4k`, with the NPU | Copy | 1,289 and 1,424 | **1,615** and **1,618** |
+| Prefill `32k`, with the NPU | Essay | 1,401 and 1,485 | **1,639** and **1,635** |
+| Prefill `32k`, with the NPU | Copy | 1,398 and 1,486 | **1,631** and **1,613** |
+| Decode `4k`, GPU only | Essay | 46.3 and 46.9 | **54.5** and **54.0** |
+| Decode `4k`, GPU only | Copy | 123.9 and 124.2 | **133.8** and **133.7** |
+
+On both models, the answers at `temperature 0` and at `temperature 0.7` with four seeds are the same as in v2.6.1.
+
 ---
 
 ## 13. Rendering This Report
 
-`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.5 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
+`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.6 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
 
 ```powershell
 python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md
