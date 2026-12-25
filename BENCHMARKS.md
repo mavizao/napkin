@@ -4,7 +4,8 @@
 
 | Numbers | Version | Section |
 | :--- | :--- | :--- |
-| **The three models today, in tokens per second** | **v2.7.0** | [12.7](#127-v270-the-three-models-in-the-same-test-windows-11-85-w) |
+| **The three models today, in tokens per second** | **v2.8.0** | [12.7](#127-v280-the-three-models-in-the-same-test-windows-11-93-w) |
+| What v2.8.0 changed in Qwen4-35B-A3B | v2.8.0 and v2.7.0 | [12.8](#128-v280-the-new-mtp-weights-of-qwen4-35b-a3b-windows-11) |
 | What v2.7.0 changed in the two Qwen models | v2.7.0 and v2.6.1 | [12.6](#126-v270-vs-v261-the-two-qwen-models-windows-11-85-w) |
 | What v2.6.0 changed in the three models, in long conversations | v2.6.0 and v2.5.0 | [12.5](#125-v260-vs-v250-windows-11-85-w) |
 | Mistral 5 Nano, one slot and several slots, `--fast` and Normal, images | v2.5.0 and v2.4.0 | [12.3](#123-mistral-5-nano-nemochonk-nano-95b-a7b-preview-at-85-w) |
@@ -939,42 +940,73 @@ This model uses a part of the same kernels. The conditions are the same, but the
 
 On both models, the answers at `temperature 0` and at `temperature 0.7` with four seeds are the same as in v2.6.1.
 
-### 12.7 v2.7.0, the three models in the same test (Windows 11, `85 W`)
+### 12.7 v2.8.0, the three models in the same test (Windows 11, `93 W`)
 
-These are the numbers of the README, in **tokens per second**. Every model answers the same prompts through the HTTP server, and the client measures the time. The raw measurements are in [benchmarks/results_v2.7.0_85w.json](benchmarks/results_v2.7.0_85w.json).
+These are the numbers of the README, in **tokens per second**. Every model answers the same prompts through the HTTP server, and the client measures the time. The raw measurements are in [benchmarks/results_v2.8.0_93w.json](benchmarks/results_v2.8.0_93w.json).
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 | :--- | ---: | ---: | ---: |
-| Prefill, 4k prompt | 1,458 | 2,985 | 2,220 |
-| Prefill, 8k prompt | 1,507 | 3,044 | 2,146 |
-| Prefill, 32k prompt | 1,469 | 3,152 | 2,098 |
-| Prefill, 64k prompt | 1,383 | 3,077 | 2,083 |
-| Prefill, 128k prompt | 1,394 | 2,888 | 1,919 |
-| Prefill, 256k prompt | 1,344 | 2,444 | 1,713 |
-| Decode, JSON | 108.0 | 148.1 | 131.2 |
-| Decode, code | 74.9 | 141.7 | 100.9 |
-| Decode, math | 74.1 | 143.7 | 100.8 |
-| Decode, prose | 48.7 | 96.2 | 83.9 |
-| Decode, after a 4k prompt | 53.5 | 101.7 | 97.7 |
-| Decode, after an 8k prompt | 51.5 | 97.0 | 82.4 |
-| Decode, after a 32k prompt | 47.4 | 95.6 | 79.7 |
-| Decode, after a 64k prompt | 51.6 | 83.7 | 85.3 |
-| Decode, after a 128k prompt | 46.9 | 99.3 | 77.1 |
-| Decode, after a 256k prompt | 45.8 | 76.0 | 73.7 |
-| Four requests together, total | 100.7 | 192.3 | 143.3 |
+| Prefill, 4k prompt | 1,527 | 3,140 | 2,256 |
+| Prefill, 8k prompt | 1,570 | 3,298 | 2,263 |
+| Prefill, 32k prompt | 1,549 | 3,336 | 2,175 |
+| Prefill, 64k prompt | 1,504 | 3,221 | 2,131 |
+| Prefill, 128k prompt | 1,444 | 2,970 | 1,970 |
+| Prefill, 256k prompt | 1,367 | 2,648 | 1,699 |
+| Decode, JSON | 110.0 | 189.8 | 134.6 |
+| Decode, code | 76.0 | 180.1 | 102.9 |
+| Decode, math | 74.5 | 167.9 | 104.2 |
+| Decode, prose | 51.5 | 103.7 | 85.4 |
+| Decode, after a 4k prompt | 53.8 | 109.7 | 99.6 |
+| Decode, after an 8k prompt | 52.2 | 114.9 | 85.4 |
+| Decode, after a 32k prompt | 47.9 | 103.0 | 82.5 |
+| Decode, after a 64k prompt | 51.6 | 87.3 | 85.4 |
+| Decode, after a 128k prompt | 47.9 | 104.4 | 76.6 |
+| Decode, after a 256k prompt | 45.6 | 84.0 | 72.9 |
+| Four requests together, total | 102.9 | 226.0 | 145.2 |
 
-- **Conditions:** `--fast`, GPU only, `temperature 0`, thinking off. One slot of `262,144` tokens for one request, and four slots of `65,536` for the four requests. Before each model, its files leave the file cache of Windows, so the Engram rows of the Qwen models come from the disk the first time. The four requests of Qwen3.8-Flash-Next ran later, without this step.
+- **Conditions:** `--fast`, GPU only, `temperature 0`, thinking off. Power limits of `93 W` (SPL = sPPT = fPPT). Sections 1 to 12.6 are at `85 W`, so do not compare them directly with this table. One slot of `262,144` tokens for one request, and four slots of `65,536` for the four requests. Before each model, its files leave the file cache of Windows, so the Engram rows of the Qwen models come from the disk the first time.
 - **Prefill:** the tokens of the prompt divided by the time to the first token, with the HTTP server included. The text comes from the prose corpus of Section 10, and nothing comes from the prefix cache. Up to `32k`, median of three prompts with different text; above it, one prompt. The two longest prompts repeat a part of the text of the shorter ones.
-- **Decode:** the tokens after the first one divided by their time, in answers of up to `256` tokens. For JSON, code, math and prose, median of three requests with a short prompt. After a long prompt, the speed also depends on the text that the model writes: one of the three answers after `32k` reached `157.5` on Mistral 5 Nano and another `78.1`.
+- **Decode:** the tokens after the first one divided by their time, in answers of up to `256` tokens. For JSON, code, math and prose, median of three requests with a short prompt. After a long prompt, the speed also depends on the text that the model writes: one of the three answers after `32k` reached `160.9` on Mistral 5 Nano and another `80.4`.
 - **Four requests together:** JSON, code, math and prose at the same time. The tokens of the four answers divided by the time of the group, with the prefill included. Median of three groups.
-- **Why the prefill is lower than in Section 12.6:** there, the engine is measured without the server, and the Engram rows are already in the file cache.
+- **Why some prefill numbers are not higher than in Section 12.6, at `85 W`:** there, the engine is measured without the server, and the Engram rows are already in the file cache.
 - **Prompts that end 1 to 15 tokens after a multiple of 2,048** wait up to `0.34 s` more for the first token on Qwen4-35B-A3B, because the engine reads these last tokens one by one. The prompts of this test avoid that case.
+
+### 12.8 v2.8.0, the new MTP weights of Qwen4-35B-A3B (Windows 11)
+
+Qwen published new MTP weights on December 7 and 8 (`Qwen/Qwen4-35B-A3B`, commit `c93e56b8`). Two tests compare them with the ones in the checkpoint of AMD. The engine is the same, and only the `mtp.*` tensors change.
+
+**The test of Section 12.7, at `93 W`.** One run with the new weights, and then one with the old ones, in **tokens per second**:
+
+| | Old MTP | New MTP |
+| :--- | ---: | ---: |
+| Decode, JSON | 151.0 | **189.8** |
+| Decode, code | 144.3 | **180.1** |
+| Decode, math | 144.0 | **167.9** |
+| Decode, prose | 96.0 | **103.7** |
+| Decode, after a 32k prompt | 96.5 | **103.0** |
+| Four requests together, total | 200.6 | **226.0** |
+
+The new weights have the same size and shape, so the work of the prefill is the same. In this pair of runs, the prefill of the old weights was `2,900` with an `8k` prompt and the one of the new weights `3,298`; in the same pair at `85 W`, they were `3,171` and `3,184`. That is the variation of the machine between runs, not an effect of the weights.
+
+**Alternated runs, at `85 W`.** Conditions: `--fast`, `4` slots of `65,536` tokens, GPU only, `temperature 0`, thinking off, answers of up to `256` tokens. Four runs in the order old, new, new, old, each one with the weights loaded again. Three prompts of each kind and two prompts of `4k`, each one sent twice. Decode in **tokens per second**, with the tokens and the time of all the answers added:
+
+| | Old MTP | New MTP | Old, each run | New, each run |
+| :--- | ---: | ---: | ---: | ---: |
+| Code | 140.3 | **163.6** | 142.2, 138.4 | 167.5, 159.9 |
+| JSON | 146.0 | **174.4** | 150.9, 141.3 | 177.8, 171.2 |
+| Math | 135.0 | **159.9** | 138.0, 132.1 | 160.1, 159.7 |
+| Prose | 91.0 | **94.3** | 93.1, 89.0 | 96.0, 92.6 |
+| Text continuation, 4k prompt | 93.4 | **97.3** | 96.7, 90.3 | 98.9, 95.8 |
+| Four requests together, total | 190.7 | **203.2** | median of six groups | median of six groups |
+
+- **Drafted tokens accepted per step:** `1.24` with the old weights and `1.51` with the new ones.
+- **Text:** the `112` answers with one request are the same with both weights.
 
 ---
 
 ## 13. Rendering This Report
 
-`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.7 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
+`benchmarks/run_benchmarks.py` holds the exact prompts of the 6 workloads and renders the core 144-cell `Qwen3.8-Flash-Next` + `Qwen4` sections (Sections 1–12.2) from the recorded JSON. Write to a separate file, so Sections 12.3–12.8 and the header scope notes in `BENCHMARKS.md` are preserved. The live runner of the published campaign needed the pre-packaging `C:\mk395` harness and is in the v2.5.0 tag.
 
 ```powershell
 python benchmarks\run_benchmarks.py --output-markdown benchmarks\BENCHMARKS_144.md

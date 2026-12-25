@@ -48,18 +48,18 @@ The three models in the same test, in **tokens per second**, measured on the cli
 
 | | Qwen3.8-Flash-Next | Qwen4-35B-A3B | Mistral 5 Nano |
 | :--- | ---: | ---: | ---: |
-| **Prefill**, 4k prompt | 1,458 | 2,985 | 2,220 |
-| **Prefill**, 32k prompt | 1,469 | 3,152 | 2,098 |
-| **Prefill**, 256k prompt | 1,344 | 2,444 | 1,713 |
-| **Decode**, JSON | 108.0 | 148.1 | 131.2 |
-| **Decode**, code | 74.9 | 141.7 | 100.9 |
-| **Decode**, prose | 48.7 | 96.2 | 83.9 |
-| **Decode**, after a 32k prompt | 47.4 | 95.6 | 79.7 |
-| **Four requests together**, total output | 100.7 | 192.3 | 143.3 |
+| **Prefill**, 4k prompt | 1,527 | 3,140 | 2,256 |
+| **Prefill**, 32k prompt | 1,549 | 3,336 | 2,175 |
+| **Prefill**, 256k prompt | 1,367 | 2,648 | 1,699 |
+| **Decode**, JSON | 110.0 | 189.8 | 134.6 |
+| **Decode**, code | 76.0 | 180.1 | 102.9 |
+| **Decode**, prose | 51.5 | 103.7 | 85.4 |
+| **Decode**, after a 32k prompt | 47.9 | 103.0 | 82.5 |
+| **Four requests together**, total output | 102.9 | 226.0 | 145.2 |
 
-<sub>NAPKIN v2.7.0 on a Ryzen AI Max+ 395 at 85 W, Windows 11, GPU only, <code>--fast</code>, <code>temperature 0</code>, thinking off. New text each time, with the
+<sub>NAPKIN v2.8.0 on a Ryzen AI Max+ 395 at 93 W, Windows 11, GPU only, <code>--fast</code>, <code>temperature 0</code>, thinking off. New text each time, with the
 files of the model out of the file cache at the start. Median of three requests; one request above 32k. The method, every number and what changed since the
-last version are in [BENCHMARKS.md](BENCHMARKS.md#127-v270-the-three-models-in-the-same-test-windows-11-85-w).</sub>
+last version are in [BENCHMARKS.md](BENCHMARKS.md#127-v280-the-three-models-in-the-same-test-windows-11-93-w).</sub>
 
 ## Quickstart
 
@@ -150,7 +150,7 @@ local engines. It listens on this machine only; [the guide](docs/GUIDE.md#networ
 .\napkin resident --stop
 git pull
 .\installer\install.ps1
-.\napkin pull all              # the engines of the new version; the weights are not downloaded again
+.\napkin pull all              # downloads only what changed in the engines and the weights
 ```
 
 On Linux, use `./napkin.sh` and `./installer/install.sh`. The [changelog](CHANGELOG.md) says what changes in each version.

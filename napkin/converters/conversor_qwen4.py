@@ -5,7 +5,7 @@ Responsabilidades:
   `config.json`, `model.safetensors.index.json` e todos os cabeçalhos safetensors antes de escrever;
 - Gerar a pasta de pesos pronta para o motor NAPKIN (`weights/qwen4-35b-a3b`):
   - copiar byte a byte todos os tensores já no formato do motor (experts roteados MXFP4, camadas não-expert BF16,
-    MTP inteiro, `embed_tokens`, `lm_head`);
+    MTP inteiro, que `atualizar_mtp` troca no fim, `embed_tokens`, `lm_head`);
   - quantizar o expert compartilhado das 40 camadas (`mlp.shared_expert.{gate,up,down}_proj`) de BF16 para MXFP4
     (`U8` peso + `U8` `weight_scale`, receita Quark 0.13, `E8M0 <= 240`) usando apenas NumPy;
   - quantizar as 128 partes da tabela n-gram (PLE) de BF16 para FP8 OCP E4M3FN via LUT de 64 KiB (`uint16 -> uint8`),
@@ -20,7 +20,9 @@ Responsabilidades:
 - Gravar estado de retomada atômico (`conversao-qwen4.estado.json`), recibo (`conversao-qwen4.json`) e o índice novo
   (`model.safetensors.index.json`), com checagem de disco livre antes de começar (pico simulado com o cache) e antes de
   cada shard, e barra de progresso dentro de cada parte n-gram e de cada shard;
-- Extrair a torre de visão em streaming (`extrair_torre_visao`).
+- Extrair a torre de visão em streaming (`extrair_torre_visao`);
+- Trocar o MTP da pasta convertida pelo que a Qwen publicou depois do checkpoint da AMD (`atualizar_mtp`), numa
+  conversão nova ou numa pasta já pronta.
 
 @package napkin.converters.conversor_qwen4
 @llmdoc Roda em Python 3.12 + NumPy puro (zero PyTorch), chamado por `napkin pull qwen4-35b-a3b` e pela instalação do
@@ -57,6 +59,7 @@ from .quantizacao_mx import (
     quantizar_fp8_por_tensor_bf16,
     quantizar_mxfp4_bf16,
 )
+from .recibo_qwen4 import NOME_RECIBO, esquecer_mtp, registrar_mtp
 
 
 VERSAO_CONVERSOR = "qwen4-35b-a3b/v1"
@@ -70,6 +73,12 @@ NOME_ESCALA_NGRAM = "model.language_model.layers.1.ple.ple_embedding.ngram_embed
 
 RE_COMPARTILHADO = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.shared_expert\.(gate|up|down)_proj\.weight$")
 """Expert compartilhado BF16 das camadas do alvo (o do MTP permanece BF16)."""
+
+PREFIXO_MTP = "mtp."
+"""Prefixo dos tensores do MTP."""
+
+RE_EXPERT_MTP = re.compile(r"^(mtp\.layers\.\d+\.mlp\.experts\.)(\d+)\.(gate|up|down)_proj\.weight$")
+"""Tensor de um expert do MTP como a AMD o guarda."""
 
 E8M0_MAXIMO_KERNEL = 240
 """Maior código E8M0 admitido pelos kernels MXFP4 do motor."""
@@ -112,7 +121,6 @@ DIMENSOES_TORRE_VISAO_FIXAS: dict[str, int] = {
 TENSORES_TORRE_VISAO_ESPERADOS = 3 + 12 * DIMENSOES_TORRE_VISAO_FIXAS["depth"] + 6
 """Quantidade canônica de tensores BF16 em `torre_visao.safetensors` (333)."""
 
-NOME_RECIBO = "conversao-qwen4.json"
 NOME_ESTADO = "conversao-qwen4.estado.json"
 NOME_TRAVA = "conversao-qwen4.lock"
 SHARDS_EM_PARALELO = 8
@@ -1464,6 +1472,8 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
             estado["escala_ngram"] = {"amax": amax, "bf16_hex": f"{escala_u16:04x}", "valor": valor_escala}
             gravar_estado()
         faltantes = [s for s in plano.shards if not pronto(s)]
+        if faltantes:
+            esquecer_mtp(pasta)  # um shard regravado volta a ter o MTP da AMD
         progresso = Progresso(f"converting {len(faltantes)} shards", sum(tamanho_shard_saida(s) for s in faltantes))
         cache_da_passada = pasta_cache if pasta_cache.is_dir() else None
         trava_estado = threading.Lock()
@@ -1541,6 +1551,141 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
         print(f"conversion ready in {pasta}: {recibo['total_size'] / GIB:.3f} GiB tensors, "
               f"{fonte.bytes_lidos / GIB:.3f} GiB read, {recibo['segundos_nesta_execucao']} s", flush=True)
         return recibo
+
+
+class PastaLocal:
+    """Leitura por faixa de bytes dos shards já convertidos, com o mesmo `ler` de `Fonte`."""
+
+    def __init__(self, pasta: Path) -> None:
+        """Guarda a pasta.
+
+        @param pasta Pasta dos pesos convertidos.
+        @return None
+        @llmdoc Existe para `ler_cabecalho` valer também para arquivos locais.
+        """
+        self.pasta = pasta
+
+    def ler(self, relativo: str, inicio: int, tamanho: int) -> bytes:
+        """Lê exatamente `tamanho` bytes a partir de `inicio`.
+
+        @param relativo Nome do shard.
+        @param inicio Deslocamento inicial em bytes.
+        @param tamanho Quantidade exata de bytes.
+        @return bytes Dados lidos.
+        @throws RuntimeError Arquivo mais curto que a faixa pedida.
+        @llmdoc Abre e fecha o arquivo a cada leitura.
+        """
+        with open(self.pasta / relativo, "rb") as arquivo:
+            arquivo.seek(inicio)
+            dados = arquivo.read(tamanho)
+        if len(dados) != tamanho:
+            raise RuntimeError(f"{relativo} is truncated")
+        return dados
+
+
+def _planejar_mtp(fonte: Fonte, pasta: Path) -> tuple[list[TensorFonte], list[tuple[TensorFonte, TensorFonte, int]]]:
+    """Liga cada tensor `mtp.*` da pasta à faixa correspondente no repositório da Qwen.
+
+    @param fonte Fonte HTTP Range do repositório da Qwen.
+    @param pasta Pasta dos pesos convertidos.
+    @return tuple[list[TensorFonte], list[tuple[TensorFonte, TensorFonte, int]]] Tensores a baixar e, para cada tensor
+            local, `(local, origem, deslocamento em bytes dentro da origem)`.
+    @throws ValueError Tensor sem par, dtype ou forma divergente, ou bytes da origem sem uso.
+    @llmdoc A AMD guarda um tensor por expert; a Qwen junta os experts em `gate_up_proj` `[E, 2·ffn, oculto]` (gate e
+            depois up) e `down_proj` `[E, oculto, ffn]`. Os demais tensores têm o mesmo nome nos dois.
+    """
+    def cabecalhos(leitor, indice: dict) -> dict[str, TensorFonte]:
+        arquivos = sorted({a for t, a in indice["weight_map"].items() if t.startswith(PREFIXO_MTP)})
+        return {t.nome: t for a in arquivos for t in ler_cabecalho(leitor, a)[1] if t.nome.startswith(PREFIXO_MTP)}
+
+    origem = cabecalhos(fonte, json.loads(fonte.ler_arquivo("model.safetensors.index.json")))
+    locais = cabecalhos(PastaLocal(pasta), json.loads((pasta / "model.safetensors.index.json").read_text(encoding="utf-8")))
+    if not locais:
+        raise ValueError(f"no MTP tensor in {pasta}")
+    trocas: list[tuple[TensorFonte, TensorFonte, int]] = []
+    for local in locais.values():
+        expert = RE_EXPERT_MTP.match(local.nome)
+        if expert:
+            junto = "down_proj" if expert.group(3) == "down" else "gate_up_proj"
+            par = origem.get(f"{expert.group(1)}{junto}")
+            partes = 1 if junto == "down_proj" else 2
+            esperada = (local.forma[0] * partes, *local.forma[1:])
+            valido = par is not None and par.forma[1:] == esperada and int(expert.group(2)) < par.forma[0]
+            deslocamento = (int(expert.group(2)) * partes + (expert.group(3) == "up")) * local.bytes
+        else:
+            par = origem.get(local.nome)
+            valido = par is not None and par.forma == local.forma
+            deslocamento = 0
+        if not valido or par.dtype != local.dtype:
+            raise ValueError(f"{local.nome} {local.dtype} {local.forma} has no match in {fonte.repositorio}")
+        trocas.append((local, par, deslocamento))
+    if sum(t.bytes for t in locais.values()) != sum(t.bytes for t in origem.values()):
+        raise ValueError(f"the MTP of {fonte.repositorio} has tensors that {pasta} does not have")
+    return list(origem.values()), trocas
+
+
+def _abrir_para_troca(caminho: Path):
+    """Abre um shard para escrita no lugar.
+
+    @param caminho Arquivo safetensors.
+    @return BinaryIO Arquivo aberto em `r+b`.
+    @throws RuntimeError Sem acesso de escrita, com o que fazer.
+    @llmdoc No Windows, um arquivo mapeado pelo motor recusa a escrita com o mesmo erro de um arquivo só de leitura. No
+            Linux, arquivo em uso não recusa, então a causa é sempre a permissão.
+    """
+    try:
+        return open(caminho, "r+b")
+    except PermissionError as erro:
+        if os.name == "nt":
+            raise RuntimeError(f"{caminho} is in use or read-only: stop 'napkin serve' and run "
+                               "'napkin resident --stop', then run 'napkin pull' again") from None
+        raise RuntimeError(f"no permission to write {caminho} ({erro.strerror})") from None
+
+
+def atualizar_mtp(pasta: Path, *, repositorio: str, revisao: str, bloco: int = 64 * 1024**2) -> None:
+    """Troca o MTP da pasta convertida pelo de uma revisão da Qwen, sem tocar nos demais tensores.
+
+    @param pasta Pasta dos pesos convertidos.
+    @param repositorio Repositório da Qwen com o MTP.
+    @param revisao Commit SHA de 40 hex fixado no catálogo.
+    @param bloco Bytes por leitura HTTP.
+    @return None
+    @throws ValueError MTP de formato diferente do local.
+    @throws RuntimeError Arquivo em uso por outro processo ou sem permissão de escrita.
+    @llmdoc Confere o acesso de escrita antes do download. Baixa tudo para a RAM (~1,6 GiB) antes de escrever, e escreve
+            no lugar: nomes, formas e posições não mudam, então cabeçalhos e índice ficam iguais. O registro sai do
+            recibo antes da primeira escrita e volta no fim; uma troca interrompida recomeça no próximo `napkin pull`.
+            Até lá o texto continua certo, porque o alvo confere cada rascunho.
+    """
+    pasta = Path(pasta)
+    fonte = Fonte(repositorio, revisao)
+    with _trava_pasta(pasta):
+        baixar, trocas = _planejar_mtp(fonte, pasta)
+        arquivos = sorted({local.arquivo for local, _, _ in trocas})
+        for arquivo in arquivos:
+            _abrir_para_troca(pasta / arquivo).close()
+        inicio = time.time()
+        progresso = Progresso("MTP weights", sum(t.bytes for t in baixar))
+        dados: dict[str, memoryview] = {}
+        for t in baixar:
+            partes = []
+            for parte in fonte.ler_em_blocos(t.arquivo, t.inicio, t.bytes, bloco):
+                partes.append(parte)
+                progresso.avancar(len(parte))
+            dados[t.nome] = memoryview(b"".join(partes))
+        progresso.terminar()
+        esquecer_mtp(pasta)
+        for arquivo in arquivos:
+            with _abrir_para_troca(pasta / arquivo) as saida:
+                for local, par, deslocamento in trocas:
+                    if local.arquivo == arquivo:
+                        saida.seek(local.inicio)
+                        saida.write(dados[par.nome][deslocamento:deslocamento + local.bytes])
+                saida.flush()
+                os.fsync(saida.fileno())
+        registrar_mtp(pasta, repositorio=repositorio, revisao=revisao)
+        print(f"MTP weights updated from {repositorio}: {fonte.bytes_lidos / GIB:.2f} GiB in "
+              f"{time.time() - inicio:.1f} s", flush=True)
 
 
 def converter_qwen4(pasta_destino: Path, *, repositorio: str, revisao: str, pasta_visao: Path | None = None) -> dict:

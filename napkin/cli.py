@@ -1009,6 +1009,21 @@ def _visao_pendente_no_pull(pasta: Path, modelo: dict) -> bool:
     return not ok
 
 
+def _mtp_pendente_no_pull(pasta: Path, modelo: dict) -> bool:
+    """Diz se a pasta tem um MTP diferente do que o catálogo pede.
+
+    @param pasta Pasta `<raiz dos pesos>/<id>`, com os pesos completos.
+    @param modelo Entrada do catálogo.
+    @return bool Verdadeiro quando `converter.mtp` existe e o recibo da pasta não registra essa revisão.
+    @llmdoc Não impede `napkin resident`: o motor aceita os dois, e o MTP só muda quantos rascunhos são aceitos.
+    """
+    mtp = (modelo.get("converter") or {}).get("mtp")
+    if mtp is None:
+        return False
+    from .converters.recibo_qwen4 import mtp_atualizado
+    return not mtp_atualizado(pasta, repositorio=mtp["huggingface"], revisao=mtp["revision"])
+
+
 def package(argumentos: argparse.Namespace) -> int:
     """Instala o pacote do motor de um modelo em `kernels/<id>`, ou regrava a lista de artefatos do molde.
 
@@ -1783,7 +1798,7 @@ def pull(argumentos: argparse.Namespace) -> int:
 
     @param argumentos Opções (`model` opcional: id ou `TODOS_MODELOS`; `--weights-root`, `--yes`, `--recommend-only`).
     @return int 0 com os downloads feitos e conferidos, com a escolha cancelada ou, com `--recommend-only`, com a
-            recomendação impressa.
+            recomendação impressa. 1 quando só a troca do MTP falhou: o resto foi feito, e o motivo sai no fim.
     @throws SystemExit Modelo desconhecido, nenhum modelo que caiba, modelo pedido que não cabe, disco
             insuficiente para os escolhidos, escolha inválida no menu, e os erros de `baixar_modelo`.
     @llmdoc Cruza a exigência de memória de cada modelo (divisão da GPU e RAM física) e o disco da pasta de pesos com a
@@ -1791,6 +1806,7 @@ def pull(argumentos: argparse.Namespace) -> int:
             mostra o menu de `escolher_modelos` (com `--yes`, baixa o recomendado sem perguntar); com um id, baixa esse
             modelo pedindo [y/N]; com `all`, baixa os que cabem. O disco livre é conferido uma vez contra a soma dos escolhidos cuja pasta ainda não existe (pasta existente = retomada). Modelo já
             baixado e completo (`pesos_prontos`) conta como "downloaded": cabe sem exigir disco e não é baixado de novo.
+            Se o catálogo pede um MTP mais novo que o da pasta (`converter.mtp`), só o MTP é baixado, e no lugar.
             Imprime o `api_id` de cada um, o id do modelo nas respostas do servidor HTTP.
     """
     modelos = carregar_catalogo()
@@ -1805,14 +1821,19 @@ def pull(argumentos: argparse.Namespace) -> int:
     texto_baixados = {m["id"] for m in modelos if pesos_prontos(raiz / m["id"], m)}
     visao_pendentes = {m["id"] for m in modelos
                        if m["id"] in texto_baixados and _visao_pendente_no_pull(raiz / m["id"], m)}
-    baixados = texto_baixados - visao_pendentes
+    mtp_pendentes = {m["id"] for m in modelos
+                     if m["id"] in texto_baixados and _mtp_pendente_no_pull(raiz / m["id"], m)}
+    baixados = texto_baixados - visao_pendentes - mtp_pendentes
     for m in modelos:
         exigencia = m["memory"]
         baixado = m["id"] in baixados
         so_visao = m["id"] in visao_pendentes
-        disco_preciso = 0 if baixado else (DISCO_VISAO_GB if so_visao else m["disk_gb"])
+        com_mtp = m["id"] in mtp_pendentes
+        disco_preciso = DISCO_VISAO_GB if so_visao else (0 if baixado or com_mtp else m["disk_gb"])
         if (leituras is None or memoria_cabe(exigencia, *leituras)) and livre >= disco_preciso:
-            situacao = "downloaded" if baixado else ("fits (vision missing)" if so_visao else "fits")
+            situacao = ("fits (vision missing, MTP update available)" if so_visao and com_mtp
+                        else "fits (vision missing)" if so_visao else "downloaded (MTP update available)" if com_mtp
+                        else "downloaded" if baixado else "fits")
             cabem.append(m)
         else:
             situacao = "does not fit"
@@ -1837,7 +1858,7 @@ def pull(argumentos: argparse.Namespace) -> int:
         if argumentos.yes:
             escolhidos = [recomendado]
         else:
-            escolhidos = escolher_modelos(cabem, baixados, visao_pendentes)
+            escolhidos = escolher_modelos(cabem, baixados, visao_pendentes, mtp_pendentes)
             perguntar = False
     if argumentos.recommend_only:
         for m in escolhidos:
@@ -1858,8 +1879,7 @@ def pull(argumentos: argparse.Namespace) -> int:
         raise SystemExit(f"{nomes_disco} need about {disco_total} GB free disk, found {livre:.1f} GB on {raiz}")
     if escolhidos:
         avisar_hf_token()
-    for escolhido in escolhidos:
-        baixar_modelo(escolhido, raiz, perguntar)
+    falhas_mtp = [falha for escolhido in escolhidos if (falha := baixar_modelo(escolhido, raiz, perguntar))]
     from . import release
     for m in todos_escolhidos:
         if pesos_prontos(raiz / m["id"], m):
@@ -1871,11 +1891,13 @@ def pull(argumentos: argparse.Namespace) -> int:
         estado, mensagem, correcao = situacao_rocm()
         if estado != "ok":
             print(f"\nBefore loading the model: {mensagem}. {correcao}", flush=True)
-        return 0
-    from .rocm import garantir_para_motor
-    for m in todos_escolhidos:
-        garantir_para_motor(PASTA_KERNELS_PADRAO / m["id"] / NOME_EXECUTAVEL_RESIDENTE)
-    return 0
+    else:
+        from .rocm import garantir_para_motor
+        for m in todos_escolhidos:
+            garantir_para_motor(PASTA_KERNELS_PADRAO / m["id"] / NOME_EXECUTAVEL_RESIDENTE)
+    for falha in falhas_mtp:
+        print(f"\n{falha}", flush=True)
+    return 1 if falhas_mtp else 0
 
 
 def avisar_hf_token() -> None:
@@ -1895,26 +1917,34 @@ def avisar_hf_token() -> None:
           f"read token at https://huggingface.co/settings/tokens and set it before 'napkin pull':\n{passos}", flush=True)
 
 
-def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set[str]) -> list[dict]:
+def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set[str],
+                     mtp_pendentes: set[str]) -> list[dict]:
     """Pergunta à pessoa quais modelos baixar.
 
     @param cabem Modelos que cabem, do maior para o menor; o primeiro é o recomendado.
     @param baixados Ids dos modelos já baixados e completos.
     @param visao_pendentes Ids cujo texto já está completo e falta apenas a torre de visão (~1 GB).
+    @param mtp_pendentes Ids cujo texto já está completo e há um MTP mais novo para baixar.
     @return list[dict] Modelos escolhidos, na ordem do menu; lista vazia quando a pessoa cancela.
     @throws SystemExit Se a resposta não for uma das opções do menu.
     @llmdoc Enter escolhe o recomendado; um número escolhe aquele modelo; `a` escolhe todos os do menu; `q` cancela.
             Modelo já baixado aparece marcado e não soma no total de `a`.
     """
+    def tamanho(m: dict) -> float:
+        """GB que faltam baixar do modelo, ou o tamanho dele quando já está completo."""
+        if m["id"] not in visao_pendentes | mtp_pendentes:
+            return m["disk_gb"]
+        return ((TAMANHO_VISAO_GB if m["id"] in visao_pendentes else 0)
+                + (m["converter"]["mtp"]["size_gb"] if m["id"] in mtp_pendentes else 0))
+
     print("\nWhich model do you want to download?")
     for numero, m in enumerate(cabem, start=1):
         notas = [n for n, sim in (("recommended", numero == 1), ("already downloaded", m["id"] in baixados),
-                                  ("vision tower missing", m["id"] in visao_pendentes)) if sim]
-        gb_item = TAMANHO_VISAO_GB if m["id"] in visao_pendentes else m["disk_gb"]
-        print(f"  {numero}) {m['id']}  {gb_item} GB{' (' + ', '.join(notas) + ')' if notas else ''}")
-    total_gb = sum(TAMANHO_VISAO_GB if m["id"] in visao_pendentes else m["disk_gb"]
-                   for m in cabem if m["id"] not in baixados)
-    print(f"  a) all of the above  {total_gb} GB to download")
+                                  ("vision tower missing", m["id"] in visao_pendentes),
+                                  ("MTP update", m["id"] in mtp_pendentes)) if sim]
+        print(f"  {numero}) {m['id']}  {tamanho(m)} GB{' (' + ', '.join(notas) + ')' if notas else ''}")
+    total_gb = sum(tamanho(m) for m in cabem if m["id"] not in baixados)
+    print(f"  a) all of the above  {total_gb:g} GB to download")
     print("  q) cancel")
     resposta = input("Choice [1]: ").strip().lower()
     if resposta == "q":
@@ -1928,20 +1958,21 @@ def escolher_modelos(cabem: list[dict], baixados: set[str], visao_pendentes: set
     raise SystemExit(f"invalid choice {resposta!r}: answer a number from 1 to {len(cabem)}, 'a' or 'q'")
 
 
-def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
+def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> str | None:
     """Baixa (e converte, quando o catálogo pede) um modelo para `<raiz>/<id>` e confere a pasta.
 
     @param escolhido Entrada do catálogo.
     @param raiz Raiz dos pesos.
     @param perguntar Verdadeiro para pedir confirmação [y/N] antes de baixar.
-    @return None
+    @return str | None Mensagem da troca do MTP que falhou, ou None. Não é erro fatal: o motor funciona com o MTP anterior.
     @throws SystemExit Conversor desconhecido, falha de conversão/download ou pasta
             baixada que não passa em `conferir_pesos` (ou torre de visão inválida quando exigida pelo molde).
     @llmdoc Modelos já no formato do motor usam `huggingface_hub.snapshot_download`; modelos com bloco `converter`
             usam `conversor_qwen4.py` (só NumPy), com retomada por shard e extração streaming da torre de visão em
             `<raiz>/<id>/vision` quando `models/engines/<id>.json` declara `visao` (se o texto já estiver pronto e
-            faltar só a torre de visão, baixa apenas os ~852 MiB via `extrair_torre_visao_qwen4`). O espaço em disco já
-            foi conferido pelo `pull` para todos os escolhidos.
+            faltar só a torre de visão, baixa apenas os ~852 MiB via `extrair_torre_visao_qwen4`). Por último, quando o
+            catálogo tem `converter.mtp` e a pasta ainda não tem esse MTP, `atualizar_mtp` o troca no lugar; numa pasta
+            já completa, é a única coisa baixada. O espaço em disco já foi conferido pelo `pull` para todos os escolhidos.
     """
     from . import pacote
 
@@ -1951,12 +1982,10 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
     extrair_visao = _modelo_exige_visao_no_pull(escolhido)
     destino_visao = destino / pacote.SUBPASTA_VISAO_PESOS
     shard_visao = destino_visao / pacote.NOME_SHARD_VISAO
-    so_visao = (
-        conversor is not None
-        and extrair_visao
-        and pesos_prontos(destino, escolhido)
-        and not pacote.validar_shard_visao(shard_visao)[0]
-    )
+    texto_pronto = conversor is not None and pesos_prontos(destino, escolhido)
+    so_visao = texto_pronto and extrair_visao and not pacote.validar_shard_visao(shard_visao)[0]
+    troca_mtp = texto_pronto and _mtp_pendente_no_pull(destino, escolhido)
+    so_mtp = troca_mtp and not so_visao
     if conversor is not None:
         tipo_conv = conversor.get("type") if isinstance(conversor, dict) else None
         if tipo_conv != "qwen4_mxfp4_plefp8":
@@ -1964,16 +1993,23 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
         resumo_conv = conversor.get("summary") or "Streaming conversion to engine format (NumPy only, no PyTorch)."
         if so_visao:
             print("Vision tower: streaming 333 BF16 visual tensors (~852 MiB) without re-downloading text weights.")
-        else:
+        if troca_mtp:
+            print(f"MTP update: only the MTP weights of {conversor['mtp']['huggingface']} are downloaded "
+                  f"({conversor['mtp']['size_gb']} GB). More drafted tokens are accepted; the answers do not change.")
+        if not texto_pronto:
             print(f"Conversion: {resumo_conv}")
     if so_visao:
-        prompt_confirmacao = f"Download vision tower for {escolhido['huggingface']} (~0.9 GB)? [y/N] "
+        mais_mtp = f" and the new MTP weights ({conversor['mtp']['size_gb']} GB)" if troca_mtp else ""
+        prompt_confirmacao = f"Download vision tower for {escolhido['huggingface']} (~0.9 GB){mais_mtp}? [y/N] "
+    elif so_mtp:
+        prompt_confirmacao = f"Update the MTP weights of {escolhido['id']}? [y/N] "
     elif conversor is not None:
         prompt_confirmacao = f"Download and convert {escolhido['huggingface']}? [y/N] "
     else:
         prompt_confirmacao = f"Download {escolhido['huggingface']}? [y/N] "
     if perguntar and input(prompt_confirmacao).strip().lower() != "y":
-        return
+        return None
+    falha_mtp = None
     if conversor is not None:
         try:
             from .converters import conversor_qwen4
@@ -1991,7 +2027,7 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
                     repositorio=escolhido["huggingface"],
                     revisao=conversor["revision"],
                 )
-            else:
+            elif not so_mtp:
                 conversor_qwen4.converter_qwen4(
                     destino,
                     repositorio=escolhido["huggingface"],
@@ -2017,6 +2053,14 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
                 ) from None
             operacao = "vision tower extraction" if so_visao else "conversion"
             raise SystemExit(f"{operacao} failed for {escolhido['id']}: {mensagem}") from None
+        if _mtp_pendente_no_pull(destino, escolhido):
+            mtp = conversor["mtp"]
+            try:
+                conversor_qwen4.atualizar_mtp(destino, repositorio=mtp["huggingface"], revisao=mtp["revision"])
+            except (RuntimeError, ValueError, OSError) as erro:
+                falha_mtp = (f"MTP update failed for {escolhido['id']} ({mtp['huggingface']}): {erro}\n"
+                             f"The model works without it, only slower. Run 'napkin pull {escolhido['id']}' again to update.")
+                print(falha_mtp, flush=True)  # o `pull` repete no fim, mas uma etapa seguinte pode abortar antes
     else:
         from huggingface_hub import snapshot_download
         snapshot_download(repo_id=escolhido["huggingface"], local_dir=destino)
@@ -2031,6 +2075,7 @@ def baixar_modelo(escolhido: dict, raiz: Path, perguntar: bool) -> None:
     proximo = (f"napkin resident --model {escolhido['id']}" if raiz.resolve() == pasta_pesos_raiz().resolve()
                else f"napkin resident --weights {destino}")
     print(f"Weights ready in {destino}\nStart the engine with: {proximo}")
+    return falha_mtp
 
 
 def montar_argumentos() -> argparse.ArgumentParser:

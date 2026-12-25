@@ -1,7 +1,7 @@
 """Gera `assets/charts/00_tok_s.png`, o gráfico do README: os três modelos em tokens por segundo na versão atual.
 
 Responsabilidades:
-- Ler as medições de `benchmarks/results_v2.7.0_85w.json`, o mesmo teste nos três modelos;
+- Ler as medições de `benchmarks/results_v2.8.0_93w.json`, o mesmo teste nos três modelos;
 - Desenhar três painéis: prefill por tamanho de prompt, decode por tipo de texto e quatro pedidos juntos;
 - Com `--tabela`, imprimir os mesmos números em Markdown, para o README e o BENCHMARKS.
 
@@ -19,7 +19,7 @@ from pathlib import Path
 
 from gerar_graficos import COR_SUBTEXTO, COR_TEXTO, PASTA_GRAFICOS, configurar_estilo_base, estilizar_eixo, plt
 
-CAMINHO_MEDICOES = Path(__file__).resolve().parent / "results_v2.7.0_85w.json"
+CAMINHO_MEDICOES = Path(__file__).resolve().parent / "results_v2.8.0_93w.json"
 CORES = {"Qwen3.8-Flash-Next": "#38bdf8", "Qwen4-35B-A3B": "#f59e0b", "Mistral 5 Nano": "#a78bfa"}
 """Modelos na ordem do README e a cor de cada um."""
 TEXTOS = (("json", "JSON"), ("code", "Code"), ("math", "Math"), ("prose", "Prose"))
@@ -103,7 +103,7 @@ def desenhar(versao: str, resumos: dict[str, dict]) -> Path:
     leitura.set_ylabel("tokens per second", fontsize=11)
     figura.suptitle(f"NAPKIN {versao}", fontsize=15, fontweight="bold", x=0.055, y=0.965, ha="left")
     figura.legend(*leitura.get_legend_handles_labels(), loc="upper right", ncol=3, frameon=False, fontsize=11.5, bbox_to_anchor=(0.99, 0.985))
-    figura.text(0.5, 0.025, "AMD Ryzen AI Max+ 395, 85 W, Windows 11 · GPU only · --fast · temperature 0 · measured through the HTTP server",
+    figura.text(0.5, 0.025, "AMD Ryzen AI Max+ 395, 93 W, Windows 11 · GPU only · --fast · temperature 0 · measured through the HTTP server",
                 ha="center", fontsize=10, color=COR_SUBTEXTO)
     PASTA_GRAFICOS.mkdir(parents=True, exist_ok=True)
     destino = PASTA_GRAFICOS / "00_tok_s.png"

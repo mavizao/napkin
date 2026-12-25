@@ -79,6 +79,9 @@ delete the folder of a version you no longer use.
 checks every engine file by SHA-256. It continues an interrupted download, and it does not download again what you already have. The
 Qwen4-35B-A3B weights are converted during the download, with NumPy only.
 
+When a release uses newer MTP weights, the list of `pull` says `MTP update available`, and `pull` downloads only them (1.7 GB on
+Qwen4-35B-A3B). Load the weights again to use them. The MTP proposes the drafted tokens, and the model still checks each one.
+
 The weights can be on another drive:
 
 ```powershell

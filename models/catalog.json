@@ -34,7 +34,12 @@
       "converter": {
         "type": "qwen4_mxfp4_plefp8",
         "revision": "3a6923b99623cdad0d42ad68935a7fbc7d85cce5",
-        "summary": "Streams AMD's Quark checkpoint over HTTP Range and converts the shared expert (BF16 -> MXFP4) and n-gram table (BF16 -> FP8 via 64 KiB LUT) on the fly using NumPy only (no PyTorch)."
+        "summary": "Streams AMD's Quark checkpoint over HTTP Range and converts the shared expert (BF16 -> MXFP4) and n-gram table (BF16 -> FP8 via 64 KiB LUT) on the fly using NumPy only (no PyTorch). The MTP weights then come from Qwen's December 2026 update.",
+        "mtp": {
+          "huggingface": "Qwen/Qwen4-35B-A3B",
+          "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+          "size_gb": 1.7
+        }
       },
       "disk_gb": 42,
       "context_max": 1048576,

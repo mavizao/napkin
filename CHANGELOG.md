@@ -2,6 +2,46 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## 2.8.0 (2026-12-25)
+
+Qwen4-35B-A3B decodes faster with the MTP weights that Qwen published on December 7 and 8. The engines are the ones of 2.7.0,
+and the other two models do not change.
+
+### Before you update
+
+- **Run `napkin pull all`, or `napkin pull qwen4-35b-a3b`, after `git pull`.** It downloads only the new MTP weights, 1.7 GB, and
+  writes them over the old ones. Stop `napkin serve` and run `napkin resident --stop` first, and load the weights again
+  afterwards. Without this step, the model works as in 2.7.0.
+
+### Speed
+
+Decode of Qwen4-35B-A3B in tokens per second, on Windows 11, `--fast`, `temperature 0`, 93 W. The rows with one request have one
+slot of 262,144 tokens, and the last row has four slots of 65,536:
+
+| | Old MTP | New MTP |
+|---|---|---|
+| JSON | 151.0 | 189.8 |
+| Code | 144.3 | 180.1 |
+| Math | 144.0 | 167.9 |
+| Prose | 96.0 | 103.7 |
+| After a 32k prompt | 96.5 | 103.0 |
+| Four requests together, total | 200.6 | 226.0 |
+
+A second test, with four slots, 85 W and alternated runs, also gives more speed in every row: 146.0 → 174.4 in JSON and 91.0 → 94.3 in
+prose. The engine accepts 1.51 drafted tokens per step instead of 1.24, and the 112 answers with one request had the same text
+with both weights. The prefill does not change. Both tests are in Section 12.8 of [BENCHMARKS.md](BENCHMARKS.md).
+
+The table of the README is now measured at 93 W, the limit of the machine of the tests. The table of 2.7.0 was at 85 W, so part
+of the difference between the two comes from the power and from the variation between runs.
+
+### Download
+
+- `napkin pull` takes the MTP of Qwen4-35B-A3B from `Qwen/Qwen4-35B-A3B`, because the checkpoint of AMD is from December 4 and has
+  the earlier one. Everything else still comes from the checkpoint of AMD.
+- On a model that is already downloaded, `napkin pull` says `MTP update available` and downloads only that part.
+- If only this update fails, `napkin pull` finishes the rest, gives the reason at the end and exits with code 1. The model works
+  with the MTP weights that it already has.
+
 ## 2.7.0 (2026-12-25)
 
 The two Qwen models read and write faster. No weight, quantization or number of experts changed. Two engine packages are
