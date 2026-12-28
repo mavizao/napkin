@@ -92,6 +92,27 @@ The weights can be on another drive:
 
 The environment variable `NAPKIN_WEIGHTS_DIR` comes before this setting.
 
+## Converting a fine-tune
+
+`convert` takes a fine-tune of Qwen4-35B-A3B from Hugging Face and writes it in the format of the engine:
+
+```powershell
+.\napkin convert <owner>/<model> --check-only      # says if the engine can run it, without downloading the weights
+.\napkin convert <owner>/<model>
+.\napkin resident --fast --weights weights\<owner>--<model>
+.\napkin serve --model qwen4-35b-a3b
+```
+
+- The repository needs the original safetensors in BF16. GGUF files, LoRA adapters and quantized weights are refused, and so is a
+  model with other layers or dimensions: each engine is compiled for one architecture.
+- The download is about 106 GiB, and the converted weights take 43 GiB. The original files are not kept on disk. The n-gram table is
+  kept until it is converted, and `convert` checks the free space before it starts. Run the same command again to continue an
+  interrupted conversion.
+- When the model has no MTP weights or no vision tower, `convert` takes them from `Qwen/Qwen4-35B-A3B` and says so. The MTP of the
+  original model may have fewer drafted tokens accepted.
+- A fine-tune uses the engine of Qwen4-35B-A3B and the same id in the API. The weights that `napkin pull` downloaded do not change.
+- `--revision` chooses a branch, a tag or a commit, and `--output` another folder.
+
 ## Loading and serving
 
 ```powershell

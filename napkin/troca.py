@@ -84,6 +84,27 @@ def modelo_carregado() -> tuple[str, str] | None:
     return dados["modelo"], ("normal" if estado["gdn_mxfp4_modo"] == 0 else "fast")
 
 
+def _lembrar_pesos_do_residente(argumentos: argparse.Namespace) -> dict[str, str]:
+    """Guarda a pasta de pesos do residente vivo nas opções do `napkin serve`.
+
+    @param argumentos Opções do `napkin serve` (`pesos_servidos` é criado e atualizado aqui).
+    @return dict[str, str] Id do modelo -> pasta que o residente carregou nesta sessão.
+    @llmdoc Um residente subido com `--weights` (um ajuste de `napkin convert`, por exemplo) não usa `weights\\<id>`:
+            sem isto, trocar de modo ou ir a outro modelo e voltar carregaria os pesos do catálogo sem avisar.
+    """
+    from . import cli
+    from . import residente as modulo_residente
+    lembrados = getattr(argumentos, "pesos_servidos", None) or {}
+    registro = cli.PASTA_DADOS_RESIDENTE / modulo_residente.NOME_REGISTRO
+    if modulo_residente.residente_registrado_vivo(registro) is not None:
+        dados = json.loads(registro.read_text(encoding="utf-8"))
+        pesos = (dados.get("contrato_carga") or {}).get("pesos")
+        if pesos:
+            lembrados[dados["modelo"]] = pesos
+    argumentos.pesos_servidos = lembrados
+    return lembrados
+
+
 def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool: int | None = None,
                       usar_yarn: bool = False) -> Path:
     """Grava o catálogo da troca para o servidor que vai subir.
@@ -95,7 +116,7 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
     @param usar_yarn Verdadeiro quando `--yarn` está ativo na sessão viva, aplicado apenas ao modelo carregado.
     @return Path CAMINHO_CATALOGO.
     @throws SystemExit Sem residente vivo, ou registro sem a memória livre da GPU.
-    @llmdoc Entra cada modelo com os pesos em `weights\\<id>`, o molde e o motor instalado completo
+    @llmdoc Entra o modelo carregado e cada um com os pesos em `weights\\<id>`, com o molde e o motor instalado completo
             (`pacote.conferir_pacote`), nos modos `normal` e, com `fast_mode` no catálogo, `fast`. No modelo e modo
             carregados, cada combinação medida leva `cabe` pelo mesmo critério do `serve` (`pacote.escolher_combinacao`
             com a GPU livre do registro, a RAM livre agora e as flags ativas de KV/pool/YaRN) e, sem caber, o motivo;
@@ -118,7 +139,7 @@ def escrever_catalogo(vagas_atuais: int, *, kv_cache: str | None = None, kv_pool
     raiz_pesos = cli.pasta_pesos_raiz()
     for modelo in cli.carregar_catalogo():
         modelo_id = modelo["id"]
-        if not (raiz_pesos / modelo_id).is_dir() or not pacote.caminho_molde(modelo_id).is_file():
+        if (not (raiz_pesos / modelo_id).is_dir() and modelo_id != carregado[0]) or not pacote.caminho_molde(modelo_id).is_file():
             continue
         molde = pacote.carregar_molde(modelo_id)
         pasta_pacote = cli.PASTA_KERNELS_PADRAO / modelo_id
@@ -191,11 +212,14 @@ def _carregar(estado: dict[str, Any] | None, modelo_id: str, modo: str, vagas: i
     from . import cli, pacote
     from . import residente as modulo_residente
     if modelo_carregado() != (modelo_id, modo):
+        pesos = _lembrar_pesos_do_residente(argumentos).get(modelo_id)
         _gravar_fase(estado, "pausando_atual")
         if modulo_residente.parar_residente(cli.PASTA_DADOS_RESIDENTE) != 0:
             raise SystemExit("the resident did not stop")
         _gravar_fase(estado, "instalando_destino")
         opcoes = ["resident", "--model", modelo_id] + (["--fast"] if modo == "fast" else [])
+        if pesos and Path(pesos) != cli.pasta_pesos_raiz() / modelo_id:
+            opcoes += ["--weights", pesos]
         codigo = cli.resident(cli.montar_argumentos().parse_args(opcoes))
         if codigo != 0:
             raise SystemExit(f"the resident of {modelo_id} did not start (code {codigo})")

@@ -649,15 +649,36 @@ class CorridaCopia:
     membros: list[TensorSaida]
 
 
+@dataclass
+class CorridaExperts:
+    """Matrizes BF16 de mesmo tamanho e contíguas na origem, cada uma gravada como peso e escala MXFP4."""
+
+    arquivo: str
+    inicio: int
+    matrizes: list[TensorFonte]
+
+
 def corridas_de_copia(tensores: list[TensorSaida]) -> list:
     """Agrupa cópias consecutivas e contíguas na origem em uma leitura única.
 
     @param tensores Lista de `TensorSaida` do shard.
-    @return list Lista com `CorridaCopia` e `TensorSaida` na mesma ordem.
-    @llmdoc Evita milhares de idas e voltas HTTP para tensores pequenos adjacentes.
+    @return list Lista com `CorridaCopia`, `CorridaExperts` e `TensorSaida` na mesma ordem.
+    @llmdoc Evita milhares de idas e voltas HTTP para tensores pequenos adjacentes. Os experts de um ajuste em BF16
+            (`expert_peso` seguido de `expert_escala`) viram `CorridaExperts`.
     """
     itens: list = []
     for t in tensores:
+        if t.transformacao == "expert_escala":
+            continue  # gravada junto com o peso, que vem logo antes
+        if t.transformacao == "expert_peso":
+            anterior = itens[-1] if itens else None
+            if (isinstance(anterior, CorridaExperts) and anterior.arquivo == t.origem.arquivo
+                    and anterior.matrizes[0].forma == t.origem.forma
+                    and anterior.matrizes[-1].inicio + anterior.matrizes[-1].bytes == t.origem.inicio):
+                anterior.matrizes.append(t.origem)
+            else:
+                itens.append(CorridaExperts(t.origem.arquivo, t.origem.inicio, [t.origem]))
+            continue
         if t.transformacao != "copia":
             itens.append(t)
             continue
@@ -896,6 +917,35 @@ def _livre(pasta: Path) -> int:
     return shutil.disk_usage(pasta).free
 
 
+def quantizar_corrida(fonte: Fonte, corrida: CorridaExperts, bloco: int):
+    """Lê uma corrida de experts em blocos de matrizes inteiras e quantiza cada matriz.
+
+    @param fonte Fonte de leitura.
+    @param corrida Matrizes contíguas de mesma forma.
+    @param bloco Teto de bytes por leitura (pelo menos uma matriz).
+    @return Iterator[bytes] Peso e escala MXFP4 de cada matriz, juntos, na ordem da corrida.
+    @throws ValueError Valor não finito.
+    @throws RuntimeError E8M0 acima de `E8M0_MAXIMO_KERNEL`.
+    @llmdoc Quantiza uma matriz por vez: um bloco inteiro de uma vez não cabe no cache da CPU e fica bem mais lento.
+    """
+    tamanho = corrida.matrizes[0].bytes
+    por_bloco = max(1, bloco // tamanho)
+    matrizes = iter(corrida.matrizes)
+    for dados in fonte.ler_em_blocos(corrida.arquivo, corrida.inicio, tamanho * len(corrida.matrizes),
+                                     tamanho * por_bloco):
+        for posicao in range(0, len(dados), tamanho):
+            matriz = next(matrizes)
+            u16 = np.frombuffer(dados, dtype="<u2", count=tamanho // 2, offset=posicao).reshape(matriz.forma)
+            try:
+                peso, escala = quantizar_mxfp4_bf16(u16)
+            except ValueError as erro:
+                raise ValueError(f"{matriz.nome}: {erro}") from None
+            maior = int(escala.max())
+            if maior > E8M0_MAXIMO_KERNEL:
+                raise RuntimeError(f"E8M0 {maior} exceeds kernel limit {E8M0_MAXIMO_KERNEL} in {matriz.nome}")
+            yield peso.tobytes() + escala.tobytes()
+
+
 def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int | None, lut_fp8: np.ndarray | None,
                    bloco: int, piso_livre: int, pasta_cache: Path | None, progresso: Progresso) -> dict:
     """Grava um shard de saída (cópia integral ou reescrito com MXFP4/FP8 via LUT) de forma atômica.
@@ -941,6 +991,15 @@ def escrever_shard(fonte: Fonte, shard: ShardSaida, pasta: Path, escala_u16: int
                     for dados in fonte.ler_em_blocos(item.arquivo, item.inicio, item.bytes, bloco):
                         saida.write(dados)
                         progresso.avancar(len(dados))
+                    continue
+                if isinstance(item, CorridaExperts):
+                    gravados = 0
+                    for dados in quantizar_corrida(fonte, item, bloco):
+                        saida.write(dados)
+                        gravados += len(dados)
+                        progresso.avancar(len(dados))
+                    convertidos.append({"nome": item.matrizes[0].nome, "transformacao": "mxfp4_experts",
+                                        "matrizes": len(item.matrizes), "bytes": gravados})
                     continue
                 t = item
                 if t.transformacao == "escala_ngram":
@@ -1375,7 +1434,8 @@ def extrair_torre_visao_qwen4(
 
 
 def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralelo: int = SHARDS_EM_PARALELO,
-              pasta_visao: Path | None = None) -> dict:
+              pasta_visao: Path | None = None, versao: str = VERSAO_CONVERSOR, planejador=planejar,
+              copiador=copiar_pequenos) -> dict:
     """Executa a conversão completa com retomada segura por shard.
 
     @param fonte Fonte HTTP Range.
@@ -1384,6 +1444,9 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
     @param bloco Tamanho do bloco de leitura em bytes.
     @param paralelo Shards gravados ao mesmo tempo.
     @param pasta_visao Pasta separada onde gravar `torre_visao.safetensors` (opcional; None mantém só os pesos de texto).
+    @param versao Identidade da receita, conferida na retomada.
+    @param planejador Função `(fonte) -> Plano`.
+    @param copiador Função `(fonte, plano, pasta) -> dict` que grava os arquivos pequenos.
     @return dict Recibo gravado em `conversao-qwen4.json`.
     @throws ValueError Se `pasta_visao` coincidir com `pasta`.
     @throws RuntimeError Estado conflitante ou espaço insuficiente em disco.
@@ -1405,7 +1468,7 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
             raise ValueError("vision output folder must be separate from the text weights folder")
     with _trava_pasta(pasta):
         inicio = time.time()
-        plano = planejar(fonte)
+        plano = planejador(fonte)
         tensores_visao_validados: list[TensorFonte] | None = None
         extra_disco_mesmo_volume = 0
         if pasta_visao is not None:
@@ -1420,7 +1483,7 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
                     f"{NOME_SHARD_VISAO} needs {bytes_arquivo_visao / GIB:.2f} GiB and floor is {piso_livre / GIB:.2f} GiB"
                 )
         # `fatia_linhas` e `filtro` vazios fazem parte do formato do estado: sem eles, uma conversão pela metade não retoma.
-        identidade = {"versao": VERSAO_CONVERSOR, "fonte": fonte.raiz, "fatia_linhas": None, "filtro": None}
+        identidade = {"versao": versao, "fonte": fonte.raiz, "fatia_linhas": None, "filtro": None}
         caminho_estado = pasta / NOME_ESTADO
         estado = json.loads(caminho_estado.read_text(encoding="utf-8")) if caminho_estado.exists() else {}
         if estado and estado.get("identidade") != identidade:
@@ -1459,7 +1522,7 @@ def converter(fonte: Fonte, pasta: Path, *, piso_livre: int, bloco: int, paralel
         else:
             usar_cache = True
         gravar_estado()
-        pequenos = copiar_pequenos(fonte, plano, pasta)
+        pequenos = copiador(fonte, plano, pasta)
         escala_u16: int | None = None
         lut_fp8: np.ndarray | None = None
         if usar_cache or ja_no_cache:

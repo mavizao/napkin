@@ -2,7 +2,8 @@
 
 Responsabilidades:
 - Ler `conversao-qwen4.json`, gravado por `conversor_qwen4.py`;
-- Dizer se a pasta já tem o MTP que o catálogo pede e registrar uma troca.
+- Dizer se a pasta já tem o MTP que o catálogo pede e registrar uma troca;
+- Dizer se a pasta é de um ajuste convertido por `napkin convert`, e de qual.
 
 @package napkin.converters.recibo_qwen4
 @llmdoc Só biblioteca padrão: o `napkin pull` consulta o recibo antes de saber se o NumPy está instalado.
@@ -68,6 +69,36 @@ def esquecer_mtp(pasta: Path) -> None:
     recibo = ler_recibo(pasta)
     if recibo.pop("mtp", None) is not None:
         _gravar_recibo(pasta, recibo)
+
+
+def ler_ajuste(pasta: Path) -> dict | None:
+    """Diz de que ajuste (fine-tune) são os pesos da pasta.
+
+    @param pasta Pasta dos pesos convertidos.
+    @return dict | None `repositorio`, `revisao`, `base`, `revisao_base` e `partes_do_base`, ou None num modelo do catálogo.
+    @llmdoc Só existe depois de uma conversão terminada (`registrar_ajuste`).
+    """
+    ajuste = ler_recibo(pasta).get("ajuste")
+    return ajuste if isinstance(ajuste, dict) else None
+
+
+def registrar_ajuste(pasta: Path, *, repositorio: str, revisao: str, base: str, revisao_base: str,
+                     partes_do_base: list[str]) -> None:
+    """Registra no recibo o ajuste que acabou de ser convertido.
+
+    @param pasta Pasta dos pesos convertidos.
+    @param repositorio Repositório do ajuste.
+    @param revisao Commit SHA de 40 hex do ajuste.
+    @param base Repositório do modelo base.
+    @param revisao_base Commit SHA de 40 hex do modelo base.
+    @param partes_do_base Partes que faltavam no ajuste e vieram do modelo base.
+    @return None
+    @llmdoc Troca atômica do arquivo; o resto do recibo fica como está.
+    """
+    recibo = ler_recibo(pasta)
+    recibo["ajuste"] = {"repositorio": repositorio, "revisao": revisao, "base": base, "revisao_base": revisao_base,
+                        "partes_do_base": partes_do_base}
+    _gravar_recibo(pasta, recibo)
 
 
 def _gravar_recibo(pasta: Path, recibo: dict) -> None:

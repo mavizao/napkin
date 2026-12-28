@@ -710,9 +710,15 @@ def resolver_shard_visao(molde: dict, pasta_pacote: Path,
     @llmdoc Fonte única de resolução: se o shard existir em `pasta_pacote`, ele vence e DEVE ser válido (um shard
             truncado em `kernels/<id>` nunca é ignorado em favor de outro caminho). Somente quando `pasta_pacote` não
             possui o arquivo e o modelo é nativo sem artefatos (`motor_nativo == "mistral5"`), recorre à subpasta de
-            visão dentro de `pasta_pesos`.
+            visão dentro de `pasta_pesos`. Exceção: nos pesos de um ajuste (`napkin convert`), vale a torre gravada com
+            eles, porque a do pacote é a do modelo do catálogo.
     """
+    from .converters.recibo_qwen4 import ler_ajuste
     formato_visao = molde.get("formato_visao", "qwen")
+    if pasta_pesos is not None and ler_ajuste(pasta_pesos) is not None:
+        candidato_ajuste = _caminho_relativo(pasta_pesos, molde["visao"])
+        ok, motivo = validar_shard_visao(candidato_ajuste, formato=formato_visao)
+        return candidato_ajuste, ok, motivo
     candidato_pacote = _caminho_relativo(pasta_pacote, molde["visao"])
     if candidato_pacote.is_file():
         ok, motivo = validar_shard_visao(candidato_pacote, formato=formato_visao)

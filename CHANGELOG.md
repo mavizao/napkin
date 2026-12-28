@@ -2,6 +2,13 @@
 
 Versions up to 2.2.0 are described in the [releases page](https://github.com/mavizao/napkin/releases).
 
+## Unreleased
+
+- `napkin convert <owner>/<model>` converts a fine-tune of Qwen4-35B-A3B from Hugging Face, from its BF16 safetensors. With
+  `--check-only`, it says if the engine can run the model without downloading the weights. See the
+  [guide](docs/GUIDE.md#converting-a-fine-tune).
+- A switch of mode or model in `/chat` keeps the folder of `napkin resident --weights`. Before, it loaded the weights of the catalog.
+
 ## 2.8.0 (2026-12-25)
 
 Qwen4-35B-A3B decodes faster with the MTP weights that Qwen published on December 7 and 8. The engines are the ones of 2.7.0,

@@ -10,6 +10,8 @@ Responsabilidades:
   instalador); modelos com bloco `converter` (ex.: `qwen4-35b-a3b`) são convertidos em streaming na hora do download
   sem PyTorch (`conversor_qwen4.py`, só NumPy), extraindo também a torre de visão em `weights/<id>/vision` quando o
   molde `models/engines/<id>.json` declara `visao`;
+- `convert`: converter um ajuste (fine-tune) do Qwen4-35B-A3B em BF16 do Hugging Face para uma pasta de pesos própria,
+  conferindo a arquitetura antes do download (`conversor_ajuste_qwen4.py`);
 - `build`: compilar o motor de um modelo e instalar a saída em `kernels/<id>` (módulo `build`);
 - `package`: instalar em `kernels/<id>` o pacote do motor (NPU, seleção do draft, DFlash2 e torre de visão)
   a partir de uma pasta de origem, conferido contra o molde `models/engines/<id>.json` (módulo `pacote`);
@@ -37,6 +39,7 @@ import ctypes
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -1886,6 +1889,111 @@ def pull(argumentos: argparse.Namespace) -> int:
             print()
             release.garantir_pacote(m["id"], PASTA_KERNELS_PADRAO / m["id"], raiz / m["id"],
                                     PASTA_DADOS_DOWNLOADS / m["id"])
+    _preparar_rocm(todos_escolhidos)
+    for falha in falhas_mtp:
+        print(f"\n{falha}", flush=True)
+    return 1 if falhas_mtp else 0
+
+
+def repositorio_huggingface(valor: str) -> str:
+    """Valida o argumento de `napkin convert`, aceitando também o endereço da página do modelo.
+
+    @param valor `<dono>/<nome>` ou `https://huggingface.co/<dono>/<nome>`.
+    @return str `<dono>/<nome>`.
+    @throws argparse.ArgumentTypeError Outra forma.
+    @llmdoc O nome vira parte de uma URL e de uma pasta: `.` e `..` são recusados.
+    """
+    nome = valor.strip().removeprefix("https://huggingface.co/").rstrip("/")
+    partes = nome.split("/")
+    if len(partes) != 2 or any(not re.fullmatch(r"[A-Za-z0-9._-]+", p) or p in (".", "..") for p in partes):
+        raise argparse.ArgumentTypeError(f"{valor!r} is not a Hugging Face model (<owner>/<model>)")
+    return nome
+
+
+def convert(argumentos: argparse.Namespace) -> int:
+    """Converte um ajuste do Qwen4-35B-A3B do Hugging Face para o formato do motor.
+
+    @param argumentos Opções (`repository`, `--revision`, `--output`, `--check-only`, `--yes`).
+    @return int 0 com os pesos prontos, com `--check-only` ou com a confirmação recusada.
+    @throws SystemExit Repositório inacessível, modelo que o motor não roda, disco insuficiente ou falha da conversão.
+    @llmdoc O modelo base é o de `converter.mtp` no catálogo (o BF16 da Qwen, em revisão fixa). A conferência lê só
+            JSONs e cabeçalhos. O motor é o do modelo do catálogo, e a torre de visão dele continua a do catálogo: a do
+            ajuste fica na pasta do ajuste. Os pesos vão para `<raiz>/<dono>--<nome>`, que o `pull` não toca.
+    """
+    from . import pacote
+    try:
+        from .converters import conversor_ajuste_qwen4 as conversor
+        from .converters.conversor_qwen4 import GIB, NOME_ESTADO, Fonte, tamanho_shard_saida
+    except ModuleNotFoundError as erro:
+        if erro.name == "numpy":
+            raise SystemExit("numpy is required to convert a model (no PyTorch needed): "
+                             "run installer/install.ps1 or 'pip install numpy'") from None
+        raise
+    from .converters.recibo_qwen4 import ler_ajuste
+    modelo = next(m for m in carregar_catalogo() if (m.get("converter") or {}).get("type") == "qwen4_mxfp4_plefp8")
+    base = modelo["converter"]["mtp"]
+    repositorio = argumentos.repository
+    destino = argumentos.output if argumentos.output is not None else pasta_pesos_raiz() / repositorio.replace("/", "--")
+    if destino.resolve() == (pasta_pesos_raiz() / modelo["id"]).resolve():
+        raise SystemExit(f"{destino} is the folder of 'napkin pull {modelo['id']}': choose another one with --output")
+    avisar_hf_token()
+    try:
+        revisao = conversor.resolver_revisao(repositorio, argumentos.revision)
+        print(f"Checking {repositorio} at {revisao[:12]} ...", flush=True)
+        fonte = conversor.FonteComBase(Fonte(repositorio, revisao), Fonte(base["huggingface"], base["revision"]))
+        plano, do_base, fora_do_indice = conversor.planejar_ajuste(fonte)
+        baixar = sum(t.origem.bytes for s in plano.shards for t in s.tensores
+                     if t.origem is not None and not t.transformacao.endswith("_escala"))
+        baixar += sum(t.bytes for t in plano.descartados)
+        gravar = sum(tamanho_shard_saida(s) for s in plano.shards) + sum(t.bytes for t in plano.descartados)
+        print(f"It is a fine-tune of Qwen4-35B-A3B that the engine can run.\n"
+              f"Download: {baixar / GIB:.0f} GiB. Converted weights: {gravar / GIB:.0f} GiB in {destino}")
+        for parte in do_base:
+            print(f"The repository has no {parte}: they come from {base['huggingface']}.")
+        if fora_do_indice:
+            print(f"Not used, because the index of the model does not list them: {', '.join(fora_do_indice)}")
+        if argumentos.check_only:
+            return 0
+        pronto = ler_ajuste(destino)
+        if (pronto is not None and (pronto["repositorio"], pronto["revisao"]) == (repositorio, revisao)
+                and pesos_prontos(destino, modelo)
+                and pacote.validar_shard_visao(destino / pacote.SUBPASTA_VISAO_PESOS / pacote.NOME_SHARD_VISAO)[0]):
+            print("Already converted.")
+        else:
+            if not argumentos.yes and input(f"Download and convert {repositorio}? [y/N] ").strip().lower() != "y":
+                return 0
+            conversor.converter_ajuste(fonte, plano, do_base, destino,
+                                       pasta_visao=destino / pacote.SUBPASTA_VISAO_PESOS)
+    except urllib.error.HTTPError as erro:
+        if erro.code in (401, 403, 404):
+            raise SystemExit(f"Hugging Face denied access to {repositorio} (HTTP {erro.code}): check the name and "
+                             "--revision, and set HF_TOKEN if the model is private or gated") from None
+        raise SystemExit(f"download failed for {repositorio} (HTTP {erro.code}): {erro.reason}") from None
+    except (RuntimeError, ValueError, OSError) as erro:
+        mensagem = str(erro)
+        if "conflicting conversion state" in mensagem:
+            mensagem += f"; choose another folder with --output, or remove {destino / NOME_ESTADO} to start again"
+        raise SystemExit(f"cannot convert {repositorio}: {mensagem}") from None
+    conferir_pesos(destino, f"run 'napkin convert {repositorio}' again to resume the download")
+    from . import release
+    pasta_motor = PASTA_KERNELS_PADRAO / modelo["id"]
+    print()
+    release.garantir_pacote(modelo["id"], pasta_motor, pasta_pesos_raiz() / modelo["id"],
+                            PASTA_DADOS_DOWNLOADS / modelo["id"])
+    _preparar_rocm([modelo])
+    print(f"\nWeights ready in {destino}\nStart the engine with: "
+          f"{_formatar_comando(['napkin', 'resident', '--fast', '--weights', str(destino)])}")
+    return 0
+
+
+def _preparar_rocm(modelos: list[dict]) -> None:
+    """Confere o ROCm no Linux, ou instala no Windows o que os motores baixados precisam.
+
+    @param modelos Entradas do catálogo com o motor instalado.
+    @return None
+    @throws SystemExit Os de `garantir_para_motor`.
+    @llmdoc Último passo do `pull` e do `convert`. No Linux só avisa: o ROCm é do sistema.
+    """
     if not eh_windows():
         from .requisitos_linux import situacao_rocm
         estado, mensagem, correcao = situacao_rocm()
@@ -1893,11 +2001,8 @@ def pull(argumentos: argparse.Namespace) -> int:
             print(f"\nBefore loading the model: {mensagem}. {correcao}", flush=True)
     else:
         from .rocm import garantir_para_motor
-        for m in todos_escolhidos:
+        for m in modelos:
             garantir_para_motor(PASTA_KERNELS_PADRAO / m["id"] / NOME_EXECUTAVEL_RESIDENTE)
-    for falha in falhas_mtp:
-        print(f"\n{falha}", flush=True)
-    return 1 if falhas_mtp else 0
 
 
 def avisar_hf_token() -> None:
@@ -2111,6 +2216,18 @@ def montar_argumentos() -> argparse.ArgumentParser:
     puxar.add_argument("--yes", action="store_true", help="download without asking")
     puxar.add_argument("--recommend-only", action="store_true", help="print the recommendation and stop")
     puxar.set_defaults(funcao=pull)
+    converter = sub.add_parser("convert", allow_abbrev=False,
+                               help="convert a fine-tune of Qwen4-35B-A3B from Hugging Face to the engine format")
+    converter.add_argument("repository", type=repositorio_huggingface, metavar="OWNER/MODEL",
+                           help="Hugging Face model with BF16 safetensors")
+    converter.add_argument("--revision", action=OpcaoUnica, type=texto_nao_vazio, default="main", metavar="REV",
+                           help="branch, tag or commit (default: main)")
+    converter.add_argument("--output", action=OpcaoUnica, type=Path, default=None, metavar="DIR",
+                           help="folder for the converted weights (default: <weights root>\\<owner>--<model>)")
+    converter.add_argument("--check-only", action="store_true",
+                           help="say if the engine can run the model, without downloading the weights")
+    converter.add_argument("--yes", action="store_true", help="convert without asking")
+    converter.set_defaults(funcao=convert)
     compilar = sub.add_parser("build", allow_abbrev=False,
                               help=f"compile the engine of a model into {PASTA_KERNELS_PADRAO}\\<model id> (developers)")
     compilar.add_argument("model", help="model id from models/catalog.json")
