@@ -24,6 +24,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 #endif
@@ -112,7 +113,8 @@ public:
      * @throws std::runtime_error: abertura recusada
      * @llmdoc Windows: CreateFileW com FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, então os 79 GB lidos não
      *   passam pelo standby e não expulsam as páginas do Engram mapeado; o NTFS exige deslocamento, tamanho e
-     *   endereço múltiplos do setor (ALINHAMENTO_LEITURA cobre 512 e 4096).
+     *   endereço múltiplos do setor (ALINHAMENTO_LEITURA cobre 512 e 4096). Linux: O_DIRECT pelo mesmo motivo; sem ele
+     *   no sistema de arquivos, ou no 9p do WSL2, lê pelo cache e descarta as páginas.
      */
     explicit ShardSemCache(const std::filesystem::path& caminho) {
 #if defined(_WIN32)
@@ -121,8 +123,16 @@ public:
         if(arquivo_==INVALID_HANDLE_VALUE)
             throw std::runtime_error("unreadable shard: "+caminho.string()+" error "+std::to_string(GetLastError()));
 #else
-        fd_=open(caminho.c_str(),O_RDONLY);
+        fd_=open(caminho.c_str(),O_RDONLY|O_DIRECT);
+        direto_=fd_>=0;
+        if(fd_<0) { fd_=open(caminho.c_str(),O_RDONLY);usou_cache_=true; }
         if(fd_<0) throw std::runtime_error("unreadable shard: "+caminho.string());
+        struct stat st{};
+        if(fstat(fd_,&st)!=0) { close(fd_);throw std::runtime_error("fstat of shard "+caminho.string()); }
+        tamanho_=uint64_t(st.st_size);
+        struct statfs sfs{};
+        constexpr unsigned long V9FS_MAGIC_WSL=0x01021997ul;
+        if(direto_ && (::fstatfs(fd_,&sfs)!=0 || static_cast<unsigned long>(sfs.f_type)==V9FS_MAGIC_WSL)) desligar_direto();
 #endif
         nome_=caminho.string();
     }
@@ -134,7 +144,7 @@ public:
         if(arquivo_!=INVALID_HANDLE_VALUE) CloseHandle(arquivo_);
 #else
         if(fd_>=0) {
-            (void)posix_fadvise(fd_,0,0,POSIX_FADV_DONTNEED);
+            if(usou_cache_) (void)posix_fadvise(fd_,0,0,POSIX_FADV_DONTNEED);
             close(fd_);
         }
 #endif
@@ -153,7 +163,8 @@ public:
      *   `posix_fadvise(POSIX_FADV_DONTNEED)` para evitar pico de cache em VMs com pouca RAM (ex.: WSL2 23 GiB).
      *   ENOMEM é transitório no 9p do WSL2 (cada mensagem pede 64 KiB contíguos ao kernel, que falha com a memória
      *   fragmentada): repete com metade do tamanho (mínimo de 32 KiB) até ESPERAS_SEM_MEMORIA vezes seguidas, com espera
-     *   de 50 a 500 ms, como em carregador_pesos_mistral5.h.
+     *   de 50 a 500 ms, como em carregador_pesos_mistral5.h. Com O_DIRECT, EINVAL é pedido fora do alinhamento do
+     *   sistema de arquivos: repete o mesmo pedido pelo cache.
      */
     uint64_t ler(uint64_t desl,uint64_t bytes,uint8_t* destino,uint64_t& pedidos,
                  uint64_t pedido_max=PEDIDO_MAXIMO_LEITURA) {
@@ -184,26 +195,48 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(std::min(500u,50u*esperas)));
                 continue;
             }
+            if(r<0 && errno==EINVAL && direto_) { desligar_direto();continue; }
             if(r<0) throw std::runtime_error("read of shard "+nome_+": errno "+std::to_string(errno));
             esperas=0;
             lidos=uint64_t(r);
-            if(lidos>0) (void)posix_fadvise(fd_,off_t(desl+feitos),off_t(lidos),POSIX_FADV_DONTNEED);
+            if(lidos>0 && !direto_) (void)posix_fadvise(fd_,off_t(desl+feitos),off_t(lidos),POSIX_FADV_DONTNEED);
 #endif
             ++pedidos;
             feitos+=lidos;
 #if defined(_WIN32)
             if(lidos<n) break;  // fim do arquivo
 #else
-            if(lidos==0) break;  // fim do arquivo; leitura curta com bytes (falha no meio do pedido) continua dali
+            if(lidos==0 || desl+feitos>=tamanho_) break;  // fim do arquivo; leitura curta com bytes (falha no meio do pedido) continua dali
 #endif
         }
         return feitos;
     }
+#if !defined(_WIN32)
+    /** @return bool true se alguma leitura deste shard pode ter passado pelo cache de páginas */
+    bool usou_cache() const noexcept { return usou_cache_; }
+#endif
 private:
 #if defined(_WIN32)
     HANDLE arquivo_=INVALID_HANDLE_VALUE;
 #else
+    /**
+     * Volta à leitura pelo cache de páginas.
+     *
+     * @return void
+     * @throws std::runtime_error: fcntl recusado
+     */
+    void desligar_direto() {
+        const int modo=fcntl(fd_,F_GETFL);
+        if(modo<0 || fcntl(fd_,F_SETFL,modo&~O_DIRECT)<0) {
+            const int e=errno;
+            close(fd_);fd_=-1;
+            throw std::runtime_error("shard cache mode: errno "+std::to_string(e));
+        }
+        direto_=false;usou_cache_=true;
+    }
     int fd_=-1;
+    uint64_t tamanho_=0;
+    bool direto_=false,usou_cache_=false;
 #endif
     std::string nome_;
 };
@@ -262,6 +295,9 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
     std::vector<std::exception_ptr> falhas(trabalhos.size());
     std::atomic<size_t> proximo{0};
     std::atomic<bool> parar{false};
+#if !defined(_WIN32)
+    std::atomic<bool> usou_cache{false};
+#endif
     auto segundos=[](auto a,auto b) { return std::chrono::duration<double>(b-a).count(); };
     auto leitor=[&](uint32_t t) {
         ResumoCarga& q=parciais[t];
@@ -408,6 +444,9 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
                     q.transformacao_s+=segundos(l1,std::chrono::steady_clock::now())-(q.subida_s-subida_antes);
                     a=z;
                 }
+#if !defined(_WIN32)
+                if(shard.usou_cache()) usou_cache=true;
+#endif
                 descarregar_tudo();
             } catch(...) {
                 pendentes.clear();
@@ -441,7 +480,7 @@ inline ResumoCarga carregar_pesos(const Plano& p,const std::filesystem::path& pa
 #if defined(_WIN32)
                 "sim",
 #else
-                "nao",
+                usou_cache ? "nao" : "sim",
 #endif
                 (unsigned long long)r.leituras,r.bytes_disco/1e9,(unsigned long long)(JANELA_LEITURA>>20),
                 (unsigned long long)(VAO_MAXIMO_LEITURA>>10),r.leitura_s,r.transformacao_s,r.subida_s,r.segundos);

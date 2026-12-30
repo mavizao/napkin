@@ -74,6 +74,7 @@
 #include <vector>
 #include "../../../host_win/json_minimo.h"
 #include "../dimensoes_modelo.h"
+#include "paginas_posix.h"
 
 namespace megakernel::engram {
 
@@ -134,6 +135,8 @@ public:
                             throw std::runtime_error("Engram read: reader thread priority rejected (error " +
                                                      std::to_string(GetLastError()) + ")");
                         }
+#else
+                        (void)baixar_prioridade_leitora();  // recusa não impede a leitura
 #endif
                     } catch (...) {
                         errosInit[idx - 1] = std::current_exception();
@@ -399,7 +402,8 @@ inline void desmapear(ArquivoMapeado& a);
  * @throws std::runtime_error: abertura ou mapeamento recusado pelo sistema (o que já tinha sido aberto é fechado antes
  *   de lançar: nenhum HANDLE ou descritor vaza)
  * @llmdoc Windows: CreateFileW (acesso aleatório) + CreateFileMappingW + MapViewOfFile, o caminho escolhido na F8
- *   (cache de arquivos do Windows e NVMe pela mesma vista). POSIX: open + mmap.
+ *   (cache de arquivos do Windows e NVMe pela mesma vista). POSIX: open + mmap +
+ *   madvise(MADV_RANDOM).
  */
 inline ArquivoMapeado mapear(const std::filesystem::path& caminho) {
     ArquivoMapeado a;
@@ -426,6 +430,7 @@ inline ArquivoMapeado mapear(const std::filesystem::path& caminho) {
     void* p=mmap(nullptr,a.bytes,PROT_READ,MAP_SHARED,a.descritor,0);
     if(p==MAP_FAILED) { a.bytes=0; falhar("mmap "+caminho.string()); }
     a.base=static_cast<const uint8_t*>(p);
+    (void)avisar_acesso_aleatorio(p,a.bytes);
 #endif
     return a;
 }
@@ -623,7 +628,8 @@ public:
      *   borda leva as duas); falha do prefetch não é erro (a cópia lê a página de qualquer jeito). POSIX: ordena e
      *   coalesce faixas contíguas de páginas e despacha em lote vetorial via `SYS_process_madvise(MADV_WILLNEED)`
      *   (em fatias de até `IOV_MAX` = 1024 faixas por syscall, equivalente ao `PrefetchVirtualMemory`), com fallback
-     *   automático para `madvise(MADV_WILLNEED)` por faixa coalescida em kernels sem `process_madvise`.
+     *   automático para `madvise(MADV_WILLNEED)` por faixa coalescida quando o kernel recusa o `process_madvise`
+     *   (`pedir_paginas`, em paginas_posix.h).
      */
     void pre_carregar(const int64_t* ids,size_t n) const {
         if(!n) return;
@@ -662,27 +668,7 @@ public:
         }
         iovs.push_back({reinterpret_cast<void*>(cur_ini),cur_fim-cur_ini});
 
-        bool usou_lote=false;
-#if defined(SYS_pidfd_open) && defined(SYS_process_madvise)
-        const int pfd=static_cast<int>(::syscall(SYS_pidfd_open,::getpid(),0u));
-        if(pfd>=0) {
-            usou_lote=true;
-            constexpr size_t LOTE_IOV=1024;
-            for(size_t off=0;off<iovs.size();off+=LOTE_IOV) {
-                const size_t cnt=std::min(LOTE_IOV,iovs.size()-off);
-                if(::syscall(SYS_process_madvise,pfd,iovs.data()+off,cnt,MADV_WILLNEED,0u)<0) {
-                    usou_lote=false;
-                    break;
-                }
-            }
-            ::close(pfd);
-        }
-#endif
-        if(!usou_lote) {
-            for(const auto& iv:iovs) {
-                (void)madvise(iv.iov_base,iv.iov_len,MADV_WILLNEED);
-            }
-        }
+        pedir_paginas(iovs);
 #endif
     }
 
