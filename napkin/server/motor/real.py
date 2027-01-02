@@ -2188,32 +2188,31 @@ class TransportePOSIX:
         @return SecaoMemoria Com `nome`, `deslocamentos` e callback `fechar()` que executa `close()` + `unlink()`.
         @throws OSError Se a criação em `/dev/shm` falhar ou o nome já existir.
         """
-        from multiprocessing import shared_memory
+        from napkin.plataforma import diretorio_runtime_posix
 
         limpo = nome.lstrip("/").replace("\\", "-")
         deslocamentos, tamanho = deslocamentos_alinhados([len(parte) for parte in partes])
-        shm = shared_memory.SharedMemory(name=limpo, create=True, size=tamanho)
+        # na pasta de runtime, não em /dev/shm: o RemoveIPC do systemd-logind a esvazia com a requisição na fila
+        caminho = diretorio_runtime_posix() / limpo
+        fd = os.open(caminho, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         try:
+            os.ftruncate(fd, tamanho)
             for deslocamento, parte in zip(deslocamentos, partes):
-                shm.buf[deslocamento:deslocamento + len(parte)] = parte
+                os.pwrite(fd, parte, deslocamento)
         except BaseException:
             try:
-                shm.close()
-            finally:
-                try:
-                    shm.unlink()
-                except FileNotFoundError:
-                    pass
+                caminho.unlink()
+            except FileNotFoundError:
+                pass
             raise
+        finally:
+            os.close(fd)
 
         def fechar() -> None:
             try:
-                shm.close()
-            finally:
-                try:
-                    shm.unlink()
-                except FileNotFoundError:
-                    pass
+                caminho.unlink()
+            except FileNotFoundError:
+                pass
 
         return SecaoMemoria(limpo, deslocamentos, fechar)
 

@@ -20,9 +20,11 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <pwd.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -30,6 +32,18 @@
 #include "secao_pixels.h"
 
 namespace megakernel::host_win {
+
+/**
+ * Pasta de runtime do NAPKIN, onde o servidor escreve as seções de pixels: `NAPKIN_RUNTIME_DIR` ou `<home>/.napkin-run`.
+ * @return std::string caminho, ou vazio sem home
+ * @llmdoc A regra de `diretorio_runtime_posix` (o servidor cria e valida a pasta; aqui só se lê). Fora de `/dev/shm`,
+ *   que o `RemoveIPC=yes` do systemd-logind esvazia quando a última sessão do usuário fecha.
+ */
+inline std::string pasta_runtime_pixels() {
+    if(const char* d=std::getenv("NAPKIN_RUNTIME_DIR"); d && d[0]) return d;
+    const passwd* pw=::getpwuid(::geteuid());
+    return pw && pw->pw_dir ? std::string(pw->pw_dir)+"/.napkin-run" : std::string();
+}
 
 /** Descritor e mapeamento POSIX fechados automaticamente no destrutor em qualquer saída. */
 class VistaSecaoPixels {
@@ -55,7 +69,10 @@ public:
      * @llmdoc Usa O_RDONLY|O_CLOEXEC; o chamador confere `deslocamento + bytes <= tamanho()`.
      */
     void abrir(const std::string& nome_shm,const std::string& nome_orig) {
-        fd_=::shm_open(nome_shm.c_str(),O_RDONLY|O_CLOEXEC,0);
+        // a seção vem da pasta de runtime; /dev/shm fica para o servidor que ainda a publica ali
+        const std::string pasta=pasta_runtime_pixels();
+        fd_=pasta.empty() ? -1 : ::open((pasta+nome_shm).c_str(),O_RDONLY|O_CLOEXEC);
+        if(fd_<0) fd_=::shm_open(nome_shm.c_str(),O_RDONLY|O_CLOEXEC,0);
         if(fd_<0) {
             const int e=errno;
             throw std::runtime_error("pixel section missing: "+nome_orig+" (errno "+std::to_string(e)+")");
