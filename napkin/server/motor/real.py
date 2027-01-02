@@ -86,8 +86,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
-from llm_http_server.contract import (REFUSAL_CONTEXT_EXCEEDED, REFUSAL_ENGINE, REFUSAL_MEDIA_EXCEEDED,
-                                      REFUSAL_VISION_MISSING, ROLES, Capabilities, Engine, InvalidRequest, Media,
+from llm_http_server.contract import (REFUSAL_CONTEXT_EXCEEDED, REFUSAL_ENGINE, REFUSAL_VISION_MISSING, ROLES,
+                                      Capabilities, Engine, InvalidRequest, Media,
                                       MediaBudget, output_budget)
 from llm_http_server.reasoning import THINKING_END
 from llm_http_server.tools import PreparedTools, parse_events, prepare_tools, validate_history
@@ -108,7 +108,8 @@ from .protocolo_lote import (FONTE_IMAGEM_PREFIXO, LOGPROBS_MAXIMO, OPCAO_PREFIX
                              RecusaSequencia, argv_troca_lote, conferir_prontidao_lote, ler_kv_pool_paginas,
                              ler_lugares_radix, ler_mtp_max_prontidao, linhas_imagem_max, pedaco_M8B)
 from .visao import (TRIO_IMAGEM, IdsVisao, ImagemNoPrompt, ImagemPreparada, PromptTokenizado,
-                    chave_identidade, ids_visao_do_tokenizador, imagem_de_bytes, limpar_cache_imagens)
+                    chave_identidade, ids_visao_do_tokenizador, imagem_de_bytes, limpar_cache_imagens,
+                    FATOR_DIMENSAO, TOKENS_IMAGEM_MAXIMO)
 
 VERSAO_MOTOR = "NAPKIN " + tomllib.loads(
     (Path(__file__).resolve().parents[3] / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -750,35 +751,6 @@ def tem_imagens(pedido: dict) -> bool:
     return any(isinstance(m, dict) and isinstance(m.get("content"), list)
                and any(isinstance(p, dict) and p.get("type") == "media" for p in m["content"])
                for m in pedido.get("messages") or [])
-
-
-def tokens_imagem_do_pedido(pedido: dict, formato: str = "qwen") -> int:
-    """Soma dos tokens visuais das imagens do pedido conforme a regra do modelo servido.
-
-    @param pedido dict do contrato (só `mensagens` é lido).
-    @param formato `"qwen"` (padrão) ou `"pixtral"`: quando `"pixtral"` e uma imagem chegou em formato `"qwen"`,
-           calcula os tokens reais pelo tamanho original via `visao.tokens_da_imagem(..., formato="pixtral")`.
-    @return int soma de tokens de imagem do prompt; 0 sem imagem.
-    @llmdoc Garante que `_exigir_visao` use sempre a régua do modelo servido (nunca recusando imagens Pixtral válidas
-            pelo `smart_resize` do Qwen).
-    """
-    from .visao import tokens_da_imagem as _tokens_da_imagem
-
-    total = 0
-    for mensagem in pedido.get("messages") or []:
-        if not isinstance(mensagem, dict) or not isinstance(mensagem.get("content"), list):
-            continue
-        for parte in mensagem["content"]:
-            if not isinstance(parte, dict) or parte.get("type") != "media":
-                continue
-            for img in _partes_da_midia(parte["media"]):
-                if isinstance(img, str):
-                    continue
-                if formato == "pixtral" and getattr(img, "formato", "qwen") != "pixtral":
-                    total += _tokens_da_imagem(img.altura_original, img.largura_original, formato="pixtral")
-                else:
-                    total += img.tokens
-    return total
 
 
 def _ler_preservar_raciocinio(variaveis_template: dict | None) -> bool:
@@ -3246,12 +3218,14 @@ class MotorReal(Engine):
             if chave_pdf is not None:
                 return preparar_pdf(media_item, budget, self.formato_visao(), **{chave_pdf: opcoes})
             return preparar_pdf(media_item, budget, self.formato_visao())
-        chave_img = _aceita_opcoes_midia(imagem_de_bytes)
-        if chave_img is not None:
-            return imagem_de_bytes(media_item.data, media_item.mime, budget.reserve, so_cabecalho=budget.count_only,
-                                   formato=self.formato_visao(), **{chave_img: opcoes})
-        return imagem_de_bytes(media_item.data, media_item.mime, budget.reserve, so_cabecalho=budget.count_only,
-                               formato=self.formato_visao())
+        # teto fixo por imagem no Qwen, como o --image-max-tokens do llama.cpp (o mesmo em todo pedido, então a imagem do
+        # histórico sai igual), salvo o `max_pixels` do cliente; nenhuma soma aqui: o teto do pedido é da troca
+        opcoes = dict(opcoes or {})
+        if self.formato_visao() == "qwen" and "max_pixels" not in opcoes:
+            teto = min(TOKENS_IMAGEM_MAXIMO, self.imagem_linhas_max or TOKENS_IMAGEM_MAXIMO) * FATOR_DIMENSAO ** 2
+            opcoes["max_pixels"] = max(teto, opcoes.get("min_pixels") or 0)
+        return imagem_de_bytes(media_item.data, media_item.mime, lambda _tokens: None, so_cabecalho=budget.count_only,
+                               formato=self.formato_visao(), opcoes=opcoes or None)
 
     def check_request(self, request: dict) -> None:
         """Confere orçamento de saída (clamp monotônico em `MAX_OUTPUT`) e contexto pela mesma preparação da geração, sem trava, troca nem residente.
@@ -3580,10 +3554,8 @@ class MotorReal(Engine):
         raciocinio = tokenizador.raciocinio_ligado(variaveis)
         if not tem_imagens(pedido):
             return tokenizador.ids_prompt(mensagens_chatml(pedido), **opcoes), None, preparo, raciocinio
-        self._exigir_visao(tokens_imagem_do_pedido(pedido, formato=self.formato_visao()))
+        self._exigir_visao()
         tokenizado = tokenizador.preparar_prompt(mensagens_chatml(pedido), **opcoes)
-        if tokenizado.imagens:
-            self._exigir_visao(sum(item.imagem.tokens for item in tokenizado.imagens))
         return tokenizado.ids, tokenizado, preparo, raciocinio
 
     def _preparar_prompt(self, pedido: dict) -> _PromptPreparado:
@@ -3678,24 +3650,17 @@ class MotorReal(Engine):
                                 anti_loop=anti_loop, thinking_budget=thinking_budget,
                                 temperatura=temperatura, top_p=top_p, top_k=top_k, seed=seed, **opcoes_lote)
 
-    def _exigir_visao(self, tokens_imagem: int) -> None:
-        """Recusa o pedido com imagem quando esta configuração do motor não lê imagem ou não cabe tantas.
+    def _exigir_visao(self) -> None:
+        """Recusa o pedido com imagem quando esta configuração do motor não lê imagem.
 
-        @param tokens_imagem tokens `<|image_pad|>` do prompt (soma das imagens).
-        @return None quando o argv da troca traz `imagem_linhas_max=<N>` e as imagens cabem em N.
-        @throws InvalidRequest `vision_missing` com o argv da troca sem `imagem_linhas_max`; `media_exceeded` com mais
-                de N tokens de imagem.
-        @llmdoc A capacidade vem do argv que o servidor monta (`protocolo_lote.linhas_imagem_max`), conhecida antes de
-                abrir a troca: o pedido que a troca recusaria nunca chega a ela. A imagem nunca é descartada em
-                silêncio.
+        @return None quando o argv da troca traz `imagem_linhas_max=<N>`.
+        @throws InvalidRequest `vision_missing` com o argv da troca sem `imagem_linhas_max`.
+        @llmdoc Não soma as imagens: a troca confere as linhas de imagem do pedido contra N e recusa acima como pedido
+                do cliente (`recusa_imagem_do_pedido`). A imagem nunca é descartada em silêncio.
         """
         if self.imagem_linhas_max is None:
             raise InvalidRequest(REFUSAL_VISION_MISSING, "the loaded engine profile has no vision support (its argv "
                                                        "has no imagem_linhas_max); images are not supported yet")
-        if tokens_imagem > self.imagem_linhas_max:
-            raise InvalidRequest(REFUSAL_MEDIA_EXCEEDED, "the images of this request take %d tokens, above the "
-                                                         "engine limit of %d image tokens per request; send fewer or "
-                                                         "smaller images" % (tokens_imagem, self.imagem_linhas_max))
 
     def formato_visao(self) -> str:
         """Formato de pré-processamento de imagem do modelo servido (`"vit_g14"`, `"pixtral"` ou `"qwen"`).

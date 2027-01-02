@@ -20,7 +20,8 @@
     "prefill_NPU_diretorio={pacote}\\npu",
     "gdn_mxfp4={gdn_mxfp4}",
     "mxfp4_delta_e8m0=sim",
-    "imagem_linhas_max=2048",
+    "imagem_linhas_max=65536",
+    "imagem_linhas_torre=2048",
     "torre_visao={visao}"
   ],
   "programas": {

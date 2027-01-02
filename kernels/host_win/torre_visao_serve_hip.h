@@ -163,13 +163,14 @@ public:
      * @llmdoc Mesma conta do executor (ExecutorTorreVisao::cabe) e o teto dos pixels reservados.
      */
     std::string motivo_recusa(const std::vector<std::array<uint32_t,3>>& grades) const {
-        uint64_t patches=0;
-        for(const auto& g:grades) patches+=uint64_t(g[0])*g[1]*g[2];
-        if(patches*torre_visao::ENTRADA_PATCH>valoresMax_) return "image pixels above the tower reservation";
-        try {
-            if(!executor_.cabe(grades)) return "images above the tower reserved memory (attention padding)";
-        } catch(const std::exception& erro) {
-            return erro.what();
+        // gerar toma uma imagem por vez: cada uma cabe sozinha na reserva, a soma fica com o banco da vaga
+        for(const auto& g:grades) {
+            if(uint64_t(g[0])*g[1]*g[2]*torre_visao::ENTRADA_PATCH>valoresMax_) return "image pixels above the tower reservation";
+            try {
+                if(!executor_.cabe({g})) return "images above the tower reserved memory (attention padding)";
+            } catch(const std::exception& erro) {
+                return erro.what();
+            }
         }
         return {};
     }
@@ -185,16 +186,26 @@ public:
                uint16_t* saida) override {
         const auto inicio=std::chrono::steady_clock::now();
         const uint64_t valores=pixels.size();
-        if(!valores || valores%torre_visao::ENTRADA_PATCH || valores>valoresMax_)
-            throw std::runtime_error("tower pixels outside the patch width or above the reservation");
-        const uint32_t patches=uint32_t(valores/torre_visao::ENTRADA_PATCH);
+        uint64_t soma=0;
+        for(const auto& g:grades) soma+=uint64_t(g[0])*g[1]*g[2];
+        if(!valores || valores!=soma*torre_visao::ENTRADA_PATCH)
+            throw std::runtime_error("tower pixels outside the patch width or the grids");
+        const uint32_t patches=uint32_t(soma);
         auto* bf16=static_cast<uint16_t*>(pixelsBF16_.ponteiro());
         auto* f32=static_cast<float*>(pixelsF32_.ponteiro());
-        exigir_HIP_torre(hipMemcpy(bf16,pixels.data(),valores*2,hipMemcpyHostToDevice),"BF16 pixels copy");
-        const uint32_t blocos=uint32_t(std::min<uint64_t>((valores+255)/256,8192));
-        expandir_pixels_BF16_F32<<<blocos,256,0,nullptr>>>(bf16,f32,valores);
-        exigir_HIP_torre(hipGetLastError(),"BF16 to F32 pixels expansion");
-        executor_.executar(f32,patches,grades,saida,nullptr);
+        // uma imagem por vez (a atenção da torre já é por imagem): a reserva é da maior, e cada uma escreve as suas linhas
+        uint64_t feito=0;
+        for(const auto& g:grades) {
+            const uint64_t p=uint64_t(g[0])*g[1]*g[2],v=p*torre_visao::ENTRADA_PATCH;
+            if(v>valoresMax_) throw std::runtime_error("tower pixels above the reservation");
+            exigir_HIP_torre(hipMemcpy(bf16,pixels.data()+feito*torre_visao::ENTRADA_PATCH,v*2,hipMemcpyHostToDevice),
+                             "BF16 pixels copy");
+            const uint32_t blocos=uint32_t(std::min<uint64_t>((v+255)/256,8192));
+            expandir_pixels_BF16_F32<<<blocos,256,0,nullptr>>>(bf16,f32,v);
+            exigir_HIP_torre(hipGetLastError(),"BF16 to F32 pixels expansion");
+            executor_.executar(f32,uint32_t(p),{g},saida+feito/torre_visao::PATCHES_POR_TOKEN*torre_visao::SAIDA,nullptr);
+            feito+=p;
+        }
         exigir_HIP_torre(hipStreamSynchronize(nullptr),"tower completion");
         const double parede=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-inicio).count();
         size_t livre=0,total=0;

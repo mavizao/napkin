@@ -290,13 +290,18 @@ class TestesPreprocessamento(unittest.TestCase):
         imagem = visao.imagem_de_bytes(png(256, 320, 5), "image/png", None)
         self.assertEqual(imagem.hash_inteiro & 0xFFFFFFFF, zlib.crc32(imagem.bytes_bf16()))
 
+    def test_tipo_declarado_divergente_vale_o_dos_bytes(self):
+        """Um PNG declarado como `image/jpeg` abre como PNG: os bytes decidem, como o stb_image do llama.cpp."""
+        dados = png(256, 256, 1)
+        self.assertEqual(visao.imagem_de_bytes(dados, "image/jpeg", None).bytes_bf16(),
+                         visao.imagem_de_bytes(dados, "image/png", None).bytes_bf16())
+
     def test_recusas(self):
-        """Tipo divergente, tipo não aceito, bytes que não são imagem e modo de 16 bits."""
+        """Tipo não aceito, bytes que não são imagem e modo de 16 bits."""
         dados = png(256, 256, 1)
         dezesseis = io.BytesIO()
         Image.fromarray(np.zeros((64, 64), dtype=np.uint16)).save(dezesseis, "PNG")
-        casos = [(lambda: visao.imagem_de_bytes(dados, "image/jpeg", None), "does not match the image data (PNG)"),
-                 (lambda: visao.imagem_de_bytes(dados, "image/bmp", None), "unsupported media type"),
+        casos = [(lambda: visao.imagem_de_bytes(dados, "image/bmp", None), "unsupported media type"),
                  (lambda: visao.imagem_de_bytes(b"nada", "image/png", None), "could not decode"),
                  (lambda: visao.imagem_de_bytes(dezesseis.getvalue(), "image/png", None), "unsupported image mode"),
                  (lambda: visao.redimensionamento_inteligente(10, 3000), "aspect ratio")]
@@ -1091,12 +1096,14 @@ class TestesMotorRealImagem(tl.TestesMotorRealLote):
         self.assertEqual(recusa.exception.refusal, "vision_missing")
         self.assertEqual(self.residente.trocas, [])
 
-    def test_acima_do_limite_recusa(self):
-        """Mais tokens de imagem que N: 400 `media_exceeded`."""
+    def test_acima_do_limite_recusa_na_troca(self):
+        """Imagem nova acima de N: a conferência não soma (só a troca sabe a base); a troca recusa, 400 `engine_refusal`."""
         motor = self.criar_imagem(32)
-        with self.assertRaises(InvalidRequest) as recusa:
-            motor.check_request(self.pedido(preparada(256, 256), "a"))
-        self.assertEqual(recusa.exception.refusal, "media_exceeded")
+        pedido = self.pedido(preparada(256, 256), "y" * 4200)
+        motor.check_request(pedido)
+        fim = list(motor.generate(pedido))[-1]
+        self.assertEqual((fim["type"], fim["invalid_request"]), ("error", True), fim)
+        self.assertIn("above imagem_linhas_max", fim["message"])
 
     def test_envia_linha_imagem_e_publica_os_pixels(self):
         """Linha `imagem` depois do `entrou` com a fonte `pixels`; seção com o BF16 da imagem e fechada no fim."""
@@ -1124,12 +1131,10 @@ class TestesMotorRealImagem(tl.TestesMotorRealLote):
         self.assertEqual((motor.capabilities.media, motor.capabilities.max_media_tokens), (frozenset(), None))
         self.assertEqual(self.residente.trocas, [])
 
-    def test_contagem_acima_do_limite_recusa(self):
-        """Acima de N, `count_tokens` recusa `media_exceeded`; as capacidades dão N e o contexto por vaga."""
+    def test_contagem_nao_soma_as_imagens(self):
+        """`count_tokens` não soma as imagens contra N (só a troca sabe a base); as capacidades dão N e o contexto por vaga."""
         motor = self.criar_imagem(32)
-        with self.assertRaises(InvalidRequest) as recusa:
-            motor.count_tokens(self.pedido(preparada(256, 256), "a"))
-        self.assertEqual(recusa.exception.refusal, "media_exceeded")
+        motor.count_tokens(self.pedido(preparada(256, 256), "a"))
         self.assertEqual((motor.capabilities.max_media_tokens, motor.capabilities.max_context), (32, 131072))
         self.assertEqual(self.residente.trocas, [])
 

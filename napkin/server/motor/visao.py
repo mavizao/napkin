@@ -68,6 +68,8 @@ FATOR_DIMENSAO = TAMANHO_PATCH * FUSAO_ESPACIAL
 PIXELS_MINIMOS = 65536
 """Menor área depois do redimensionamento (`size.shortest_edge` do processador oficial)."""
 PIXELS_MAXIMOS = 16777216
+# teto fixo de tokens por imagem, como o --image-max-tokens do llama.cpp: a mesma imagem sai igual em todo pedido
+TOKENS_IMAGEM_MAXIMO = 512
 """Maior área depois do redimensionamento (`size.longest_edge` do processador oficial, 16.384 tokens por imagem)."""
 PIXELS_MAXIMOS_ENTRADA = 2 * PIXELS_MAXIMOS
 """Maior área da imagem recebida, conferida pelo cabeçalho antes de decodificar (33.554.432 pixels, 32 Mpx).
@@ -892,8 +894,8 @@ def _formato_pela_assinatura(dados: bytes) -> str | None:
 
     @param dados bytes do arquivo.
     @return str | None "PNG", "JPEG", "GIF" ou "WEBP" pela assinatura do arquivo; None para qualquer outra coisa.
-    @llmdoc Só para a mensagem do tipo declarado divergente ("media type image/jpeg does not match the image data
-            (PNG)"): quem decodifica é o Pillow, restrito ao formato declarado.
+    @llmdoc Escolhe o decodificador do Pillow em `_abrir_imagem`: o formato que os bytes anunciam vale mais que o tipo
+            declarado (o cliente que rotula um PNG como image/jpeg), sempre entre os quatro aceitos.
     """
     if dados.startswith(b"\x89PNG\r\n\x1a\n"):
         return "PNG"
@@ -920,15 +922,15 @@ def _abrir_imagem(dados: bytes, tipo_midia: str | None):
     """
     from PIL import Image
 
-    formatos = [TIPOS_MIDIA[tipo_midia]] if tipo_midia is not None else list(TIPOS_MIDIA.values())
+    # o formato é o que os bytes anunciam, como o stb_image do llama.cpp; sem assinatura conhecida, o declarado
+    assinatura = _formato_pela_assinatura(dados)
+    formatos = ([assinatura] if assinatura else
+                [TIPOS_MIDIA[tipo_midia]] if tipo_midia is not None else list(TIPOS_MIDIA.values()))
     try:
         return Image.open(io.BytesIO(dados), formats=formatos), formatos
     except MemoryError:
         raise
     except Exception as erro:
-        assinatura = _formato_pela_assinatura(dados)
-        if tipo_midia is not None and assinatura is not None and assinatura != formatos[0]:
-            raise ErroImagem("media type %s does not match the image data (%s)" % (tipo_midia, assinatura)) from erro
         raise ErroImagem("could not decode the image as %s: %s" % (" or ".join(formatos), erro)) from erro
 
 

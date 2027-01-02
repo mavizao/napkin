@@ -1873,7 +1873,8 @@ struct Opcoes {
     double yarn_fator=1.0;            ///< extensão YaRN (1.0 = desligada)
     int32_t lote_adaptativo_streak=0; ///< passos 3/3 seguidos antes do verify T = 8 com uma vaga
     std::string dflash2_pesos;        ///< pasta do checkpoint DFlash2 (vazia = sem o proponente)
-    uint32_t imagem_linhas_max=0;     ///< tokens de imagem por requisição (0 = só texto)
+    uint32_t imagem_linhas_max=0;     ///< tokens de imagem por requisição, as linhas do banco de cada vaga (0 = só texto)
+    uint32_t imagem_linhas_torre=0;   ///< tokens da maior imagem, a reserva da torre, que toma uma por vez (0 = imagem_linhas_max)
     std::string torre_visao;          ///< shard da torre de visão (vazio = só texto)
     bool prefill_NPU_ativo=true;      ///< verdadeiro com `prefill_NPU=entrada`; falso com `prefill_NPU=nao` (`--no-npu`)
     std::string prefill_NPU_diretorio;  ///< artefatos E3 da rota NPU (obrigatório com `prefill_NPU=entrada`)
@@ -2005,6 +2006,7 @@ Opcoes ler_opcoes(int argc,char** argv) {
         else if(k=="lote_adaptativo_streak") o.lote_adaptativo_streak=int32_t(ler_inteiro_opcao(k,v,0,10));
         else if(k=="dflash2_pesos") o.dflash2_pesos=v;
         else if(k=="imagem_linhas_max") o.imagem_linhas_max=uint32_t(ler_inteiro_opcao(k,v,1,262144));
+        else if(k=="imagem_linhas_torre") o.imagem_linhas_torre=uint32_t(ler_inteiro_opcao(k,v,1,262144));
         else if(k=="torre_visao") o.torre_visao=v;
         else if(k=="prefill_NPU_camadas") o.prefill_NPU_camadas=ler_lista_camadas_NPU(v);
         else if(k=="prefill_NPU_diretorio") o.prefill_NPU_diretorio=v;
@@ -2090,6 +2092,9 @@ Opcoes ler_opcoes(int argc,char** argv) {
                                  " tokens = "+std::to_string(o.contexto/16u)+" pages)");
     if(o.torre_visao.empty()!=!o.imagem_linhas_max)
         throw std::runtime_error("imagem_linhas_max and torre_visao go together");
+    if(o.imagem_linhas_torre>o.imagem_linhas_max)
+        throw std::runtime_error("imagem_linhas_torre above imagem_linhas_max (or without it)");
+    if(!o.imagem_linhas_torre) o.imagem_linhas_torre=o.imagem_linhas_max;
     if(!o.prefill_NPU_ativo) {
         for(const char* kn:{"prefill_NPU_camadas","prefill_NPU_diretorio","prefill_NPU_shared",
                             "prefill_NPU_moe_lotes","prefill_NPU_lookahead","prefill_NPU_saida","prefill_NPU_hc_baixo"}) {

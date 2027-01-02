@@ -813,7 +813,7 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
     std::function<std::string(const std::vector<std::array<uint32_t,3>>&)> motivoRecusaTorreVisao;
     std::vector<std::unique_ptr<PublicadorMultimodalHIP>> publicadoresMultimodal;
     if(o.imagem_linhas_max) {
-        auto resTorre=criar_torre_visao_serve_hip(o.torre_visao,o.imagem_linhas_max);
+        auto resTorre=criar_torre_visao_serve_hip(o.torre_visao,o.imagem_linhas_torre);   // a maior imagem: a torre toma uma por vez
         torreVisao=std::move(resTorre.torre);
         motivoRecusaTorreVisao=std::move(resTorre.motivo_recusa);
         for(uint32_t k=0;k<N;++k) publicadoresMultimodal.push_back(
