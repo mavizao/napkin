@@ -156,9 +156,11 @@ struct Buffer {
     if (!pedidos) throw std::invalid_argument("NPU: empty buffer");
     const size_t capacidade = (pedidos + 4095) & ~size_t{4095};
     // O COMPARTILHADO é registrado na GPU (hipHostRegister), que recusa o mapa do driver (get_user_pages -14):
-    // ele nasce de memória do processo, entregue à NPU.
+    // ele nasce de memória do processo, entregue à NPU. Privada: a NPU percorre as tabelas de páginas do processo (SVA)
+    // sem tratar faltas, e o kernel nunca desmapeia uma página anônima fixada; uma compartilhada (shmem) sai do mapa a
+    // cada tentativa de compactação, e o DMA da NPU falha (IO_PAGE_FAULT).
     if (tipo == COMPARTILHADO) {
-      host = ::mmap(nullptr, capacidade, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+      host = ::mmap(nullptr, capacidade, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
       if (host == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "NPU: allocate a buffer");
       try { handle = dono->criar(tipo, capacidade, "create a buffer", host).handle; }
       catch (...) { ::munmap(host, capacidade); throw; }
