@@ -242,6 +242,18 @@ inline uint64_t piso_standby_pos_sessao_uma_bytes(uint64_t ramTotalBytes) noexce
     return 3ull << 30;
 }
 
+/**
+ * KV preguiçoso: reserva um banco do pool sem memória física; o pool dá memória às páginas que entrega (`mk_comprometer`).
+ * @param h host da sessão
+ * @param bytes tamanho do banco
+ * @return uint64_t endereço base, ou 0 sem memória virtual HIP (quem chama aloca o pool inteiro)
+ */
+inline uint64_t reservar_banco_lote(Host& h,uint64_t bytes) {
+    const uint64_t alinhados=prefill_grande::alinhar_bytes(bytes);
+    if(!alinhados || alinhados>SIZE_MAX) return 0;
+    return mk_reservar(h.s,alinhados);
+}
+
 /** Endereços da lm_head INT8 completa do alvo, de onde saem a base e a cauda da cabeça podada do draft. */
 struct CabecaCompletaDraft {
     uint64_t peso=0,escala=0;
@@ -591,6 +603,9 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
             }
         }
         poolPaginasQSA = std::make_unique<megakernel::host_win::GerenciadorPoolPaginasQSA>(N, o.contexto, paginasPoolQSA);
+        // kv_preguicoso=1: os bancos só reservam endereços e a memória segue as páginas entregues; sem memória virtual HIP
+        // (o primeiro banco não reserva), o pool sai inteiro e coalescido, como sem a opção
+        bool preguicoso = o.kv_preguicoso;
         std::vector<std::string> nomesPoolKV;
         std::vector<uint64_t> tamanhosPoolKV;
         auto coletarBancoPool = [&](const Ligacao& l) {
@@ -603,10 +618,22 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
         for (const auto& l : F1.ls) coletarBancoPool(l);
         for (const auto& l : Fd.ls) coletarBancoPool(l);
         if (!tamanhosPoolKV.empty()) {
-            uint64_t bytesFisicosPoolKV = 0ull;
-            const std::vector<uint64_t> endPoolKV =
-                h.alocar_lote_sessao_coalescido(tamanhosPoolKV, "pool_kv_qsa_coalescido", &bytesFisicosPoolKV);
-            bytes_proprios += bytesFisicosPoolKV;
+            std::vector<uint64_t> endPoolKV;
+            for (size_t idxKV = 0u; preguicoso && idxKV < tamanhosPoolKV.size(); ++idxKV) {
+                const uint64_t endReservado = reservar_banco_lote(h, tamanhosPoolKV[idxKV]);
+                if (!endReservado) {
+                    if (idxKV) throw std::runtime_error("kv_preguicoso: reservation failed after the first bank: " + std::string(mk_erro(h.s)));
+                    std::printf("serve lote kv_preguicoso unavailable (%s): pool allocated whole\n", mk_erro(h.s));
+                    preguicoso = false;
+                } else {
+                    endPoolKV.push_back(endReservado);
+                }
+            }
+            if (!preguicoso) {
+                uint64_t bytesFisicosPoolKV = 0ull;
+                endPoolKV = h.alocar_lote_sessao_coalescido(tamanhosPoolKV, "pool_kv_qsa_coalescido", &bytesFisicosPoolKV);
+                bytes_proprios += bytesFisicosPoolKV;
+            }
             for (size_t idxKV = 0u; idxKV < nomesPoolKV.size(); ++idxKV) {
                 const std::string& nomeKV = nomesPoolKV[idxKV];
                 const uint64_t endBanco = endPoolKV[idxKV];
@@ -627,11 +654,14 @@ inline int servir_mtp_lote(Host& h,const Opcoes& o,const Plano& plano,const json
                 poolPaginasQSA->registrar_banco_kv(desc);
             }
         }
+        if (preguicoso) poolPaginasQSA->usar_preguicoso([&h](uint64_t endereco, uint64_t bytes) {
+            if (mk_comprometer(h.s, endereco, bytes)) throw std::runtime_error(std::string("KV commit: ") + mk_erro(h.s));
+        });
         const double gibPool = double(uint64_t(paginasPoolQSA) * bytesPorPag) / 1073741824.0;
         const double gibPrivado = double(desejadas * bytesPorPagBf16) / 1073741824.0;
-        std::printf("serve lote kv_cache=%s pool_kv_qsa pages=%u/%llu (%.2f GiB vs %.2f GiB private_bf16, saved=%.2f GiB)\n",
+        std::printf("serve lote kv_cache=%s pool_kv_qsa pages=%u/%llu (%.2f GiB vs %.2f GiB private_bf16, saved=%.2f GiB) lazy=%d committed=%u\n",
                     kvFp8 ? "fp8" : "bf16", paginasPoolQSA, (unsigned long long)desejadas, gibPool, gibPrivado,
-                    std::max(0.0, gibPrivado - gibPool));
+                    std::max(0.0, gibPrivado - gibPool), int(preguicoso), poolPaginasQSA->paginas_comprometidas());
     }
     std::vector<SequenciaLoteHIP> seqs(N);
     uint64_t bytesAnelRawPoupados = 0u;

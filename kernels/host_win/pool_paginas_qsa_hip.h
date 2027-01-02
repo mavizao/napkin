@@ -66,6 +66,10 @@ public:
     using FuncaoContarDespejaveisRadix =
         std::function<size_t(const std::unordered_map<int32_t, uint32_t>& refDescExternos)>;
     /** @llmdoc Invalida `prefixoLocalPaginas_` de vagas ociosas sob pressão do pool. */
+    /** @llmdoc KV preguiçoso: dá memória física zerada a `[endereco, endereco + bytes)` de um banco reservado; lança se faltar. */
+    using FuncaoComprometer = std::function<void(uint64_t endereco, uint64_t bytes)>;
+    /** @llmdoc Páginas por passo do KV preguiçoso (4.096 tokens): cada passo mapeia no máximo um grânulo por banco. */
+    static constexpr uint32_t PAGINAS_POR_COMPROMISSO = 256u;
     using FuncaoDespejarPrefixoLocal =
         std::function<size_t(uint32_t vagaSolicitante, bool preservarPropria, size_t paginasNecessarias)>;
 
@@ -109,7 +113,8 @@ public:
           paginasReservadas_(numVagas, 0u),
           prefixoLocalFixado_(numVagas, false),
           prefixoLocalPaginas_(numVagas),
-          tabelasDevVagas_(numVagas) {
+          tabelasDevVagas_(numVagas),
+          comprometidas_(totalPaginas) {
         if (!numVagas_ || !contexto_ || (contexto_ % 16u) != 0u || totalPaginas_ < 256u)
             throw std::invalid_argument("GerenciadorPoolPaginasQSA: invalid parameters (minimum 256 physical pages)");
         livres_.reserve(totalPaginas_);
@@ -148,6 +153,23 @@ public:
             throw std::invalid_argument("pool_paginas_qsa: invalid KV bank for CoW");
         bancosKV_.push_back(banco);
     }
+
+    /**
+     * Passa o pool ao KV preguiçoso: os bancos registrados estão só reservados e cada página ganha memória ao ser entregue.
+     * @param f função que dá memória a um trecho de banco (`mk_comprometer`)
+     * @return void
+     * @throws std::runtime_error se o primeiro passo não couber
+     * @llmdoc Chamado uma vez, depois de registrar todos os bancos e antes de qualquer tabela. A lista livre entrega
+     *   `0, 1, 2, ...` e reusa primeiro as páginas soltas, então as entregues ficam no prefixo `[0, comprometidas_)`.
+     */
+    void usar_preguicoso(FuncaoComprometer f) {
+        comprometer_ = std::move(f);
+        comprometidas_ = 0u;
+        comprometer_ate(PAGINAS_POR_COMPROMISSO);
+    }
+
+    /** @return uint32_t páginas com memória (todas, sem KV preguiçoso) */
+    uint32_t paginas_comprometidas() const noexcept { return comprometidas_; }
 
     /**
      * Consulta o `refcount` atual de uma página física do pool.
@@ -326,7 +348,7 @@ public:
      */
     void publicar_tabela_inicial_captura(uint32_t vaga) {
         auto& tab = tabelasVagas_.at(vaga);
-        for (uint32_t i = 0u; i < paginasPorVaga_; ++i) tab[i] = int32_t(i % totalPaginas_);
+        for (uint32_t i = 0u; i < paginasPorVaga_; ++i) tab[i] = int32_t(i % std::max(comprometidas_, 1u));
         publicar_tabela_device(vaga);
     }
 
@@ -483,6 +505,15 @@ public:
                                   " despejaveis=0 necessarias=" + std::to_string(novasNecessarias) +
                                   " total=" + std::to_string(totalPaginas_));
         }
+        if (comprometer_ && novasNecessarias > 0u) {
+            // as próximas páginas saem do topo da pilha: a maior delas diz até onde os bancos precisam de memória
+            const int32_t maior = *std::max_element(livres_.end() - std::ptrdiff_t(novasNecessarias), livres_.end());
+            try { comprometer_ate(uint32_t(maior) + 1u); }
+            catch (const std::exception& e) {
+                throw RecusaProtocolo(std::string("pool_kv_sem_memoria comprometidas=") + std::to_string(comprometidas_) +
+                                      " necessarias=" + std::to_string(maior + 1) + ": " + e.what());
+            }
+        }
         if (compartilhadasEstaveis > 0u) {
             std::vector<int32_t> estaveis(prefixoCompartilhado.begin(),
                                           prefixoCompartilhado.begin() + std::ptrdiff_t(compartilhadasEstaveis));
@@ -594,6 +625,23 @@ private:
                                      hipGetErrorString(s));
     }
 
+    /**
+     * Dá memória a `[comprometidas_, paginas)` arredondado ao passo, em todos os bancos (dados e cauda de escalas FP8).
+     * @param paginas páginas que precisam de memória
+     * @return void
+     * @throws std::runtime_error do `comprometer_` (as páginas já com memória ficam)
+     */
+    void comprometer_ate(uint32_t paginas) {
+        if (!comprometer_ || paginas <= comprometidas_) return;
+        const uint32_t novo = std::min(totalPaginas_, (paginas + PAGINAS_POR_COMPROMISSO - 1u) / PAGINAS_POR_COMPROMISSO * PAGINAS_POR_COMPROMISSO);
+        const uint64_t de = comprometidas_, n = uint64_t(novo) - de;
+        for (const auto& b : bancosKV_) {
+            comprometer_(b.endereco + de * b.bytesPorPagina, n * b.bytesPorPagina);
+            if (b.bytesEscalaPorPagina) comprometer_(b.endereco + b.offsetEscala + de * b.bytesEscalaPorPagina, n * b.bytesEscalaPorPagina);
+        }
+        comprometidas_ = novo;
+    }
+
     uint32_t numVagas_ = 0;
     uint32_t contexto_ = 0;
     uint32_t paginasPorVaga_ = 0;
@@ -610,6 +658,8 @@ private:
     FuncaoDespejarRadix despejarRadix_;
     FuncaoContarDespejaveisRadix contarDespejaveisRadix_;
     FuncaoDespejarPrefixoLocal despejarPrefixoLocal_;
+    FuncaoComprometer comprometer_;      ///< KV preguiçoso: dá memória a um trecho de banco (vazio = pool alocado inteiro)
+    uint32_t comprometidas_ = 0;         ///< páginas `[0, comprometidas_)` com memória em todos os bancos
 };
 
 }  // namespace megakernel::host_win

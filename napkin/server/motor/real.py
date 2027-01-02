@@ -175,7 +175,7 @@ CHAVES_PERFIL_VAGAS = ("motor_dll", "manifesto_referencia", "lote_rota", "lote_p
 # @llmdoc Chaves do topo da configuração que o `napkin serve` grava para outros leitores (os
 #   benchmarks). O motor as aceita e não as usa: a biblioteca e o manifesto da troca são os do perfil de vagas.
 CHAVES_DE_OUTROS_LEITORES = ("manifesto_referencia", "motor_dll")
-CHAVES_OPCIONAIS_PERFIL_VAGAS = ("dflash2_pesos", "lote_kv_paginas", "kv_cache", "motor_nativo", "yarn_fator",
+CHAVES_OPCIONAIS_PERFIL_VAGAS = ("dflash2_pesos", "lote_kv_paginas", "kv_cache", "motor_nativo", "yarn_fator", "kv_preguicoso",
                                  "orcamento_gpu_mb", "orcamento_ram_gb", "multi_residente", "quente_linhas")
 
 _TRAVA_CONTADORES_PROCESSO = threading.Lock()
@@ -4013,7 +4013,8 @@ class MotorReal(Engine):
                                              dflash2_pesos=perfil.get("dflash2_pesos"),
                                              lote_kv_paginas=perfil.get("lote_kv_paginas"),
                                              kv_cache=perfil.get("kv_cache"),
-                                             yarn_fator=perfil.get("yarn_fator"))
+                                             yarn_fator=perfil.get("yarn_fator"),
+                                             kv_preguicoso=bool(perfil.get("kv_preguicoso")))
             self.pedaco_lote = pedaco_M8B(opcoes_argv(self.argv_lote))
         if perfil.get("quente_linhas") is not None and self._motor_nativo not in ("mistral5", "glimmer15"):
             self.argv_lote = _definir_opcao_argv(self.argv_lote, "quente_linhas", str(int(perfil["quente_linhas"])))

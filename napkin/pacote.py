@@ -1309,7 +1309,7 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
                         kv_cache: str = "bf16",
                         kv_pool_tokens: int | None = None, usar_yarn: bool = False,
                         modo_eco: bool = False, sem_npu: bool = False,
-                        identificador_posse: str | None = None) -> Path:
+                        identificador_posse: str | None = None, kv_preguicoso: bool = False) -> Path:
     """Monta o manifesto da combinação e a configuração do motor real para o residente vivo.
 
     @param molde Molde do modelo.
@@ -1418,7 +1418,8 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
     sufixo_kv = "-kvfp8" if kv_cache == "fp8" else ""
     sufixo_pool = f"-pool{lote_kv_paginas * 16 // 1024}k" if lote_kv_paginas is not None else ""
     sufixo_yarn = "-yarn" if yarn_fator is not None else ""
-    base = f"{molde['modelo']}-{modo}{sufixo_eco}{sufixo_nonpu}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}"
+    sufixo_lazy = "-lazy" if kv_preguicoso else ""
+    base = f"{molde['modelo']}-{modo}{sufixo_eco}{sufixo_nonpu}-{chave_combinacao(vagas, contexto)}{sufixo_kv}{sufixo_pool}{sufixo_yarn}{sufixo_lazy}"
     manifesto = pasta_motor / f"{base}-manifest.json"
     gravar_json(manifesto, {"versao": "manifesto-napkin-v1", "modelo": molde["modelo"], "vagas": vagas,
                             "contexto": contexto, "argumentos_HOST": argv})
@@ -1434,6 +1435,8 @@ def montar_configuracao(molde: dict, registro: Path, dados_registro: dict, vagas
         entrada["lote_kv_paginas"] = lote_kv_paginas
     if yarn_fator is not None:
         entrada["yarn_fator"] = yarn_fator
+    if kv_preguicoso:
+        entrada["kv_preguicoso"] = 1
     if _deve_habilitar_dflash2_perfil(
         molde, dados_registro, vagas, contexto, kv_cache=kv_cache, kv_pool_tokens=kv_pool_tokens
     ):

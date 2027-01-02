@@ -23,6 +23,7 @@
 //   gdn_mxfp4=<0|3|6>                densas em MXFP4 do modo --fast, igual ao do residente
 //   kv_cache=bf16|fp8                 formato dos caches K e V da QSA
 //   lote_kv_paginas=<256..262143>     páginas do pool compartilhado de KV (sem a opção: pela memória livre)
+//   kv_preguicoso=<0|1>               o pool de KV só reserva endereços e ganha memória com as páginas entregues
 //   yarn_fator=<1..16>                extensão YaRN do contexto
 //   lote_adaptativo_streak=<0..10>    passos cheios seguidos antes do verify T = 8 com uma vaga
 //   dflash2_pesos=<pasta>             checkpoint do proponente DFlash2 (uma vaga)
@@ -1870,6 +1871,7 @@ struct Opcoes {
     int gdn_mxfp4=0;                  ///< modo MXFP4 das densas (0 = INT8), o mesmo do residente
     bool kv_fp8=false;                ///< caches K e V da QSA em FP8 E4M3 (falso: BF16)
     uint32_t lote_kv_paginas=0;       ///< páginas do pool compartilhado de KV (0 = pela memória livre)
+    bool kv_preguicoso=false;         ///< pool de KV com memória sob demanda (memória virtual HIP)
     double yarn_fator=1.0;            ///< extensão YaRN (1.0 = desligada)
     int32_t lote_adaptativo_streak=0; ///< passos 3/3 seguidos antes do verify T = 8 com uma vaga
     std::string dflash2_pesos;        ///< pasta do checkpoint DFlash2 (vazia = sem o proponente)
@@ -1995,6 +1997,7 @@ Opcoes ler_opcoes(int argc,char** argv) {
             o.kv_fp8=v=="fp8";
         }
         else if(k=="lote_kv_paginas") o.lote_kv_paginas=uint32_t(ler_inteiro_opcao(k,v,256,262143));
+        else if(k=="kv_preguicoso") o.kv_preguicoso=ler_inteiro_opcao(k,v,0,1)!=0;
         else if(k=="yarn_fator") {
             size_t pos_fim=0;
             try { o.yarn_fator=std::stod(v,&pos_fim); }

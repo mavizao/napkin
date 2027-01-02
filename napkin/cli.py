@@ -1396,7 +1396,7 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
                            conferir_memoria: bool, kv_cache: str | None = None,
                            no_npu: bool = False, kv_pool: int | None = None,
                            usar_yarn: bool = False, modo_eco: bool = False,
-                           force_npu: bool = False, *, garantir_fclk_linux: bool = False) -> tuple[Path, int]:
+                           force_npu: bool = False, *, garantir_fclk_linux: bool = False, kv_preguicoso: bool = False) -> tuple[Path, int]:
     """Monta a configuração do motor real de `serve --model` para o residente vivo.
 
     @param modelo_id Id do catálogo.
@@ -1527,7 +1527,7 @@ def configuracao_do_modelo(modelo_id: str, vagas_pedidas: int | None, contexto_p
     configuracao = pacote.montar_configuracao(molde, registro, dados, vagas, contexto, pasta_pacote,
                                               PASTA_DADOS_MOTOR, gdn, modo, kv_cache=kv_efetivo,
                                               kv_pool_tokens=kv_pool, usar_yarn=usar_yarn,
-                                              modo_eco=modo_eco_efetivo, sem_npu=residente_sem_npu)
+                                              modo_eco=modo_eco_efetivo, sem_npu=residente_sem_npu, kv_preguicoso=kv_preguicoso)
     watts_efetivo = dados.get("limite_potencia_eco_w")
     if modo_eco_efetivo:
         if isinstance(watts_efetivo, int) and not isinstance(watts_efetivo, bool):
@@ -2127,6 +2127,7 @@ def _servir_modelos(argumentos: argparse.Namespace, modelos: list[str]) -> int:
                     aplicar_potencia_sistema=bool(getattr(argumentos, "apply_system_power", False)),
                     kv_cache=argumentos.kv_cache, vagas=argumentos.vagas,
                     contexto=argumentos.contexto, usar_yarn=bool(argumentos.yarn), kv_pool=argumentos.kv_pool,
+                    kv_preguicoso=bool(getattr(argumentos, "kv_lazy", False)),
                     conferir_memoria=not argumentos.no_memory_check, no_npu=bool(argumentos.no_npu),
                     force_npu=bool(argumentos.force_npu))
             except (ValueError, RuntimeError) as erro:
@@ -2238,7 +2239,8 @@ def _servir_um_motor(argumentos: argparse.Namespace, modelos: list[str]) -> int:
             modelo, argumentos.vagas, argumentos.contexto, not argumentos.no_memory_check, kv_cache=argumentos.kv_cache,
             no_npu=bool(argumentos.no_npu), kv_pool=argumentos.kv_pool, usar_yarn=bool(argumentos.yarn),
             modo_eco=bool(argumentos.eco_mode), force_npu=bool(argumentos.force_npu),
-            garantir_fclk_linux=not bool(argumentos.dry_run))
+            garantir_fclk_linux=not bool(argumentos.dry_run),
+            kv_preguicoso=bool(getattr(argumentos, "kv_lazy", False)))
     elif (argumentos.contexto is not None or argumentos.no_memory_check or argumentos.kv_cache is not None
           or argumentos.kv_pool is not None or argumentos.yarn):
         raise SystemExit("--context, --kv-cache, --kv-pool, --yarn and --no-memory-check need the name of the model")
@@ -4124,6 +4126,9 @@ def montar_argumentos() -> argparse.ArgumentParser:
     servir.add_argument("--kv-pool", dest="kv_pool", action=OpcaoUnica, type=inteiro_positivo, default=None,
                         metavar="TOKENS", help="with --model: total shared dynamic QSA KV pool capacity in tokens "
                         "(multiple of 16, e.g. 786432 for Flash-Next 4x262k/4x512k or 2097152 for Qwen4 4x512k/4x1M)")
+    servir.add_argument("--kv-lazy", dest="kv_lazy", action="store_true", default=False,
+                        help="with --model: the QSA KV pool only reserves its addresses and takes memory as its pages "
+                        "are handed out (HIP virtual memory; without it the pool is allocated whole)")
     servir.add_argument("--yarn", dest="yarn", action="store_true", default=False,
                         help="with --model: opt-in YaRN RoPE scaling for contexts above native max_position_embeddings "
                         "(e.g. 524288 on Qwen3.8-Flash-Next; not needed on Qwen4-35B-A3B which is 1M native)")

@@ -54,6 +54,8 @@ extern "C" {
 MK_API void* mk_criar();
 MK_API int mk_destruir_verificado(void* sessao);
 MK_API uint64_t mk_alocar(void* sessao, uint64_t nbytes);
+MK_API uint64_t mk_reservar(void* sessao, uint64_t nbytes);
+MK_API int mk_comprometer(void* sessao, uint64_t endereco, uint64_t nbytes);
 MK_API int mk_escrever(void* sessao, uint64_t endereco, const void* dados, uint64_t nbytes);
 MK_API int mk_lote_iniciar(void* sessao, uint64_t stream);
 MK_API int mk_lote_fechar(void* sessao, uint64_t stream);

@@ -196,7 +196,8 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
                     dflash2_pesos: str | None = None,
                     lote_kv_paginas: int | None = None,
                     kv_cache: str | None = None,
-                    yarn_fator: float | None = None) -> list[str]:
+                    yarn_fator: float | None = None,
+                    kv_preguicoso: bool = False) -> list[str]:
     """Argv da troca em lote: o argv base com a rota NPU, mais o pedaço do M8B (se vier da configuração), `serve_lote=<N>` e `lote_prefixo_reaproveitado=vaga`.
 
     @param argv argv base de serve (lido por `opcoes_argv_serve`, sem comparação com a carga).
@@ -228,7 +229,7 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
         chave, separador, valor = argumento.partition("=")
         if not separador or not chave:
             raise ValueError("batch argument without key=value (positional HSACO is not accepted): %r" % argumento)
-        if chave in (OPCAO_LOTE, OPCAO_PREFIXO_LOTE, "lote_kv_paginas", "kv_cache", "yarn_fator"):
+        if chave in (OPCAO_LOTE, OPCAO_PREFIXO_LOTE, "lote_kv_paginas", "kv_cache", "yarn_fator", "kv_preguicoso"):
             raise ValueError("base argv already has %s; the option comes from the batch configuration" % chave)
         if chave.startswith("prefill_NPU"):
             if chave not in OPCOES_ROTA_NPU and chave not in OPCOES_ROTA_NPU_OPCIONAIS:
@@ -276,6 +277,8 @@ def argv_troca_lote(argv: list[str], capacidade: int, rota: str, pedaco: int | N
         if kv_cache not in ("bf16", "fp8"):
             raise ValueError("kv_cache accepts only 'bf16' or 'fp8': %r" % (kv_cache,))
         extras.append("kv_cache=%s" % kv_cache)
+    if kv_preguicoso:
+        extras.append("kv_preguicoso=1")
     if yarn_fator is not None:
         if isinstance(yarn_fator, bool) or not isinstance(yarn_fator, (int, float)) or not (1.0 <= float(yarn_fator) <= 16.0):
             raise ValueError("yarn_fator must be between 1.0 and 16.0: %r" % (yarn_fator,))

@@ -1401,6 +1401,7 @@ class CoordenadorMultimodelo:
         self._contexto_padrao: int | None = None
         self._usar_yarn_padrao = False
         self._kv_pool_padrao: int | None = None
+        self._kv_preguicoso = False
         self._conferir_memoria_padrao = True
         self._modelos_iniciais: frozenset[str] | None = None
         self._max_modelos_carregados: int | None = None
@@ -1822,6 +1823,7 @@ class CoordenadorMultimodelo:
         contexto: int | None = None,
         usar_yarn: bool = False,
         kv_pool: int | None = None,
+        kv_preguicoso: bool = False,
         conferir_memoria: bool = True,
         max_modelos_carregados: int | None = None,
         iniciar_sessoes: bool = False,
@@ -1839,6 +1841,7 @@ class CoordenadorMultimodelo:
         @param contexto Contexto por vaga (`--context`) opcional repassado a cada modelo pedido por nome.
         @param usar_yarn Habilita perfis YaRN (`--yarn`) nos modelos pedidos.
         @param kv_pool Capacidade do pool KV em tokens (`--kv-pool`), só com um modelo inicial.
+        @param kv_preguicoso Verdadeiro com `--kv-lazy`: o pool KV só reserva endereços e ganha memória ao entregar páginas.
         @param conferir_memoria Falso com `--no-memory-check`, só com um modelo inicial.
         @param max_modelos_carregados Teto opcional de modelos simultâneos.
         @param iniciar_sessoes Verdadeiro para abrir `start_engine()` de todas as filas já no boot.
@@ -1876,6 +1879,7 @@ class CoordenadorMultimodelo:
         self._contexto_padrao = contexto
         self._usar_yarn_padrao = bool(usar_yarn)
         self._kv_pool_padrao = kv_pool
+        self._kv_preguicoso = bool(kv_preguicoso)
         self._conferir_memoria_padrao = bool(conferir_memoria)
         self._max_modelos_carregados = max_modelos_carregados
 
@@ -2105,7 +2109,7 @@ class CoordenadorMultimodelo:
             molde, caminho_registro, registro, vagas, contexto, self._pasta_pacote(espec.modelo_id),
             self.pasta_dados_motor / "multimodelo", gdn, "fast" if gdn != 0 else "normal", kv_cache=kv,
             kv_pool_tokens=espec.kv_pool, usar_yarn=espec.usar_yarn, modo_eco=bool(espec.modo_eco or registro.get("modo_eco")),
-            sem_npu=self._sem_npu_sessao, identificador_posse=espec.modelo_id)
+            sem_npu=self._sem_npu_sessao, identificador_posse=espec.modelo_id, kv_preguicoso=self._kv_preguicoso)
         medida = modulo_pacote.memoria_combinacao(molde, vagas, contexto, kv_cache=kv, kv_pool_tokens=espec.kv_pool)
         medida = medida or {"gpu_gib": 0.0, "host_gib": 0.0}
         return PlanoModeloCoResidente(

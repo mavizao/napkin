@@ -8,6 +8,7 @@
 #endif
 #include "sessao_runtime.h"
 #include <hip/hip_runtime_api.h>
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -35,6 +36,13 @@ thread_local std::string erro_criacao;
 struct Sessao {
     std::vector<void*> alocacoes;
     std::vector<std::pair<uint64_t, uint64_t>> faixas;
+    /** Faixa de endereços sem memória física (`mk_reservar`): `mk_comprometer` mapeia seus grânulos sob demanda. */
+    struct Reserva {
+        uint64_t base = 0, bytes = 0, granulo = 0;
+        int dispositivo = 0;
+        std::vector<hipMemGenericAllocationHandle_t> blocos;  ///< um por grânulo; nulo = ainda sem memória
+    };
+    std::vector<Reserva> reservas;
     hipEvent_t fim = nullptr;  ///< cerca do lote fechado antes da conclusão
     std::string erro;
     std::mutex mutex;
@@ -48,6 +56,14 @@ struct Sessao {
         if (lote.ativo) (void)hipStreamSynchronize(reinterpret_cast<hipStream_t>(lote.stream));
         if (fim) (void)hipEventDestroy(fim);
         for (void* p : alocacoes) (void)hipFree(p);
+        for (auto& r : reservas) {
+            for (size_t i = 0; i < r.blocos.size(); ++i) {
+                if (!r.blocos[i]) continue;
+                (void)hipMemUnmap(reinterpret_cast<void*>(r.base + i * r.granulo), size_t(r.granulo));
+                (void)hipMemRelease(r.blocos[i]);
+            }
+            (void)hipMemAddressFree(reinterpret_cast<void*>(r.base), size_t(r.bytes));
+        }
     }
 
     /**
@@ -210,6 +226,93 @@ extern "C" MK_API uint64_t mk_alocar(void* ptr, uint64_t bytes) {
         s.faixas.push_back({endereco, bytes});
     })) return 0;
     return endereco;
+}
+
+/** Memória física de um grânulo de reserva, no dispositivo da sessão. */
+static hipMemAllocationProp propriedade_granulo(int dispositivo) {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dispositivo;
+    return prop;
+}
+
+/**
+ * Reserva uma faixa de endereços na GPU sem memória física, liberada com a sessão (KV preguiçoso).
+ *
+ * @param ptr sessão
+ * @param bytes tamanho positivo em bytes
+ * @return uint64_t endereço base ou 0 em erro (sem memória virtual HIP no dispositivo, por exemplo: quem chama aloca inteiro)
+ * @llmdoc A faixa vale para `possui` desde já; nenhum kernel pode tocá-la antes de `mk_comprometer` mapear o trecho.
+ *   Grânulo = o recomendado pelo HIP, no mínimo 2 MiB, para poucas operações de mapa à medida que o pool cresce.
+ */
+extern "C" MK_API uint64_t mk_reservar(void* ptr, uint64_t bytes) {
+    uint64_t endereco = 0;
+    if (chamada(ptr, [&](Sessao& s) {
+        exigir(bytes && bytes <= std::numeric_limits<size_t>::max(), "Empty/excessive reservation");
+        int dispositivo = 0, vmm = 0;
+        hip(hipGetDevice(&dispositivo));
+        hip(hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, dispositivo));
+        exigir(vmm != 0, "HIP virtual memory is not supported on this device");
+        const hipMemAllocationProp prop = propriedade_granulo(dispositivo);
+        size_t g = 0;
+        hip(hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended));
+        const uint64_t granulo = std::max<uint64_t>(uint64_t(g), 2ull << 20);
+        const uint64_t total = (bytes + granulo - 1) / granulo * granulo;
+        s.reservas.reserve(s.reservas.size() + 1);
+        s.faixas.reserve(s.faixas.size() + 1);
+        void* base = nullptr;
+        hip(hipMemAddressReserve(&base, size_t(total), size_t(granulo), nullptr, 0));
+        endereco = reinterpret_cast<uint64_t>(base);
+        s.reservas.push_back({endereco, total, granulo, dispositivo,
+                              std::vector<hipMemGenericAllocationHandle_t>(size_t(total / granulo), nullptr)});
+        s.faixas.push_back({endereco, bytes});
+    })) return 0;
+    return endereco;
+}
+
+/**
+ * Dá memória física zerada a `[endereco, endereco + bytes)` de uma faixa de `mk_reservar`; grânulos já mapeados ficam.
+ *
+ * @param ptr sessão
+ * @param endereco início do trecho, dentro de uma reserva
+ * @param bytes tamanho do trecho (0 = nada a fazer)
+ * @return int 0 em sucesso; -1 com o erro na sessão
+ * @llmdoc A falta de memória não toca a GPU, como em `mk_alocar`: o erro HIP pendente é consumido e o trecho continua sem
+ *   mapa, para que o pool recuse a requisição em vez de contaminar o residente. O zero vale o `hipMemset` da alocação
+ *   inteira, de modo que a primeira escrita de cada página encontra o mesmo estado de antes (δ = 0).
+ */
+extern "C" MK_API int mk_comprometer(void* ptr, uint64_t endereco, uint64_t bytes) {
+    return chamada(ptr, [&](Sessao& s) {
+        if (!bytes) return;
+        auto* r = static_cast<Sessao::Reserva*>(nullptr);
+        for (auto& x : s.reservas)
+            if (endereco >= x.base && endereco - x.base <= x.bytes && bytes <= x.bytes - (endereco - x.base)) { r = &x; break; }
+        exigir(r != nullptr, "Commit outside a reservation");
+        const hipMemAllocationProp prop = propriedade_granulo(r->dispositivo);
+        hipMemAccessDesc acesso{};
+        acesso.location = prop.location;
+        acesso.flags = hipMemAccessFlagsProtReadWrite;
+        const uint64_t i0 = (endereco - r->base) / r->granulo, i1 = (endereco - r->base + bytes + r->granulo - 1) / r->granulo;
+        for (uint64_t i = i0; i < i1; ++i) {
+            if (r->blocos[size_t(i)]) continue;
+            void* em = reinterpret_cast<void*>(r->base + i * r->granulo);
+            hipMemGenericAllocationHandle_t bloco = nullptr;
+            hipError_t e = hipMemCreate(&bloco, size_t(r->granulo), &prop, 0);
+            if (e == hipErrorOutOfMemory) (void)hipGetLastError();
+            if (e != hipSuccess) throw std::runtime_error(std::string("hipMemCreate: ") + hipGetErrorString(e));
+            e = hipMemMap(em, size_t(r->granulo), 0, bloco, 0);
+            if (e == hipSuccess) e = hipMemSetAccess(em, size_t(r->granulo), &acesso, 1);
+            if (e == hipSuccess) e = hipMemset(em, 0, size_t(r->granulo));
+            if (e != hipSuccess) {
+                (void)hipMemUnmap(em, size_t(r->granulo));
+                (void)hipMemRelease(bloco);
+                if (e == hipErrorOutOfMemory) (void)hipGetLastError();
+                throw std::runtime_error(std::string("hipMemMap: ") + hipGetErrorString(e));
+            }
+            r->blocos[size_t(i)] = bloco;
+        }
+    });
 }
 
 /** @param ptr sessão @param endereco destino @param dados origem host @param bytes tamanho @return int 0 em sucesso */
